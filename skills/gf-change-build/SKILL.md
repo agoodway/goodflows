@@ -32,7 +32,7 @@ You are the orchestrator. Every step runs in a fresh subagent from a prompt file
 
 Use the id the user gave. Otherwise use the one change that is `approved` in `goodflows/changes/` or has reports under `.goodflows/build/<id>/`; with several, ask which, and with none, say so and stop.
 
-Run `preflight-prompt.md`. It checks the change, the branch, the CLI and its config, finds the writer skills, saves the approved `change.md` for the bars check, and reads the step log. Keep its `CHANGE_DIR`, `BASE`, `TITLE`, `APPROVED`, `WRITERS` and `REVIEW_SKILL` for the later steps; `CHANGE_DIR` changes to the archived path once close archives. A `blocked` preflight goes straight to the final report.
+Run `preflight-prompt.md`. It checks the change, the branch, the CLI and its config, finds the writer skills, saves the approved `change.md` for the bars check, and reads the step log. Keep its `CHANGE_DIR`, `BASE`, `TITLE`, `APPROVED`, `WRITERS`, `REVIEW_SKILL` and `NESTED_SUBAGENTS` for the later steps; `CHANGE_DIR` changes to the archived path once close archives. A `blocked` preflight goes straight to the final report.
 
 On a resume, continue after the step `RESUME` names. When that step is ship, or a step the verdict loop started, run ship again first, so the verdict is read fresh from the server, not from an old report.
 
@@ -45,6 +45,8 @@ Add the build's `QUESTIONS` to `held.md` as `question` lines. A slice that retur
 ## 3. Verify
 
 Run the checks in `verify-prompt.md` at the same time, each in its own subagent: spec to code, code to spec, decisions and bars, the QA scenarios, and a production-risk review through the `gs-review` skill. They only read and drive, so they cannot conflict. When preflight found no `gs-review`, run the other four, and the final report says the review did not run. Each returns finding rows. A check that returns `blocked` counts as a `not_verified` row with its reason.
+
+gs-review starts subagents of its own: parallel reviewers, and a second model that tries to refute each finding. When preflight's `NESTED_SUBAGENTS` is `yes`, the `review` check runs it inside its subagent like the others. When it is `no`, a subagent running gs-review would do all of that one step at a time in one context, so you run gs-review yourself, as `verify-prompt.md` describes, and a fresh subagent turns its report into rows. That is the one exception to keeping your context small: gs-review's steps read the diff in your context, and you still read only the rows that subagent returns.
 
 ## 4. Sort
 
