@@ -1576,3 +1576,199 @@ fn stamp_records_what_the_branch_changed_and_archive_checks_it() {
     assert!(p.dir.join("goodflows/specs/auth/spec.md").is_file());
     assert!(!dir.exists());
 }
+
+/// Runs goodflows with `input` on stdin.
+fn run_with_stdin(p: &Project, mock: &Mock, args: &[&str], input: &str) -> Output {
+    use std::io::Write;
+    let mut child = p
+        .command()
+        .env("GOODFLOWS_URL", &mock.url)
+        .env("GOODFLOWS_API_KEY", "sk_test")
+        .args(args)
+        .stdin(std::process::Stdio::piped())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
+        .spawn()
+        .unwrap();
+    child
+        .stdin
+        .take()
+        .unwrap()
+        .write_all(input.as_bytes())
+        .unwrap();
+    child.wait_with_output().unwrap()
+}
+
+/// The change request API for branch feat/login with #42 open, plus webhook
+/// routes whose rows carry a `url` the CLI must never print.
+fn webhook_server() -> Mock {
+    Mock::start(|r: &Request, _| {
+        let path = r.path.strip_prefix("/api/v1/projects/goodcases").unwrap();
+        let row = json!({"id": "7c0e", "change_request": 42, "types": ["answer_recorded"],
+            "url": "https://hooks.example/secret", "url_host": "hooks.example", "url_sha256": "ab",
+            "state": "disabled", "disabled_reason": "HTTP 410", "inserted_at": "2026-11-29T00:00:00Z",
+            "last_delivery": {"event_id": 1043, "at": "2026-11-29T00:01:00Z", "status": 410, "error": null}});
+        match (r.method.as_str(), path.split('?').next().unwrap()) {
+            ("GET", "/change-requests") => {
+                let rows = if path.contains("state=open") {
+                    vec![cr(42, "open", None)]
+                } else {
+                    vec![]
+                };
+                ok(json!({"data": rows, "next_cursor": null}))
+            }
+            ("POST", "/webhooks") => created(json!({"data": row})),
+            ("GET", "/webhooks") => ok(json!({"data": [row]})),
+            ("DELETE", "/webhooks/7c0e") => Reply::Status(204, vec![], String::new()),
+            _ => Reply::Status(404, vec![], String::new()),
+        }
+    })
+}
+
+#[test]
+fn webhooks_add_reads_the_url_from_stdin_and_never_prints_it() {
+    let p = checkout();
+    let mock = webhook_server();
+    let args = [
+        "cr",
+        "webhooks",
+        "add",
+        "--type",
+        "answer_recorded",
+        "--type",
+        "verdict_changed",
+        "--json",
+    ];
+    let output = run_with_stdin(&p, &mock, &args, "  https://hooks.example/secret  \n\n");
+    success(&output);
+    let post = mock.requests().pop().unwrap();
+    assert_eq!(
+        (post.method.as_str(), post.path.as_str()),
+        ("POST", "/api/v1/projects/goodcases/webhooks")
+    );
+    assert_eq!(
+        post.json(),
+        json!({"url": "https://hooks.example/secret", "change_request": 42,
+               "types": ["answer_recorded", "verdict_changed"]})
+    );
+    let event = last_event(&output);
+    assert_eq!(
+        (event["type"].as_str(), event["action"].as_str()),
+        (Some("webhook"), Some("add"))
+    );
+    assert_eq!(event["webhook"]["id"], "7c0e");
+    assert!(
+        !stdout(&output).contains("hooks.example/secret"),
+        "{}",
+        stdout(&output)
+    );
+
+    // --all registers a project-wide webhook with every type.
+    let all = run_with_stdin(
+        &p,
+        &mock,
+        &["cr", "webhooks", "add", "--all"],
+        "https://h.example/x\n",
+    );
+    success(&all);
+    assert_eq!(
+        mock.requests().pop().unwrap().json(),
+        json!({"url": "https://h.example/x", "change_request": null, "types": []})
+    );
+}
+
+#[test]
+fn webhooks_add_without_one_url_on_stdin_sends_nothing() {
+    let p = checkout();
+    let mock = webhook_server();
+    for input in ["", " \n\n", "https://a.example\nhttps://b.example\n"] {
+        let output = run_with_stdin(&p, &mock, &["cr", "webhooks", "add", "-n", "42"], input);
+        assert_eq!(
+            output.status.code(),
+            Some(2),
+            "{input:?}: {}",
+            stderr(&output)
+        );
+    }
+    let both = run_with_stdin(
+        &p,
+        &mock,
+        &["cr", "webhooks", "add", "-n", "42", "--all"],
+        "https://a.example\n",
+    );
+    assert_eq!(both.status.code(), Some(2));
+    assert!(mock.requests().is_empty());
+}
+
+#[test]
+fn webhooks_list_and_delete() {
+    let p = checkout();
+    let mock = webhook_server();
+    let output = run(&p, &mock, &["cr", "webhooks", "list", "-n", "42"]);
+    success(&output);
+    let text = stdout(&output);
+    assert!(
+        text.contains("7c0e") && text.contains("hooks.example") && text.contains("HTTP 410"),
+        "{text}"
+    );
+    assert!(text.contains("event 1043"), "{text}");
+    assert!(!text.contains("secret"), "{text}");
+    assert_eq!(
+        mock.requests().pop().unwrap().path,
+        "/api/v1/projects/goodcases/webhooks?change_request=42"
+    );
+
+    let all = run(&p, &mock, &["cr", "webhooks", "list", "--all", "--json"]);
+    success(&all);
+    assert_eq!(
+        mock.requests().pop().unwrap().path,
+        "/api/v1/projects/goodcases/webhooks"
+    );
+    assert_eq!(last_event(&all)["type"], "webhooks");
+    assert!(!stdout(&all).contains("secret"), "{}", stdout(&all));
+
+    let before = mock.requests().len();
+    let deleted = run(&p, &mock, &["cr", "webhooks", "delete", "7c0e", "--json"]);
+    success(&deleted);
+    let requests = mock.requests();
+    assert_eq!(requests.len(), before + 1, "no change request lookup");
+    assert_eq!(
+        (
+            requests[before].method.as_str(),
+            requests[before].path.as_str()
+        ),
+        ("DELETE", "/api/v1/projects/goodcases/webhooks/7c0e")
+    );
+    assert_eq!(last_event(&deleted)["action"], "delete");
+}
+
+#[test]
+fn events_number_filters_every_request_of_a_follow() {
+    let p = checkout();
+    let mock = Mock::start(|_, index| match index {
+        // Only other change requests' events arrived: no events, but the cursor moved.
+        0 => ok(json!({"data": [], "next_cursor": 9})),
+        _ => Reply::Status(
+            401,
+            vec![],
+            r#"{"errors":{"detail":"Unauthorized"}}"#.into(),
+        ),
+    });
+    let output = run(
+        &p,
+        &mock,
+        &["events", "-n", "42", "--after", "3", "--follow", "--json"],
+    );
+    assert_eq!(output.status.code(), Some(1));
+    let paths: Vec<_> = mock.requests().into_iter().map(|r| r.path).collect();
+    let prefix = "/api/v1/projects/goodcases/events";
+    assert_eq!(
+        paths,
+        [
+            format!("{prefix}?after=3&wait=30&change_request=42"),
+            format!("{prefix}?after=9&wait=30&change_request=42"),
+        ]
+    );
+    let zero = run(&p, &mock, &["events", "-n", "0"]);
+    assert_eq!(zero.status.code(), Some(2));
+}

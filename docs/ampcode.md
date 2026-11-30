@@ -58,6 +58,8 @@ Leave `parallelism` unset so goodflows uses the orb's CPU count. The Linux relea
 
 ## Amp palette plugin
 
-[`.amp/plugins/goodflows.ts`](../.amp/plugins/goodflows.ts) adds two palette commands, GoodFlows: Run and GoodFlows: Cancel. Run executes the default workflow, or asks you to pick one, and sends failures to the agent. Cancel stops the goodflows process.
+[`.amp/plugins/goodflows.ts`](../.amp/plugins/goodflows.ts) adds two palette commands, GoodFlows: Run and GoodFlows: Cancel, and one agent tool. Run executes the default workflow, or asks you to pick one, and sends failures to the agent. Cancel stops the goodflows process.
+
+The plugin also gives the agent a `goodflows_watch_change_request` tool. When a change request is handed off for review, the agent calls it and ends its turn. The tool registers an Amp webhook owned by that thread and runs `goodflows cr webhooks add` with its URL, so the GoodFlows server POSTs the change request's `answer_recorded`, `task_created` and `verdict_changed` events to it. Each event wakes the thread with one message naming the change request, who acted and the answer or verdict, and pointing the agent at `cr review` and `cr tasks`. A redelivered event is appended once. When the plugin loads, it registers each watching thread's webhook again, with GoodFlows too unless the change request is merged or closed, so a webhook disabled by a key rotation comes back once the orb has a new `sk_` key. Webhooks need an Orb thread, a server with change request webhooks, and an `sk_` key in the orb.
 
 To install it, copy the file to a project's `.amp/plugins/` or to `~/.config/amp/plugins/`, then run `plugins: reload`.
