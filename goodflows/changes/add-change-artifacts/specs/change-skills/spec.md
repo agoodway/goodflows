@@ -13,5 +13,5 @@ Refs: D22, D48, G2
 The QA scenarios check in the verify step of the `gf-change-build` skill SHALL look at its capture beside each artifact the scenario cites as something to match, and SHALL fail the scenario when they differ in layout, text, controls or state the artifact shows. Differences an image cannot settle, such as exact pixels or font rendering, SHALL NOT fail it. When the check cannot view a cited artifact, the scenario SHALL be held as `not_verified`, never passed.
 
 ### Requirement: gf-change-build ship never uploads a pass the artifact check failed
-Refs: D49, A1
-The ship step of the `gf-change-build` skill SHALL NOT upload a verify run that marks passed a scenario the local QA check failed against a cited artifact; it SHALL stop with that scenario's question held in `held.md`.
+Refs: D49, D59, A1
+The ship step of the `gf-change-build` skill SHALL NOT upload a verify run that marks passed a scenario the local QA check failed, or could not check because it could not view the cited artifact or its capture, against a cited artifact; it SHALL stop with that scenario's question held in `held.md`.

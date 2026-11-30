@@ -177,6 +177,37 @@ fn installed_gf_change_build_verify_compares_captures_with_cited_artifacts() {
     );
 }
 
+/// Scenario 16 of add-change-artifacts: the installed gf-change-build's ship
+/// step uploads no run that passes a scenario the local check failed, or
+/// could not check, against its artifact.
+#[test]
+fn installed_gf_change_build_ship_refuses_a_pass_the_artifact_check_did_not_give() {
+    let p = Project::new("");
+    success(&install(&p, &[], &[]));
+    let ship = p.read(".agents/skills/gf-change-build/ship-prompt.md");
+    let start = ship.find("\n4. ").expect("ship-prompt.md has step 4");
+    let rest = &ship[start + 1..];
+    let step = &rest[..rest.find("\n5. ").unwrap_or(rest.len())];
+    let guard = step
+        .find("read <ARTIFACT_CHECKS>")
+        .expect("step 4 reads <ARTIFACT_CHECKS>");
+    let upload = step
+        .find("goodflows cr runs upload")
+        .expect("step 4 uploads the run");
+    assert!(
+        guard < upload,
+        "step 4 must read <ARTIFACT_CHECKS> before it uploads:\n{step}"
+    );
+    assert_holds(
+        "ship-prompt.md, step 4",
+        step,
+        &[
+            "When the run marks passed a scenario that file lists as failed or not_verified, upload nothing",
+            "return STATUS blocked, with that scenario under QUESTIONS",
+        ],
+    );
+}
+
 #[test]
 fn skills_install_harness_flag_unknown_fallback_and_ambiguity() {
     let p = Project::new("");

@@ -356,6 +356,12 @@ decisions:
     by: agent
     why: "Found while building: the download route of a GoodFlows server answers with a redirect to the object store (D14), so a 2xx answer comes from something else, such as a proxy or a server that is not GoodFlows, and its body is not the artifact's bytes."
     rejected: ["Read the 2xx body as the artifact's bytes"]
+  - id: D59
+    question: Does ship also refuse a run that passes a scenario the local QA check could not check against its artifact?
+    answer: "Yes. The ship step uploads no verify run that marks passed a scenario the local QA check held as not_verified because it could not view the cited artifact or its capture, as it already refuses one the check failed (D49)."
+    by: user
+    why: "Found while building: D49 covered only a failed check, so a run could still report a pass for a mockup nobody compared, the risk D48 names. tbrewer accepted the recommendation."
+    rejected: ["Refuse only a run the check failed"]
 left_to_builder:
   - "Wording of errors a person reads, with the bar that each names the input or state at fault (the change id, the artifact path, the version) and what to do next."
   - "How each requirement is tested, with the bar that breaking the behavior of any Must scenario fails an automated test."

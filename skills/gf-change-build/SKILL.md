@@ -80,7 +80,7 @@ Archiving happens here, before the first push, so the first pushed head carries 
 
 ## 7. Ship
 
-Run `ship-prompt.md`. It pushes, opens the change request with the change linked when there is none, uploads the intent set if the change request has none, runs the required workflow and drives the intent set at the pushed head and uploads both, syncs features when needed, writes and uploads the claims, moves the change request to open, and waits for a verdict. It changes no code. It returns the verdict state and one row per reason. Replace the `verdict` lines in `held.md` with the person's reasons and review items of this verdict. Ship refuses to upload a verify run that marks passed a scenario the local QA check failed against a cited artifact: it returns `blocked` with that scenario under `QUESTIONS`, which you add to `held.md` as `question` lines. `blocked` goes to the final report.
+Run `ship-prompt.md`. It pushes, opens the change request with the change linked when there is none, uploads the intent set if the change request has none, runs the required workflow and drives the intent set at the pushed head and uploads both, syncs features when needed, writes and uploads the claims, moves the change request to open, and waits for a verdict. It changes no code. It returns the verdict state and one row per reason. Replace the `verdict` lines in `held.md` with the person's reasons and review items of this verdict. Ship refuses to upload a verify run that marks passed a scenario the local QA check failed, or could not check, against a cited artifact: it returns `blocked` with that scenario under `QUESTIONS`, which you add to `held.md` as `question` lines. `blocked` goes to the final report.
 
 ## 8. The verdict loop
 
