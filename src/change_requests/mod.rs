@@ -527,9 +527,10 @@ pub enum WebhooksCommand {
     /// Register the webhook URL read from stdin for a change request's events (again with the same URL replaces its types)
     #[command(
         after_help = "The URL is a credential, so it is read from stdin, one line, and never printed; a terminal
-stdin is refused, and an error that quotes the URL shows <webhook URL> instead. The server
-checks it and the event types (answer_recorded, task_created, verdict_changed and the other
-project event types), and POSTs each matching event with Idempotency-Key set to the event id.
+stdin, and stdin that is not UTF-8 or longer than 64 KiB, is refused, and an error that quotes
+the URL shows <webhook URL> instead. The server checks it and the event types (answer_recorded,
+task_created, verdict_changed and the other project event types), and POSTs each matching
+event with Idempotency-Key set to the event id.
 
 Pipe the URL in, such as printf '%s\\n' \"$URL\" | goodflows cr webhooks add.
 
@@ -2281,13 +2282,15 @@ async fn webhook_url(mut cancel: watch::Receiver<Option<i32>>) -> Result<String>
             "cr webhooks add reads the webhook URL from stdin, and stdin is a terminal; pipe it in, such as printf '%s\\n' \"$URL\" | goodflows cr webhooks add",
         ));
     }
+    const LIMIT: usize = 64 * 1024;
     // A plain thread, not spawn_blocking: the runtime would wait at exit for a
     // read that never ends, and an interrupt must still exit.
     let (sender, read) = tokio::sync::oneshot::channel();
     std::thread::spawn(move || {
         let mut bytes = Vec::new();
+        // One byte past the limit tells a longer input from one that fits.
         let result = std::io::stdin()
-            .take(64 * 1024)
+            .take(LIMIT as u64 + 1)
             .read_to_end(&mut bytes)
             .map(|_| bytes);
         let _ = sender.send(result);
@@ -2298,6 +2301,11 @@ async fn webhook_url(mut cancel: watch::Receiver<Option<i32>>) -> Result<String>
             .context("could not read the webhook URL from stdin")?,
         _ = cancel.wait_for(Option::is_some) => bail!("cr webhooks add interrupted while reading the webhook URL from stdin"),
     };
+    if bytes.len() > LIMIT {
+        return Err(crate::usage(
+            "the webhook URL on stdin is longer than 64 KiB; pipe exactly one URL, such as printf '%s\\n' \"$URL\" | goodflows cr webhooks add",
+        ));
+    }
     let text = String::from_utf8(bytes).map_err(|_| {
         crate::usage("the webhook URL on stdin is not UTF-8; pipe the URL as UTF-8 text, such as printf '%s\\n' \"$URL\" | goodflows cr webhooks add")
     })?;

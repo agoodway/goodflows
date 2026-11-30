@@ -1579,6 +1579,12 @@ fn stamp_records_what_the_branch_changed_and_archive_checks_it() {
 
 /// Runs goodflows with `input` on stdin.
 fn run_with_stdin(p: &Project, mock: &Mock, args: &[&str], input: &str) -> Output {
+    run_with_stdin_bytes(p, mock, args, input.as_bytes())
+}
+
+/// Runs goodflows with `input` on stdin, which goodflows may stop reading
+/// before its end.
+fn run_with_stdin_bytes(p: &Project, mock: &Mock, args: &[&str], input: &[u8]) -> Output {
     use std::io::Write;
     let mut child = p
         .command()
@@ -1590,12 +1596,10 @@ fn run_with_stdin(p: &Project, mock: &Mock, args: &[&str], input: &str) -> Outpu
         .stderr(std::process::Stdio::piped())
         .spawn()
         .unwrap();
-    child
-        .stdin
-        .take()
-        .unwrap()
-        .write_all(input.as_bytes())
-        .unwrap();
+    let written = child.stdin.take().unwrap().write_all(input);
+    if let Err(e) = written {
+        assert_eq!(e.kind(), std::io::ErrorKind::BrokenPipe, "{e}");
+    }
     child.wait_with_output().unwrap()
 }
 
@@ -1678,6 +1682,23 @@ fn webhooks_add_reads_the_url_from_stdin_and_never_prints_it() {
         mock.requests().pop().unwrap().json(),
         json!({"url": "https://h.example/x", "change_request": null, "types": []})
     );
+
+    // Stdin of exactly 64 KiB, one URL and its newline, is sent whole.
+    let url = format!("https://h.example/{}", "a".repeat(64 * 1024 - 19));
+    let input = format!("{url}\n");
+    assert_eq!(input.len(), 64 * 1024);
+    let exact = run_with_stdin(&p, &mock, &["cr", "webhooks", "add", "-n", "42"], &input);
+    success(&exact);
+    let posts: Vec<_> = mock
+        .requests()
+        .into_iter()
+        .filter(|r| r.method == "POST")
+        .collect();
+    assert_eq!(posts.len(), 3, "one more POST");
+    assert_eq!(
+        posts[2].json(),
+        json!({"url": url, "change_request": 42, "types": []})
+    );
 }
 
 #[test]
@@ -1695,6 +1716,27 @@ fn webhooks_add_without_one_url_on_stdin_sends_nothing() {
         assert!(
             stderr(&output).contains("| goodflows cr webhooks add"),
             "{input:?} names the next step: {}",
+            stderr(&output)
+        );
+    }
+    // Stdin that is not UTF-8, or longer than 64 KiB, is refused, never cut
+    // off and sent.
+    let long = format!("https://h.example/{}\n", "a".repeat(64 * 1024));
+    for (input, fault) in [
+        (&b"https://h.example/\xff\n"[..], "not UTF-8"),
+        (long.as_bytes(), "longer than 64 KiB"),
+    ] {
+        let output = run_with_stdin_bytes(&p, &mock, &["cr", "webhooks", "add", "-n", "42"], input);
+        assert_eq!(
+            output.status.code(),
+            Some(2),
+            "{fault}: {}",
+            stderr(&output)
+        );
+        assert!(
+            stderr(&output).contains(fault)
+                && stderr(&output).contains("| goodflows cr webhooks add"),
+            "names the fault and the next step: {}",
             stderr(&output)
         );
     }

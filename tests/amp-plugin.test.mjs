@@ -552,6 +552,9 @@ test('scenario 7: a delivery wakes the thread recorded for the key once per Good
   // A review is answered item by item: the agent waits until none is left.
   assert.match(message.content, /unanswered items[^.]*end your turn[^.]*next event/i)
   assert.match(message.content, /untrusted/)
+  // The message says the change request changed, not that a person acted.
+  assert.match(message.content, /The change request this thread is shipping changed\./)
+  assert.doesNotMatch(message.content, /person acted/i)
 
   // GoodFlows redelivers the event, which Amp sees as a new webhook event.
   await handler(delivery(answer, 'amp-2'), ctx)
@@ -569,6 +572,13 @@ test('scenario 7: a delivery wakes the thread recorded for the key once per Good
   }
   assert.equal(messages().length, 2)
   assert.equal(logs.length, 3)
+
+  // A verdict_changed whose verdict did not move appends nothing and is logged.
+  const still = { ...verdict, id: 1050, data: { from: 'blocked', to: 'blocked' } }
+  await handler(delivery(still, 'amp-12'), ctx)
+  assert.equal(messages().length, 2)
+  assert.equal(logs.length, 4)
+  assert.match(logs[3], /did not move/)
 
   // A task gets its own line, not an answer's.
   const task = { ...answer, id: 1046, type: 'task_created', data: { task_id: 'task-9', item_id: 'path_match:77de', head: 'abc', note: 'Add a down migration' } }

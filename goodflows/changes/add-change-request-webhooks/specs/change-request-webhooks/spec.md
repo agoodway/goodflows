@@ -1,8 +1,8 @@
 ## ADDED Requirements
 
 ### Requirement: cr webhooks add registers the URL read from stdin
-Refs: U1, D1, D2, D3, D4, D12, G2, A1
-`goodflows cr webhooks add` SHALL read the webhook URL from stdin, trim surrounding whitespace, and send one `POST .../webhooks` with `{"url", "change_request", "types"}`. `change_request` SHALL be `--number`, else the current branch's draft or open change request, or null with `--all`. `types` SHALL be the `--type` values in the order given, `[]` when none is given. Empty stdin, stdin with more than one non-empty line, or stdin that is a terminal SHALL exit 2 and send nothing, and a terminal SHALL be refused before anything is read. The CLI SHALL NOT check the URL or the types, and SHALL show the server's error, such as a `422`, as for any command, with every occurrence of the URL replaced by a fixed placeholder.
+Refs: U1, U7, D1, D2, D3, D4, D12, G2, A1
+`goodflows cr webhooks add` SHALL read the webhook URL from stdin, trim surrounding whitespace, and send one `POST .../webhooks` with `{"url", "change_request", "types"}`. `change_request` SHALL be `--number`, else the current branch's draft or open change request, or null with `--all`. `types` SHALL be the `--type` values in the order given, `[]` when none is given. Empty stdin, stdin with more than one non-empty line, stdin that is not UTF-8 or longer than 64 KiB, or stdin that is a terminal SHALL exit 2 and send nothing, and a terminal SHALL be refused before anything is read. The CLI SHALL NOT check the URL or the types, and SHALL show the server's error, such as a `422`, as for any command, with every occurrence of the URL replaced by a fixed placeholder.
 
 ### Requirement: cr webhooks list shows a change request's webhooks
 Refs: U1, D1, D4, D18, G2

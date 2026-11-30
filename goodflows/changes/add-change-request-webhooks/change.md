@@ -156,6 +156,17 @@ decisions:
     answer: "Yes: for a task it names the task, the item and the note, as it does an answer's answer, option and note and a verdict's move."
     by: agent
     why: "Found while building: the plugin writes a `task_created` event's task id, item id and note into the wake-up message (D9), and the requirement named message content only for an answer and a verdict."
+  - id: U6
+    question: Does a `verdict_changed` event whose state did not move wake the thread, and what does the message say happened?
+    answer: "A `verdict_changed` event whose `data.from` equals `data.to` appends nothing. Every wake-up message says the change request changed, not that a person acted."
+    by: user
+    why: "Accepted recommendation: the server sends `verdict_changed` on any verdict change, including the agent's own pushes and CI runs, and each one woke the thread claiming a person acted."
+    rejected: ["drop `verdict_changed` from the default types (U3 keeps it)"]
+  - id: U7
+    question: What does `cr webhooks add` do with stdin that is not UTF-8 or too long?
+    answer: "Stdin that is not UTF-8 or longer than 64 KiB exits 2 and sends nothing; longer input is refused, never cut off and sent."
+    by: user
+    why: "Accepted recommendation: the build cut stdin off at 64 KiB and sent what was left, which the spec never said."
 left_to_builder:
   - "The wording and layout of the text output of `cr webhooks add|list|delete`, as long as it meets the 'Webhook output never shows a URL' requirement."
   - "The wording of errors a person reads, with the bar that each names the input or state at fault and what to do next."
