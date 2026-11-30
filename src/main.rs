@@ -277,7 +277,8 @@ enum Commands {
     #[command(after_help = "Examples:
   goodflows events                           # the oldest kept events
   goodflows events --after 1042 --wait 30    # wait up to 30 seconds for events after id 1042
-  goodflows events --follow --json           # stream events as JSON lines until interrupted")]
+  goodflows events --follow --json           # stream events as JSON lines until interrupted
+  goodflows events -n 42 --follow            # only change request 42's events; fails on a server without the filter")]
     Events(change_requests::EventsArgs),
     /// Inspect, recover, cancel or destroy a caller identity's Sprite
     #[command(after_help = "Examples:

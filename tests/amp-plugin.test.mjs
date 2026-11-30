@@ -1,5 +1,6 @@
 import assert from 'node:assert/strict'
 import { execFile } from 'node:child_process'
+import { createHash } from 'node:crypto'
 import { mkdtemp, readFile, rm, writeFile } from 'node:fs/promises'
 import { createServer } from 'node:http'
 import { tmpdir } from 'node:os'
@@ -11,15 +12,31 @@ import install from '../.amp/plugins/goodflows.ts'
 const exec = promisify(execFile)
 const binary = resolve('target/debug/goodflows')
 
-// Installs the plugin into a simulated Amp host that records commands, tools
-// and webhooks. Webhook URLs are stable per key, as Amp's are.
+// Installs the plugin into a simulated Amp host that records commands, tools,
+// webhooks, and messages appended to threads by id. Webhook URLs are stable
+// per key, as Amp's are.
 function plugin(t, cacheDirectory, workspace) {
   const commands = new Map()
   const tools = new Map()
   const webhooks = new Map()
+  const appended = new Map()
   const logs = []
+  const failing = { appends: 0 }
   let dispose
   install({
+    threads: {
+      get: (id) => ({
+        id,
+        appendUserMessage: async (message, options) => {
+          if (failing.appends > 0) {
+            failing.appends--
+            throw new Error('Amp could not append the message')
+          }
+          if (!appended.has(id)) appended.set(id, [])
+          appended.get(id).push({ message, options })
+        },
+      }),
+    },
     registerCommand(id, metadata, handler) { commands.set(id, { metadata, handler }) },
     registerTool(definition) { tools.set(definition.name, definition) },
     async createWebhook({ key, handler }) {
@@ -33,7 +50,8 @@ function plugin(t, cacheDirectory, workspace) {
     logger: { log: (...args) => { logs.push(args.join(' ')) } },
   })
   t.after(() => dispose?.())
-  return { commands, tools, webhooks, logs }
+  // `failing.appends` appends fail before the next one succeeds.
+  return { commands, tools, webhooks, appended, logs, failing }
 }
 
 // Only Amp's host is simulated: config discovery and GoodFlows execution are real.
@@ -349,26 +367,100 @@ async function goodflowsServer(t, reply) {
   return { cwd, requests }
 }
 
-const stored = (body) => [201, { data: { id: 'wh-1', change_request: body.change_request, types: body.types, url_host: 'hooks.ampcode.example', state: 'active' } }]
+const defaults = ['answer_recorded', 'task_created', 'verdict_changed']
+const sha256 = (text) => createHash('sha256').update(text).digest('hex')
+const hookUrl = (thread) => `https://hooks.ampcode.example/w/${encodeURIComponent(`change-request-events:${thread}`)}/secret-token`
 
-// Change request 42 in `state`; webhook registrations answered by `add`.
-const routes = (crState = () => 'open', add = (r) => stored(r.body)) => (r) => {
-  if (r.method === 'GET' && r.path === '/api/v1/projects/goodcases/change-requests/42') {
-    return [200, { data: { number: 42, title: 'Add login', state: crState(), source_branch: 'feat/login', target_branch: 'main' } }]
+// The server's side of a project: each change request's state in `states`,
+// and its webhooks, upserted on (URL, change request) and listed without the
+// URL, as goodflows_web's are. `refuse(request)` may answer a registration
+// instead; `failList` and `failStatus` fail those reads.
+function project(states) {
+  const world = { states, webhooks: [], refuse: undefined, failList: undefined, failStatus: false }
+  let next = 0
+  const view = (w) => ({
+    id: w.id, change_request: w.change_request, types: w.types, url_host: 'hooks.ampcode.example', url_sha256: w.url_sha256,
+    state: w.state, disabled_reason: w.state === 'disabled' ? 'key_revoked' : null, inserted_at: '2026-11-29T00:00:00Z', last_delivery: null,
+  })
+  world.reply = (r) => {
+    const url = new URL(r.path, 'http://stub')
+    const cr = /^\/api\/v1\/projects\/goodcases\/change-requests\/(\d+)$/.exec(url.pathname)
+    if (r.method === 'GET' && cr) {
+      if (world.failStatus) return [500, { errors: { detail: 'Internal Server Error' } }]
+      const state = world.states[cr[1]]
+      if (!state) return [404, { errors: { detail: 'Not Found' } }]
+      return [200, { data: { number: Number(cr[1]), title: 'Add login', state, source_branch: 'feat/login', target_branch: 'main' } }]
+    }
+    if (r.method === 'GET' && url.pathname === '/api/v1/projects/goodcases/change-requests') {
+      // The branch lookup of a tool call without a number finds 42.
+      const found = world.states[42] === url.searchParams.get('state') && url.searchParams.get('source_branch') === 'feat/login'
+      return [200, { data: found ? [{ number: 42, state: world.states[42], source_branch: 'feat/login', target_branch: 'main' }] : [] }]
+    }
+    if (url.pathname === '/api/v1/projects/goodcases/webhooks') {
+      if (r.method === 'GET') {
+        if (world.failList) return world.failList
+        const n = url.searchParams.get('change_request')
+        return [200, { data: world.webhooks.filter((w) => n === null || w.change_request === Number(n)).map(view) }]
+      }
+      if (r.method === 'POST') {
+        const refused = world.refuse?.(r)
+        if (refused) return refused
+        const digest = sha256(r.body.url)
+        let webhook = world.webhooks.find((w) => w.url_sha256 === digest && w.change_request === r.body.change_request)
+        const status = webhook ? 200 : 201
+        if (!webhook) world.webhooks.push(webhook = { id: `wh-${++next}`, change_request: r.body.change_request, url_sha256: digest })
+        Object.assign(webhook, { types: r.body.types, state: 'active' })
+        return [status, { data: view(webhook) }]
+      }
+    }
   }
-  if (r.method === 'POST' && r.path === '/api/v1/projects/goodcases/webhooks') return add(r)
+  return world
 }
 
-const posts = (server) => server.requests.filter((r) => r.method === 'POST')
+async function watching(t, states = { 42: 'open' }) {
+  const world = project(states)
+  const server = await goodflowsServer(t, world.reply)
+  return {
+    world, server, cwd: server.cwd, cache: join(server.cwd, 'cache'),
+    // The requests the server gets from now on.
+    since() { const start = server.requests.length; return () => server.requests.slice(start) },
+  }
+}
+
+const posted = (requests, n) => requests.filter((r) => r.method === 'POST' && r.body?.change_request === n)
+const listed = (requests, n) => requests.filter((r) => r.method === 'GET' && r.path === `/api/v1/projects/goodcases/webhooks?change_request=${n}`)
+
+// Calls the watch tool from thread `id`, which the tool itself never appends to.
+const call = (amp, input, id) => amp.tools.get('goodflows_watch_change_request').execute(input, {
+  thread: { id, appendUserMessage: async () => assert.fail('The tool appends nothing') },
+  signal: new AbortController().signal,
+})
 
 async function until(condition) {
   for (let n = 0; n < 300 && !condition(); n++) await new Promise((r) => setTimeout(r, 10))
   assert.ok(condition())
 }
 
-function thread(id) {
-  const messages = []
-  return { messages, thread: { id, appendUserMessage: async (message, options) => { messages.push({ message, options }) } } }
+// Loads the plugin again, as a reload or a restarted orb does, and waits until
+// it has restored every recorded watch.
+async function reload(t, s) {
+  const amp = plugin(t, s.cache, s.cwd)
+  await until(() => amp.logs.some((l) => /GoodFlows restored/.test(l)))
+  return amp
+}
+
+// A webhook handler context whose thread is not the one the key belongs to:
+// Amp does not say which thread owns a registration made at load.
+function handlerContext() {
+  const logs = []
+  return {
+    logs,
+    ctx: {
+      thread: { id: 'T-elsewhere', appendUserMessage: async () => assert.fail('Appended to the thread Amp reported, not the key\'s') },
+      logger: { log: (...args) => { logs.push(args.join(' ')) } },
+      signal: new AbortController().signal,
+    },
+  }
 }
 
 const delivery = (event, id = 'amp-1') => ({
@@ -382,86 +474,73 @@ const answer = {
   data: { item_id: 'path_match:77de', kind: 'path_match', head: 'abc', answer: 'request_change', option: null, note: 'Add a down migration' },
 }
 
-test('the watch tool registers a per-thread webhook through the real CLI without exposing the URL', async (t) => {
-  const server = await goodflowsServer(t, routes())
-  const amp = plugin(t, join(server.cwd, 'cache'), server.cwd)
-  const { thread: owner } = thread('T-1')
-  const result = await amp.tools.get('goodflows_watch_change_request').execute({ number: 42 }, { thread: owner, signal: new AbortController().signal })
+test('scenario 6: the watch tool registers the branch\'s change request for this thread without exposing the URL', async (t) => {
+  const s = await watching(t)
+  await exec('git', ['init', '-q', '-b', 'feat/login'], { cwd: s.cwd })
+  const amp = plugin(t, s.cache, s.cwd)
+  const result = await call(amp, {}, 'T-1')
   assert.deepEqual([...amp.webhooks.keys()], ['change-request-events:T-1'])
-  const post = server.requests.at(-1)
-  assert.equal(post.method, 'POST')
+  const [post] = posted(s.server.requests, 42)
   assert.equal(post.path, '/api/v1/projects/goodcases/webhooks')
-  assert.deepEqual(post.body, {
-    url: 'https://hooks.ampcode.example/w/change-request-events%3AT-1/secret-token',
-    change_request: 42, types: ['answer_recorded', 'task_created', 'verdict_changed'],
-  })
+  assert.deepEqual(post.body, { url: hookUrl('T-1'), change_request: 42, types: defaults })
   assert.match(result, /wh-1/)
   assert.match(result, /#42/)
-  assert.doesNotMatch(result, /secret-token/)
+  assert.doesNotMatch(result, /secret-token|hooks\.ampcode\.example\/w/)
 
-  // A reloaded plugin registers the watched thread's webhook again with Amp and,
-  // since its change request is open, with GoodFlows, which reactivates a
-  // webhook disabled when its key was revoked.
-  const reloaded = plugin(t, join(server.cwd, 'cache'), server.cwd)
-  await until(() => posts(server).length === 2)
-  assert.deepEqual([...reloaded.webhooks.keys()], ['change-request-events:T-1'])
-  assert.deepEqual(posts(server)[1].body, post.body)
-})
-
-test('on load a merged change request keeps its handler but is not registered with GoodFlows again', async (t) => {
-  let crState = 'open'
-  const server = await goodflowsServer(t, routes(() => crState))
-  const amp = plugin(t, join(server.cwd, 'cache'), server.cwd)
-  await amp.tools.get('goodflows_watch_change_request').execute({ number: 42 }, { thread: thread('T-4').thread, signal: new AbortController().signal })
-  crState = 'merged'
-  const reloaded = plugin(t, join(server.cwd, 'cache'), server.cwd)
-  await until(() => server.requests.filter((r) => r.method === 'GET').length === 1 && reloaded.webhooks.size === 1)
-  await new Promise((r) => setTimeout(r, 200))
-  assert.equal(posts(server).length, 1)
-  assert.deepEqual([...reloaded.webhooks.keys()], ['change-request-events:T-4'])
-})
-
-test('a registration the server refuses on load ends the watch', async (t) => {
-  let refuse = false
-  const server = await goodflowsServer(t, routes(undefined, (r) => refuse ? [422, { errors: { url: [`${r.body.url} is refused`] } }] : stored(r.body)))
-  const amp = plugin(t, join(server.cwd, 'cache'), server.cwd)
-  await amp.tools.get('goodflows_watch_change_request').execute({ number: 42 }, { thread: thread('T-5').thread, signal: new AbortController().signal })
-  refuse = true
-  const reloaded = plugin(t, join(server.cwd, 'cache'), server.cwd)
-  await until(() => posts(server).length === 2 && reloaded.logs.some((l) => /422/.test(l)))
-  assert.ok(reloaded.logs.every((l) => !/secret-token/.test(l)), reloaded.logs.join('\n'))
-  // The next load still registers the Amp handler, but asks GoodFlows nothing.
-  const again = plugin(t, join(server.cwd, 'cache'), server.cwd)
-  await until(() => again.webhooks.size === 1)
-  await new Promise((r) => setTimeout(r, 200))
-  assert.equal(server.requests.length, 3)
+  // Another thread gets a webhook of its own.
+  await call(amp, { number: 42, types: ['verdict_changed'] }, 'T-2')
+  assert.deepEqual(posted(s.server.requests, 42)[1].body, { url: hookUrl('T-2'), change_request: 42, types: ['verdict_changed'] })
+  assert.deepEqual([...amp.webhooks.keys()], ['change-request-events:T-1', 'change-request-events:T-2'])
 })
 
 test('a refused registration fails the tool without the URL and records nothing', async (t) => {
   // A server that echoes the URL must still not get it into the thread.
-  const server = await goodflowsServer(t, routes(undefined, (r) => [422, { errors: { url: [`${r.body.url} is not allowed`] } }]))
-  const amp = plugin(t, join(server.cwd, 'cache'), server.cwd)
-  const { thread: owner } = thread('T-2')
-  await assert.rejects(
-    amp.tools.get('goodflows_watch_change_request').execute({ number: 42, types: ['answer_recorded'] }, { thread: owner, signal: new AbortController().signal }),
-    (error) => /422/.test(error.message) && !/secret-token/.test(error.message),
-  )
-  const reloaded = plugin(t, join(server.cwd, 'cache'), server.cwd)
-  await new Promise((r) => setTimeout(r, 100))
+  const s = await watching(t)
+  s.world.refuse = (r) => [422, { errors: { url: [`${r.body.url} is not allowed`] } }]
+  const amp = plugin(t, s.cache, s.cwd)
+  await assert.rejects(call(amp, { number: 42, types: ['answer_recorded'] }, 'T-2'),
+    (error) => /422/.test(error.message) && !/secret-token/.test(error.message))
+  const after = s.since()
+  const reloaded = await reload(t, s)
   assert.equal(reloaded.webhooks.size, 0)
+  assert.deepEqual(after(), [])
 })
 
-test('a delivery wakes the owning thread once per GoodFlows event', async (t) => {
-  const server = await goodflowsServer(t, routes())
-  const amp = plugin(t, join(server.cwd, 'cache'), server.cwd)
-  const owner = thread('T-3')
-  await amp.tools.get('goodflows_watch_change_request').execute({ number: 42 }, { thread: owner.thread, signal: new AbortController().signal })
+test('the tool removes the URL from an error before bounding it', async (t) => {
+  const s = await watching(t)
+  // A goodflows that echoes the URL near the end of a long error, where
+  // bounding first would keep its start.
+  const bin = join(s.cwd, 'fake-bin')
+  const { mkdir } = await import('node:fs/promises')
+  await mkdir(bin)
+  await writeFile(join(bin, 'goodflows'), `#!/bin/sh
+read url
+pad=$(head -c 4070 /dev/zero | tr '\\0' x)
+printf '{"schema_version":1,"type":"error","code":"runtime","message":"%s%s is refused"}\\n' "$pad" "$url"
+exit 1
+`, { mode: 0o755 })
+  const path = process.env.PATH
+  process.env.PATH = `${bin}:${path}`
+  t.after(() => { process.env.PATH = path })
+  const amp = plugin(t, s.cache, s.cwd)
+  await assert.rejects(call(amp, { number: 42 }, 'T-1'), (error) => {
+    assert.doesNotMatch(error.message, /hooks\.ampcode|secret-token/)
+    assert.match(error.message, /xxxx/)
+    return true
+  })
+})
+
+test('scenario 7: a delivery wakes the thread recorded for the key once per GoodFlows event', async (t) => {
+  const s = await watching(t)
+  const amp = plugin(t, s.cache, s.cwd)
+  await call(amp, { number: 42 }, 'T-3')
   const handler = amp.webhooks.get('change-request-events:T-3')
-  const ctx = { thread: owner.thread, logger: { log() {} }, signal: new AbortController().signal }
+  const { ctx, logs } = handlerContext()
+  const messages = () => amp.appended.get('T-3') ?? []
 
   await handler(delivery(answer), ctx)
-  assert.equal(owner.messages.length, 1)
-  const { message, options } = owner.messages[0]
+  assert.equal(messages().length, 1)
+  const { message, options } = messages()[0]
   assert.equal(message.type, 'user-message')
   assert.deepEqual(options, { steer: true })
   assert.match(message.content, /answer_recorded on change request #42/)
@@ -469,6 +548,9 @@ test('a delivery wakes the owning thread once per GoodFlows event', async (t) =>
   assert.match(message.content, /request_change/)
   assert.match(message.content, /Add a down migration/)
   assert.match(message.content, /goodflows cr review -n 42/)
+  assert.match(message.content, /goodflows cr tasks -n 42/)
+  // A review is answered item by item: the agent waits until none is left.
+  assert.match(message.content, /unanswered items[^.]*end your turn[^.]*next event/i)
   assert.match(message.content, /untrusted/)
 
   // GoodFlows redelivers the event, which Amp sees as a new webhook event.
@@ -477,11 +559,224 @@ test('a delivery wakes the owning thread once per GoodFlows event', async (t) =>
   const verdict = { ...answer, id: 1044, type: 'verdict_changed', actor: null, data: { from: 'needs_review', to: 'blocked' } }
   await Promise.allSettled([handler(delivery(verdict, 'amp-3'), ctx), handler(delivery(verdict, 'amp-4'), ctx)])
   await handler(delivery(verdict, 'amp-5'), ctx)
-  assert.equal(owner.messages.length, 2)
-  assert.match(owner.messages[1].message.content, /needs_review -> blocked/)
+  assert.equal(messages().length, 2)
+  assert.match(messages()[1].message.content, /needs_review -> blocked/)
+  assert.match(messages()[1].message.content, /unanswered items[^.]*end your turn/i)
 
-  // Anything but a goodflows-webhook/1 payload with an event id is ignored.
-  await handler({ ...delivery(answer), body: new TextEncoder().encode('{"format":"other"}') }, ctx)
-  await handler({ ...delivery(answer), body: new TextEncoder().encode('not json') }, ctx)
-  assert.equal(owner.messages.length, 2)
+  // Anything but a goodflows-webhook/1 payload with an integer event id is logged and ignored.
+  for (const body of ['{"format":"other"}', 'not json', JSON.stringify({ format: 'goodflows-webhook/1', event: { ...answer, id: '1045' } })]) {
+    await handler({ ...delivery(answer), body: new TextEncoder().encode(body) }, ctx)
+  }
+  assert.equal(messages().length, 2)
+  assert.equal(logs.length, 3)
+
+  // A task gets its own line, not an answer's.
+  const task = { ...answer, id: 1046, type: 'task_created', data: { task_id: 'task-9', item_id: 'path_match:77de', head: 'abc', note: 'Add a down migration' } }
+  await handler(delivery(task, 'amp-6'), ctx)
+  assert.equal(messages().length, 3)
+  const taskMessage = messages()[2].message.content
+  assert.match(taskMessage, /Task task-9 created on item path_match:77de\./)
+  assert.match(taskMessage, /Note: Add a down migration/)
+  assert.doesNotMatch(taskMessage, /Answer:/)
+
+  // The quoted event, marker included, stays within 8000 characters.
+  const long = { ...answer, id: 1047, data: { ...answer.data, note: 'n'.repeat(20000) } }
+  await handler(delivery(long, 'amp-7'), ctx)
+  const quote = messages()[3].message.content.split('Event (JSON):\n')[1]
+  assert.ok(quote.length <= 8000, `${quote.length} characters`)
+  assert.match(quote, /\[event truncated\]$/)
+  assert.doesNotMatch(quote, /diagnostics/)
+
+  // An id is recorded only once the append succeeded: a failed append is
+  // appended when GoodFlows redelivers the event.
+  const failed = { ...answer, id: 1048 }
+  amp.failing.appends = 1
+  await assert.rejects(handler(delivery(failed, 'amp-8'), ctx))
+  assert.equal(messages().length, 4)
+  await handler(delivery(failed, 'amp-9'), ctx)
+  assert.equal(messages().length, 5)
+  assert.match(messages()[4].message.content, /GoodFlows event 1048/)
+
+  // The ids appended survive a reload: the plugin loaded again appends 1043 no second time.
+  const loaded = await reload(t, s)
+  await loaded.webhooks.get('change-request-events:T-3')(delivery(answer, 'amp-10'), ctx)
+  assert.equal((loaded.appended.get('T-3') ?? []).length, 0)
+  await loaded.webhooks.get('change-request-events:T-3')(delivery({ ...answer, id: 1049 }, 'amp-11'), ctx)
+  assert.equal(loaded.appended.get('T-3').length, 1)
+})
+
+test('scenario 9: a load re-registers a webhook the server still holds, with its current types, and never one deleted or merged', async (t) => {
+  const s = await watching(t, { 42: 'open', 43: 'open' })
+  const amp = plugin(t, s.cache, s.cwd)
+  await call(amp, { number: 42 }, 'T-1')
+  await call(amp, { number: 43 }, 'T-9')
+  const { ctx } = handlerContext()
+
+  // 1. The key that registered them was revoked: the server disabled both.
+  for (const w of s.world.webhooks) w.state = 'disabled'
+  let after = s.since()
+  let loaded = await reload(t, s)
+  assert.deepEqual([...loaded.webhooks.keys()].sort(), ['change-request-events:T-1', 'change-request-events:T-9'])
+  assert.equal(listed(after(), 42).length, 1)
+  assert.deepEqual(posted(after(), 42).map((r) => r.body), [{ url: hookUrl('T-1'), change_request: 42, types: defaults }])
+  assert.deepEqual(posted(after(), 43).map((r) => r.body), [{ url: hookUrl('T-9'), change_request: 43, types: defaults }])
+  assert.deepEqual(s.world.webhooks.map((w) => w.state), ['active', 'active'])
+  await loaded.webhooks.get('change-request-events:T-1')(delivery(answer), ctx)
+  assert.equal(loaded.appended.get('T-1').length, 1)
+
+  // 2. A person narrowed 42's webhook to verdict_changed.
+  const webhook42 = s.world.webhooks.find((w) => w.change_request === 42)
+  webhook42.types = ['verdict_changed']
+  after = s.since()
+  await reload(t, s)
+  assert.deepEqual(posted(after(), 42).map((r) => r.body.types), [['verdict_changed']])
+  assert.deepEqual(webhook42.types, ['verdict_changed'])
+
+  // 3. A person deleted 42's webhook: no load registers it again, and the
+  // second does not even look.
+  s.world.webhooks = s.world.webhooks.filter((w) => w !== webhook42)
+  after = s.since()
+  await reload(t, s)
+  assert.equal(listed(after(), 42).length, 1)
+  assert.equal(posted(after(), 42).length, 0)
+  after = s.since()
+  await reload(t, s)
+  assert.equal(listed(after(), 42).length, 0)
+  assert.equal(posted(after(), 42).length, 0)
+  assert.equal(s.world.webhooks.filter((w) => w.change_request === 42).length, 0)
+
+  // 4. 43 was merged: nothing is sent for it, but T-9 still hears its last events.
+  s.world.states[43] = 'merged'
+  after = s.since()
+  loaded = await reload(t, s)
+  assert.equal(listed(after(), 43).length, 0)
+  assert.equal(posted(after(), 43).length, 0)
+  assert.ok(loaded.webhooks.has('change-request-events:T-9'))
+})
+
+test('scenario 10: two change requests watched by one thread are both restored', async (t) => {
+  const s = await watching(t, { 42: 'open', 43: 'open' })
+  const amp = plugin(t, s.cache, s.cwd)
+  await call(amp, { number: 42 }, 'T-1')
+  await call(amp, { number: 43, types: ['verdict_changed'] }, 'T-1')
+  for (const w of s.world.webhooks) w.state = 'disabled'
+  const after = s.since()
+  const loaded = await reload(t, s)
+  assert.deepEqual([...loaded.webhooks.keys()], ['change-request-events:T-1'])
+  assert.deepEqual(posted(after(), 42).map((r) => r.body), [{ url: hookUrl('T-1'), change_request: 42, types: defaults }])
+  assert.deepEqual(posted(after(), 43).map((r) => r.body), [{ url: hookUrl('T-1'), change_request: 43, types: ['verdict_changed'] }])
+  assert.deepEqual(s.world.webhooks.map((w) => [w.change_request, w.state]), [[42, 'active'], [43, 'active']])
+})
+
+test('on load a 404, or a 422 naming change_request, types or url, ends a watch; other failures are retried and logged without the URL', async (t) => {
+  const numbers = [42, 43, 44, 45, 46, 47, 48, 49, 50]
+  const s = await watching(t, Object.fromEntries(numbers.map((n) => [n, 'open'])))
+  const amp = plugin(t, s.cache, s.cwd)
+  for (const n of numbers) await call(amp, { number: n }, 'T-1')
+  for (const w of s.world.webhooks) w.state = 'disabled'
+  s.world.refuse = (r) => ({
+    42: [404, { errors: { detail: 'Not Found' } }],
+    43: [422, { errors: { url: [`${r.body.url} is not https`] } }],
+    44: [422, { errors: { types: ['has an unknown type'] } }],
+    45: [422, { errors: { change_request: ['does not exist'] } }],
+    // U5: the project's webhook limit clears on its own.
+    46: [422, { errors: { webhooks: ['the project already holds 100 webhooks'] } }],
+    47: [500, { errors: { detail: `upstream ${r.body.url} failed` } }],
+    // Longer than the CLI quotes, so the quoted body no longer parses as JSON.
+    48: [422, { errors: { url: [`${'x'.repeat(3000)} is not allowed`] } }],
+    // A long limit 422 whose nested values hold fatal keys is still retried (U5).
+    49: [422, { errors: { webhooks: [{ change_request: 7, types: [], url: 'https://x.example', why: 'y'.repeat(3000) }] } }],
+    // A cut 422 whose string holds an escaped quote and a bracket before a fatal key still ends the watch.
+    50: [422, { errors: { detail: 'a"[', url: ['x'.repeat(3000)] } }],
+  })[r.body.change_request]
+  let after = s.since()
+  const loaded = await reload(t, s)
+  for (const n of numbers) assert.equal(posted(after(), n).length, 1, `#${n} registered once`)
+  assert.ok([46, 47, 49].every((n) => loaded.logs.some((l) => l.includes(`#${n}`))), loaded.logs.join('\n'))
+  assert.ok(loaded.logs.every((l) => !/secret-token|hooks\.ampcode\.example\/w/.test(l)), loaded.logs.join('\n'))
+
+  after = s.since()
+  await reload(t, s)
+  assert.deepEqual(numbers.filter((n) => listed(after(), n).length), [46, 47, 49])
+  assert.deepEqual(numbers.filter((n) => posted(after(), n).length), [46, 47, 49])
+})
+
+test('on load a failed list is retried on the next load, and a failed status read still registers', async (t) => {
+  const s = await watching(t)
+  const amp = plugin(t, s.cache, s.cwd)
+  await call(amp, { number: 42 }, 'T-1')
+  s.world.webhooks[0].state = 'disabled'
+  s.world.failList = [503, { errors: { detail: 'Service Unavailable' } }]
+  let after = s.since()
+  const loaded = await reload(t, s)
+  assert.equal(listed(after(), 42).length, 1)
+  assert.equal(posted(after(), 42).length, 0)
+  assert.ok(loaded.logs.some((l) => /#42/.test(l) && /503/.test(l)), loaded.logs.join('\n'))
+
+  s.world.failList = undefined
+  s.world.failStatus = true
+  after = s.since()
+  await reload(t, s)
+  assert.equal(posted(after(), 42).length, 1)
+  assert.equal(s.world.webhooks[0].state, 'active')
+})
+
+test('a change request merged or closed for more than 7 days is dropped, and a thread with its last one', async (t) => {
+  const day = 24 * 60 * 60 * 1000
+  const s = await watching(t, { 42: 'open', 43: 'open' })
+  const amp = plugin(t, s.cache, s.cwd)
+  await call(amp, { number: 42 }, 'T-1')
+  await call(amp, { number: 43 }, 'T-1')
+  await call(amp, { number: 42 }, 'T-2')
+  const { ctx } = handlerContext()
+  await amp.webhooks.get('change-request-events:T-2')(delivery(answer), ctx)
+
+  const start = Date.now()
+  t.mock.timers.enable({ apis: ['Date'], now: start })
+  s.world.states[42] = 'merged'
+  await reload(t, s)
+  t.mock.timers.setTime(start + 6 * day)
+  let loaded = await reload(t, s)
+  assert.deepEqual([...loaded.webhooks.keys()].sort(), ['change-request-events:T-1', 'change-request-events:T-2'])
+
+  t.mock.timers.setTime(start + 8 * day)
+  await reload(t, s)
+  // T-2's entry, with its seen event ids, goes with its last change request.
+  const state = await readFile(join(s.cache, 'change-request-webhooks.json'), 'utf8')
+  assert.doesNotMatch(state, /T-2/)
+  assert.match(state, /T-1/)
+  const after = s.since()
+  loaded = await reload(t, s)
+  assert.deepEqual([...loaded.webhooks.keys()], ['change-request-events:T-1'])
+  // Nothing of 42 is read any more; 43 still is.
+  assert.equal(after().filter((r) => r.path.endsWith('/change-requests/42')).length, 0)
+  assert.equal(after().filter((r) => r.path.endsWith('/change-requests/43')).length, 1)
+})
+
+test('a load that reads a merged change request open again clears its merged time', async (t) => {
+  const day = 24 * 60 * 60 * 1000
+  const s = await watching(t)
+  const amp = plugin(t, s.cache, s.cwd)
+  await call(amp, { number: 42 }, 'T-5')
+  const kept = async () => /T-5/.test(await readFile(join(s.cache, 'change-request-webhooks.json'), 'utf8'))
+
+  const start = Date.now()
+  t.mock.timers.enable({ apis: ['Date'], now: start })
+  s.world.states[42] = 'merged'
+  await reload(t, s)
+  t.mock.timers.setTime(start + 3 * day)
+  s.world.states[42] = 'open'
+  await reload(t, s)
+  t.mock.timers.setTime(start + 5 * day)
+  s.world.states[42] = 'merged'
+  await reload(t, s)
+
+  // Past 7 days from the first merge, but 5 from the second: kept.
+  t.mock.timers.setTime(start + 10 * day)
+  await reload(t, s)
+  assert.ok(await kept())
+  // More than 7 days after the second merge: dropped.
+  t.mock.timers.setTime(start + 13 * day)
+  await reload(t, s)
+  assert.equal(await kept(), false)
 })

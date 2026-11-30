@@ -38,4 +38,5 @@ Each feature file starts with an H1 title and one paragraph describing the behav
 - [Verify runs](./verify-runs.md) covers `cr runs upload` of a `.verify` run folder, with and without evidence files.
 - [Review policy](./review-policy.md) covers `policy get|set|history`, `features sync`, how a policy version changes the verdict, and `cr defect` with `policy calibration`.
 - [Stored changes](./stored-changes.md) covers `change push|list|show|versions|pull|delete` on a server with the stored-changes routes, and `change push|list` against `$C old-server`, a stub of a server without them. Drive it in its own run: it links change request 1 to `add-login`.
-- [Review and events](./review-and-events.md) covers `cr review`, `cr answer`, `cr tasks`, `cr wait`, `events`, `cr lease` and `cr merged`.
+- [Review and events](./review-and-events.md) covers `cr review`, `cr answer`, `cr tasks`, `cr wait`, `events` with and without `-n`, `cr lease` and `cr merged`.
+- [Change request webhooks](./webhooks.md) covers `cr webhooks add|list|delete` with the URL on stdin, on a server with the webhook routes.

@@ -526,7 +526,8 @@ pub enum TasksCommand {
 pub enum WebhooksCommand {
     /// Register the webhook URL read from stdin for a change request's events (again with the same URL replaces its types)
     #[command(
-        after_help = "The URL is a credential, so it is read from stdin, one line, and never printed. The server
+        after_help = "The URL is a credential, so it is read from stdin, one line, and never printed; a terminal
+stdin is refused, and an error that quotes the URL shows <webhook URL> instead. The server
 checks it and the event types (answer_recorded, task_created, verdict_changed and the other
 project event types), and POSTs each matching event with Idempotency-Key set to the event id.
 
@@ -1161,11 +1162,14 @@ pub async fn cr(
     let webhook_url = match command {
         CrCommand::Webhooks {
             command: WebhooksCommand::Add { .. },
-        } => Some(webhook_url()?),
+        } => Some(webhook_url(cancel.clone()).await?),
         _ => None,
     };
     let label = format!("cr {}", command_name(command));
-    let ctx = Ctx::new(reporting, &label, output, cancel)?;
+    let mut ctx = Ctx::new(reporting, &label, output, cancel)?;
+    if let Some(url) = &webhook_url {
+        ctx.api.redact(url, "<webhook URL>");
+    }
     match command {
         CrCommand::Path | CrCommand::Validate { .. } => unreachable!(),
         CrCommand::Open {
@@ -2268,15 +2272,35 @@ async fn put_artifacts(
 }
 
 /// The one non-empty line of stdin, trimmed: the webhook URL.
-fn webhook_url() -> Result<String> {
-    use std::io::Read;
-    let mut bytes = Vec::new();
-    std::io::stdin()
-        .take(64 * 1024)
-        .read_to_end(&mut bytes)
-        .context("could not read the webhook URL from stdin")?;
-    let text = String::from_utf8(bytes)
-        .map_err(|_| crate::usage("the webhook URL on stdin is not UTF-8"))?;
+async fn webhook_url(mut cancel: watch::Receiver<Option<i32>>) -> Result<String> {
+    use std::io::{IsTerminal, Read};
+    // A terminal would wait silently for end of input, and a typed URL
+    // stays in scrollback: refuse it before reading anything.
+    if std::io::stdin().is_terminal() {
+        return Err(crate::usage(
+            "cr webhooks add reads the webhook URL from stdin, and stdin is a terminal; pipe it in, such as printf '%s\\n' \"$URL\" | goodflows cr webhooks add",
+        ));
+    }
+    // A plain thread, not spawn_blocking: the runtime would wait at exit for a
+    // read that never ends, and an interrupt must still exit.
+    let (sender, read) = tokio::sync::oneshot::channel();
+    std::thread::spawn(move || {
+        let mut bytes = Vec::new();
+        let result = std::io::stdin()
+            .take(64 * 1024)
+            .read_to_end(&mut bytes)
+            .map(|_| bytes);
+        let _ = sender.send(result);
+    });
+    let bytes = tokio::select! {
+        read = read => read
+            .context("could not read the webhook URL from stdin")?
+            .context("could not read the webhook URL from stdin")?,
+        _ = cancel.wait_for(Option::is_some) => bail!("cr webhooks add interrupted while reading the webhook URL from stdin"),
+    };
+    let text = String::from_utf8(bytes).map_err(|_| {
+        crate::usage("the webhook URL on stdin is not UTF-8; pipe the URL as UTF-8 text, such as printf '%s\\n' \"$URL\" | goodflows cr webhooks add")
+    })?;
     let mut lines = text.lines().map(str::trim).filter(|l| !l.is_empty());
     match (lines.next(), lines.next()) {
         (Some(url), None) => Ok(url.to_owned()),
@@ -2284,7 +2308,7 @@ fn webhook_url() -> Result<String> {
             "cr webhooks add reads the webhook URL from stdin, and stdin is empty; pipe it in, such as printf '%s\\n' \"$URL\" | goodflows cr webhooks add",
         )),
         _ => Err(crate::usage(
-            "cr webhooks add reads one webhook URL from stdin, and stdin has several lines",
+            "cr webhooks add reads one webhook URL from stdin, and stdin has several lines; pipe exactly one URL, such as printf '%s\\n' \"$URL\" | goodflows cr webhooks add",
         )),
     }
 }
@@ -2327,8 +2351,9 @@ async fn webhooks(ctx: &Ctx<'_>, command: &WebhooksCommand, url: Option<String>)
             let body = ctx.api.get(&["webhooks"], &query).await?;
             let Some(list) = body["data"].as_array() else {
                 bail!(
-                    "{} failed: the server's response is not a list of webhooks",
-                    ctx.api.command()
+                    "{} failed: the server's response is not a list of webhooks; check that {} points at a GoodFlows server with change request webhooks",
+                    ctx.api.command(),
+                    ctx.api.url_env()
                 );
             };
             let list: Vec<_> = list.iter().cloned().map(without_url).collect();
@@ -2796,6 +2821,23 @@ pub async fn events(
         let events = &body["data"];
         if !events.is_array() {
             bail!("events failed: the server's response is not a list of events");
+        }
+        let other = args.number.and_then(|number| {
+            events
+                .as_array()
+                .into_iter()
+                .flatten()
+                .find(|e| e["number"].as_u64() != Some(number))
+                .map(|e| (number, e))
+        });
+        if let Some((number, other)) = other {
+            bail!(
+                "events failed: the server does not support the change request filter: it returned event {} of {} for --number {number}; update the server, or read without --number and keep only #{number}'s events",
+                other["id"].as_u64().map_or("(no id)".to_owned(), |id| id.to_string()),
+                other["number"]
+                    .as_u64()
+                    .map_or("no change request".to_owned(), |n| format!("#{n}"))
+            );
         }
         if !args.follow || !events.as_array().is_some_and(Vec::is_empty) {
             ctx.emit(json!({"type": "project_events", "events": events, "next_cursor": body["next_cursor"]}))
