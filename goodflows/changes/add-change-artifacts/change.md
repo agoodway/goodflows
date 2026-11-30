@@ -308,6 +308,54 @@ decisions:
     by: user
     why: "Accepted recommendation (Q25): the links and the mockups must not travel unencrypted; a local store on a non-loopback http host is refused."
     rejected: ["Accept whatever link the server gives, as verify runs do"]
+  - id: D51
+    question: How does qa-scenarios.md show a malformed citation without being one?
+    answer: "Scenario 11 step 2 describes the malformed citations in words, with the path and the #sha256= suffix in separate backticks, so the change passes its own citation check."
+    by: user
+    why: "Found while building: quoted whole, the examples were citations under this change's rule and the server's, so validate failed and the server would refuse the change with 422. tbrewer accepted the rewording."
+    rejected: ["Loosen the citation rule for examples"]
+  - id: D52
+    question: How is a version read without an artifacts field treated?
+    answer: "As having no artifacts."
+    by: user
+    why: "Found while building: versions stored before the server knew artifacts have no artifacts field. tbrewer accepted the recommendation."
+    rejected: []
+  - id: D53
+    question: What does push say to a 503 with retry-after?
+    answer: "When the push declared artifacts, a 503 with retry-after says the server's object store is unavailable for a moment and to push again; a 503 without retry-after still says the server cannot store artifacts (D18)."
+    by: user
+    why: "Found while building: the live server answers 503 with retry-after 1 when its object store is briefly unreachable, which D35 did not list; calling that a server without artifact support sends the user to upgrade a server that works. tbrewer accepted the recommendation."
+    rejected: ["Report every 503 as a server that cannot store artifacts"]
+  - id: D54
+    question: When does push ask for fresh upload links?
+    answer: "Before a PUT that starts 10 minutes or more after the server's last 202 answer, and when the pending push's expires_at has passed. Either way it sends the same push body again, as D41 does."
+    by: agent
+    why: "Found while building: the server signs each upload link for 900 seconds (goodflows_web cache_upload_url_ttl_seconds) while a pending push lives 7,200 seconds. Refreshing only at expires_at made every PUT after the first 15 minutes fail with 403, so a large push needed several runs."
+    rejected: ["Refresh only when expires_at passes"]
+  - id: D55
+    question: What does push do when the local clock is ahead of the server's?
+    answer: "When the answer to a resend already has an expires_at the local clock puts in the past, push stops reading expires_at for the rest of the run. It goes on with the PUTs and asks for fresh links again only when 10 more minutes have passed. A link that really expired fails its PUT with 403, and push reports that upload as failed."
+    by: agent
+    why: "Found while building: with the local clock ahead of the server's by more than a pending push's lifetime, every answer looked expired, so push sent the push body again without end and never uploaded anything."
+    rejected: ["Exit 1 saying the local clock may be ahead", "Trust expires_at on every answer"]
+  - id: D56
+    question: What does push do when a resend for fresh links is answered 201 or 200?
+    answer: "It reports that answer as the push's result and sends no commit, because the server already holds every digest and has stored the version or found it unchanged."
+    by: agent
+    why: "Found while building: the code ends the push on that answer, as D41 says, but the requirement's text did not say so."
+    rejected: []
+  - id: D57
+    question: Does pull check each artifact's listing before it downloads?
+    answer: "Yes. pull, and show --file for an artifact, refuse the whole version and write nothing when the version's artifacts field is present but not a list, or when an artifact's listing has no whole-number size or no sha256 of 64 lowercase hex characters. show --file runs the same listing checks as pull over every artifact of the version, not only the one asked for."
+    by: agent
+    why: "Found while building: pull cannot check a download against a listing that has no size or SHA-256 (D15), and the requirement listed only the path refusals. An artifacts field that is not a list cannot be read as no artifacts (D52), because pull --force would then delete local artifacts the version may hold (D16)."
+    rejected: []
+  - id: D58
+    question: What do pull and show --file do when the artifact download route answers 2xx instead of a redirect?
+    answer: "They exit 1 and write nothing, naming the artifact, its version and the change, and saying to check that GOODFLOWS_URL points at a GoodFlows server."
+    by: agent
+    why: "Found while building: the download route of a GoodFlows server answers with a redirect to the object store (D14), so a 2xx answer comes from something else, such as a proxy or a server that is not GoodFlows, and its body is not the artifact's bytes."
+    rejected: ["Read the 2xx body as the artifact's bytes"]
 left_to_builder:
   - "Wording of errors a person reads, with the bar that each names the input or state at fault (the change id, the artifact path, the version) and what to do next."
   - "How each requirement is tested, with the bar that breaking the behavior of any Must scenario fails an automated test."

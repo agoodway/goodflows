@@ -26,6 +26,7 @@ fn skills_install_in_a_claude_code_session_writes_every_skill_under_claude() {
         "create-ci-skill/SKILL.md",
         "maintain-ci-skill/SKILL.md",
         "gf-change-build/SKILL.md",
+        "gf-change-build/artifacts-prompt.md",
         "gf-change-build/build-prompt.md",
         "gf-change-build/close-prompt.md",
         "gf-change-build/fix-prompt.md",
@@ -60,6 +61,120 @@ fn skills_install_in_a_claude_code_session_writes_every_skill_under_claude() {
     assert!(p
         .read(".claude/skills/create-ci-skill/SKILL.md")
         .starts_with("---\nname: create-ci-skill\n"));
+}
+
+/// Scenario 12 of add-change-artifacts: the installed gf-change-write tells
+/// the planner where artifacts go and how to cite them.
+#[test]
+fn installed_gf_change_write_explains_adding_and_citing_artifacts() {
+    let p = Project::new("");
+    success(&install(&p, &[], &[]));
+    let skill = p.read(".agents/skills/gf-change-write/SKILL.md");
+    let start = skill
+        .find("### Artifacts\n")
+        .expect("gf-change-write has an Artifacts section");
+    let rest = &skill[start + 1..];
+    let section = &rest[..rest.find("\n#").unwrap_or(rest.len())];
+    for expected in [
+        "goodflows/changes/<id>/artifacts/",
+        "`artifacts/<path>#sha256=<64 lowercase hex>`",
+        "backticks",
+        "match",
+        "reproduce",
+        "Crop screenshots",
+        "keep clips short",
+        "approved again",
+    ] {
+        assert!(section.contains(expected), "{expected:?} in:\n{section}");
+    }
+}
+
+/// Asserts each of `expected` is in `text`, naming `file` when one is not.
+fn assert_holds(file: &str, text: &str, expected: &[&str]) {
+    for expected in expected {
+        assert!(text.contains(expected), "{expected:?} in {file}:\n{text}");
+    }
+}
+
+/// Scenario 13 of add-change-artifacts: the installed gf-change-build gives
+/// the builder every artifact and reproduces a cited bug before any code
+/// changes, holding what it cannot view or reproduce.
+#[test]
+fn installed_gf_change_build_shows_the_builder_every_artifact_and_reproduces_bugs_first() {
+    let p = Project::new("");
+    success(&install(&p, &[], &[]));
+    let read = |file: &str| p.read(&format!(".agents/skills/gf-change-build/{file}"));
+    let skill = read("SKILL.md");
+    let start = skill
+        .find("## 2. Build\n")
+        .expect("SKILL.md has a Build step");
+    let rest = &skill[start + 1..];
+    let build = &rest[..rest.find("\n## ").unwrap_or(rest.len())];
+    assert_holds(
+        "SKILL.md, step 2",
+        build,
+        &[
+            "run `artifacts-prompt.md` first, once per change",
+            "before any build subagent changes code",
+            "not again for later slices or on a resume once `log.md` has its line with STATUS `done`",
+            "After a `blocked` line, run it again before any build subagent changes code",
+            "with the artifacts report as `ARTIFACTS`",
+            "its `NOT_VERIFIED` as `not_verified` lines",
+            "A scenario held for its artifact is not built",
+        ],
+    );
+    assert_holds(
+        "artifacts-prompt.md",
+        &read("artifacts-prompt.md"),
+        &[
+            "before the first build subagent",
+            "List every file under <CHANGE_DIR>/artifacts/, nested folders included",
+            "find every scenario in <CHANGE_DIR>/qa-scenarios.md whose steps cite it",
+            "Look at every file",
+            "reproduce the bug once, now, before any code changes",
+            "Use the verify skill at <VERIFY_SKILL>",
+            "Capture what you see",
+            "When you cannot reproduce the bug, that scenario goes under QUESTIONS",
+            "When you cannot view a file a scenario cites to match or reproduce, that scenario goes under NOT_VERIFIED",
+        ],
+    );
+    assert_holds(
+        "build-prompt.md",
+        &read("build-prompt.md"),
+        &[
+            "Artifacts: <ARTIFACTS>",
+            "Before you change any code, look at every file it lists and every capture, uncited files included",
+            "Build nothing for a scenario the report lists under QUESTIONS or NOT_VERIFIED",
+            "When you cannot view a file a scenario cites to match or reproduce, do not build that scenario either; list it under NOT_VERIFIED",
+        ],
+    );
+}
+
+/// Scenario 14 of add-change-artifacts: the installed gf-change-build's QA
+/// check compares its capture with each cited mockup.
+#[test]
+fn installed_gf_change_build_verify_compares_captures_with_cited_artifacts() {
+    let p = Project::new("");
+    success(&install(&p, &[], &[]));
+    let verify = p.read(".agents/skills/gf-change-build/verify-prompt.md");
+    let start = verify
+        .find("Check `qa`")
+        .expect("verify-prompt.md has the qa check");
+    let rest = &verify[start..];
+    let qa = &rest[..rest.find("\nCheck `").unwrap_or(rest.len())];
+    assert_holds(
+        "verify-prompt.md, qa check",
+        qa,
+        &[
+            "cite a file under <CHANGE_DIR>/artifacts/ as something to match",
+            "look at the run's capture beside that file",
+            "The scenario fails when they differ in layout, text, controls or state the artifact shows, even when the run marks it passed",
+            "Differences an image cannot settle, such as exact pixels or font rendering, do not fail it",
+            "When you cannot view the artifact or the capture, the scenario is a not_verified row",
+            "never a pass",
+            "Record each such scenario's result in <ARTIFACT_CHECKS>",
+        ],
+    );
 }
 
 #[test]

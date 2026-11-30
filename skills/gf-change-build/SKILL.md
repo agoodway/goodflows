@@ -44,13 +44,15 @@ On a resume, continue after the step `RESUME` names. When that step is ship, or 
 
 ## 2. Build
 
-Run `build-prompt.md`. A `small` change gets one build subagent. A `project` change gets one per capability, one after another, each handed the reports of the slices before it; parallel builders would edit the same files.
+When `CHANGE_DIR/artifacts/` holds any file, run `artifacts-prompt.md` first, once per change: it lists every artifact with the scenarios that cite it, looks at each, and reproduces and captures each cited bug on the unchanged code, through the verify skill when preflight found one. Run it before any build subagent changes code, and not again for later slices or on a resume once `log.md` has its line with STATUS `done`: from the second slice on, the code has changed and a fixed bug no longer reproduces. After a `blocked` line, run it again before any build subagent changes code. Add its `QUESTIONS` to `held.md` as `question` lines and its `NOT_VERIFIED` as `not_verified` lines. A `blocked` artifacts step ends the run like a blocked slice.
 
-Add the build's `QUESTIONS` to `held.md` as `question` lines. A slice that returns `blocked` ends the run: go to the final report, with nothing committed or pushed and the tree left as it is for a person to inspect.
+Run `build-prompt.md`, with the artifacts report as `ARTIFACTS`, or `none` when the change has no artifacts. A `small` change gets one build subagent. A `project` change gets one per capability, one after another, each handed the reports of the slices before it; parallel builders would edit the same files.
+
+Add the build's `QUESTIONS` to `held.md` as `question` lines and its `NOT_VERIFIED` as `not_verified` lines. A scenario held for its artifact is not built: a builder cannot match a mockup it could not see, or fix a bug nobody reproduced. A slice that returns `blocked` ends the run: go to the final report, with nothing committed or pushed and the tree left as it is for a person to inspect.
 
 ## 3. Verify
 
-Run the checks in `verify-prompt.md` at the same time, each in its own subagent: spec to code, code to spec, decisions and bars, the QA scenarios, and a production-risk review through the `gs-review` skill. They only read and drive, so they cannot conflict. When preflight found no `gs-review`, run the other four, and the final report says the review did not run. Each returns finding rows. A check that returns `blocked` counts as a `not_verified` row with its reason.
+Run the checks in `verify-prompt.md` at the same time, each in its own subagent: spec to code, code to spec, decisions and bars, the QA scenarios, and a production-risk review through the `gs-review` skill. They only read and drive, so they cannot conflict. When preflight found no `gs-review`, run the other four, and the final report says the review did not run. Each returns finding rows. A check that returns `blocked` counts as a `not_verified` row with its reason. The QA scenarios check also looks at its capture beside each artifact a scenario cites to match, fails the scenario when they differ in what the artifact shows, holds it as `not_verified` when it cannot view the artifact, and records each result in `.goodflows/build/<id>/artifact-checks.md` for ship.
 
 gs-review starts subagents of its own: parallel reviewers, and a second model that tries to refute each finding. When preflight's `NESTED_SUBAGENTS` is `yes`, the `review` check runs it inside its subagent like the others. When it is `no`, a subagent running gs-review would do all of that one step at a time in one context, so you run gs-review yourself, as `verify-prompt.md` describes, and a fresh subagent turns its report into rows. That is the one exception to keeping your context small: gs-review's steps read the diff in your context, and you still read only the rows that subagent returns.
 
@@ -78,7 +80,7 @@ Archiving happens here, before the first push, so the first pushed head carries 
 
 ## 7. Ship
 
-Run `ship-prompt.md`. It pushes, opens the change request with the change linked when there is none, uploads the intent set if the change request has none, runs the required workflow and drives the intent set at the pushed head and uploads both, syncs features when needed, writes and uploads the claims, moves the change request to open, and waits for a verdict. It changes no code. It returns the verdict state and one row per reason. Replace the `verdict` lines in `held.md` with the person's reasons and review items of this verdict. `blocked` goes to the final report.
+Run `ship-prompt.md`. It pushes, opens the change request with the change linked when there is none, uploads the intent set if the change request has none, runs the required workflow and drives the intent set at the pushed head and uploads both, syncs features when needed, writes and uploads the claims, moves the change request to open, and waits for a verdict. It changes no code. It returns the verdict state and one row per reason. Replace the `verdict` lines in `held.md` with the person's reasons and review items of this verdict. Ship refuses to upload a verify run that marks passed a scenario the local QA check failed against a cited artifact: it returns `blocked` with that scenario under `QUESTIONS`, which you add to `held.md` as `question` lines. `blocked` goes to the final report.
 
 ## 8. The verdict loop
 

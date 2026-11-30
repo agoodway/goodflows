@@ -230,7 +230,7 @@ Run these against a GoodFlows Web server with add-change-artifacts and an object
 
 1. Change one byte of `artifacts/login-mockup.png` and run `goodflows change validate add-login`.
    - Expect: exit code 1, and the error prints the citation with the file's new SHA-256.
-2. Cite `artifacts/missing.png#sha256=` followed by 64 hex characters, then cite `artifacts/login-mockup.png#sha256=abc`.
+2. Cite `artifacts/missing.png` with `#sha256=` and 64 hex characters after it, then cite `artifacts/login-mockup.png` with `#sha256=abc` after it.
    - Expect: exit code 1 with one error for each.
 3. Restore the citations, add an uncited `artifacts/notes.txt` holding a marker word that validate flags in `change.md`, and validate.
    - Expect: exit code 0 with no warning about it.

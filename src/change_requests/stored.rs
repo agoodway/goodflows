@@ -3,26 +3,40 @@
 //! directory on the GoodFlows server and bring a stored version back.
 //!
 //! The repository owns a change; the server keeps every pushed version.
-//! Push sends the directory's files as they are on disk with the commit,
-//! branch and dirty flag they came from. Pull writes a whole version or
-//! nothing, and never writes outside the change directory or through a
-//! symlink.
+//! Push sends the directory's text files as they are on disk with the
+//! commit, branch and dirty flag they came from, and declares the files
+//! under `artifacts/`, uploading the bytes the server does not have yet.
+//! Pull writes a whole version or nothing, checks every downloaded
+//! artifact against the version's listing, and never writes outside the
+//! change directory or through a symlink. Presigned links are bearer
+//! credentials, so no message or event ever holds one.
 
-use super::api::{data, explain_conflict, quoted, Api, Body, HttpError};
+use super::api::{data, explain_conflict, presigned, quoted, Api, Body, HttpError};
 use super::changes::{
     archived_id, capability_name, check, front_matter, ChangeCommand, StoredStatus, CHANGES,
 };
 use super::git::Git;
+use super::{markdown, verify_run, COMMIT_RETRIES};
 use crate::config::Reporting;
 use crate::output::{visible, Output};
 use anyhow::{anyhow, bail, Context, Result};
 use reqwest::Method;
 use serde_json::{json, Value};
-use std::collections::BTreeMap;
-use std::path::Path;
+use sha2::{Digest, Sha256};
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
+use std::io::{Read, Write};
+use std::path::{Path, PathBuf};
+use std::time::Duration;
 use tokio::sync::watch;
 
 const ARCHIVE: &str = "goodflows/changes/archive";
+/// The folder of a change that holds its artifacts, with its slash.
+const ARTIFACTS: &str = "artifacts/";
+/// The longest artifact path, `artifacts/` included.
+const MAX_ARTIFACT_PATH: usize = 512;
+/// Each artifact upload or download, as for verify run uploads.
+const TRANSFER_TIMEOUT: Duration = Duration::from_secs(600);
+const TRANSFER_CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
 
 pub async fn command(
     reporting: Option<&Reporting>,
@@ -39,27 +53,50 @@ pub async fn command(
         ChangeCommand::Delete { .. } => "change delete",
         _ => unreachable!("offline change commands run in changes::change"),
     };
+    if let ChangeCommand::Show {
+        file: Some(path), ..
+    } = command
+    {
+        if path.starts_with(ARTIFACTS) {
+            if output.json {
+                return Err(crate::config::ConfigError::new(
+                    "usage",
+                    format!("change show --file {} writes the artifact's bytes to stdout, which --json cannot carry; run it without --json and redirect stdout to a file", visible(path)),
+                )
+                .into());
+            }
+            use std::io::IsTerminal;
+            if std::io::stdout().is_terminal() {
+                bail!(
+                    "change show --file {} writes the artifact's bytes to stdout, which is a terminal, so nothing was downloaded; redirect stdout to a file, such as > out.png",
+                    visible(path)
+                );
+            }
+        }
+    }
     let api = Api::new(reporting, name, cancel)?;
     let git = Git::new(api.token_env());
     let event = match command {
-        ChangeCommand::Push { id } => push(&api, &git, id).await?,
-        ChangeCommand::List { status } => list(&api, *status).await?,
+        ChangeCommand::Push { id } => Some(push(&api, &git, id).await?),
+        ChangeCommand::List { status } => Some(list(&api, *status).await?),
         ChangeCommand::Show { id, version, file } => {
             show(&api, id, *version, file.as_deref()).await?
         }
         ChangeCommand::Pull { id, version, force } => {
-            pull(&api, &git, id, *version, *force).await?
+            Some(pull(&api, &git, id, *version, *force).await?)
         }
-        ChangeCommand::Versions { id } => versions(&api, id).await?,
-        ChangeCommand::Delete { id, .. } => delete(&api, id).await?,
+        ChangeCommand::Versions { id } => Some(versions(&api, id).await?),
+        ChangeCommand::Delete { id, .. } => Some(delete(&api, id).await?),
         _ => unreachable!(),
     };
-    output.emit(event).await?;
+    if let Some(event) = event {
+        output.emit(event).await?;
+    }
     Ok(0)
 }
 
-/// Whether `path`, relative to a change directory, is a file a change may
-/// hold: `change.md`, `qa-scenarios.md`, `verification.md` or
+/// Whether `path`, relative to a change directory, is a text file a change
+/// may hold: `change.md`, `qa-scenarios.md`, `verification.md` or
 /// `specs/<capability>/spec.md` under `change validate`'s capability rule.
 /// The same rule for push and pull.
 fn change_file(path: &str) -> bool {
@@ -72,8 +109,54 @@ fn change_file(path: &str) -> bool {
     }
 }
 
+/// Whether `path` is an artifact path push and pull accept: under
+/// `artifacts/`, at most 512 bytes, each segment matching
+/// `[A-Za-z0-9][A-Za-z0-9._-]*`. The same rule as the server's.
+pub(super) fn artifact_path(path: &str) -> bool {
+    path.len() <= MAX_ARTIFACT_PATH
+        && path.strip_prefix(ARTIFACTS).is_some_and(|rest| {
+            rest.split('/').all(|segment| {
+                segment.starts_with(|c: char| c.is_ascii_alphanumeric())
+                    && segment
+                        .bytes()
+                        .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-'))
+            })
+        })
+}
+
+/// The artifact paths that clash on a case-insensitive file system: two
+/// whole paths, or two of their leading folders, equal ignoring ASCII case
+/// but not equal. Sorted.
+pub(super) fn case_clashes<'a>(paths: impl IntoIterator<Item = &'a str>) -> Vec<String> {
+    // Each folder or whole path, by its lowercase form, with the paths under it.
+    let mut spellings: BTreeMap<String, BTreeMap<&str, Vec<&str>>> = BTreeMap::new();
+    for path in paths {
+        let ends = path
+            .match_indices('/')
+            .map(|(i, _)| i)
+            .filter(|i| *i >= ARTIFACTS.len())
+            .chain([path.len()]);
+        for end in ends {
+            let prefix = &path[..end];
+            spellings
+                .entry(prefix.to_ascii_lowercase())
+                .or_default()
+                .entry(prefix)
+                .or_default()
+                .push(path);
+        }
+    }
+    let clashing: BTreeSet<&str> = spellings
+        .values()
+        .filter(|forms| forms.len() > 1)
+        .flat_map(|forms| forms.values().flatten().copied())
+        .collect();
+    clashing.into_iter().map(str::to_owned).collect()
+}
+
 const CHANGE_FILES: &str =
-    "a change holds only change.md, specs/<capability>/spec.md, qa-scenarios.md and verification.md";
+    "a change holds only change.md, specs/<capability>/spec.md, qa-scenarios.md, verification.md and files under artifacts/";
+const ARTIFACT_PATHS: &str = "each segment of an artifact path must match [A-Za-z0-9][A-Za-z0-9._-]*, and a path must be at most 512 bytes with artifacts/";
 
 fn listed<'a>(items: impl IntoIterator<Item = &'a String>) -> String {
     items
@@ -81,6 +164,38 @@ fn listed<'a>(items: impl IntoIterator<Item = &'a String>) -> String {
         .map(|item| visible(item).into_owned())
         .collect::<Vec<_>>()
         .join(", ")
+}
+
+fn sha256_hex(text: &str) -> bool {
+    text.len() == 64
+        && text
+            .bytes()
+            .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+}
+
+/// The size and SHA-256 of a file, read in pieces.
+pub(super) fn hash_file(path: &Path) -> std::io::Result<(u64, String)> {
+    let mut file = std::fs::File::open(path)?;
+    let mut hasher = Sha256::new();
+    let mut buffer = vec![0; 64 * 1024];
+    let mut size = 0;
+    loop {
+        let n = file.read(&mut buffer)?;
+        if n == 0 {
+            break;
+        }
+        hasher.update(&buffer[..n]);
+        size += n as u64;
+    }
+    Ok((size, hex(hasher)))
+}
+
+fn hex(hasher: Sha256) -> String {
+    hasher
+        .finalize()
+        .iter()
+        .map(|b| format!("{b:02x}"))
+        .collect()
 }
 
 /// Fails when `relative`, under the checkout's top level, is a symlink.
@@ -145,13 +260,22 @@ fn locate(top: &Path, id: &str) -> Result<(String, bool)> {
     }
 }
 
-/// Every file under `dir`, by path relative to it, with its bytes. Fails
-/// naming every symlink.
-fn read_tree(dir: &Path, shown: &str) -> Result<BTreeMap<String, Vec<u8>>> {
+/// A file of a change directory as read from disk.
+#[derive(Debug, PartialEq)]
+enum Local {
+    /// A file outside `artifacts/`, with its bytes.
+    Text(Vec<u8>),
+    /// A file under `artifacts/`, hashed without keeping its bytes.
+    Artifact { size: u64, sha256: String },
+}
+
+/// Every file under `dir`, by path relative to it. Fails naming every
+/// symlink.
+fn read_tree(dir: &Path, shown: &str) -> Result<BTreeMap<String, Local>> {
     fn walk(
         dir: &Path,
         prefix: &str,
-        files: &mut BTreeMap<String, Vec<u8>>,
+        files: &mut BTreeMap<String, Local>,
         links: &mut Vec<String>,
     ) -> Result<()> {
         let entries =
@@ -162,14 +286,17 @@ fn read_tree(dir: &Path, shown: &str) -> Result<BTreeMap<String, Vec<u8>>> {
             let kind = entry
                 .file_type()
                 .with_context(|| format!("could not read {}", entry.path().display()))?;
+            let unreadable = || format!("could not read {}", entry.path().display());
             if kind.is_symlink() {
                 links.push(name);
             } else if kind.is_dir() {
                 walk(&entry.path(), &format!("{name}/"), files, links)?;
+            } else if name.starts_with(ARTIFACTS) {
+                let (size, sha256) = hash_file(&entry.path()).with_context(unreadable)?;
+                files.insert(name, Local::Artifact { size, sha256 });
             } else {
-                let bytes = std::fs::read(entry.path())
-                    .with_context(|| format!("could not read {}", entry.path().display()))?;
-                files.insert(name, bytes);
+                let bytes = std::fs::read(entry.path()).with_context(unreadable)?;
+                files.insert(name, Local::Text(bytes));
             }
         }
         Ok(())
@@ -186,19 +313,73 @@ fn read_tree(dir: &Path, shown: &str) -> Result<BTreeMap<String, Vec<u8>>> {
     Ok(files)
 }
 
-/// The change files of `dir` as text, refusing any other file.
-fn read_change(
-    top: &Path,
-    dir: &str,
-    id: &str,
-    archived: bool,
-) -> Result<BTreeMap<String, String>> {
+/// An artifact push declares.
+struct Declared {
+    path: String,
+    size: u64,
+    sha256: String,
+    content_type: &'static str,
+}
+
+/// What push sends of a change directory.
+struct ChangeDir {
+    /// The text files, by path.
+    files: BTreeMap<String, String>,
+    /// The artifacts, by path.
+    artifacts: Vec<Declared>,
+}
+
+impl ChangeDir {
+    /// Every path of the directory, sorted.
+    fn paths(&self) -> Vec<String> {
+        let all = self
+            .files
+            .keys()
+            .cloned()
+            .chain(self.artifacts.iter().map(|a| a.path.clone()));
+        all.collect::<BTreeSet<_>>().into_iter().collect()
+    }
+
+    /// The local artifacts whose bytes have this SHA-256.
+    fn holding(&self, sha256: &str) -> Vec<&Declared> {
+        self.artifacts
+            .iter()
+            .filter(|a| a.sha256 == sha256)
+            .collect()
+    }
+}
+
+/// The change files of `dir`, refusing any other file and any artifact
+/// path push refuses.
+fn read_change(top: &Path, dir: &str, id: &str, archived: bool) -> Result<ChangeDir> {
     let tree = read_tree(&top.join(dir), dir)?;
-    let others: Vec<&String> = tree.keys().filter(|path| !change_file(path)).collect();
+    let others: Vec<&String> = tree
+        .keys()
+        .filter(|path| !change_file(path) && !path.starts_with(ARTIFACTS))
+        .collect();
     if !others.is_empty() {
         bail!(
             "{dir} holds files a change cannot have: {}; {CHANGE_FILES}, so move them out and push again",
             listed(others)
+        );
+    }
+    let artifact_paths: Vec<&String> = tree.keys().filter(|p| p.starts_with(ARTIFACTS)).collect();
+    let bad: Vec<&String> = artifact_paths
+        .iter()
+        .copied()
+        .filter(|p| !artifact_path(p))
+        .collect();
+    if !bad.is_empty() {
+        bail!(
+            "{dir} has artifact paths push refuses: {}; {ARTIFACT_PATHS}. Nothing was sent; rename or remove them and push again",
+            listed(bad)
+        );
+    }
+    let clashes = case_clashes(artifact_paths.iter().map(|p| p.as_str()));
+    if !clashes.is_empty() {
+        bail!(
+            "{dir} has artifact paths, or folders in them, that are equal ignoring ASCII case: {}; a macOS or Windows checkout cannot hold both, so nothing was sent. Rename them apart and push again",
+            listed(&clashes)
         );
     }
     if !archived {
@@ -211,14 +392,32 @@ fn read_change(
         }
     }
     let mut files = BTreeMap::new();
-    for (path, bytes) in tree {
-        let text = String::from_utf8(bytes).map_err(|_| {
-            anyhow!(
-                "{dir}/{} is not UTF-8 text, so it cannot be stored; nothing was sent. Save it as UTF-8 and push again",
-                visible(&path)
-            )
-        })?;
-        files.insert(path, text);
+    let mut artifacts = Vec::new();
+    // One content type per SHA-256: the first path's, in path order.
+    let mut types: BTreeMap<String, &'static str> = BTreeMap::new();
+    for (path, local) in tree {
+        match local {
+            Local::Text(bytes) => {
+                let text = String::from_utf8(bytes).map_err(|_| {
+                    anyhow!(
+                        "{dir}/{} is not UTF-8 text, so it cannot be stored; nothing was sent. Save it as UTF-8 and push again",
+                        visible(&path)
+                    )
+                })?;
+                files.insert(path, text);
+            }
+            Local::Artifact { size, sha256 } => {
+                let content_type = *types
+                    .entry(sha256.clone())
+                    .or_insert_with(|| verify_run::content_type(Path::new(&path)));
+                artifacts.push(Declared {
+                    path,
+                    size,
+                    sha256,
+                    content_type,
+                });
+            }
+        }
     }
     if archived {
         let shown = format!("{dir}/change.md");
@@ -237,18 +436,13 @@ fn read_change(
             );
         }
     }
-    Ok(files)
+    Ok(ChangeDir { files, artifacts })
 }
 
 /// HEAD's commit (null before the first commit), the current branch (null
-/// when detached), and whether `files` differ from what HEAD tracks under
-/// `dir` in any way.
-async fn source(
-    git: &Git,
-    top: &Path,
-    dir: &str,
-    files: &BTreeMap<String, String>,
-) -> Result<Value> {
+/// when detached), and whether the files at `paths` differ from what HEAD
+/// tracks under `dir` in any way.
+async fn source(git: &Git, top: &Path, dir: &str, paths: &[String]) -> Result<Value> {
     let commit = git
         .try_output(&["rev-parse", "--verify", "-q", "HEAD^{commit}"])
         .await
@@ -259,19 +453,20 @@ async fn source(
     }
     let dirty = match &commit {
         None => true,
-        Some(commit) => differs_from(git, top, commit, dir, files).await?,
+        Some(commit) => differs_from(git, top, commit, dir, paths).await?,
     };
     Ok(json!({"commit": commit, "branch": branch, "dirty": dirty}))
 }
 
-/// Whether the files of `dir` are anything but exactly the regular files
-/// `commit` tracks under it, with the same content.
+/// Whether the files at `paths` (sorted, relative to `dir`) are anything
+/// but exactly the regular files `commit` tracks under `dir`, with the same
+/// content.
 async fn differs_from(
     git: &Git,
     top: &Path,
     commit: &str,
     dir: &str,
-    files: &BTreeMap<String, String>,
+    paths: &[String],
 ) -> Result<bool> {
     let top = top.to_string_lossy();
     let tree = git
@@ -292,13 +487,13 @@ async fn differs_from(
             _ => return Ok(true),
         }
     }
-    if !tracked.keys().eq(files.keys()) {
+    if !tracked.keys().eq(paths.iter()) {
         return Ok(true);
     }
-    if files.is_empty() {
+    if paths.is_empty() {
         return Ok(false);
     }
-    let paths: Vec<String> = files.keys().map(|p| format!("{dir}/{p}")).collect();
+    let paths: Vec<String> = paths.iter().map(|p| format!("{dir}/{p}")).collect();
     let mut args = vec!["-C", &top, "hash-object", "--no-filters", "--"];
     args.extend(paths.iter().map(String::as_str));
     let hashes = git.output(&args).await?;
@@ -320,30 +515,100 @@ async fn without_routes(api: &Api, error: anyhow::Error) -> anyhow::Error {
     }
 }
 
+fn archived_refusal(id: &str) -> anyhow::Error {
+    anyhow!("change push failed: stored change {id} is archived; pick a new id for new work")
+}
+
+/// Replaces the server's refusal of a push with what it means for this
+/// change; any other failure stays as it is.
+fn refusal(error: anyhow::Error, id: &str, read: &ChangeDir) -> anyhow::Error {
+    let Some(http) = error.downcast_ref::<HttpError>() else {
+        return error;
+    };
+    let errors = &http.body["errors"];
+    let declared = !read.artifacts.is_empty();
+    match http.status {
+        409 if errors["error"] == "change_archived"
+            || errors["detail"]
+                .as_str()
+                .is_some_and(|d| d.contains("is archived")) =>
+        {
+            archived_refusal(id)
+        }
+        507 => anyhow!(
+            "change push failed: the project's artifact storage is full on the GoodFlows server, so nothing was stored; delete stored changes the project no longer needs, or ask an admin to raise the cap, then push {id} again"
+        ),
+        422 if errors["error"] == "artifact_size_mismatch" => {
+            let digest = errors["sha256"].as_str().unwrap_or_default();
+            let paths: Vec<String> = read
+                .holding(digest)
+                .iter()
+                .map(|a| format!("{} ({} bytes)", a.path, a.size))
+                .collect();
+            anyhow!(
+                "change push failed: the server stores SHA-256 {} with a size of {} bytes, which differs from {}; nothing was stored. Check those files and push {id} again",
+                quoted(&errors["sha256"]),
+                quoted(&errors["size"]),
+                if paths.is_empty() { "the declared size".to_owned() } else { listed(&paths) }
+            )
+        }
+        422 if declared
+            && errors["body"]
+                .as_array()
+                .is_some_and(|b| b.iter().any(|m| m.as_str().is_some_and(|m| m.contains("has an unknown field")))) =>
+        {
+            cannot_store(id)
+        }
+        503 if declared && http.retry_after.is_some() => anyhow!(
+            "change push failed: the GoodFlows server's object store is unavailable for a moment, so nothing was stored; push {id} again"
+        ),
+        503 if declared => cannot_store(id),
+        _ => error,
+    }
+}
+
+fn cannot_store(id: &str) -> anyhow::Error {
+    anyhow!(
+        "change push failed: the GoodFlows server cannot store artifacts, so nothing was stored; update the server or set up its object store, or move the files out of the artifacts/ folder of change {id} to push without them"
+    )
+}
+
+/// The client for presigned uploads and downloads: no redirects, no key.
+fn transfer_client() -> Result<reqwest::Client> {
+    reqwest::Client::builder()
+        .redirect(reqwest::redirect::Policy::none())
+        .connect_timeout(TRANSFER_CONNECT_TIMEOUT)
+        .timeout(TRANSFER_TIMEOUT)
+        .build()
+        .map_err(|_| anyhow!("could not create an HTTP client"))
+}
+
 async fn push(api: &Api, git: &Git, id: &str) -> Result<Value> {
     let top = git.toplevel().await?;
     let (dir, archived) = locate(&top, id)?;
-    let files = read_change(&top, &dir, id, archived)?;
-    let source = source(git, &top, &dir, &files).await?;
-    let body = json!({"files": files, "source": source});
+    let read = read_change(&top, &dir, id, archived)?;
+    let source = source(git, &top, &dir, &read.paths()).await?;
+    let mut body = json!({"files": read.files, "source": source});
+    if !read.artifacts.is_empty() {
+        let artifacts: Vec<Value> = read
+            .artifacts
+            .iter()
+            .map(|a| json!({"path": a.path, "size": a.size, "content_type": a.content_type, "sha256": a.sha256}))
+            .collect();
+        body["artifacts"] = json!(artifacts);
+    }
     let sent = api
-        .send(Method::POST, &["changes"], &[], Body::Json(body))
+        .send(Method::POST, &["changes"], &[], Body::Json(body.clone()))
         .await
-        .map_err(|error| {
-            explain_conflict(error, |errors| {
-                errors["detail"]
-                    .as_str()
-                    .is_some_and(|d| d.contains("is archived"))
-                    .then(|| {
-                        format!(
-                            "change push failed: stored change {id} is archived; pick a new id for new work"
-                        )
-                    })
-            })
-        });
+        .map_err(|error| refusal(error, id, &read));
     let (status, response) = match sent {
         Ok(sent) => sent,
         Err(error) => return Err(without_routes(api, error).await),
+    };
+    let (status, response, uploads) = if status == 202 {
+        upload(api, &top.join(&dir), id, &body, &read, response).await?
+    } else {
+        (status, response, Uploads::default())
     };
     let mut stored = data(response, api.command())?;
     let version = stored["version"].as_u64().ok_or_else(|| {
@@ -358,13 +623,272 @@ async fn push(api: &Api, git: &Git, id: &str) -> Result<Value> {
         "type": "change_push",
         "id": id,
         "dir": dir,
-        "files": files.keys().collect::<Vec<_>>(),
+        "files": read.files.keys().collect::<Vec<_>>(),
         "version": version,
         "status": if status == 201 { "created" } else { "unchanged" },
         "replaced_version": replaced,
         "change": stored,
         "source": source,
+        "artifacts": {
+            "count": read.artifacts.len(),
+            "uploaded": uploads.paths,
+            "bytes_uploaded": uploads.bytes,
+        },
     }))
+}
+
+/// What one push PUT to the object store.
+#[derive(Default)]
+struct Uploads {
+    /// Artifacts uploaded, counting an uploaded SHA-256 once per path.
+    paths: usize,
+    /// Bytes PUT, each SHA-256's once.
+    bytes: u64,
+}
+
+/// How long push PUTs with the upload links of one answer before it asks
+/// for fresh ones. The server signs each link for 900 seconds.
+const LINK_LIFETIME: Duration = Duration::from_secs(600);
+
+/// Whether push sends its body again for fresh upload links before the
+/// next PUT: the links it holds are [`LINK_LIFETIME`] old, or the pending
+/// push's `expires_at` has passed by a local clock not known to run ahead
+/// of the server's.
+fn needs_fresh_links(age: Duration, expires_at: &Value, clock_ahead: bool) -> bool {
+    age >= LINK_LIFETIME || (!clock_ahead && expired(expires_at))
+}
+
+/// Whether an RFC 3339 `expires_at` has passed.
+fn expired(expires_at: &Value) -> bool {
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| d.as_secs() as i64);
+    expires_at
+        .as_str()
+        .and_then(unix_seconds)
+        .is_some_and(|t| t <= now)
+}
+
+/// Seconds since the Unix epoch of an RFC 3339 time such as
+/// `2026-11-30T10:00:00.5Z` or `2026-11-30T12:00:00+02:00`.
+fn unix_seconds(t: &str) -> Option<i64> {
+    let number = |range: std::ops::Range<usize>| -> Option<i64> {
+        let part = t.get(range)?;
+        part.bytes()
+            .all(|b| b.is_ascii_digit())
+            .then(|| part.parse().ok())?
+    };
+    let b = t.as_bytes();
+    if b.len() < 20
+        || b[4] != b'-'
+        || b[7] != b'-'
+        || !matches!(b[10], b'T' | b't' | b' ')
+        || b[13] != b':'
+        || b[16] != b':'
+    {
+        return None;
+    }
+    let (year, month, day) = (number(0..4)?, number(5..7)?, number(8..10)?);
+    let (hour, minute, second) = (number(11..13)?, number(14..16)?, number(17..19)?);
+    let mut rest = &t[19..];
+    if let Some(fraction) = rest.strip_prefix('.') {
+        let digits = fraction.bytes().take_while(u8::is_ascii_digit).count();
+        rest = &fraction[digits..];
+    }
+    let offset = match rest.as_bytes() {
+        [b'Z' | b'z'] => 0,
+        [sign @ (b'+' | b'-'), _, _, b':', _, _] => {
+            let hours: i64 = rest[1..3].parse().ok()?;
+            let minutes: i64 = rest[4..6].parse().ok()?;
+            let seconds = hours * 3600 + minutes * 60;
+            if *sign == b'+' {
+                seconds
+            } else {
+                -seconds
+            }
+        }
+        _ => return None,
+    };
+    if !(1..=12).contains(&month) || !(1..=31).contains(&day) {
+        return None;
+    }
+    // Days from 1970-01-01, after Howard Hinnant's days_from_civil.
+    let y = if month <= 2 { year - 1 } else { year };
+    let era = y.div_euclid(400);
+    let yoe = y - era * 400;
+    let doy = (153 * ((month + 9) % 12) + 2) / 5 + day - 1;
+    let days = era * 146_097 + yoe * 365 + yoe / 4 - yoe / 100 + doy - 719_468;
+    Some(days * 86_400 + hour * 3600 + minute * 60 + second - offset)
+}
+
+/// PUTs each upload of a pending push, one at a time, then commits it.
+/// Returns the commit's answer, or the answer of a resent push that found
+/// every digest stored.
+async fn upload(
+    api: &Api,
+    dir: &Path,
+    id: &str,
+    body: &Value,
+    read: &ChangeDir,
+    response: Value,
+) -> Result<(u16, Value, Uploads)> {
+    const INVALID: &str = "change push failed: the server's pending push is not valid, so nothing was stored; check that GOODFLOWS_URL points at a GoodFlows server with artifact support and try again";
+    let client = transfer_client()?;
+    let mut cancel = api.cancel();
+    let mut pending = data(response, api.command())?;
+    let mut queue: VecDeque<Value> = pending["uploads"]
+        .as_array()
+        .cloned()
+        .ok_or_else(|| anyhow!(INVALID))?
+        .into();
+    let mut tried = BTreeSet::new();
+    let mut failed: Vec<String> = Vec::new();
+    let mut sent = Uploads::default();
+    let mut fetched = std::time::Instant::now();
+    // Set when a fresh answer already looks expired: the local clock runs
+    // ahead of the server's, so from then on only the links' age counts.
+    let mut clock_ahead = false;
+    while let Some(next) = queue.pop_front() {
+        if needs_fresh_links(fetched.elapsed(), &pending["expires_at"], clock_ahead) {
+            // Sending the same body again while the push is pending gives
+            // fresh links for the digests still missing.
+            let (status, response) = api
+                .send(Method::POST, &["changes"], &[], Body::Json(body.clone()))
+                .await
+                .map_err(|error| refusal(error, id, read))?;
+            if status != 202 {
+                return Ok((status, response, sent));
+            }
+            pending = data(response, api.command())?;
+            fetched = std::time::Instant::now();
+            clock_ahead |= expired(&pending["expires_at"]);
+            queue = pending["uploads"]
+                .as_array()
+                .ok_or_else(|| anyhow!(INVALID))?
+                .iter()
+                .filter(|u| u["sha256"].as_str().is_some_and(|s| !tried.contains(s)))
+                .cloned()
+                .collect();
+            continue;
+        }
+        let digest = next["sha256"].as_str().ok_or_else(|| anyhow!(INVALID))?;
+        let holding = read.holding(digest);
+        let Some(first) = holding.first() else {
+            bail!(INVALID);
+        };
+        tried.insert(digest.to_owned());
+        let paths: Vec<String> = holding.iter().map(|a| a.path.clone()).collect();
+        let url = next["url"]
+            .as_str()
+            .and_then(|u| reqwest::Url::parse(u).ok())
+            .filter(presigned)
+            .ok_or_else(|| {
+                anyhow!(
+                    "change push failed: the server's upload link for {} is not https or http on a loopback host, so it was not used and nothing more was uploaded; nothing was stored. Check the GoodFlows server's object store settings and push {id} again",
+                    listed(&paths)
+                )
+            })?;
+        let mut request = client.put(url);
+        for (name, value) in next["headers"]
+            .as_object()
+            .ok_or_else(|| anyhow!(INVALID))?
+        {
+            let value = value.as_str().ok_or_else(|| anyhow!(INVALID))?;
+            request = request.header(name.as_str(), value);
+        }
+        // Hash again as it is sent: the bytes must still be the declared ones.
+        let bytes = std::fs::read(dir.join(&first.path))
+            .with_context(|| format!("could not read {}", first.path))?;
+        let mut changed: Vec<String> = Vec::new();
+        if markdown::sha256_hex(&bytes) != digest {
+            changed.push(first.path.clone());
+        }
+        for other in &holding[1..] {
+            let now = hash_file(&dir.join(&other.path))
+                .with_context(|| format!("could not read {}", other.path))?;
+            if now.1 != digest {
+                changed.push(other.path.clone());
+            }
+        }
+        if !changed.is_empty() {
+            bail!(
+                "change push failed: {} changed while change {id} was pushed, so nothing was stored; push it again",
+                listed(&changed)
+            );
+        }
+        let size = bytes.len() as u64;
+        let response = tokio::select! {
+            biased;
+            _ = cancel.wait_for(Option::is_some) => bail!("change push interrupted"),
+            response = request.body(bytes).send() => response,
+        };
+        match response {
+            Ok(response) if response.status().is_success() => {
+                sent.paths += paths.len();
+                sent.bytes += size;
+            }
+            _ => failed.extend(paths),
+        }
+    }
+    if !failed.is_empty() {
+        bail!(
+            "change push failed: the object store refused the upload of {}, could not be reached, or the link expired, so nothing was stored; push {id} again, which uploads only what the server still lacks",
+            listed(&failed)
+        );
+    }
+    let push_id = pending["push_id"]
+        .as_str()
+        .ok_or_else(|| anyhow!(INVALID))?;
+    let (status, response) = commit(api, id, push_id).await?;
+    Ok((status, response, sent))
+}
+
+/// `POST changes/pushes/:push_id/commit`, retried up to [`COMMIT_RETRIES`]
+/// times while the object store is unavailable (`503`), `retry-after`
+/// seconds apart (default 1, at most 10), as `cr runs upload` retries.
+async fn commit(api: &Api, id: &str, push_id: &str) -> Result<(u16, Value)> {
+    let mut cancel = api.cancel();
+    let mut retries = 0;
+    let segments = ["changes", "pushes", push_id, "commit"];
+    loop {
+        let error = match api.send(Method::POST, &segments, &[], Body::None).await {
+            Ok(answer) => return Ok(answer),
+            Err(error) => error,
+        };
+        if let Some(unavailable) = HttpError::of(&error, 503) {
+            if retries < COMMIT_RETRIES {
+                let pause = Duration::from_secs(unavailable.retry_after.unwrap_or(1).min(10));
+                retries += 1;
+                tokio::select! {
+                    biased;
+                    _ = cancel.wait_for(Option::is_some) => bail!("change push interrupted"),
+                    _ = tokio::time::sleep(pause) => {}
+                }
+                continue;
+            }
+        }
+        if HttpError::of(&error, 404).is_some() {
+            bail!("change push failed: the pending push of change {id} expired or ended before it was committed, so nothing was stored; run goodflows change push {id} again, which uploads only what the server still lacks");
+        }
+        return Err(explain_conflict(error, |errors| {
+            match errors["error"].as_str() {
+                Some("change_archived") => Some(archived_refusal(id).to_string()),
+                Some("uploads_missing") => {
+                    let paths: Vec<String> = errors["paths"]
+                        .as_array()
+                        .into_iter()
+                        .flatten()
+                        .map(quoted)
+                        .collect();
+                    Some(format!(
+                    "change push failed: the object store does not have {} yet, so nothing was stored; run goodflows change push {id} again, which uploads only what the server still lacks",
+                    paths.join(", ")
+                ))
+                }
+                _ => None,
+            }
+        }));
+    }
 }
 
 /// Every row of a paged list, following `next_cursor` until it is null.
@@ -416,7 +940,154 @@ async fn version(api: &Api, id: &str, n: Option<u64>) -> Result<Value> {
     data(body, api.command())
 }
 
-async fn show(api: &Api, id: &str, n: Option<u64>, file: Option<&str>) -> Result<Value> {
+/// An artifact as a version lists it.
+struct Listed {
+    path: String,
+    size: u64,
+    sha256: String,
+}
+
+/// A version's artifacts by path, refusing the whole version when any
+/// path is not one push accepts or appears twice, two paths clash ignoring
+/// ASCII case, or a listing has no valid size or SHA-256. A version from a
+/// server without artifacts lists none.
+fn version_artifacts(
+    artifacts: &Value,
+    command: &str,
+    id: &str,
+    number: &Value,
+) -> Result<BTreeMap<String, Listed>> {
+    let list = match artifacts {
+        Value::Null => return Ok(BTreeMap::new()),
+        Value::Array(list) => list,
+        _ => bail!(
+            "{command} failed: version {} of stored change {id} has an artifact list that is not a list, so nothing was written; list its versions with goodflows change versions {id} and pass another with --version, or push the change again from a checkout that has it",
+            quoted(number)
+        ),
+    };
+    let (mut bad, mut twice) = (Vec::new(), Vec::new());
+    let mut out = BTreeMap::new();
+    for artifact in list {
+        let Some(path) = artifact["path"].as_str().map(str::to_owned) else {
+            bad.push(quoted(&artifact["path"]));
+            continue;
+        };
+        let size = artifact["size"].as_u64();
+        let sha256 = artifact["sha256"].as_str().filter(|s| sha256_hex(s));
+        match (artifact_path(&path), size, sha256) {
+            (true, Some(size), Some(sha256)) => {
+                if out.contains_key(&path) {
+                    twice.push(path);
+                } else {
+                    let sha256 = sha256.to_owned();
+                    out.insert(path.clone(), Listed { path, size, sha256 });
+                }
+            }
+            _ => bad.push(path),
+        }
+    }
+    if !twice.is_empty() {
+        bail!(
+            "version {} of stored change {id} lists artifacts more than once: {}; nothing was written. Push the change again from a checkout that has it, or pull another version with --version",
+            quoted(number),
+            listed(&twice)
+        );
+    }
+    if !bad.is_empty() {
+        bail!(
+            "version {} of stored change {id} has artifacts whose path push does not accept or whose size or SHA-256 is not valid: {}; {ARTIFACT_PATHS}, so nothing was written. Push the change again from a checkout that has it, or pull another version with --version",
+            quoted(number),
+            listed(&bad)
+        );
+    }
+    let clashes = case_clashes(out.keys().map(String::as_str));
+    if !clashes.is_empty() {
+        bail!(
+            "version {} of stored change {id} has artifact paths, or folders in them, that are equal ignoring ASCII case: {}; a macOS or Windows checkout cannot hold both, so nothing was written. Pull another version with --version",
+            quoted(number),
+            listed(&clashes)
+        );
+    }
+    Ok(out)
+}
+
+/// Downloads one artifact of version `number` into `sink`: one redirect
+/// from the download route, without the key, then the bytes, checked
+/// against the listing's size and SHA-256. At most `size` bytes are read.
+async fn download(
+    api: &Api,
+    client: &reqwest::Client,
+    id: &str,
+    number: u64,
+    artifact: &Listed,
+    sink: &mut dyn Write,
+) -> Result<()> {
+    let command = api.command();
+    let path = &artifact.path;
+    let n = number.to_string();
+    let mut segments = vec!["changes", id, "versions", &n, "artifacts"];
+    segments.extend(path[ARTIFACTS.len()..].split('/'));
+    let url = api
+        .redirect(
+            &segments,
+            &format!("{path} of version {number} of stored change {id}"),
+        )
+        .await?;
+    let fetch = async {
+        let mut response = client.get(url).send().await.map_err(|error| {
+            if error.is_timeout() {
+                anyhow!("{command} failed: downloading {path} from the object store timed out; nothing was written. Run the command again")
+            } else {
+                anyhow!("{command} failed: could not reach the object store to download {path}; nothing was written. Run the command again")
+            }
+        })?;
+        let status = response.status();
+        if status.is_redirection() {
+            bail!(
+                "{command} failed: redirect not followed (HTTP {}) downloading {path} of version {number} of stored change {id}; artifact downloads follow one redirect only, so nothing was written. Check the GoodFlows server's object store settings and run the command again",
+                status.as_u16()
+            );
+        }
+        if !status.is_success() {
+            bail!(
+                "{command} failed: the object store refused the download of {path} (HTTP {}) or its link expired; nothing was written. Run the command again",
+                status.as_u16()
+            );
+        }
+        let mut hasher = Sha256::new();
+        let mut size = 0u64;
+        loop {
+            let chunk = response.chunk().await.map_err(|_| {
+                anyhow!("{command} failed: the download of {path} from the object store broke off or timed out; nothing was written. Run the command again")
+            })?;
+            let Some(chunk) = chunk else { break };
+            size += chunk.len() as u64;
+            if size > artifact.size {
+                break;
+            }
+            hasher.update(&chunk);
+            sink.write_all(&chunk)
+                .with_context(|| format!("could not write {path}"))?;
+        }
+        let digest = hex(hasher);
+        if size != artifact.size || digest != artifact.sha256 {
+            bail!(
+                "{command} failed: the downloaded {path} does not match version {number} of stored change {id}, which lists {} bytes with SHA-256 {}; nothing was written. Run the command again, and if it fails again, push the change again from a checkout that has it",
+                artifact.size,
+                artifact.sha256
+            );
+        }
+        Ok(())
+    };
+    let mut cancel = api.cancel();
+    tokio::select! {
+        biased;
+        _ = cancel.wait_for(Option::is_some) => bail!("{command} interrupted"),
+        result = fetch => result,
+    }
+}
+
+async fn show(api: &Api, id: &str, n: Option<u64>, file: Option<&str>) -> Result<Option<Value>> {
     let mut stored = version(api, id, n).await?;
     let Some(path) = file else {
         if n.is_some() {
@@ -426,26 +1097,41 @@ async fn show(api: &Api, id: &str, n: Option<u64>, file: Option<&str>) -> Result
         }
         stored["type"] = json!("change_show");
         stored["id"] = json!(id);
-        return Ok(stored);
+        return Ok(Some(stored));
     };
+    let number = stored["version"].clone();
+    if path.starts_with(ARTIFACTS) {
+        let artifacts = version_artifacts(&stored["artifacts"], api.command(), id, &number)?;
+        if let (Some(artifact), Some(n)) = (artifacts.get(path), number.as_u64()) {
+            let mut bytes = Vec::with_capacity(artifact.size.min(64 * 1024 * 1024) as usize);
+            download(api, &transfer_client()?, id, n, artifact, &mut bytes).await?;
+            let mut stdout = std::io::stdout().lock();
+            stdout
+                .write_all(&bytes)
+                .and_then(|()| stdout.flush())
+                .context("could not write the artifact to stdout")?;
+            return Ok(None);
+        }
+    }
     let entries = stored["files"].as_array().cloned().unwrap_or_default();
     let found = entries.iter().find(|f| f["path"] == path);
     match found.and_then(|f| f["text"].as_str()) {
-        Some(text) => Ok(json!({
+        Some(text) => Ok(Some(json!({
             "type": "change_show",
             "id": id,
-            "version": stored["version"],
+            "version": number,
             "file": path,
             "text": text,
-        })),
+        }))),
         None => {
             let paths: Vec<String> = entries
                 .iter()
+                .chain(stored["artifacts"].as_array().into_iter().flatten())
                 .filter_map(|f| f["path"].as_str().map(str::to_owned))
                 .collect();
             bail!(
                 "version {} of stored change {id} has no file {}; its files are {}",
-                quoted(&stored["version"]),
+                quoted(&number),
                 visible(path),
                 listed(&paths)
             )
@@ -485,6 +1171,7 @@ fn version_files(files: &Value, id: &str, number: &Value) -> Result<BTreeMap<Str
         anyhow!("change pull failed: the server's version of stored change {id} has no files, so nothing was written; check it with goodflows change show {id}")
     })?;
     let mut bad = Vec::new();
+    let mut in_artifacts = Vec::new();
     let mut empty = Vec::new();
     let mut twice = Vec::new();
     let mut out = BTreeMap::new();
@@ -493,7 +1180,9 @@ fn version_files(files: &Value, id: &str, number: &Value) -> Result<BTreeMap<Str
             bad.push(quoted(&file["path"]));
             continue;
         };
-        if !change_file(&path) {
+        if path.starts_with(ARTIFACTS) {
+            in_artifacts.push(path);
+        } else if !change_file(&path) {
             bad.push(path);
         } else if out.contains_key(&path) || twice.contains(&path) {
             twice.push(path);
@@ -508,6 +1197,13 @@ fn version_files(files: &Value, id: &str, number: &Value) -> Result<BTreeMap<Str
             "version {} of stored change {id} lists files more than once: {}; nothing was written. Push the change again from a checkout that has it, or pull another version with --version",
             quoted(number),
             listed(&twice)
+        );
+    }
+    if !in_artifacts.is_empty() {
+        bail!(
+            "version {} of stored change {id} lists text files under artifacts/: {}; a file under artifacts/ must be listed as an artifact, with its size and SHA-256, so nothing was written. Push the change again from a checkout that has it, or pull another version with --version",
+            quoted(number),
+            listed(&in_artifacts)
         );
     }
     if !bad.is_empty() {
@@ -525,6 +1221,16 @@ fn version_files(files: &Value, id: &str, number: &Value) -> Result<BTreeMap<Str
         );
     }
     Ok(out)
+}
+
+/// Removes a directory when dropped, so a failed or interrupted pull
+/// leaves no downloads behind.
+struct Scratch(PathBuf);
+
+impl Drop for Scratch {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
 }
 
 async fn pull(api: &Api, git: &Git, id: &str, n: Option<u64>, force: bool) -> Result<Value> {
@@ -563,9 +1269,16 @@ async fn pull(api: &Api, git: &Git, id: &str, n: Option<u64>, force: bool) -> Re
     }
     let number = &stored["version"];
     let files = version_files(&stored["files"], id, number)?;
+    let artifacts = version_artifacts(&stored["artifacts"], api.command(), id, number)?;
+    let matches = |path: &str, local: &Local| match local {
+        Local::Text(bytes) => files.get(path).map(String::as_bytes) == Some(bytes.as_slice()),
+        Local::Artifact { size, sha256 } => artifacts
+            .get(path)
+            .is_some_and(|a| a.size == *size && a.sha256 == *sha256),
+    };
     let differ: Vec<&String> = local
         .iter()
-        .filter(|(path, bytes)| files.get(*path).map(String::as_bytes) != Some(bytes.as_slice()))
+        .filter(|(path, l)| !matches(path, l))
         .map(|(path, _)| path)
         .collect();
     if !differ.is_empty() && !force {
@@ -575,27 +1288,68 @@ async fn pull(api: &Api, git: &Git, id: &str, n: Option<u64>, force: bool) -> Re
             listed(differ)
         );
     }
-    let deleted: Vec<&String> = local.keys().filter(|p| !files.contains_key(*p)).collect();
-    let same = differ.is_empty() && local.len() == files.len();
+    let deleted: Vec<&String> = local
+        .keys()
+        .filter(|p| !files.contains_key(*p) && !artifacts.contains_key(*p))
+        .collect();
+    let same = differ.is_empty() && local.len() == files.len() + artifacts.len();
     if !same {
         std::fs::create_dir_all(top.join(CHANGES))
             .with_context(|| format!("could not create {CHANGES}"))?;
-        let staging = top.join(format!("goodflows/.pull-{id}-{}", std::process::id()));
+        let pid = std::process::id();
+        // Outside goodflows/changes/, so nothing reads it as a change.
+        let scratch = Scratch(top.join(format!("goodflows/.pull-{id}-{pid}-artifacts")));
+        let _ = std::fs::remove_dir_all(&scratch.0);
+        std::fs::create_dir(&scratch.0)
+            .with_context(|| format!("could not create {}", scratch.0.display()))?;
+        let mut entries: BTreeMap<String, Entry> = files
+            .iter()
+            .map(|(path, text)| (path.clone(), Entry::Text(text.clone())))
+            .collect();
+        let client = transfer_client()?;
+        let version_number = number.as_u64().ok_or_else(|| {
+            anyhow!("change pull failed: the server's version of stored change {id} has no version number, so nothing was written; check it with goodflows change versions {id}")
+        })?;
+        for (i, artifact) in artifacts.values().enumerate() {
+            let path = &artifact.path;
+            if local.get(path).is_some_and(|l| matches(path, l)) {
+                entries.insert(path.clone(), Entry::Copy(target.join(path)));
+                continue;
+            }
+            let file = scratch.0.join(i.to_string());
+            let mut sink = std::fs::File::create(&file)
+                .with_context(|| format!("could not create {}", file.display()))?;
+            download(api, &client, id, version_number, artifact, &mut sink).await?;
+            entries.insert(path.clone(), Entry::Copy(file));
+        }
+        let staging = top.join(format!("goodflows/.pull-{id}-{pid}"));
         let cancel = api.cancel();
         let interrupted = || cancel.borrow().is_some();
-        install(&target, &staging, &files, &interrupted, &|path, bytes| {
-            std::fs::write(path, bytes)
-        })?;
+        install(&target, &staging, &entries, &interrupted, &put)?;
     }
     Ok(json!({
         "type": "change_pull",
         "id": id,
         "version": number,
         "dir": dir,
-        "files": files.keys().collect::<Vec<_>>(),
+        "files": files.keys().chain(artifacts.keys()).collect::<BTreeSet<_>>(),
         "deleted": deleted,
         "written": !same,
     }))
+}
+
+/// A file pull writes: text from the version, or the bytes of a checked
+/// download or of a local artifact that already matches.
+enum Entry {
+    Text(String),
+    Copy(PathBuf),
+}
+
+fn put(path: &Path, entry: &Entry) -> std::io::Result<()> {
+    match entry {
+        Entry::Text(text) => std::fs::write(path, text),
+        Entry::Copy(source) => std::fs::copy(source, path).map(|_| ()),
+    }
 }
 
 /// Replaces `target` with a directory of exactly `files`, or leaves it as
@@ -605,9 +1359,9 @@ async fn pull(api: &Api, git: &Git, id: &str, n: Option<u64>, force: bool) -> Re
 fn install(
     target: &Path,
     staging: &Path,
-    files: &BTreeMap<String, String>,
+    files: &BTreeMap<String, Entry>,
     interrupted: &dyn Fn() -> bool,
-    write: &dyn Fn(&Path, &[u8]) -> std::io::Result<()>,
+    write: &dyn Fn(&Path, &Entry) -> std::io::Result<()>,
 ) -> Result<()> {
     let shown = staging.display();
     let new = staging.join("new");
@@ -620,7 +1374,7 @@ fn install(
         }
         std::fs::create_dir(staging)?;
         std::fs::create_dir(&new)?;
-        for (path, text) in files {
+        for (path, entry) in files {
             if interrupted() {
                 return Err(stop());
             }
@@ -628,7 +1382,7 @@ fn install(
             if let Some(parent) = file.parent() {
                 std::fs::create_dir_all(parent)?;
             }
-            write(&file, text.as_bytes())?;
+            write(&file, entry)?;
         }
         if interrupted() {
             return Err(stop());
@@ -677,10 +1431,17 @@ mod tests {
     use std::cell::Cell;
 
     fn tree(dir: &Path) -> BTreeMap<String, Vec<u8>> {
-        read_tree(dir, "dir").unwrap()
+        read_tree(dir, "dir")
+            .unwrap()
+            .into_iter()
+            .map(|(path, local)| match local {
+                Local::Text(bytes) => (path, bytes),
+                Local::Artifact { .. } => unreachable!("no artifacts here"),
+            })
+            .collect()
     }
 
-    fn setup() -> (tempfile::TempDir, BTreeMap<String, String>) {
+    fn setup() -> (tempfile::TempDir, BTreeMap<String, Entry>) {
         let top = tempfile::tempdir().unwrap();
         let target = top.path().join("goodflows/changes/add-login");
         std::fs::create_dir_all(target.join("specs/auth")).unwrap();
@@ -693,6 +1454,10 @@ mod tests {
             ("specs/auth/spec.md".to_owned(), "new delta\n".to_owned()),
             ("specs/roles/spec.md".to_owned(), "new roles\n".to_owned()),
         ]);
+        let files = files
+            .into_iter()
+            .map(|(path, text)| (path, Entry::Text(text)))
+            .collect();
         (top, files)
     }
 
@@ -704,12 +1469,12 @@ mod tests {
         let before = tree(&target);
         for fail_at in 1..files.len() {
             let calls = Cell::new(0);
-            let error = install(&target, &staging, &files, &|| false, &|path, bytes| {
+            let error = install(&target, &staging, &files, &|| false, &|path, entry| {
                 calls.set(calls.get() + 1);
                 if calls.get() > fail_at {
                     return Err(std::io::Error::other("disk full"));
                 }
-                std::fs::write(path, bytes)
+                put(path, entry)
             })
             .unwrap_err();
             assert!(format!("{error:#}").contains("disk full"), "{error:#}");
@@ -731,8 +1496,7 @@ mod tests {
                 checks.set(checks.get() + 1);
                 checks.get() > at
             };
-            let write = |path: &Path, bytes: &[u8]| std::fs::write(path, bytes);
-            let error = install(&target, &staging, &files, &interrupted, &write).unwrap_err();
+            let error = install(&target, &staging, &files, &interrupted, &put).unwrap_err();
             assert!(format!("{error:#}").contains("interrupted"), "{error:#}");
             assert_eq!(tree(&target), before, "interrupted at check {at}");
             assert!(!staging.exists());
@@ -744,21 +1508,18 @@ mod tests {
         let (top, files) = setup();
         let target = top.path().join("goodflows/changes/add-login");
         let staging = top.path().join("goodflows/.pull-add-login-1");
-        install(&target, &staging, &files, &|| false, &|path, bytes| {
-            std::fs::write(path, bytes)
-        })
-        .unwrap();
+        install(&target, &staging, &files, &|| false, &put).unwrap();
         let expected: BTreeMap<String, Vec<u8>> = files
             .iter()
-            .map(|(p, t)| (p.clone(), t.clone().into_bytes()))
+            .map(|(p, e)| match e {
+                Entry::Text(t) => (p.clone(), t.clone().into_bytes()),
+                Entry::Copy(_) => unreachable!(),
+            })
             .collect();
         assert_eq!(tree(&target), expected);
         assert!(!staging.exists());
         let fresh = top.path().join("goodflows/changes/add-new");
-        install(&fresh, &staging, &files, &|| false, &|p, b| {
-            std::fs::write(p, b)
-        })
-        .unwrap();
+        install(&fresh, &staging, &files, &|| false, &put).unwrap();
         assert_eq!(tree(&fresh), expected);
     }
 
@@ -788,5 +1549,95 @@ mod tests {
         ] {
             assert!(!change_file(path), "{path}");
         }
+    }
+
+    #[test]
+    fn push_and_pull_accept_the_same_artifact_paths() {
+        for path in [
+            "artifacts/a.png",
+            "artifacts/bug/Error_1.png",
+            "artifacts/v1.0-final.webm",
+        ] {
+            assert!(artifact_path(path), "{path}");
+        }
+        let long = format!(
+            "artifacts/{}",
+            "a".repeat(MAX_ARTIFACT_PATH - ARTIFACTS.len() + 1)
+        );
+        for path in [
+            "artifacts/",
+            "artifacts",
+            "artifacts/.DS_Store",
+            "artifacts/bad name.png",
+            "artifacts//a.png",
+            "artifacts/./a.png",
+            "artifacts/../a.png",
+            "artifacts/a/",
+            "/artifacts/a.png",
+            "artifacts/é.png",
+            long.as_str(),
+        ] {
+            assert!(!artifact_path(path), "{path}");
+        }
+        assert!(artifact_path(&long[..MAX_ARTIFACT_PATH]));
+    }
+
+    #[test]
+    fn paths_and_folders_equal_ignoring_case_clash() {
+        assert_eq!(
+            case_clashes([
+                "artifacts/Login.png",
+                "artifacts/login.png",
+                "artifacts/x.png"
+            ]),
+            ["artifacts/Login.png", "artifacts/login.png"]
+        );
+        assert_eq!(
+            case_clashes([
+                "artifacts/Bug/a.png",
+                "artifacts/bug/b.png",
+                "artifacts/bug/c.png"
+            ]),
+            [
+                "artifacts/Bug/a.png",
+                "artifacts/bug/b.png",
+                "artifacts/bug/c.png"
+            ]
+        );
+        assert!(case_clashes([
+            "artifacts/bug/a.png",
+            "artifacts/bug/b.png",
+            "artifacts/BUGS.png"
+        ])
+        .is_empty());
+    }
+
+    #[test]
+    fn expiry_times_read_as_rfc_3339() {
+        assert_eq!(unix_seconds("1970-01-01T00:00:00Z"), Some(0));
+        assert_eq!(unix_seconds("2026-11-30T10:00:00Z"), Some(1_796_032_800));
+        assert_eq!(
+            unix_seconds("2026-11-30T12:00:00.123+02:00"),
+            Some(1_796_032_800)
+        );
+        assert_eq!(unix_seconds("2026-11-30"), None);
+        assert!(expired(&json!("2000-01-01T00:00:00Z")));
+        assert!(!expired(&json!("2999-01-01T00:00:00Z")));
+        assert!(!expired(&Value::Null));
+    }
+
+    #[test]
+    fn push_asks_for_fresh_links_after_ten_minutes_or_once_the_push_expires() {
+        let later = json!("2999-01-01T00:00:00Z");
+        let past = json!("2000-01-01T00:00:00Z");
+        assert!(!needs_fresh_links(Duration::ZERO, &later, false));
+        assert!(!needs_fresh_links(Duration::from_secs(599), &later, false));
+        // Links are signed for 900 seconds; push renews them well before.
+        assert!(needs_fresh_links(Duration::from_secs(600), &later, false));
+        assert!(needs_fresh_links(Duration::from_secs(600), &later, true));
+        assert!(needs_fresh_links(Duration::ZERO, &past, false));
+        // With the local clock ahead of the server's, expires_at no longer
+        // counts, so push PUTs instead of asking again and again.
+        assert!(!needs_fresh_links(Duration::ZERO, &past, true));
     }
 }
