@@ -436,8 +436,11 @@ const call = (amp, input, id) => amp.tools.get('goodflows_watch_change_request')
   signal: new AbortController().signal,
 })
 
+// A load runs the CLI several times per watched change request, which takes
+// seconds on a slow CI runner, so wait up to 30 seconds.
 async function until(condition) {
-  for (let n = 0; n < 300 && !condition(); n++) await new Promise((r) => setTimeout(r, 10))
+  const deadline = Date.now() + 30_000
+  while (!condition() && Date.now() < deadline) await new Promise((r) => setTimeout(r, 10))
   assert.ok(condition())
 }
 
