@@ -1,7 +1,7 @@
 ---
 format: goodflows-change/1
 id: add-change-request-webhooks
-status: approved
+status: archived
 size: project
 door: one_way
 capabilities: [change-request-webhooks, project-events, amp-plugin]
