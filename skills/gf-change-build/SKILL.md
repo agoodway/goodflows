@@ -1,13 +1,19 @@
 ---
 name: gf-change-build
-description: "Build an approved goodflows change (goodflows/changes/<id>/) and take its change request to a verdict, unattended: implement it, verify the code against the change in both directions, fix what verification finds, keep the spec deltas true to the code, archive the change, then push and drive the change request until it is mergeable or needs a person's review. Use for /gf-change-build, \"build this change\", \"implement <id>\", or after gf-change-write approves a change. Not for planning a change (gf-change-write), and not for merging."
+description: "Build an approved goodflows change (goodflows/changes/<id>/) and take its change request to a verdict, unattended: implement it, verify the code against the change in both directions, fix what verification finds, keep the spec deltas true to the code, archive the change, then push and drive the change request until it is mergeable or needs a person's review. Use for /gf-change-build, \"build this change\", \"implement <id>\", or after gf-change-write approves a change. With --local, it stops after close and never contacts the GoodFlows server. Not for planning a change (gf-change-write), and not for merging."
 ---
 
 # Build a goodflows change and ship it to a verdict
 
-This skill takes an approved goodflows change from plan to a change request whose verdict is `mergeable`, or `needs_review` with the review packet for a person. It runs unattended: it never stops to ask a person in the middle. Everything only a person can decide goes into one final report at the end of the run.
+This skill takes an approved goodflows change from plan to a change request whose verdict is `mergeable`, or `needs_review` with the review packet for a person. In local mode it stops after close, with the change built, verified and committed, and never contacts the GoodFlows server. It runs unattended: it never stops to ask a person in the middle. Everything only a person can decide goes into one final report at the end of the run.
 
 You are the orchestrator. Every step runs in a fresh subagent from a prompt file in this skill's directory, and you keep only what the steps return. The goodflows CLI documents its own formats and commands: `goodflows agents` describes `goodflows-change/1`, `goodflows-verification/1` and the change request verdict, and every command has `--help` and `--json`.
+
+## Local mode
+
+Read `--local` from the request's prose. When the request includes `--local`, or plainly asks to build without the server or without shipping, the run is in local mode: it runs steps 1 to 6 and goes from close straight to the final report. It never pushes and runs no `goodflows cr`, `policy` or `features` command. Pass `MODE` to preflight as `local`, otherwise `full`.
+
+A later run without `--local` on the same change resumes after close and ships it.
 
 ## Rules for the whole run
 
@@ -32,9 +38,9 @@ You are the orchestrator. Every step runs in a fresh subagent from a prompt file
 
 Use the id the user gave. Otherwise use the one change that is `approved` in `goodflows/changes/` or has reports under `.goodflows/build/<id>/`; with several, ask which, and with none, say so and stop.
 
-Run `preflight-prompt.md`. It checks the change, the branch, the CLI and its config, finds the writer skills, saves the approved `change.md` for the bars check, and reads the step log. Keep its `CHANGE_DIR`, `BASE`, `TITLE`, `APPROVED`, `WRITERS`, `REVIEW_SKILL` and `NESTED_SUBAGENTS` for the later steps; `CHANGE_DIR` changes to the archived path once close archives. A `blocked` preflight goes straight to the final report.
+Run `preflight-prompt.md` with `MODE`. It checks the change, the branch, the CLI and its config, finds the writer skills, saves the approved `change.md` for the bars check, and reads the step log. Keep its `CHANGE_DIR`, `BASE`, `TITLE`, `APPROVED`, `WRITERS`, `REVIEW_SKILL` and `NESTED_SUBAGENTS` for the later steps; `CHANGE_DIR` changes to the archived path once close archives. A `blocked` preflight goes straight to the final report.
 
-On a resume, continue after the step `RESUME` names. When that step is ship, or a step the verdict loop started, run ship again first, so the verdict is read fresh from the server, not from an old report.
+On a resume, continue after the step `RESUME` names. When that step is ship, or a step the verdict loop started, run ship again first, so the verdict is read fresh from the server, not from an old report. In local mode, when `RESUME` names close or a later step, go straight to the final report.
 
 ## 2. Build
 
@@ -66,7 +72,7 @@ Repeat until no `code` or `spec` rows remain, with two limits, counted from each
 
 ## 6. Close
 
-Run `close-prompt.md`. It runs the full check gate locally, writes `verification.md` with `goodflows change verified` with every line of `held.md` under `open`, archives the change when nothing is open, and commits. `failed` returns finding rows: fix and re-verify them (step 5), then close again. `blocked` ends the run: go to the final report with nothing pushed. When it archives, set `CHANGE_DIR` to its `ARCHIVED` path.
+Run `close-prompt.md`. It runs the full check gate locally, writes `verification.md` with `goodflows change verified` with every line of `held.md` under `open`, archives the change when nothing is open, and commits. `failed` returns finding rows: fix and re-verify them (step 5), then close again. `blocked` ends the run: go to the final report with nothing pushed. When it archives, set `CHANGE_DIR` to its `ARCHIVED` path. In local mode, `done` goes to the final report.
 
 Archiving happens here, before the first push, so the first pushed head carries the code, the verification record and the updated durable specs together. When held lines keep the change from archiving, the run still ships the unarchived change, so the verdict and the review packet exist.
 
@@ -95,6 +101,8 @@ Write it from the status blocks and `held.md`, through the `gs-unslop` skill whe
 2. Every line of `held.md`, most important first, each numbered and worded so "yes" accepts the recommendation when there is one: requirement or intent set edits the build needed, `by: user` conflicts, checks that could not run, tests the review would delete, unapproved scenario sets, dependencies, and the review packet's items with the answers each allows.
 3. Whether the change was archived; what `verification.md` lists under `open` if not; and, when fixes landed after archiving, that its hashes predate them.
 4. What the run fixed, the heads it pushed, and any blocker with its evidence. When `gs-review` was not installed, say that no production-risk review ran.
+
+In local mode there is no change request or verdict. Item 1 instead names the change id and its title, the branch, and close's commit as a short SHA, and says that nothing was pushed, that running this skill again without `--local` ships it, and, when the change was archived, that `gf-change-merge --local` merges it when the person asks. Items 2 to 4 follow as written.
 
 Merging is not part of this run. When the verdict is `mergeable`, say that the `gf-change-merge` skill merges it when the person asks.
 

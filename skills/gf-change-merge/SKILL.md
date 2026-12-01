@@ -1,6 +1,6 @@
 ---
 name: gf-change-merge
-description: "Merge a goodflows change's change request into its target branch when a person asks: confirm the verdict is mergeable and the change is archived, take the target branch's merge lease, merge with a fast-forward or a merge commit, grade the merge result when the server asks for it, push, and report the merge to the server. Use only when the user asks to merge a change or its change request, such as \"merge validate-job-names\" or \"merge CR 12\". Not for building or shipping a change (gf-change-build), and never on its own initiative."
+description: "Merge a goodflows change's change request into its target branch when a person asks: confirm the verdict is mergeable and the change is archived, take the target branch's merge lease, merge with a fast-forward or a merge commit, grade the merge result when the server asks for it, push, and report the merge to the server. Use only when the user asks to merge a change or its change request, such as \"merge validate-job-names\" or \"merge CR 12\". With --local, it merges without the GoodFlows server: it checks the archived change and its dependencies, runs the check gate and the intent set on the merge result, and pushes. Not for building or shipping a change (gf-change-build), and never on its own initiative."
 ---
 
 # Merge a goodflows change
@@ -8,6 +8,19 @@ description: "Merge a goodflows change's change request into its target branch w
 This skill merges the change request of a goodflows change once its verdict is `mergeable`. It runs only when a person asks for this merge; their request is the approval. It never runs because a verdict turned `mergeable`, and gf-change-build never starts it.
 
 The server grades and coordinates, but never merges: this skill merges on the Git host and reports the merged commit. `goodflows agents` lists the server conflicts each command can hit and the next step for each, and every command has `--help` and `--json`.
+
+## Local mode
+
+Read `--local` from the request's prose. When the request includes `--local`, or plainly asks to merge without the server, the run is in local mode. It runs no `goodflows cr`, `policy` or `features` command. It has no verdict, lease or merge-result grading, so the steps below replace them, and every rule about them does not apply. The rules on fast-forward or merge commit, never force-pushing, keeping files outside the worktree, keeping your context small, and treating a failed command as evidence still apply. The person's request to merge is the only approval: nothing checks that the intent set or a review item was approved, so the report says so.
+
+The user names a change id, or the current branch builds one. Work from the branch checkout at `<repo>`; `<head sha>` is its HEAD's full SHA and `<target>` is the default branch (`git symbolic-ref --short refs/remotes/origin/HEAD`), unless the user names another.
+
+1. **Check the branch.** `goodflows` is installed and `git check-ignore -q .goodflows/ .verify/` succeeds. The working tree is clean. Fetch, and the branch is not behind its upstream.
+2. **Check the change, in place of the verdict.** At `<head sha>`, `goodflows/changes/<id>/` does not exist and exactly one `goodflows/changes/archive/<date>-<id>/` does; an unarchived change stops the merge: say to run `gf-change-build --local`. That directory's `verification.md` has `open: []`; `goodflows change archive` refused otherwise, so anything else means it was edited by hand, which stops the merge. Each id in its `change.md`'s `depends_on` is archived on `origin/<target>` (`git ls-tree -d --name-only origin/<target> goodflows/changes/archive/`); one that is not stops the merge as `dependency_not_merged`, which a person clears by merging that change first.
+3. **Merge locally.** As step 4 below, with `origin/<target>`'s full SHA as `<base>` and `Merge <id>: <title>` as the merge commit's message.
+4. **Grade the merge result yourself.** In `<tmp>`, in one fresh subagent, run the repository's full check gate through its `run-ci-<app>` skill, then drive the Must scenarios of the archived `qa-scenarios.md` through its `verify-<app>` skill's run mode. Use the merge-result prompt below with these differences: skip its steps 3 and 6, use the archived `qa-scenarios.md` as the run's `scenarios.md`, add the gate's results to `RESULTS` as `<check> | passed|failed | <log path>`, and upload nothing. A missing `run-ci` or `verify` skill, a failed check, or a failed or unrun Must scenario is a cleanup (remove `<tmp>`) and a stop, reported with its evidence. Never skip, weaken or reconfigure a check or scenario to get a pass.
+5. **Push.** Run `git fetch origin <target>`; when `origin/<target>` moved since step 3, remove `<tmp>` and go back to step 3. After three restarts, stop and report each cause. Then `git push origin <merged sha>:refs/heads/<target>` without force. A non-fast-forward rejection is a restart; a branch protection rejection is a stop, as in step 6 below. After the push, remove `<tmp>`. Do not delete the branch unless the user asked for that.
+6. **Report** as in step 7 below, with the gate and scenario results in place of the verdict, and say that the server has no record of this merge.
 
 ## Rules
 
