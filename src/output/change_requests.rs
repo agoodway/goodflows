@@ -1036,15 +1036,26 @@ fn packet(event: &Value, out: &mut impl Write) -> Result<()> {
     for item in &items {
         writeln!(out, "\n### {}: {}\n", s(&item["kind"]), s(&item["message"]))?;
         writeln!(out, "- id: `{}`", s(&item["id"]))?;
-        if item["answer"].is_object() {
+        let answer = &item["answer"];
+        if answer.is_object() {
+            let carried = &answer["carried_from"];
             writeln!(
                 out,
-                "- answered: {}{}",
-                s(&item["answer"]["answer"]),
-                item["answer"]["note"]
+                "- answered: {}{}{}",
+                s(&answer["answer"]),
+                answer["note"]
                     .as_str()
                     .map(|n| format!(" ({})", visible(n)))
-                    .unwrap_or_default()
+                    .unwrap_or_default(),
+                if carried.is_object() {
+                    format!(
+                        "; carried from head `{}`, first answered {}",
+                        short(&carried["head"]),
+                        s(&carried["answered_at"])
+                    )
+                } else {
+                    String::new()
+                }
             )?;
         }
         item_data(&item["data"], out)?;
@@ -1272,7 +1283,9 @@ mod tests {
             "policy_version": 7, "passed": {"must": 6, "should": 2, "workflows": ["ci"]},
             "pending": [], "blocked": [],
             "items": [{"id": "question:9c1b", "kind": "question", "rule": "open_items", "subject": ["q1"],
-                "message": "Open question q1", "answers": ["choose", "request_change"], "answer": null,
+                "message": "Open question q1", "answers": ["choose", "request_change"],
+                "answer": {"answer": "choose", "option": "a", "note": null, "channel": "carried",
+                    "carried_from": {"answer_id": 3, "head": "c".repeat(40), "answered_at": "2026-11-30T10:00:00Z", "push_key_id": 9}},
                 "data": {"id": "q1", "text": "Keep the old export?", "options": ["a", "b"], "recommendation": "a"}}]}}));
         assert!(
             rendered.contains("### question: Open question q1"),
@@ -1280,6 +1293,12 @@ mod tests {
         );
         assert!(
             rendered.contains("- options:\n  - a\n  - b\n") || rendered.contains("- options:"),
+            "{rendered}"
+        );
+        assert!(
+            rendered.contains(
+                "- answered: choose; carried from head `cccccccccccc`, first answered 2026-11-30T10:00:00Z\n"
+            ),
             "{rendered}"
         );
         assert!(rendered.contains(&format!(

@@ -876,18 +876,32 @@ impl<'a> Ctx<'a> {
         if !no_fetch {
             self.git.fetch_target(target).await?;
         }
-        let facts = self.git.facts(target).await?;
-        let head = facts["head"].as_str().unwrap_or_default();
-        let (status, body) = self
+        let mut facts = self.git.facts(target).await?;
+        let head = facts["head"].as_str().unwrap_or_default().to_owned();
+        let segments = ["change-requests", &number.to_string(), "git-facts"];
+        let mut sent = self
             .api
-            .send(
-                Method::POST,
-                &["change-requests", &number.to_string(), "git-facts"],
-                &[],
-                Body::Json(facts.clone()),
-            )
-            .await
-            .map_err(|error| {
+            .send(Method::POST, &segments, &[], Body::Json(facts.clone()))
+            .await;
+        // A server older than diff.patch_id refuses it as an unknown field
+        // of diff; report without it, which carries no review answers.
+        let unknown = |error: &anyhow::Error| {
+            HttpError::of(error, 422).is_some_and(|e| {
+                e.body["errors"]["diff"]
+                    .as_array()
+                    .is_some_and(|m| m.iter().any(|m| m == "has an unknown field"))
+            })
+        };
+        if facts["diff"].get("patch_id").is_some() && sent.as_ref().is_err_and(unknown) {
+            if let Some(diff) = facts["diff"].as_object_mut() {
+                diff.remove("patch_id");
+            }
+            sent = self
+                .api
+                .send(Method::POST, &segments, &[], Body::Json(facts.clone()))
+                .await;
+        }
+        let (status, body) = sent.map_err(|error| {
                 explain_conflict(error, |errors| {
                     (errors["detail"] == GIT_FACTS_CONFLICT).then(|| {
                         format!(
@@ -905,6 +919,7 @@ impl<'a> Ctx<'a> {
             "target": facts["target"],
             "commits": facts["commits"].as_array().map_or(0, Vec::len),
             "files": facts["diff"]["files"].as_array().map_or(0, Vec::len),
+            "patch_id": facts["diff"]["patch_id"],
             "status": if status == 201 { "reported" } else { "unchanged" },
         });
         Ok((summary, updated))

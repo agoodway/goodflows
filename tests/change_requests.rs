@@ -249,6 +249,115 @@ fn open_creates_a_draft_reports_facts_and_uploads_claims_with_its_number() {
 }
 
 #[test]
+fn facts_fingerprint_the_diff_whatever_the_git_config_and_drop_it_for_an_older_server() {
+    let p = checkout();
+    // An edited file whose patch text the diff algorithm, context, blank
+    // line and path quoting settings each change.
+    let notes = p.dir.join("notes é.txt");
+    git(&p, &["checkout", "-q", "main"]);
+    std::fs::write(&notes, "{\n{\nc\nh\ng\n{\nf\n\np\nq\nr\ns\nt\n").unwrap();
+    git(&p, &["add", "."]);
+    git(&p, &["commit", "-q", "-m", "notes"]);
+    git(&p, &["checkout", "-q", "feat/login"]);
+    git(&p, &["rebase", "-q", "main"]);
+    std::fs::write(&notes, "}\nf\nf\nh\nc\ng\nh\n\np\nq\nr\nS\nt\n").unwrap();
+    git(&p, &["commit", "-q", "-am", "edit notes"]);
+    let head = git(&p, &["rev-parse", "HEAD"]);
+    let base = git(&p, &["rev-parse", "main"]);
+    std::fs::write(
+        p.dir.join("cr.md"),
+        claims_file(&head).replacen("cr: null", "cr: 7", 1),
+    )
+    .unwrap();
+    // The D1 command under git's defaults, with renames off as the CLI pins.
+    let clean = |args: &[&str], input: &[u8]| {
+        let mut child = std::process::Command::new("git")
+            .args(args)
+            .current_dir(&p.dir)
+            .env("GIT_CONFIG_GLOBAL", "/dev/null")
+            .env("GIT_CONFIG_NOSYSTEM", "1")
+            .stdin(std::process::Stdio::piped())
+            .stdout(std::process::Stdio::piped())
+            .spawn()
+            .unwrap();
+        use std::io::Write;
+        child.stdin.take().unwrap().write_all(input).unwrap();
+        child.wait_with_output().unwrap().stdout
+    };
+    let patch = clean(&["diff", "--binary", "--no-renames", &base, &head], b"");
+    let expected = String::from_utf8(clean(&["patch-id", "--verbatim"], &patch)).unwrap();
+    let expected = expected.split(' ').next().unwrap();
+    assert_eq!(expected.len(), 40);
+    // Config and worktree attributes that each change the patch text or
+    // its patch id when not pinned.
+    let attributes = p.dir.join(".goodflows/attributes");
+    std::fs::create_dir_all(attributes.parent().unwrap()).unwrap();
+    std::fs::write(&attributes, "*.ex binary\n").unwrap();
+    std::fs::write(p.dir.join(".gitattributes"), "*.txt binary\n").unwrap();
+    let hostile = p.dir.join(".goodflows/gitconfig");
+    std::fs::write(
+        &hostile,
+        format!(
+            "[diff]\n\tnoprefix = true\n\talgorithm = patience\n\tcontext = 1\n\trenames = copies\n\
+             \texternal = /bin/false\n\tsuppressBlankEmpty = true\n\tindentHeuristic = false\n\
+             [core]\n\tattributesFile = {}\n\tquotePath = false\n[patchid]\n\tstable = false\n",
+            attributes.display()
+        ),
+    )
+    .unwrap();
+
+    let server = |accepts: bool| {
+        Mock::start(move |r: &Request, _| {
+            let path = r.path.strip_prefix("/api/v1/projects/goodcases").unwrap();
+            match (r.method.as_str(), path) {
+                ("GET", "/change-requests/7") => ok(json!({"data": cr(7, "draft", None)})),
+                ("POST", "/change-requests/7/git-facts") => {
+                    let facts = r.json();
+                    if !accepts && facts["diff"].get("patch_id").is_some() {
+                        return Reply::Status(
+                            422,
+                            vec![],
+                            json!({"errors": {"diff": ["has an unknown field"]}}).to_string(),
+                        );
+                    }
+                    created(json!({"data": full(cr(7, "draft", None), facts["head"].clone())}))
+                }
+                ("POST", "/change-requests/7/claims") => {
+                    created(json!({"data": full(cr(7, "draft", None), json!(git_head(&r.body)))}))
+                }
+                _ => Reply::Status(404, vec![], String::new()),
+            }
+        })
+    };
+    let reported = |accepts: bool| {
+        let mock = server(accepts);
+        let output = p
+            .command()
+            .env("GOODFLOWS_URL", &mock.url)
+            .env("GOODFLOWS_API_KEY", "sk_test")
+            .env("GIT_CONFIG_GLOBAL", &hostile)
+            .args(["cr", "claims", "cr.md", "--json"])
+            .output()
+            .unwrap();
+        success(&output);
+        let sent: Vec<Value> = mock
+            .requests()
+            .iter()
+            .filter(|r| r.path.ends_with("/git-facts"))
+            .map(|r| r.json()["diff"]["patch_id"].clone())
+            .collect();
+        (sent, last_event(&output)["git_facts"]["patch_id"].clone())
+    };
+
+    assert_eq!(reported(true), (vec![json!(expected)], json!(expected)));
+    // A server that refuses the field gets the report again without it.
+    assert_eq!(
+        reported(false),
+        (vec![json!(expected), Value::Null], Value::Null)
+    );
+}
+
+#[test]
 fn reopen_finds_the_closed_change_request_of_the_branch() {
     let p = checkout();
     let mock = Mock::start(|r: &Request, _| {
