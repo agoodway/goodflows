@@ -832,6 +832,8 @@ A change request's description is its claims file, a `change-claims/2` Markdown 
 
 Before computing Git facts, `cr open`, `cr claims`, `cr push`, and `cr lease acquire` without `--base` run `git fetch --quiet origin <target>` when the checkout has an `origin` remote, so the merge base is the one the target branch has now; `--no-fetch` skips it. The server keeps one report per head and target branch: facts for the same head with a different merge base are refused, so make a new commit (or retarget) and report again. Claims are fixed per head in the same way.
 
+Git facts include `diff.patch_id`, the fingerprint `git diff --binary <merge base> HEAD | git patch-id --verbatim` with the diff options that change it pinned, so every checkout computes the same value for a head whatever its git config. When a push leaves the diff unchanged, such as a clean rebase on or merge of the target, the server carries the review answers given at the previous head to the new one, and `cr review` shows each carried answer with the head it came from and when it was first given. The fingerprint needs git 2.41 or later: with older git the facts go without it, nothing carries, and the command prints a warning on stderr. A server that does not accept the field yet gets the report again without it.
+
 ```bash
 goodflows cr open --change add-login --title "Add login"
 goodflows cr scenarios upload goodflows/changes/add-login/qa-scenarios.md
