@@ -1025,3 +1025,7 @@ When goodflows cannot do what a tool asks, such as for a config or usage error o
 - [docs/releasing.md](docs/releasing.md) has the release steps for the CLI and each reporter.
 
 When this README and `docs/` say nothing about a behavior, the code defines it and the tests in [`tests/`](tests/) pin it.
+
+## License
+
+goodflows is licensed under the [PolyForm Internal Use License 1.0.0](LICENSE). Any business may use and modify it for free, including for commercial work, as part of its internal operations. The license does not permit distributing goodflows or modified versions of it. Versions released under the MIT License remain under that license.
