@@ -233,8 +233,13 @@ impl Git {
         }
         let files = self.changed_files(&merge_base, &head).await?;
         let mut diff = json!({"files": files});
-        if let Some(patch_id) = self.patch_id(&merge_base, &head).await {
-            diff["patch_id"] = json!(patch_id);
+        match self.patch_id(&merge_base, &head).await {
+            Some(Some(patch_id)) => diff["patch_id"] = json!(patch_id),
+            Some(None) => {}
+            None => eprintln!(
+                "goodflows: warning: could not fingerprint the diff (git 2.41 or later computes it); \
+                 reporting git facts without diff.patch_id, so no review answers carry to or from this head"
+            ),
         }
         Ok(json!({
             "format": "git-facts/1",
@@ -248,10 +253,11 @@ impl Git {
     /// The fingerprint of the diff from `from` to `to`:
     /// `git diff --binary <from> <to> | git patch-id --verbatim`, with every
     /// option that changes the patch text pinned, so a laptop and CI agree
-    /// whatever their git config. `None` when there is no diff or git cannot
-    /// compute it (`--attr-source` needs git 2.41): the server then carries
-    /// no review answers to or from this head.
-    async fn patch_id(&self, from: &str, to: &str) -> Option<String> {
+    /// whatever their git config. `Some(None)` when the diff has no patch
+    /// text, and `None` when git cannot compute it (`--attr-source` needs
+    /// git 2.41); either way the server carries no review answers to or from
+    /// this head.
+    async fn patch_id(&self, from: &str, to: &str) -> Option<Option<String>> {
         let attr_source = format!("--attr-source={to}");
         let mut diff = self
             .command(&[
@@ -300,10 +306,13 @@ impl Git {
         if !diffed.ok()?.success() || !output.status.success() {
             return None;
         }
+        if output.stdout.is_empty() {
+            return Some(None);
+        }
         let id = String::from_utf8(output.stdout).ok()?;
         let id = id.split(' ').next()?;
         (matches!(id.len(), 40 | 64) && id.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f')))
-            .then(|| id.to_owned())
+            .then(|| Some(id.to_owned()))
     }
 
     /// The files changed between two commits, with rename detection.

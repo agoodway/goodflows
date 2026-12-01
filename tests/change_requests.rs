@@ -249,7 +249,7 @@ fn open_creates_a_draft_reports_facts_and_uploads_claims_with_its_number() {
 }
 
 #[test]
-fn facts_fingerprint_the_diff_whatever_the_git_config_and_drop_it_for_an_older_server() {
+fn facts_fingerprint_the_diff_whatever_the_git_config_and_go_without_it_on_old_git_or_server() {
     let p = checkout();
     // An edited file whose patch text the diff algorithm, context, blank
     // line and path quoting settings each change.
@@ -329,10 +329,41 @@ fn facts_fingerprint_the_diff_whatever_the_git_config_and_drop_it_for_an_older_s
             }
         })
     };
-    let reported = |accepts: bool| {
+    // A git older than 2.41, which refuses --attr-source.
+    let old_git = p.dir.join(".goodflows/old-git");
+    std::fs::create_dir_all(&old_git).unwrap();
+    let real = std::process::Command::new("sh")
+        .args(["-c", "command -v git"])
+        .output()
+        .unwrap();
+    let real = String::from_utf8(real.stdout).unwrap();
+    std::fs::write(
+        old_git.join("git"),
+        format!(
+            "#!/bin/sh\nfor a in \"$@\"; do case \"$a\" in --attr-source=*) echo \"unknown option: $a\" >&2; exit 129;; esac; done\nexec {} \"$@\"\n",
+            real.trim()
+        ),
+    )
+    .unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(old_git.join("git"), std::fs::Permissions::from_mode(0o755))
+            .unwrap();
+    }
+    let path = format!(
+        "{}:{}",
+        old_git.display(),
+        std::env::var("PATH").unwrap_or_default()
+    );
+
+    let reported = |accepts: bool, old: bool| {
         let mock = server(accepts);
-        let output = p
-            .command()
+        let mut command = p.command();
+        if old {
+            command.env("PATH", &path);
+        }
+        let output = command
             .env("GOODFLOWS_URL", &mock.url)
             .env("GOODFLOWS_API_KEY", "sk_test")
             .env("GIT_CONFIG_GLOBAL", &hostile)
@@ -346,15 +377,27 @@ fn facts_fingerprint_the_diff_whatever_the_git_config_and_drop_it_for_an_older_s
             .filter(|r| r.path.ends_with("/git-facts"))
             .map(|r| r.json()["diff"]["patch_id"].clone())
             .collect();
-        (sent, last_event(&output)["git_facts"]["patch_id"].clone())
+        let warnings = stderr(&output)
+            .matches("goodflows: warning: could not fingerprint the diff")
+            .count();
+        (
+            sent,
+            last_event(&output)["git_facts"]["patch_id"].clone(),
+            warnings,
+        )
     };
 
-    assert_eq!(reported(true), (vec![json!(expected)], json!(expected)));
+    assert_eq!(
+        reported(true, false),
+        (vec![json!(expected)], json!(expected), 0)
+    );
     // A server that refuses the field gets the report again without it.
     assert_eq!(
-        reported(false),
-        (vec![json!(expected), Value::Null], Value::Null)
+        reported(false, false),
+        (vec![json!(expected), Value::Null], Value::Null, 0)
     );
+    // Old git: one warning, and the facts go without the field.
+    assert_eq!(reported(true, true), (vec![Value::Null], Value::Null, 1));
 }
 
 #[test]
