@@ -36,7 +36,13 @@ jobs:
           # macOS runners have no ~/.cargo/bin (rustup comes from Homebrew).
           bin="$RUNNER_TEMP/nextest-bin"
           mkdir -p "$bin"
-          curl -LsSf "https://get.nexte.st/latest/$platform" | tar zxf - -C "$bin"
+          # Download to a file so a failed or retried download stops the step
+          # instead of feeding tar a partial stream.
+          archive="$RUNNER_TEMP/nextest.tar.gz"
+          curl -LsSf --retry 5 --retry-delay 5 --retry-all-errors -o "$archive" \
+            "https://get.nexte.st/latest/$platform"
+          tar zxf "$archive" -C "$bin"
+          "$bin/cargo-nextest" nextest --version
           echo "$bin" >> "$GITHUB_PATH"
       - run: cargo fmt --check
       - run: cargo clippy --locked --all-targets -- -D warnings

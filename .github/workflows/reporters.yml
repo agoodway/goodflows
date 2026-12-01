@@ -27,7 +27,15 @@ jobs:
           rustup override set stable
       # The latest release, so the drift guard sees nextest's current JUnit.
       - name: Install cargo-nextest
-        run: curl -LsSf https://get.nexte.st/latest/linux | tar zxf - -C "${CARGO_HOME:-$HOME/.cargo}/bin"
+        # Download to a file so a failed or retried download stops the step
+        # instead of feeding tar a partial stream.
+        run: |
+          bin="${CARGO_HOME:-$HOME/.cargo}/bin"
+          archive="$RUNNER_TEMP/nextest.tar.gz"
+          curl -LsSf --retry 5 --retry-delay 5 --retry-all-errors -o "$archive" \
+            https://get.nexte.st/latest/linux
+          tar zxf "$archive" -C "$bin"
+          "$bin/cargo-nextest" nextest --version
       - uses: actions/setup-node@v6
         with:
           node-version: "24"
