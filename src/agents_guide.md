@@ -50,7 +50,7 @@ these codes:
 
 | `code` | Exit | Meaning |
 |---|---|---|
-| `usage` | `2` | The arguments did not parse or do not go together, such as `--env cannot be used with cr commands`, `--state cannot be used with cr tasks done`, `--base` with `--no-fetch`, or a `cr answer` value other than `approve`, `reject`, `request_change` or `choose` |
+| `usage` | `2` | The arguments did not parse or do not go together, such as `--env cannot be used with cr commands`, `--state cannot be used with cr tasks done`, `--base` with `--no-fetch`, a `cr answer` value other than `approve`, `reject`, `request_change` or `choose`, or `cr webhooks add` with stdin that is a terminal, empty, more than one non-empty line, not UTF-8, or longer than 64 KiB |
 | `missing_config`, `config_parse`, `config_invalid` | `2` | The config, as for a run. `cr validate` and `features validate` read no config |
 | `runtime` | `1` | Everything else: no `[reporting]` block, `GOODFLOWS_URL` or `GOODFLOWS_API_KEY` unset, a file that fails its checks, a git failure, or an error from the server |
 
@@ -60,7 +60,8 @@ such as `130`.
 
 A server error reads `<command> failed: <reason> (HTTP <status>): <body>`,
 such as `cr ready failed: forbidden (HTTP 403)` for a key without write
-access. Nothing is retried, except the commit of `cr runs upload`, which
+access. In the errors of `cr webhooks add`, the webhook URL read from stdin
+reads `<webhook URL>` wherever the server's body quotes it. Nothing is retried, except the commit of `cr runs upload`, which
 retries a `503` five times. The CLI rewrites the server's conflicts below
 into a message that says what to do. Each one still has `code` `runtime`
 and exits `1`, so match the conflict in `message`, not `code`. Any other
@@ -82,6 +83,10 @@ and exits `1`, so match the conflict in `message`, not `code`. Any other
 events after `--after` (`410` with `latest_cursor`): resync from the
 current state, then read with `--after` set to the `latest_cursor` the
 message names. With `--follow` it prints a note and goes on from there.
+`events -n <N>`, also under `--follow`, fails with exit `1` without
+printing a page that holds an event of another change request, or of none:
+the server does not support the change request filter. Update the server,
+or read without `-n` and keep only change request N's events.
 
 ## File formats: `goodflows schema`
 

@@ -58,6 +58,12 @@ Leave `parallelism` unset so goodflows uses the orb's CPU count. The Linux relea
 
 ## Amp palette plugin
 
-[`.amp/plugins/goodflows.ts`](../.amp/plugins/goodflows.ts) adds two palette commands, GoodFlows: Run and GoodFlows: Cancel. Run executes the default workflow, or asks you to pick one, and sends failures to the agent. Cancel stops the goodflows process.
+[`.amp/plugins/goodflows.ts`](../.amp/plugins/goodflows.ts) adds two palette commands, GoodFlows: Run and GoodFlows: Cancel, and one agent tool. Run executes the default workflow, or asks you to pick one, and sends failures to the agent. Cancel stops the goodflows process.
+
+The plugin also gives the agent a `goodflows_watch_change_request` tool. When a change request is handed off for review, the agent calls it and ends its turn. The tool registers an Amp webhook owned by that thread and runs `goodflows cr webhooks add` with its URL, so the GoodFlows server POSTs the change request's `answer_recorded`, `task_created` and `verdict_changed` events to it. One thread can watch several change requests, all through its one URL. Each event wakes the thread with one message saying the change request changed and naming it, who acted and the answer, task or verdict; a `verdict_changed` event whose verdict did not move, such as one sent after a push, appends nothing to the thread. The message tells the agent to check `cr review` first and, while items are still unanswered, to end its turn and wait for the next event. A redelivered event is appended once.
+
+The plugin records each thread's watches in its cache directory. When it loads, it registers each watching thread's Amp webhook again. For each change request that is not merged or closed, it lists the change request's webhooks and runs `cr webhooks add` again only when the thread's webhook is still there, with the types it has on the server now. So a webhook disabled by a key rotation comes back once the orb has a new `sk_` key, while a webhook you deleted with `cr webhooks delete` or narrowed with `cr webhooks add` stays as you left it. A 404, or a 422 about the change request, the types or the URL, ends that watch; any other failure, such as the project's limit of 100 webhooks, is logged and tried again on the next load. A change request's record is dropped once it has been merged or closed for more than 7 days, counted from the first load that saw it so.
+
+Losing the plugin's cache directory, as in a new orb, loses the watches: the agent calls the tool again for each change request still under review. Webhooks need an Orb thread, a server with change request webhooks, and an `sk_` key in the orb.
 
 To install it, copy the file to a project's `.amp/plugins/` or to `~/.config/amp/plugins/`, then run `plugins: reload`.

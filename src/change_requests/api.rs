@@ -3,7 +3,8 @@
 //!
 //! Responses are untrusted. A failure names the command, the HTTP status and
 //! the server's error body (bounded and escaped), which the server never
-//! fills with submitted values; it never names the URL or the key.
+//! fills with submitted values; it never names the URL or the key. A secret
+//! the caller sends, such as a webhook URL, is replaced in that body first.
 
 use crate::config::Reporting;
 use crate::reporting::publish::{self, Credentials};
@@ -34,6 +35,10 @@ pub struct Api {
     command: String,
     cancel: watch::Receiver<Option<i32>>,
     token_env: String,
+    url_env: String,
+    /// A secret the caller sent, such as a webhook URL, and the fixed text
+    /// that replaces it in every failure message.
+    redact: Option<(String, &'static str)>,
 }
 
 impl Api {
@@ -76,12 +81,26 @@ impl Api {
             command: command.to_owned(),
             cancel,
             token_env: reporting.token_env.clone(),
+            url_env: reporting.url_env.clone(),
+            redact: None,
         })
+    }
+
+    /// Replace every occurrence of `secret` in failure messages with
+    /// `placeholder`, as sent and as JSON escapes it, before the server's
+    /// body is bounded and escaped.
+    pub fn redact(&mut self, secret: &str, placeholder: &'static str) {
+        self.redact = Some((secret.to_owned(), placeholder));
     }
 
     /// The variable holding the API key, which git child processes never get.
     pub fn token_env(&self) -> &str {
         &self.token_env
+    }
+
+    /// The variable holding the server URL.
+    pub fn url_env(&self) -> &str {
+        &self.url_env
     }
 
     /// The command named in failures.
@@ -184,7 +203,7 @@ impl Api {
         }
         let body = parsed.unwrap_or(Value::Null);
         Err(HttpError {
-            message: http_error(command, status, &body),
+            message: http_error(command, status, &body, self.redact.as_ref()),
             status: status.as_u16(),
             body,
             retry_after,
@@ -248,8 +267,14 @@ pub fn quoted(value: &Value) -> String {
     crate::output::visible(&text[..end]).into_owned()
 }
 
-/// The failure message: the command, the status, and the server's body.
-fn http_error(command: &str, status: StatusCode, body: &Value) -> String {
+/// The failure message: the command, the status, and the server's body,
+/// with `redact`'s secret replaced by its placeholder.
+fn http_error(
+    command: &str,
+    status: StatusCode,
+    body: &Value,
+    redact: Option<&(String, &'static str)>,
+) -> String {
     let code = status.as_u16();
     let reason = match code {
         300..=399 => "redirect not followed",
@@ -269,6 +294,13 @@ fn http_error(command: &str, status: StatusCode, body: &Value) -> String {
     let mut message = format!("{command} failed: {reason} (HTTP {code})");
     if !body.is_null() {
         let mut detail = body.to_string();
+        if let Some((secret, placeholder)) = redact.filter(|(s, _)| !s.is_empty()) {
+            let json = Value::String(secret.clone()).to_string();
+            let escaped = &json[1..json.len() - 1];
+            detail = detail
+                .replace(escaped, placeholder)
+                .replace(secret.as_str(), placeholder);
+        }
         if detail.len() > MAX_ERROR_BYTES {
             let mut end = MAX_ERROR_BYTES;
             while !detail.is_char_boundary(end) {
@@ -302,15 +334,21 @@ mod tests {
             "cr claims",
             StatusCode::UNPROCESSABLE_ENTITY,
             &json!({"errors": {"head": ["does not match\u{1b}[2J"]}}),
+            None,
         );
         assert_eq!(
             error,
             r#"cr claims failed: request rejected (HTTP 422): {"errors":{"head":["does not match\u001b[2J"]}}"#
         );
-        let long = http_error("cr open", StatusCode::CONFLICT, &json!("é".repeat(3000)));
+        let long = http_error(
+            "cr open",
+            StatusCode::CONFLICT,
+            &json!("é".repeat(3000)),
+            None,
+        );
         assert!(long.ends_with('…'));
         assert!(long.len() < MAX_ERROR_BYTES + 100);
-        let empty = http_error("cr ready", StatusCode::NOT_FOUND, &Value::Null);
+        let empty = http_error("cr ready", StatusCode::NOT_FOUND, &Value::Null, None);
         assert_eq!(empty, "cr ready failed: not found (HTTP 404)");
     }
 
@@ -327,6 +365,8 @@ mod tests {
             command: "change show".to_owned(),
             cancel: watch::channel(None).1,
             token_env: "GOODFLOWS_API_KEY".to_owned(),
+            url_env: "GOODFLOWS_URL".to_owned(),
+            redact: None,
         };
         let url = api.url(&["changes", "a/b?c d", "versions", "1#2"], &[]);
         assert_eq!(

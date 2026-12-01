@@ -55,6 +55,8 @@ pub fn renders(kind: &str) -> bool {
             | "project_events"
             | "merge_lease"
             | "defect"
+            | "webhook"
+            | "webhooks"
     )
 }
 
@@ -371,6 +373,19 @@ pub fn render(event: &Value, out: &mut impl Write) -> Result<()> {
             next_cursor(event, out)?;
         }
         "calibration" => calibration(&event["report"], out)?,
+        "webhook" if event["action"] == "delete" => {
+            writeln!(out, "Deleted webhook {}", s(&event["webhook"]["id"]))?
+        }
+        "webhook" => webhook(&event["webhook"], out)?,
+        "webhooks" => {
+            let list = event["webhooks"].as_array().cloned().unwrap_or_default();
+            if list.is_empty() {
+                writeln!(out, "No webhooks.")?;
+            }
+            for w in &list {
+                webhook(w, out)?;
+            }
+        }
         "review_answer" | "change_request_task" | "merge_lease" | "defect" => {
             let key = match event["type"].as_str() {
                 Some("review_answer") => "answer",
@@ -381,6 +396,45 @@ pub fn render(event: &Value, out: &mut impl Write) -> Result<()> {
             dump(&event[key], 0, out)?;
         }
         _ => {}
+    }
+    Ok(())
+}
+
+/// One webhook: id, change request, types, URL host and state, then its
+/// last delivery. Never its URL, which a server should not send anyway.
+fn webhook(w: &Value, out: &mut impl Write) -> Result<()> {
+    let types = match w["types"].as_array() {
+        Some(types) if !types.is_empty() => types.iter().map(s).collect::<Vec<_>>().join(","),
+        _ => "all types".to_owned(),
+    };
+    writeln!(
+        out,
+        "{}  {}  {}  {}  {}{}",
+        s(&w["id"]),
+        if w["change_request"].is_null() {
+            "all change requests".to_owned()
+        } else {
+            format!("#{}", s(&w["change_request"]))
+        },
+        types,
+        s(&w["url_host"]),
+        s(&w["state"]),
+        w["disabled_reason"]
+            .as_str()
+            .map_or(String::new(), |r| format!(" ({})", visible(r)))
+    )?;
+    let last = &w["last_delivery"];
+    if last.is_object() {
+        writeln!(
+            out,
+            "  last delivery: event {} at {}, status {}{}",
+            s(&last["event_id"]),
+            s(&last["at"]),
+            s(&last["status"]),
+            last["error"]
+                .as_str()
+                .map_or(String::new(), |e| format!(", {}", visible(e)))
+        )?;
     }
     Ok(())
 }

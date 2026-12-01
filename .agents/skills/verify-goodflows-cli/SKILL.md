@@ -1,6 +1,6 @@
 ---
 name: verify-goodflows-cli
-description: Builds this checkout's goodflows CLI and drives its change request commands (cr open, cr claims, cr push, cr scenarios, cr runs upload, cr verdict, cr review, policy, features sync, events, change push|list|show|pull|versions|delete) end to end against a fresh, isolated GoodFlows Web server, in a scratch git checkout, capturing proof under .verify/goodflows-cli/. Use to prove a CLI change that talks to the server works against the real server, not just the mock in tests/change_requests.rs. Replaces goodflows_web's scripts/e2e-cli-smoke.sh for change requests.
+description: Builds this checkout's goodflows CLI and drives its change request commands (cr open, cr claims, cr push, cr scenarios, cr runs upload, cr verdict, cr review, cr webhooks, policy, features sync, events, change push|list|show|pull|versions|delete) end to end against a fresh, isolated GoodFlows Web server, in a scratch git checkout, capturing proof under .verify/goodflows-cli/. Use to prove a CLI change that talks to the server works against the real server, not just the mock in tests/change_requests.rs. Replaces goodflows_web's scripts/e2e-cli-smoke.sh for change requests.
 ---
 
 # Verify the goodflows CLI against GoodFlows Web

@@ -350,6 +350,19 @@ Examples:
         #[arg(long, conflicts_with = "parent")]
         clear: bool,
     },
+    /// Register, list and delete webhooks the server POSTs the change request's events to
+    #[command(
+        after_help = "cr webhooks add reads the URL from stdin, such as printf '%s\\n' \"$URL\" | goodflows cr webhooks add.
+
+Examples:
+  goodflows cr webhooks add --type answer_recorded   # the URL is read from stdin
+  goodflows cr webhooks list                  # the current branch's change request's webhooks
+  goodflows cr webhooks delete 7c0e           # stop sending to webhook 7c0e"
+    )]
+    Webhooks {
+        #[command(subcommand)]
+        command: WebhooksCommand,
+    },
     /// Acquire, renew or release the merge slot lease of the target branch
     #[command(after_help = "Examples:
   goodflows cr lease acquire                  # take the slot for HEAD
@@ -510,6 +523,56 @@ pub enum TasksCommand {
 }
 
 #[derive(Subcommand, Debug)]
+pub enum WebhooksCommand {
+    /// Register the webhook URL read from stdin for a change request's events (again with the same URL replaces its types)
+    #[command(
+        after_help = "The URL is a credential, so it is read from stdin, one line, and never printed; a terminal
+stdin, and stdin that is not UTF-8 or longer than 64 KiB, is refused, and an error that quotes
+the URL shows <webhook URL> instead. The server checks it and the event types (answer_recorded,
+task_created, verdict_changed and the other project event types), and POSTs each matching
+event with Idempotency-Key set to the event id.
+
+Pipe the URL in, such as printf '%s\\n' \"$URL\" | goodflows cr webhooks add.
+
+Examples:
+  goodflows cr webhooks add                   # every event of the branch's change request
+  goodflows cr webhooks add -n 42 --type answer_recorded --type verdict_changed   # two types of #42
+  goodflows cr webhooks add --all --json      # every change request's events, as JSON"
+    )]
+    Add {
+        #[command(flatten)]
+        pick: Pick,
+        /// Every change request's events (conflicts with --number)
+        #[arg(long, conflicts_with = "number")]
+        all: bool,
+        /// Only events of this type; repeat for several (default: every type)
+        #[arg(long = "type", value_name = "TYPE")]
+        types: Vec<String>,
+    },
+    /// List the webhooks of a change request, or every webhook of the project with --all
+    #[command(after_help = "Examples:
+  goodflows cr webhooks list                  # the current branch's change request
+  goodflows cr webhooks list -n 42 --json     # change request 42, as JSON
+  goodflows cr webhooks list --all            # every webhook of the project")]
+    List {
+        #[command(flatten)]
+        pick: Pick,
+        /// Every webhook of the project (conflicts with --number)
+        #[arg(long, conflicts_with = "number")]
+        all: bool,
+    },
+    /// Delete a webhook by the id cr webhooks list prints
+    #[command(after_help = "Examples:
+  goodflows cr webhooks delete 7c0e           # delete webhook 7c0e
+  goodflows cr webhooks delete 7c0e --json    # print the result as JSON
+  goodflows cr webhooks list                  # what is left")]
+    Delete {
+        /// The webhook id cr webhooks list prints
+        webhook_id: String,
+    },
+}
+
+#[derive(Subcommand, Debug)]
 pub enum LeaseCommand {
     /// Take the merge slot for HEAD of an open, mergeable change request and print the lease id
     #[command(after_help = "Examples:
@@ -654,6 +717,9 @@ pub struct EventsArgs {
     /// Keep reading with 30-second long-polls until interrupted
     #[arg(long)]
     follow: bool,
+    /// Only this change request's events
+    #[arg(short, long, value_name = "N", value_parser = clap::value_parser!(u64).range(1..))]
+    number: Option<u64>,
 }
 
 #[derive(ValueEnum, Clone, Copy, Debug, PartialEq, Eq)]
@@ -1092,8 +1158,19 @@ pub async fn cr(
         let git = Git::new(reporting.map_or("GOODFLOWS_API_KEY", |r| r.token_env.as_str()));
         return validate(paths, &git, output).await;
     }
+    // The URL is a credential, read from stdin before anything else so a
+    // missing one is a usage error and nothing is sent.
+    let webhook_url = match command {
+        CrCommand::Webhooks {
+            command: WebhooksCommand::Add { .. },
+        } => Some(webhook_url(cancel.clone()).await?),
+        _ => None,
+    };
     let label = format!("cr {}", command_name(command));
-    let ctx = Ctx::new(reporting, &label, output, cancel)?;
+    let mut ctx = Ctx::new(reporting, &label, output, cancel)?;
+    if let Some(url) = &webhook_url {
+        ctx.api.redact(url, "<webhook URL>");
+    }
     match command {
         CrCommand::Path | CrCommand::Validate { .. } => unreachable!(),
         CrCommand::Open {
@@ -1347,6 +1424,7 @@ pub async fn cr(
             Ok(0)
         }
         CrCommand::Lease { command } => lease(&ctx, command).await,
+        CrCommand::Webhooks { command } => webhooks(&ctx, command, webhook_url).await,
         CrCommand::Defect {
             number,
             commit,
@@ -1593,6 +1671,11 @@ fn command_name(command: &CrCommand) -> &'static str {
             LeaseCommand::Release { .. } => "lease release",
         },
         CrCommand::Defect { .. } => "defect",
+        CrCommand::Webhooks { command } => match command {
+            WebhooksCommand::Add { .. } => "webhooks add",
+            WebhooksCommand::List { .. } => "webhooks list",
+            WebhooksCommand::Delete { .. } => "webhooks delete",
+        },
     }
 }
 
@@ -2189,6 +2272,113 @@ async fn put_artifacts(
     Ok(())
 }
 
+/// The one non-empty line of stdin, trimmed: the webhook URL.
+async fn webhook_url(mut cancel: watch::Receiver<Option<i32>>) -> Result<String> {
+    use std::io::{IsTerminal, Read};
+    // A terminal would wait silently for end of input, and a typed URL
+    // stays in scrollback: refuse it before reading anything.
+    if std::io::stdin().is_terminal() {
+        return Err(crate::usage(
+            "cr webhooks add reads the webhook URL from stdin, and stdin is a terminal; pipe it in, such as printf '%s\\n' \"$URL\" | goodflows cr webhooks add",
+        ));
+    }
+    const LIMIT: usize = 64 * 1024;
+    // A plain thread, not spawn_blocking: the runtime would wait at exit for a
+    // read that never ends, and an interrupt must still exit.
+    let (sender, read) = tokio::sync::oneshot::channel();
+    std::thread::spawn(move || {
+        let mut bytes = Vec::new();
+        // One byte past the limit tells a longer input from one that fits.
+        let result = std::io::stdin()
+            .take(LIMIT as u64 + 1)
+            .read_to_end(&mut bytes)
+            .map(|_| bytes);
+        let _ = sender.send(result);
+    });
+    let bytes = tokio::select! {
+        read = read => read
+            .context("could not read the webhook URL from stdin")?
+            .context("could not read the webhook URL from stdin")?,
+        _ = cancel.wait_for(Option::is_some) => bail!("cr webhooks add interrupted while reading the webhook URL from stdin"),
+    };
+    if bytes.len() > LIMIT {
+        return Err(crate::usage(
+            "the webhook URL on stdin is longer than 64 KiB; pipe exactly one URL, such as printf '%s\\n' \"$URL\" | goodflows cr webhooks add",
+        ));
+    }
+    let text = String::from_utf8(bytes).map_err(|_| {
+        crate::usage("the webhook URL on stdin is not UTF-8; pipe the URL as UTF-8 text, such as printf '%s\\n' \"$URL\" | goodflows cr webhooks add")
+    })?;
+    let mut lines = text.lines().map(str::trim).filter(|l| !l.is_empty());
+    match (lines.next(), lines.next()) {
+        (Some(url), None) => Ok(url.to_owned()),
+        (None, _) => Err(crate::usage(
+            "cr webhooks add reads the webhook URL from stdin, and stdin is empty; pipe it in, such as printf '%s\\n' \"$URL\" | goodflows cr webhooks add",
+        )),
+        _ => Err(crate::usage(
+            "cr webhooks add reads one webhook URL from stdin, and stdin has several lines; pipe exactly one URL, such as printf '%s\\n' \"$URL\" | goodflows cr webhooks add",
+        )),
+    }
+}
+
+/// A webhook as the server sends it, without any `url`: the URL is a
+/// credential and never printed.
+fn without_url(mut webhook: Value) -> Value {
+    if let Some(object) = webhook.as_object_mut() {
+        object.remove("url");
+    }
+    webhook
+}
+
+async fn webhooks(ctx: &Ctx<'_>, command: &WebhooksCommand, url: Option<String>) -> Result<u8> {
+    match command {
+        WebhooksCommand::Add { pick, all, types } => {
+            let number = if *all {
+                Value::Null
+            } else {
+                json!(ctx.number(*pick).await?)
+            };
+            let url = url.expect("read before the server is contacted");
+            let body = ctx
+                .api
+                .post(
+                    &["webhooks"],
+                    Body::Json(json!({"url": url, "change_request": number, "types": types})),
+                )
+                .await?;
+            let webhook = without_url(data(body, "webhooks add")?);
+            ctx.emit(json!({"type": "webhook", "action": "add", "webhook": webhook}))
+                .await?;
+        }
+        WebhooksCommand::List { pick, all } => {
+            let query = if *all {
+                vec![]
+            } else {
+                vec![("change_request", ctx.number(*pick).await?.to_string())]
+            };
+            let body = ctx.api.get(&["webhooks"], &query).await?;
+            let Some(list) = body["data"].as_array() else {
+                bail!(
+                    "{} failed: the server's response is not a list of webhooks; check that {} points at a GoodFlows server with change request webhooks",
+                    ctx.api.command(),
+                    ctx.api.url_env()
+                );
+            };
+            let list: Vec<_> = list.iter().cloned().map(without_url).collect();
+            ctx.emit(json!({"type": "webhooks", "webhooks": list}))
+                .await?;
+        }
+        WebhooksCommand::Delete { webhook_id } => {
+            ctx.api
+                .send(Method::DELETE, &["webhooks", webhook_id], &[], Body::None)
+                .await?;
+            ctx.emit(json!({"type": "webhook", "action": "delete", "webhook": {"id": webhook_id}}))
+                .await?;
+        }
+    }
+    Ok(0)
+}
+
 async fn lease(ctx: &Ctx<'_>, command: &LeaseCommand) -> Result<u8> {
     let (action, response) = match command {
         LeaseCommand::Acquire {
@@ -2600,6 +2790,7 @@ pub async fn events(
             ("after", after.map(|a| a.to_string())),
             ("limit", args.limit.map(|l| l.to_string())),
             ("wait", wait.map(|w| w.to_string())),
+            ("change_request", args.number.map(|n| n.to_string())),
         ]
         .into_iter()
         .filter_map(|(k, v)| v.map(|v| (k, v)))
@@ -2638,6 +2829,23 @@ pub async fn events(
         let events = &body["data"];
         if !events.is_array() {
             bail!("events failed: the server's response is not a list of events");
+        }
+        let other = args.number.and_then(|number| {
+            events
+                .as_array()
+                .into_iter()
+                .flatten()
+                .find(|e| e["number"].as_u64() != Some(number))
+                .map(|e| (number, e))
+        });
+        if let Some((number, other)) = other {
+            bail!(
+                "events failed: the server does not support the change request filter: it returned event {} of {} for --number {number}; update the server, or read without --number and keep only #{number}'s events",
+                other["id"].as_u64().map_or("(no id)".to_owned(), |id| id.to_string()),
+                other["number"]
+                    .as_u64()
+                    .map_or("no change request".to_owned(), |n| format!("#{n}"))
+            );
         }
         if !args.follow || !events.as_array().is_some_and(Vec::is_empty) {
             ctx.emit(json!({"type": "project_events", "events": events, "next_cursor": body["next_cursor"]}))

@@ -7,7 +7,7 @@ Defines how `goodflows events` reads the project's event feed after a cursor, ke
 ## Requirements
 
 ### Requirement: goodflows events reads one page of the event feed
-`goodflows events` SHALL send `GET events` for the project, as the change-requests capability specifies for reads, with the query parameters `after`, `limit` and `wait` each only when it has a value, in that order. Without `--follow` it SHALL send exactly one request, print the page and exit 0.
+`goodflows events` SHALL send `GET events` for the project, as the change-requests capability specifies for reads, with the query parameters `after`, `limit` and `wait` each only when it has a value, in that order, and `change_request` with `--number`. Without `--follow` it SHALL send exactly one request, print the page and exit 0.
 
 #### Scenario: Oldest kept events
 - **WHEN** a user runs `goodflows events`
@@ -103,3 +103,6 @@ When a `410` response has no integer `latest_cursor`, with or without `--follow`
 #### Scenario: Null latest cursor
 - **WHEN** a user runs `goodflows events --after 1` and the server responds `410` with `{"errors": {"detail": "gone"}, "latest_cursor": null}`
 - **THEN** goodflows prints `events failed: gone (HTTP 410): {"errors":{"detail":"gone"},"latest_cursor":null}` and exits 1
+
+### Requirement: --number reads one change request's events
+`goodflows events --number <N>` (`-n`, N at least 1, else exit 2 and no request) SHALL send the query parameter `change_request=<N>` on every request, including each request of `--follow`. A page holding an event whose `number` is not N SHALL fail with exit 1, saying the server does not support the change request filter, and SHALL NOT print that page.

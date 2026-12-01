@@ -1576,3 +1576,492 @@ fn stamp_records_what_the_branch_changed_and_archive_checks_it() {
     assert!(p.dir.join("goodflows/specs/auth/spec.md").is_file());
     assert!(!dir.exists());
 }
+
+/// Runs goodflows with `input` on stdin.
+fn run_with_stdin(p: &Project, mock: &Mock, args: &[&str], input: &str) -> Output {
+    run_with_stdin_bytes(p, mock, args, input.as_bytes())
+}
+
+/// Runs goodflows with `input` on stdin, which goodflows may stop reading
+/// before its end.
+fn run_with_stdin_bytes(p: &Project, mock: &Mock, args: &[&str], input: &[u8]) -> Output {
+    use std::io::Write;
+    let mut child = p
+        .command()
+        .env("GOODFLOWS_URL", &mock.url)
+        .env("GOODFLOWS_API_KEY", "sk_test")
+        .args(args)
+        .stdin(std::process::Stdio::piped())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
+        .spawn()
+        .unwrap();
+    let written = child.stdin.take().unwrap().write_all(input);
+    if let Err(e) = written {
+        assert_eq!(e.kind(), std::io::ErrorKind::BrokenPipe, "{e}");
+    }
+    child.wait_with_output().unwrap()
+}
+
+/// The change request API for branch feat/login with #42 open, plus webhook
+/// routes whose rows carry a `url` the CLI must never print.
+fn webhook_server() -> Mock {
+    Mock::start(|r: &Request, _| {
+        let path = r.path.strip_prefix("/api/v1/projects/goodcases").unwrap();
+        let row = json!({"id": "7c0e", "change_request": 42, "types": ["answer_recorded"],
+            "url": "https://hooks.example/secret", "url_host": "hooks.example", "url_sha256": "ab",
+            "state": "disabled", "disabled_reason": "HTTP 410", "inserted_at": "2026-11-29T00:00:00Z",
+            "last_delivery": {"event_id": 1043, "at": "2026-11-29T00:01:00Z", "status": 410, "error": null}});
+        match (r.method.as_str(), path.split('?').next().unwrap()) {
+            ("GET", "/change-requests") => {
+                let rows = if path.contains("state=open") {
+                    vec![cr(42, "open", None)]
+                } else {
+                    vec![]
+                };
+                ok(json!({"data": rows, "next_cursor": null}))
+            }
+            ("POST", "/webhooks") => created(json!({"data": row})),
+            ("GET", "/webhooks") => ok(json!({"data": [row]})),
+            ("DELETE", "/webhooks/7c0e") => Reply::Status(204, vec![], String::new()),
+            _ => Reply::Status(404, vec![], String::new()),
+        }
+    })
+}
+
+#[test]
+fn webhooks_add_reads_the_url_from_stdin_and_never_prints_it() {
+    let p = checkout();
+    let mock = webhook_server();
+    let args = [
+        "cr",
+        "webhooks",
+        "add",
+        "--type",
+        "answer_recorded",
+        "--type",
+        "verdict_changed",
+        "--json",
+    ];
+    let output = run_with_stdin(&p, &mock, &args, "  https://hooks.example/secret  \n\n");
+    success(&output);
+    let posts: Vec<_> = mock
+        .requests()
+        .into_iter()
+        .filter(|r| r.method == "POST")
+        .collect();
+    assert_eq!(posts.len(), 1, "exactly one POST");
+    let post = &posts[0];
+    assert_eq!(post.path, "/api/v1/projects/goodcases/webhooks");
+    assert_eq!(
+        post.json(),
+        json!({"url": "https://hooks.example/secret", "change_request": 42,
+               "types": ["answer_recorded", "verdict_changed"]})
+    );
+    let event = last_event(&output);
+    assert_eq!(
+        (event["type"].as_str(), event["action"].as_str()),
+        (Some("webhook"), Some("add"))
+    );
+    assert_eq!(event["webhook"]["id"], "7c0e");
+    assert!(
+        !stdout(&output).contains("hooks.example/secret"),
+        "{}",
+        stdout(&output)
+    );
+
+    // --all registers a project-wide webhook with every type.
+    let all = run_with_stdin(
+        &p,
+        &mock,
+        &["cr", "webhooks", "add", "--all"],
+        "https://h.example/x\n",
+    );
+    success(&all);
+    assert_eq!(
+        mock.requests().pop().unwrap().json(),
+        json!({"url": "https://h.example/x", "change_request": null, "types": []})
+    );
+
+    // Stdin of exactly 64 KiB, one URL and its newline, is sent whole.
+    let url = format!("https://h.example/{}", "a".repeat(64 * 1024 - 19));
+    let input = format!("{url}\n");
+    assert_eq!(input.len(), 64 * 1024);
+    let exact = run_with_stdin(&p, &mock, &["cr", "webhooks", "add", "-n", "42"], &input);
+    success(&exact);
+    let posts: Vec<_> = mock
+        .requests()
+        .into_iter()
+        .filter(|r| r.method == "POST")
+        .collect();
+    assert_eq!(posts.len(), 3, "one more POST");
+    assert_eq!(
+        posts[2].json(),
+        json!({"url": url, "change_request": 42, "types": []})
+    );
+}
+
+#[test]
+fn webhooks_add_without_one_url_on_stdin_sends_nothing() {
+    let p = checkout();
+    let mock = webhook_server();
+    for input in ["", " \n\n", "https://a.example\nhttps://b.example\n"] {
+        let output = run_with_stdin(&p, &mock, &["cr", "webhooks", "add", "-n", "42"], input);
+        assert_eq!(
+            output.status.code(),
+            Some(2),
+            "{input:?}: {}",
+            stderr(&output)
+        );
+        assert!(
+            stderr(&output).contains("| goodflows cr webhooks add"),
+            "{input:?} names the next step: {}",
+            stderr(&output)
+        );
+    }
+    // Stdin that is not UTF-8, or longer than 64 KiB, is refused, never cut
+    // off and sent.
+    let long = format!("https://h.example/{}\n", "a".repeat(64 * 1024));
+    for (input, fault) in [
+        (&b"https://h.example/\xff\n"[..], "not UTF-8"),
+        (long.as_bytes(), "longer than 64 KiB"),
+    ] {
+        let output = run_with_stdin_bytes(&p, &mock, &["cr", "webhooks", "add", "-n", "42"], input);
+        assert_eq!(
+            output.status.code(),
+            Some(2),
+            "{fault}: {}",
+            stderr(&output)
+        );
+        assert!(
+            stderr(&output).contains(fault)
+                && stderr(&output).contains("| goodflows cr webhooks add"),
+            "names the fault and the next step: {}",
+            stderr(&output)
+        );
+    }
+    let both = run_with_stdin(
+        &p,
+        &mock,
+        &["cr", "webhooks", "add", "-n", "42", "--all"],
+        "https://a.example\n",
+    );
+    assert_eq!(both.status.code(), Some(2));
+    let list = run(&p, &mock, &["cr", "webhooks", "list", "-n", "42", "--all"]);
+    assert_eq!(list.status.code(), Some(2));
+    assert!(mock.requests().is_empty());
+}
+
+#[test]
+fn webhooks_list_and_delete() {
+    let p = checkout();
+    let mock = webhook_server();
+    let output = run(&p, &mock, &["cr", "webhooks", "list", "-n", "42"]);
+    success(&output);
+    let text = stdout(&output);
+    for shown in [
+        "7c0e",
+        "#42",
+        "answer_recorded",
+        "hooks.example",
+        "disabled",
+        "HTTP 410",
+    ] {
+        assert!(text.contains(shown), "{shown}: {text}");
+    }
+    assert!(text.contains("event 1043"), "{text}");
+    assert!(!text.contains("secret"), "{text}");
+    assert_eq!(
+        mock.requests().pop().unwrap().path,
+        "/api/v1/projects/goodcases/webhooks?change_request=42"
+    );
+
+    let all = run(&p, &mock, &["cr", "webhooks", "list", "--all", "--json"]);
+    success(&all);
+    assert_eq!(
+        mock.requests().pop().unwrap().path,
+        "/api/v1/projects/goodcases/webhooks"
+    );
+    assert_eq!(last_event(&all)["type"], "webhooks");
+    assert!(!stdout(&all).contains("secret"), "{}", stdout(&all));
+
+    let before = mock.requests().len();
+    let deleted = run(&p, &mock, &["cr", "webhooks", "delete", "7c0e", "--json"]);
+    success(&deleted);
+    let requests = mock.requests();
+    assert_eq!(requests.len(), before + 1, "no change request lookup");
+    assert_eq!(
+        (
+            requests[before].method.as_str(),
+            requests[before].path.as_str()
+        ),
+        ("DELETE", "/api/v1/projects/goodcases/webhooks/7c0e")
+    );
+    assert_eq!(last_event(&deleted)["action"], "delete");
+    assert_eq!(last_event(&deleted)["webhook"], json!({"id": "7c0e"}));
+}
+
+#[test]
+fn webhooks_list_refuses_a_non_list_and_delete_escapes_the_id() {
+    let p = checkout();
+    let mock = Mock::start(|r: &Request, _| match r.method.as_str() {
+        "GET" => ok(json!({"data": {"id": "7c0e"}})),
+        _ => Reply::Status(204, vec![], String::new()),
+    });
+    let list = run(&p, &mock, &["cr", "webhooks", "list", "-n", "42"]);
+    assert_eq!(list.status.code(), Some(1), "{}", stderr(&list));
+    assert!(stderr(&list).contains("GOODFLOWS_URL"), "{}", stderr(&list));
+    // The hint names the variable [reporting] url_env names.
+    let other = Project::new(
+        "[reporting]\nproject = 'goodcases'\nurl_env = 'GF_SERVER'\n\n[[jobs]]\nname = 'test'\ncommand = 'true'\n",
+    );
+    let list = other
+        .command()
+        .env("GF_SERVER", &mock.url)
+        .env("GOODFLOWS_API_KEY", "sk_test")
+        .args(["cr", "webhooks", "list", "-n", "42"])
+        .output()
+        .unwrap();
+    assert_eq!(list.status.code(), Some(1), "{}", stderr(&list));
+    assert!(
+        stderr(&list).contains("check that GF_SERVER points"),
+        "{}",
+        stderr(&list)
+    );
+    let deleted = run(&p, &mock, &["cr", "webhooks", "delete", "a/b?c"]);
+    success(&deleted);
+    assert_eq!(
+        mock.requests().pop().unwrap().path,
+        "/api/v1/projects/goodcases/webhooks/a%2Fb%3Fc"
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn webhooks_add_refuses_a_terminal_stdin_before_reading_it() {
+    use std::fs::File;
+    use std::io::Write;
+    use std::os::fd::FromRawFd;
+    use std::process::Stdio;
+    let p = checkout();
+    let mock = webhook_server();
+    let (mut master, mut slave) = (-1, -1);
+    // SAFETY: openpty initializes both descriptor outputs; optional arguments are null.
+    assert_eq!(
+        unsafe {
+            libc::openpty(
+                &mut master,
+                &mut slave,
+                std::ptr::null_mut(),
+                std::ptr::null_mut(),
+                std::ptr::null_mut(),
+            )
+        },
+        0
+    );
+    let mut master = unsafe { File::from_raw_fd(master) };
+    let slave = unsafe { File::from_raw_fd(slave) };
+    // A typed URL and end of input: a CLI that read the terminal would send it.
+    let _ = master.write_all(b"https://hooks.example/secret\n\x04");
+    let output = p
+        .command()
+        .env("GOODFLOWS_URL", &mock.url)
+        .env("GOODFLOWS_API_KEY", "sk_test")
+        .args(["cr", "webhooks", "add", "-n", "42"])
+        .stdin(Stdio::from(slave))
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .output()
+        .unwrap();
+    assert_eq!(output.status.code(), Some(2), "{}", stderr(&output));
+    assert!(stderr(&output).contains("stdin"), "{}", stderr(&output));
+    assert!(mock.requests().is_empty());
+}
+
+/// A harness that leaves stdin open and never writes: an interrupt still ends
+/// the read with 128+signal, and nothing is sent.
+#[cfg(unix)]
+#[test]
+fn webhooks_add_waiting_on_stdin_exits_on_an_interrupt() {
+    use std::os::unix::process::CommandExt;
+    use std::process::Stdio;
+    use std::time::{Duration, Instant};
+    let p = checkout();
+    let mock = webhook_server();
+    for (signal, code) in [(libc::SIGINT, 130), (libc::SIGTERM, 143)] {
+        let mut command = p.command();
+        command
+            .env("GOODFLOWS_URL", &mock.url)
+            .env("GOODFLOWS_API_KEY", "sk_test")
+            .args(["cr", "webhooks", "add", "-n", "42"])
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped());
+        // The child starts with the signal ignored, so one sent before it
+        // installs its handlers is lost instead of killing it; the handlers
+        // replace the ignore, and the signal is sent again until it exits.
+        // SAFETY: signal is async-signal-safe, as pre_exec requires.
+        unsafe {
+            command.pre_exec(move || {
+                libc::signal(signal, libc::SIG_IGN);
+                Ok(())
+            });
+        }
+        let mut child = command.spawn().unwrap();
+        let _open = child.stdin.take().unwrap();
+        let deadline = Instant::now() + Duration::from_secs(10);
+        let status = loop {
+            if let Some(status) = child.try_wait().unwrap() {
+                break status;
+            }
+            if Instant::now() > deadline {
+                let _ = child.kill();
+                panic!("signal {signal} did not stop cr webhooks add");
+            }
+            // SAFETY: kill only sends a signal to the child this test spawned.
+            assert_eq!(unsafe { libc::kill(child.id() as i32, signal) }, 0);
+            std::thread::sleep(Duration::from_millis(100));
+        };
+        assert_eq!(status.code(), Some(code), "{status:?}");
+    }
+    assert!(mock.requests().is_empty());
+}
+
+/// Scenario 8: the server's 422 is shown, with the URL read from stdin
+/// replaced wherever the error quotes it, before the error is bounded.
+#[test]
+fn webhooks_add_shows_the_server_error_without_the_url() {
+    let p = checkout();
+    // Quotes and backslashes are escaped in the JSON body the error quotes.
+    let url = r#"https://hooks.example/s3cr3t\path"q"#;
+    let mock = Mock::start(move |_, index| {
+        let body = if index == 0 {
+            json!({"errors": {"url": [format!("{url} is not https")], "detail": url}})
+        } else {
+            // The URL straddles the bound on the quoted error body.
+            json!(format!("{}{url} refused", "x".repeat(2020)))
+        };
+        Reply::Status(422, vec![], body.to_string())
+    });
+    let args = ["cr", "webhooks", "add", "-n", "42"];
+    let text = run_with_stdin(&p, &mock, &args, &format!("{url}\n"));
+    assert_eq!(text.status.code(), Some(1));
+    let shown = stderr(&text);
+    assert!(
+        shown.contains("HTTP 422") && shown.contains("is not https"),
+        "{shown}"
+    );
+    assert_eq!(shown.matches("<webhook URL>").count(), 2, "{shown}");
+    let json_args = ["cr", "webhooks", "add", "-n", "42", "--json"];
+    let json = run_with_stdin(&p, &mock, &json_args, &format!("{url}\n"));
+    assert_eq!(json.status.code(), Some(1));
+    let message = last_event(&json)["message"].as_str().unwrap().to_owned();
+    assert!(message.contains("<webhook URL> refused"), "{message}");
+    assert_eq!(
+        mock.requests()[0].json()["url"],
+        url,
+        "the CLI sends the URL as given"
+    );
+    for output in [&text, &json] {
+        for stream in [stdout(output), stderr(output)] {
+            assert!(!stream.contains("https:"), "{stream}");
+        }
+    }
+}
+
+#[test]
+fn events_number_filters_every_request_of_a_follow() {
+    let p = checkout();
+    let mock = Mock::start(|_, index| match index {
+        // Only other change requests' events arrived: no events, but the cursor moved.
+        0 => ok(json!({"data": [], "next_cursor": 9})),
+        _ => Reply::Status(
+            401,
+            vec![],
+            r#"{"errors":{"detail":"Unauthorized"}}"#.into(),
+        ),
+    });
+    let output = run(
+        &p,
+        &mock,
+        &["events", "-n", "42", "--after", "3", "--follow", "--json"],
+    );
+    assert_eq!(output.status.code(), Some(1));
+    let paths: Vec<_> = mock.requests().into_iter().map(|r| r.path).collect();
+    let prefix = "/api/v1/projects/goodcases/events";
+    assert_eq!(
+        paths,
+        [
+            format!("{prefix}?after=3&wait=30&change_request=42"),
+            format!("{prefix}?after=9&wait=30&change_request=42"),
+        ]
+    );
+    let zero = run(&p, &mock, &["events", "-n", "0"]);
+    assert_eq!(zero.status.code(), Some(2));
+}
+
+#[test]
+fn events_number_refuses_a_page_of_another_change_request() {
+    let p = checkout();
+    let event = |id: u64, number: Value| {
+        json!({"id": id, "type": "answer_recorded", "number": number, "data": {"note": format!("event-{id}")},
+            "actor": null, "inserted_at": "2026-11-21T00:00:00Z"})
+    };
+
+    // A server that ignores the filter: 42's event and 43's on one page.
+    let (e5, e6) = (event(5, json!(42)), event(6, json!(43)));
+    let unfiltered = Mock::start(move |_, _| ok(json!({"data": [e5, e6], "next_cursor": 6})));
+    let once = run(&p, &unfiltered, &["events", "-n", "42"]);
+    assert_eq!(once.status.code(), Some(1));
+    assert!(
+        stderr(&once).contains("does not support the change request filter"),
+        "{}",
+        stderr(&once)
+    );
+    assert!(!stdout(&once).contains("event-"), "{}", stdout(&once));
+    assert_eq!(unfiltered.requests().len(), 1);
+
+    // A project-wide event, number null, is not 42's either.
+    let wide = event(7, Value::Null);
+    let project_wide = Mock::start(move |_, _| ok(json!({"data": [wide], "next_cursor": 7})));
+    let null = run(&p, &project_wide, &["events", "-n", "42", "--json"]);
+    assert_eq!(null.status.code(), Some(1));
+    assert!(!stdout(&null).contains("event-7"), "{}", stdout(&null));
+    assert!(
+        stdout(&null).contains("does not support the change request filter"),
+        "{}",
+        stdout(&null)
+    );
+
+    // Under --follow: 42's page prints, the next page holding 43's ends the follow unprinted.
+    let (e5, e6) = (event(5, json!(42)), event(6, json!(43)));
+    let follow = Mock::start(move |_, index| match index {
+        0 => ok(json!({"data": [e5.clone()], "next_cursor": 5})),
+        1 => ok(json!({"data": [e6.clone()], "next_cursor": 6})),
+        // Ends the follow if the page of 43 were let through.
+        _ => Reply::Status(
+            401,
+            vec![],
+            r#"{"errors":{"detail":"Unauthorized"}}"#.into(),
+        ),
+    });
+    let output = run(&p, &follow, &["events", "-n", "42", "--follow", "--json"]);
+    assert_eq!(output.status.code(), Some(1));
+    assert_eq!(follow.requests().len(), 2);
+    let lines: Vec<Value> = stdout(&output)
+        .lines()
+        .map(|l| serde_json::from_str(l).unwrap())
+        .collect();
+    let pages: Vec<_> = lines
+        .iter()
+        .filter(|l| l["type"] == "project_events")
+        .collect();
+    assert_eq!(pages.len(), 1, "{lines:?}");
+    assert_eq!(pages[0]["events"][0]["id"], 5);
+    assert!(!stdout(&output).contains("event-6"), "{}", stdout(&output));
+    assert!(
+        stdout(&output).contains("does not support the change request filter"),
+        "{}",
+        stdout(&output)
+    );
+}
