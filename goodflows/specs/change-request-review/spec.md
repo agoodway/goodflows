@@ -43,7 +43,7 @@ For each nonempty list of `blocked`, then `pending`, the Markdown SHALL print a 
 - **THEN** the Markdown has `## Pending (no answer clears these)` followed by ``- `required_workflow_missing` ci: No ci run`` and has no `## Blocked` heading
 
 ### Requirement: Each item to answer gets its own section
-The Markdown SHALL print `## Items to answer (<count>)`, even when the count is 0, then for each item a `### <kind>: <message>` heading and `- id: `<id>``. When the item already has an answer at the head, it SHALL add `- answered: <answer>`, followed by ` (<note>)` when the answer has a note.
+The Markdown SHALL print `## Items to answer (<count>)`, even when the count is 0, then for each item a `### <kind>: <message>` heading and `- id: `<id>``. When the item already has an answer at the head, it SHALL add `- answered: <answer>`, followed by ` (<note>)` when the answer has a note, then, when the answer has a `carried_from` object, ``; carried from head `<12-char carried_from.head>`, first answered <carried_from.answered_at>``.
 
 #### Scenario: An open question
 - **WHEN** the packet has one item with id `question:9c1b`, kind `question`, message `Open question q1` and `answer` null
@@ -52,6 +52,10 @@ The Markdown SHALL print `## Items to answer (<count>)`, even when the count is 
 #### Scenario: An answered item
 - **WHEN** an item's `answer` is `{"answer": "request_change", "note": "Add a test"}`
 - **THEN** its section has `- answered: request_change (Add a test)`
+
+#### Scenario: A carried answer
+- **WHEN** an item's `answer` is `choose` with `carried_from` `{"head": "cccccccccccccccccccccccccccccccccccccccc", "answered_at": "2026-11-30T10:00:00Z"}`
+- **THEN** its section has ``- answered: choose; carried from head `cccccccccccc`, first answered 2026-11-30T10:00:00Z``
 
 ### Requirement: Item data prints hunks, artifacts and fields
 Each item's `data` fields SHALL print in key order. Each `decisions` entry SHALL print ``Decision `<id>` in `<path>`: <note>`` and its `hunk` in a fenced `diff` block. Each `artifacts` entry SHALL print `![<id>](<url>)` for an `image/` content type with a URL, `[<id>](<url>)` for another URL, and `<id>: expired` without one. Other fields SHALL print as `- <key>: <value>`, lists and objects indented below `- <key>:`.
