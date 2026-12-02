@@ -1,6 +1,6 @@
 import type { PluginAPI, ThreadID } from '@ampcode/plugin'
 import { spawn } from 'node:child_process'
-import { createHash } from 'node:crypto'
+import { createHash, randomUUID } from 'node:crypto'
 import { mkdir, readFile, rename, stat, writeFile } from 'node:fs/promises'
 import { join } from 'node:path'
 
@@ -190,16 +190,45 @@ const closedLimit = 7 * 24 * 60 * 60 * 1000
 // Registration failures that will not change on a retry: the project or
 // change request is gone, or the server refuses the types or the URL.
 const fatalErrors = ['change_request', 'types', 'url']
+// A load's backfill of one change request: the events it reads at most, the
+// events per page, the missed events appended one by one before a single
+// resync message replaces them, and how long one read may take.
+const backfillLimit = 1000
+const pageLimit = 200
+const resyncLimit = 20
+const readLimit = 60_000
+// The runs of appended ids one watch keeps above its number.
+const rangeLimit = 2000
 
 // One change request a thread watches: the types the server stored, whether
-// its watch with GoodFlows has ended, and when the plugin first found it
-// merged or closed, since the change request carries no time for either.
-type Watched = { types: string[], ended?: boolean, closedSince?: number }
+// its watch with GoodFlows has ended, when the plugin first found it merged
+// or closed, since the change request carries no time for either, the
+// event id its backfills have handled everything up to, and the ids above it
+// that the thread appended, as sorted [first, last] runs of consecutive ids.
+type Watched = { types: string[], ended?: boolean, closedSince?: number, after?: number, appendedRanges?: [number, number][] }
 // Per thread: the GoodFlows event ids already appended and the change
 // requests it watches, by number.
 type Thread = { seen: number[], watching?: Record<string, Watched> }
 type Watches = { threads: Record<string, Thread> }
 type Output = { exitCode: number | null, event?: Event, stderr: string }
+// A change request registered again at load, to backfill with the types and
+// creation time the server holds for the thread's webhook.
+type Backfill = { thread: string, number: number, url: string, types: string[], insertedAt: unknown }
+
+const covers = (ranges: [number, number][] | undefined, id: number) => ranges?.some(([first, last]) => first <= id && id <= last) ?? false
+
+// `ranges` with `id` added, merging runs that become consecutive, and keeping
+// the oldest `rangeLimit` runs, since a backfill reads the oldest ids first.
+function withId(ranges: [number, number][], id: number): [number, number][] {
+  if (covers(ranges, id)) return ranges
+  const merged: [number, number][] = []
+  for (const [first, last] of [...ranges, [id, id] as [number, number]].sort((a, b) => a[0] - b[0])) {
+    const previous = merged.at(-1)
+    if (previous && first <= previous[1] + 1) previous[1] = Math.max(previous[1], last)
+    else merged.push([first, last])
+  }
+  return merged.slice(0, rangeLimit)
+}
 
 // Runs `goodflows` with `input` on stdin and returns its last JSON event.
 function goodflows(args: string[], cwd: string, input: string, signal?: AbortSignal): Promise<Output> {
@@ -278,9 +307,18 @@ function quoted(json: string): string {
   return json.length <= eventLimit ? json : `${json.slice(0, eventLimit - marker.length)}${marker}`
 }
 
+// A verdict_changed event whose verdict did not move, which wakes no thread.
+function unmoved(event: Event): boolean {
+  const data = event.data && typeof event.data === 'object' ? event.data as Event : undefined
+  return event.type === 'verdict_changed' && data !== undefined && 'from' in data && 'to' in data && JSON.stringify(data.from) === JSON.stringify(data.to)
+}
+
+// What to do once the thread knows the change request's current state.
+const shipping = 'continue shipping: while `cr review` still has unanswered items, end your turn and wait for the next event; otherwise address requested changes and rejected items, and push again. If nothing needs doing, say so and stop.'
+
 // The message that wakes the thread: what happened, what to run next, and the
-// event itself as untrusted data.
-function wakeMessage(event: Event): string {
+// event itself as untrusted data. A late event was read by a backfill.
+function wakeMessage(event: Event, late = false): string {
   const data = (event.data && typeof event.data === 'object' ? event.data : {}) as Event
   const actor = event.actor && typeof event.actor === 'object'
     ? (event.actor as Event).name ?? (event.actor as Event).email ?? (event.actor as Event).user_id ?? event.actor
@@ -297,6 +335,7 @@ function wakeMessage(event: Event): string {
   } else if (event.type === 'verdict_changed') {
     what.push(`Verdict: ${bounded(text(data.from ?? 'unknown'), 100)} -> ${bounded(text(data.to ?? 'unknown'), 100)}.`)
   }
+  if (late) what.push('This event arrived late, at a plugin load: GoodFlows could not deliver it when it happened, so it may be stale.')
   return [
     what.join('\n'),
     `The change request this thread is shipping changed. Read \`goodflows cr review${n}\` first: while it still has unanswered items, end your turn and wait for the next event, since each answer wakes this thread again. Once every item is answered, read \`goodflows cr tasks${n}\` and \`goodflows cr verdict${n}\`, then continue shipping: address requested changes and rejected items, and push again. If nothing needs doing, say so and stop.`,
@@ -305,15 +344,39 @@ function wakeMessage(event: Event): string {
   ].join('\n\n')
 }
 
+// The one message a backfill appends instead of `count` wake-ups.
+function resyncMessage(number: number, count: number, capped: boolean): string {
+  const n = ` -n ${number}`
+  return [
+    `GoodFlows: ${count} events on change request #${number} were missed while this thread's webhook could not deliver them${capped ? ', and more may follow them, which the next plugin load reads' : ''}.`,
+    `They arrived late, at a plugin load, and may be stale, so they are not listed one by one. Resync from the change request's current state: read \`goodflows cr review${n}\`, \`goodflows cr tasks${n}\` and \`goodflows cr verdict${n}\`, then ${shipping}`,
+  ].join('\n\n')
+}
+
+// The message a backfill appends when the feed deleted events it had not read.
+function retentionMessage(number: number): string {
+  const n = ` -n ${number}`
+  return [
+    `GoodFlows: events on change request #${number} were lost to retention: the server deleted them before this thread's webhook delivered them or a plugin load read them, so they cannot be shown, and what this thread knows may be stale.`,
+    `Resync from the change request's current state: read \`goodflows cr review${n}\` and \`goodflows cr verdict${n}\`, then ${shipping}`,
+  ].join('\n\n')
+}
+
 export default function (amp: PluginAPI) {
   let running: AbortController | undefined
-  amp.onDispose(() => { running?.abort() })
+  // Stops this instance's backfills, so a reload never has two appending.
+  const disposed = new AbortController()
+  amp.onDispose(() => {
+    running?.abort()
+    disposed.abort()
+  })
 
   const statePath = join(amp.system.cacheDirectory, 'change-request-webhooks.json')
-  // One read-modify-write at a time, so concurrent deliveries keep each other's ids.
-  let queue: Promise<unknown> = Promise.resolve()
+  // One read-modify-write at a time per state file, shared with the instance
+  // a reload replaced, so concurrent deliveries keep each other's ids.
+  const queues: Map<string, Promise<unknown>> = (globalThis as { goodflowsStateQueues?: Map<string, Promise<unknown>> }).goodflowsStateQueues ??= new Map()
   const update = <T>(change: (watches: Watches) => T): Promise<T> => {
-    const next = queue.then(async () => {
+    const next = (queues.get(statePath) ?? Promise.resolve()).then(async () => {
       let watches: Watches = { threads: {} }
       try {
         const parsed = JSON.parse(await readFile(statePath, 'utf8'))
@@ -323,11 +386,12 @@ export default function (amp: PluginAPI) {
       }
       const result = change(watches)
       await mkdir(amp.system.cacheDirectory, { recursive: true })
-      await writeFile(`${statePath}.tmp`, JSON.stringify(watches))
-      await rename(`${statePath}.tmp`, statePath)
+      const temporary = `${statePath}.${randomUUID()}.tmp`
+      await writeFile(temporary, JSON.stringify(watches))
+      await rename(temporary, statePath)
       return result
     })
-    queue = next.catch(() => {})
+    queues.set(statePath, next.catch(() => {}))
     return next
   }
   // Changes, or with `undefined` drops, a thread's record of one change request.
@@ -340,7 +404,54 @@ export default function (amp: PluginAPI) {
     else delete watching[number]
   })
 
-  const delivering = new Set<string>()
+  // Claims of the events being delivered, per thread, shared by live
+  // deliveries and backfills and with the instance a reload replaced; each
+  // says whether a backfill holds it, since when, and whether the instance
+  // holding it was disposed.
+  type Claim = { late: boolean, since: number, owner: AbortSignal }
+  const claims: Map<string, Map<string, Claim>> = (globalThis as { goodflowsClaims?: Map<string, Map<string, Claim>> }).goodflowsClaims ??= new Map()
+  const delivering = claims.get(statePath) ?? new Map<string, Claim>()
+  claims.set(statePath, delivering)
+  // Appends the message of `event` to `thread`, unless a delivery holds its
+  // claim or the thread already has it: among its newest `seenLimit`, or,
+  // for a backfill, among those its watch of the change request keeps. `also`
+  // changes the record in the write that records the event id.
+  const deliver = async (thread: string, event: Event, late = false, also?: (w: Watches) => void): Promise<'appended' | 'seen' | 'held'> => {
+    const id = event.id as number
+    const claim = `${thread}:${id}`
+    const holder = delivering.get(claim)
+    // A claim held by a backfill or a disposed instance may never be released
+    // by its append. Past the time a read may take it counts as released;
+    // before that a backfill stops at it, so the number never passes the event.
+    const stuck = holder !== undefined && (holder.late || holder.owner.aborted)
+    if (holder && !(stuck && Date.now() - holder.since > readLimit)) {
+      if (stuck && late) throw new Error(`event ${id} is being appended by the plugin instance a reload replaced`)
+      return 'held'
+    }
+    const mine = { late, since: Date.now(), owner: disposed.signal }
+    delivering.set(claim, mine)
+    try {
+      const seen = await update((w) => {
+        const entry = w.threads[thread]
+        return (entry?.seen.includes(id) || (late && covers(entry?.watching?.[event.number as number]?.appendedRanges, id))) ?? false
+      })
+      if (seen) return 'seen'
+      if (late) disposed.signal.throwIfAborted()
+      // The thread recorded for this key, not whichever thread Amp reports
+      // as the owner of a registration made again at load.
+      await amp.threads.get(thread as ThreadID).appendUserMessage({ type: 'user-message', content: wakeMessage(event, late) }, { steer: true })
+      await update((w) => {
+        const entry = w.threads[thread] ??= { seen: [], watching: {} }
+        entry.seen = [...entry.seen.filter((s) => s !== id), id].slice(-seenLimit)
+        also?.(w)
+        const watched = entry.watching?.[event.number as number]
+        if (watched && (watched.after === undefined || id > watched.after)) watched.appendedRanges = withId(watched.appendedRanges ?? [], id)
+      })
+      return 'appended'
+    } finally {
+      if (delivering.get(claim) === mine) delivering.delete(claim)
+    }
+  }
   const register = (thread: string) => amp.createWebhook({
     key: webhookKey(thread),
     handler: async (delivery, ctx) => {
@@ -356,29 +467,13 @@ export default function (amp: PluginAPI) {
         ctx.logger.log(`GoodFlows webhook ${delivery.id}: not a goodflows-webhook/1 payload with an integer event id; ignored.`)
         return
       }
-      const id = event.id as number
-      const data = event.data && typeof event.data === 'object' ? event.data as Event : undefined
-      if (event.type === 'verdict_changed' && data && 'from' in data && 'to' in data && JSON.stringify(data.from) === JSON.stringify(data.to)) {
-        ctx.logger.log(`GoodFlows webhook ${delivery.id}: event ${id} is a verdict_changed whose verdict did not move; ignored.`)
+      if (unmoved(event)) {
+        ctx.logger.log(`GoodFlows webhook ${delivery.id}: event ${event.id} is a verdict_changed whose verdict did not move; ignored.`)
         return
       }
-      // GoodFlows may send one event twice at once; the second retries once the first is recorded.
-      const claim = `${thread}:${id}`
-      if (delivering.has(claim)) throw new Error(`GoodFlows event ${id} is already being delivered.`)
-      delivering.add(claim)
-      try {
-        const seen = await update((w) => w.threads[thread]?.seen.includes(id) ?? false)
-        if (seen) return
-        // The thread recorded for this key, not whichever thread Amp reports
-        // as the owner of a registration made again at load.
-        await amp.threads.get(thread as ThreadID).appendUserMessage({ type: 'user-message', content: wakeMessage(event) }, { steer: true })
-        await update((w) => {
-          const entry = w.threads[thread] ??= { seen: [], watching: {} }
-          entry.seen = [...entry.seen.filter((s) => s !== id), id].slice(-seenLimit)
-        })
-      } finally {
-        delivering.delete(claim)
-      }
+      // GoodFlows may send one event twice at once, or a backfill may be
+      // appending it; GoodFlows retries this one once the other is recorded.
+      if (await deliver(thread, event) === 'held') throw new Error(`GoodFlows event ${event.id} is already being delivered.`)
     },
   })
 
@@ -398,8 +493,9 @@ export default function (amp: PluginAPI) {
 
   // Registers one change request of `thread` with GoodFlows again, unless a
   // person deleted its webhook, and applies the 7-day rule once it is merged
-  // or closed. Every failure is logged without the URL.
-  const restoreOne = async (thread: string, number: number, url: string, cwd: string) => {
+  // or closed. Every failure is logged without the URL. Returns what its
+  // backfill needs when the registration succeeded.
+  const restoreOne = async (thread: string, number: number, url: string, cwd: string): Promise<Backfill | undefined> => {
     const watched = await update((w) => w.threads[thread]?.watching?.[number])
     if (!watched) return
     const log = (message: string) => amp.logger.log(`GoodFlows change request #${number} of ${thread}: ${message}`)
@@ -416,6 +512,7 @@ export default function (amp: PluginAPI) {
     const end = async (why: string) => {
       log(`${why}; its watch with GoodFlows ends.`)
       await record(thread, number, (w) => ({ ...w, ended: true }))
+      return undefined
     }
     const list = await goodflows(['cr', 'webhooks', 'list', '--json', '--number', String(number)], cwd, '')
     const webhooks = list.event?.type === 'webhooks' ? list.event.webhooks : undefined
@@ -430,17 +527,162 @@ export default function (amp: PluginAPI) {
     const types = Array.isArray(held.types) && held.types.every((t) => typeof t === 'string') ? held.types as string[] : watched.types
     try {
       const webhook = await add(url, number, types, cwd)
-      await record(thread, number, (w) => ({ ...w, types: Array.isArray(webhook.types) ? webhook.types as string[] : types }))
+      const stored = Array.isArray(webhook.types) ? webhook.types as string[] : types
+      await record(thread, number, (w) => ({ ...w, types: stored }))
+      return { thread, number, url, types: stored, insertedAt: held.inserted_at }
     } catch (error) {
       if ((error as { ends?: boolean }).ends) return end((error as Error).message)
       log(`${(error as Error).message}; tried again on the next load.`)
     }
   }
 
+  // Reads the events of one change request that `thread` may have missed,
+  // after the number its watch keeps, and appends what it has not: one
+  // message per event, or one resync message for more than `resyncLimit`.
+  // The number moves only past events handled here and to the cursors the
+  // server guarantees, so it never passes an event not yet handled.
+  const backfill = async ({ thread, number, url, types, insertedAt }: Backfill, cwd: string) => {
+    const log = (message: string) => amp.logger.log(`GoodFlows backfill of change request #${number} of ${thread}: ${message}`)
+    const watched = await update((w) => w.threads[thread]?.watching?.[number])
+    if (!watched || watched.ended) return
+    const from = watched.after
+    // Without a number the window starts at the webhook's creation.
+    const since = from === undefined && typeof insertedAt === 'string' ? Date.parse(insertedAt) : NaN
+    if (from === undefined && Number.isNaN(since)) {
+      log('skipped: the watch keeps no event number and the webhook has no inserted_at, so this server cannot say where the window starts. Update the GoodFlows server so its webhooks report inserted_at; until then this change request is not backfilled.')
+      return
+    }
+    const read = async (after: number | undefined, limit: number) => {
+      const args = ['events', '--json', '--wait', '0', '--limit', String(limit), '--number', String(number), ...(after === undefined ? [] : ['--after', String(after)])]
+      const timeout = new AbortController()
+      const timer = setTimeout(() => timeout.abort(), readLimit)
+      let output: Output
+      try {
+        output = await goodflows(args, cwd, '', AbortSignal.any([timeout.signal, disposed.signal]))
+      } catch (error) {
+        if (timeout.signal.aborted) throw new Error(`reading its events took more than ${readLimit / 1000} seconds`)
+        throw error
+      } finally {
+        clearTimeout(timer)
+      }
+      const page = output.event?.type === 'project_events' ? output.event : undefined
+      if (output.exitCode === 0 && page && Array.isArray(page.events)) {
+        const events = page.events as Event[]
+        if (events.some((e) => e?.number !== number)) return { unfiltered: true } as const
+        if (events.some((e) => !Number.isInteger(e.id))) throw new Error('the feed returned an event without an integer id')
+        return { events, next: Number.isInteger(page.next_cursor) ? page.next_cursor as number : undefined }
+      }
+      const { message } = failure('events', output, url)
+      // The message the project-events spec fixes for a single read of deleted events.
+      const gone = /were deleted by retention; .*--after (\d+) \(latest_cursor\)/.exec(message)
+      if (gone) return { gone: Number(gone[1]) }
+      if (/does not support the change request filter/.test(message)) return { unfiltered: true } as const
+      throw new Error(message)
+    }
+
+    // The number only moves forward, and the ids at or below it are dropped.
+    const watching = (cursor: number) => (w: Watches) => {
+      const entry = w.threads[thread]?.watching?.[number]
+      if (!entry || (entry.after !== undefined && cursor <= entry.after)) return
+      entry.after = cursor
+      if (entry.appendedRanges) {
+        entry.appendedRanges = entry.appendedRanges
+          .filter(([, last]) => last > cursor)
+          .map(([first, last]) => [Math.max(first, cursor + 1), last] as [number, number])
+      }
+    }
+    // A disposed instance moves the number no more: the new one owns it.
+    const move = async (cursor: number | undefined) => { if (cursor !== undefined && !disposed.signal.aborted) await update(watching(cursor)) }
+
+    // Read up to `backfillLimit` events, not counting those passed over.
+    const counted: Event[] = []
+    let after = from
+    let end = from
+    let lost: number | undefined
+    let capped = false
+    let passed = 0
+    for (;;) {
+      const limit = Math.min(pageLimit, backfillLimit - counted.length)
+      const page = await read(after, limit)
+      if ('unfiltered' in page) {
+        log('skipped: the server does not support the change request filter of its events. Update the GoodFlows server; until then this change request is not backfilled.')
+        return
+      }
+      if ('gone' in page) {
+        if (lost !== undefined || after === undefined) throw new Error('the feed refused a read of its oldest kept events')
+        // Retention deleted events after a page this load already read: the
+        // next load reads from the number again and reports the loss once.
+        if (after !== from) {
+          // Without a number the next load would read the oldest kept events
+          // and never learn of the loss: store one below this load's first read.
+          if (from === undefined) await move(counted.length ? counted[0].id as number - 1 : end)
+          throw new Error('the feed deleted events by retention while this load read them')
+        }
+        // Read the change request's oldest kept events instead.
+        lost = page.gone
+        after = undefined
+        continue
+      }
+      for (const event of page.events) {
+        if (Date.parse(event.inserted_at as string) < since) passed++
+        else counted.push(event)
+        end = event.id as number
+      }
+      if (page.events.length < limit) {
+        if (lost !== undefined && page.events.length === 0 && counted.length === 0) end = lost
+        else if (page.next !== undefined && (end === undefined || page.next > end)) end = page.next
+        break
+      }
+      after = end
+      if (counted.length >= backfillLimit) {
+        capped = true
+        break
+      }
+    }
+
+    const say = async (content: string) => {
+      disposed.signal.throwIfAborted()
+      await amp.threads.get(thread as ThreadID).appendUserMessage({ type: 'user-message', content }, { steer: true })
+    }
+    // Read after the feed reads, so events delivered live meanwhile, or still
+    // being appended live, count as appended.
+    const { seen, ranges } = await update((w) => ({ seen: new Set(w.threads[thread]?.seen ?? []), ranges: w.threads[thread]?.watching?.[number]?.appendedRanges }))
+    const liveHeld = (claim: Claim | undefined) => claim !== undefined && !claim.late && !claim.owner.aborted
+    const appendedAlready = (id: number) => seen.has(id) || covers(ranges, id) || liveHeld(delivering.get(`${thread}:${id}`))
+    const pending = counted.filter((e) => (types.length === 0 || types.includes(e.type as string)) && !unmoved(e) && !appendedAlready(e.id as number))
+    const span = `${counted.length} events after ${from === undefined ? 'the webhook\'s creation' : `event ${from}`}${passed ? `, ${passed} from before it passed over` : ''}${capped ? ', the most one load reads' : ''}`
+    if (lost !== undefined) {
+      await say(retentionMessage(number))
+      // Past the loss, so no later load reports it again.
+      await move(counted.length ? counted[0].id as number - 1 : end)
+      log(`events after ${from} were deleted by retention; the thread was told to resync.`)
+    }
+    if (pending.length > resyncLimit) {
+      await say(resyncMessage(number, pending.length, capped))
+      await move(end)
+      log(`read ${span}; ${pending.length} to append, so one resync message instead.`)
+      return
+    }
+    let appended = 0
+    for (const event of pending) {
+      let result
+      try {
+        result = await deliver(thread, event, true, watching(event.id as number))
+      } catch (error) {
+        if (disposed.signal.aborted) throw error
+        throw new Error(`could not append event ${event.id} to the thread: ${(error as Error).message ?? error}`)
+      }
+      if (result === 'appended') appended++
+    }
+    if (end !== from) await move(end)
+    log(pending.length ? `read ${span}; appended ${appended} missed events.` : `read ${span}; nothing was missed.`)
+  }
+
   // Handlers live only in this process, and GoodFlows disables a webhook whose
   // key was revoked or expired: register every watching thread's webhook again
   // with Amp, then each of its change requests with GoodFlows. A thread goes
-  // with its last change request record.
+  // with its last change request record. Only then backfill each change
+  // request registered again, so a slow read holds up no registration.
   const restore = async () => {
     const root = amp.system.workspaceRoot
     const cwd = root ? amp.helpers.filePathFromURI(root) : undefined
@@ -449,6 +691,7 @@ export default function (amp: PluginAPI) {
     })
     const threads = await update((w) => Object.entries(w.threads).map(([thread, entry]) => ({ thread, numbers: Object.keys(entry.watching ?? {}).map(Number) })))
     let restored = 0
+    const backfills: Backfill[] = []
     for (const { thread, numbers } of threads) {
       if (numbers.length === 0) {
         await dropEmpty(thread)
@@ -465,7 +708,8 @@ export default function (amp: PluginAPI) {
       if (!cwd) continue
       for (const number of numbers) {
         try {
-          await restoreOne(thread, number, url, cwd)
+          const job = await restoreOne(thread, number, url, cwd)
+          if (job) backfills.push(job)
         } catch (error) {
           amp.logger.log(`GoodFlows change request #${number} of ${thread}: ${bounded(String((error as Error).message ?? error).replaceAll(url, '<webhook URL>'), errorLimit)}; tried again on the next load.`)
         }
@@ -473,6 +717,16 @@ export default function (amp: PluginAPI) {
       await dropEmpty(thread)
     }
     amp.logger.log(`GoodFlows restored the change request webhooks of ${restored} threads.`)
+    for (const job of backfills) {
+      if (disposed.signal.aborted) break
+      try {
+        await backfill(job, cwd as string)
+      } catch (error) {
+        const why = disposed.signal.aborted ? 'the plugin was disposed' : bounded(String((error as Error).message ?? error).replaceAll(job.url, '<webhook URL>'), errorLimit)
+        amp.logger.log(`GoodFlows backfill of change request #${job.number} of ${job.thread} stopped: ${why}; messages already appended stay, and the next load goes on from where it stopped.`)
+      }
+    }
+    amp.logger.log(`GoodFlows finished backfilling the missed events of ${backfills.length} change requests${disposed.signal.aborted ? ', stopped by the plugin\'s disposal' : ''}.`)
   }
   void restore().catch((error) => amp.logger.log(`GoodFlows could not restore change request webhooks: ${error}`))
 
@@ -507,10 +761,14 @@ export default function (amp: PluginAPI) {
       const stored = Array.isArray(webhook.types) ? webhook.types as string[] : types as string[]
       if (Number.isInteger(webhook.change_request)) {
         // Recorded with the thread's other change requests, so the plugin
-        // registers each with GoodFlows again on load.
+        // registers each with GoodFlows again on load. The event number its
+        // backfills reached stays, with the ids appended above it, so their
+        // window does not start over.
         await update((w) => {
           const entry = w.threads[thread] ??= { seen: [], watching: {} }
-          ;(entry.watching ??= {})[webhook.change_request as number] = { types: stored }
+          const watching = entry.watching ??= {}
+          const { after, appendedRanges } = watching[webhook.change_request as number] ?? {}
+          watching[webhook.change_request as number] = { types: stored, ...(after === undefined ? {} : { after }), ...(appendedRanges === undefined ? {} : { appendedRanges }) }
         })
       }
       const target = webhook.change_request == null ? 'every change request' : `change request #${webhook.change_request}`
