@@ -12,7 +12,7 @@ use std::path::Path;
 
 /// The skills this binary installs, embedded as they are in `skills/`: each
 /// skill's name and its files, `SKILL.md` first.
-const SKILLS: [(&str, &[(&str, &str)]); 7] = [
+const SKILLS: [(&str, &[(&str, &str)]); 8] = [
     (
         "create-ci-skill",
         &[(
@@ -52,6 +52,13 @@ const SKILLS: [(&str, &[(&str, &str)]); 7] = [
                 include_str!("../skills/gf-change-build/verify-prompt.md"),
             ),
         ],
+    ),
+    (
+        "gf-change-land",
+        &[(
+            "SKILL.md",
+            include_str!("../skills/gf-change-land/SKILL.md"),
+        )],
     ),
     (
         "gf-change-merge",
@@ -597,6 +604,7 @@ mod tests {
                     ".claude/skills/gf-change-build/preflight-prompt.md",
                     ".claude/skills/gf-change-build/ship-prompt.md",
                     ".claude/skills/gf-change-build/verify-prompt.md",
+                    ".claude/skills/gf-change-land/SKILL.md",
                     ".claude/skills/gf-change-merge/SKILL.md",
                     ".claude/skills/gf-change-request/SKILL.md",
                     ".claude/skills/gf-change-write/SKILL.md",

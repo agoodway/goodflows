@@ -1,6 +1,6 @@
 ---
 name: gf-change-merge
-description: "Merge a goodflows change's change request into its target branch when a person asks: confirm the verdict is mergeable and the change is archived, take the target branch's merge lease, merge with a fast-forward or a merge commit, grade the merge result when the server asks for it, push, and report the merge to the server. Use only when the user asks to merge a change or its change request, such as \"merge validate-job-names\" or \"merge CR 12\". With --local, it merges without the GoodFlows server: it checks the archived change and its dependencies, runs the check gate and the intent set on the merge result, and pushes. Not for building or shipping a change (gf-change-build), and never on its own initiative."
+description: "Merge a goodflows change's change request into its target branch when a person asks: confirm the verdict is mergeable and the change is archived, take the target branch's merge lease, merge with a fast-forward or a merge commit, grade the merge result when the server asks for it, push, and report the merge to the server. Use only when the user asks to merge a change or its change request, such as \"merge validate-job-names\" or \"merge CR 12\". With --local, it merges without the GoodFlows server: it checks the archived change and its dependencies, runs the check gate and the intent set on the merge result, and pushes. Not for building or shipping a change (gf-change-build), not for answering a change request's open review items (gf-change-land), and never on its own initiative."
 ---
 
 # Merge a goodflows change
@@ -46,7 +46,7 @@ The user names a change id, a change request number, or neither (the current bra
 
 ## 2. Check that it can merge
 
-- `goodflows cr verdict --json -n <number>`: `.verdict.state` must be `mergeable`. Otherwise stop and report each of `.verdict.reasons` with who clears it: missing input and failures are gf-change-build's (run it again on the change), and approvals, review items and dependencies are a person's.
+- `goodflows cr verdict --json -n <number>`: `.verdict.state` must be `mergeable`. Otherwise stop and report each of `.verdict.reasons` with who clears it: missing input and failures are gf-change-build's (run it again on the change), and approvals, review items and dependencies are a person's, which the gf-change-land skill walks them through.
 - The change must be archived at the head: `goodflows/changes/<id>/` must not exist, and a `goodflows/changes/archive/<date>-<id>/` must. An unarchived change would merge code without its durable specs; stop and say to run gf-change-build, which archives in the branch.
 
 ## 3. Take the lease
