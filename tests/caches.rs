@@ -375,12 +375,20 @@ paths = ["deps"]
         "{}",
         stdout(&output)
     );
-    // Each instance either wrote the entry or found it already stored.
+    // Each instance either wrote the entry or found it already stored. An
+    // instance that restores after the other passed finds the tree and its
+    // key stamp in the shared workdir: an exact hit, so it skips as "hit".
     let saved = of_type(&output, "cache_saved");
     let skipped = of_type(&output, "cache_save_skipped");
     assert_eq!(saved.len() + skipped.len(), 2, "{}", stdout(&output));
     assert!(!saved.is_empty());
-    assert!(skipped.iter().all(|e| e["reason"] == "exists"));
+    assert!(
+        skipped
+            .iter()
+            .all(|e| e["reason"] == "exists" || e["reason"] == "hit"),
+        "{}",
+        stdout(&output)
+    );
     let mut partitions: Vec<_> = saved
         .iter()
         .chain(&skipped)
