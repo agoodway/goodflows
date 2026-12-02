@@ -46,11 +46,12 @@ Sort the reasons by who clears them, as gf-change-build's verdict loop does:
 
 For each item that already has an `answer`, and each scenario set version that is approved or accepted:
 
-- Who acted, and when, is in the event feed, not the packet. `goodflows events -n <number> --json` lists events with `inserted_at`, `actor` (`user_id`, `key_id`) and `data`. For a review item, match an `answer_recorded` event on `data.item_id` and `data.head`; its `data` also has `answer`, `option` and `note`. For a scenario set, match a `scenario_set_approved` or `scenario_set_rejected` event on `data.source` and `data.digest`; a rejection also has `data.note`.
-- The channel follows from `actor.key_id`: a key means the CLI, and no key (`null`) means the web page or MCP, which the feed cannot tell apart. Say "with a key (CLI)" or "without a key (web or MCP)", unless the event says more.
-- An answer from an earlier head that still applies has `answer.carried_from` in the packet, with the head it was first given at and `answered_at`; match its event on that head.
+- Who acted, and when, is in the event feed, not the packet. `goodflows events -n <number> --json` lists events with `inserted_at`, `actor` (`user_id`, `key_id`, `channel`) and `data`. For a review item, match an `answer_recorded` event on `data.item_id` and `data.head`; its `data` also has `answer`, `option`, `note` and `carried_from_head`. For a scenario set, match a `scenario_set_approved` or `scenario_set_rejected` event on `data.source` and `data.digest`; a rejection also has `data.note`.
+- Say how they acted from `actor.channel`: `cli` is with an API key, `dashboard` the web page, `mcp` an MCP client. When `channel` is null or missing, as for events recorded before the server stored it, infer it from `actor.key_id`: "with a key (CLI)" or "without a key (web or MCP)".
+- `carried` means the answer was carried to a new head; that event's actor is whoever reported the new head, not who answered. Find the original `answer_recorded` event for the same `data.item_id` at the head in `data.carried_from_head` (the packet's `answer.carried_from.head`), and report who answered, how and when from that event.
+- When a member or key was deleted, `actor` keeps its `channel` with `user_id` or `key_id` null: report the channel and say the person is unknown. `actor` is null for server-made events, for an old event whose member and key are both deleted, and for every event a `pk_` key reads; say who is unknown.
 
-Report each one as, for example, "Approved by user u-tim without a key (web or MCP) at 2026-11-29 14:02 UTC, at head abc1234". When the feed has no matching event, such as after the server's 90-day retention, say which of who or when is unknown.
+Report each one as, for example, "Approved by user u-tim in the web page (dashboard) at 2026-11-29 14:02 UTC, at head abc1234". When the feed has no matching event, such as after the server's 90-day retention, say which of who or when is unknown.
 
 ## 4. Present one round
 
