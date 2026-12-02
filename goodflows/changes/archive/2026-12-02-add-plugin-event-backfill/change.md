@@ -1,7 +1,7 @@
 ---
 format: goodflows-change/1
 id: add-plugin-event-backfill
-status: approved
+status: archived
 size: small
 door: two_way
 capabilities: [amp-plugin]
@@ -13,6 +13,9 @@ non_goals:
   - {id: N2, text: "Catching up between loads; a gap is filled at the next load, not when delivery resumes."}
   - {id: N3, text: "Backfilling events from before the thread's webhook was created."}
   - {id: N4, text: "Using the webhook's last_delivery to decide what was missed."}
+  - {id: N5, text: "Live delivery skipping events a resync message already covered; deferred to a follow-up change."}
+  - {id: N6, text: "Removing or stating in a requirement the 2000-run bound on a watch's appended ids; deferred to a follow-up change."}
+  - {id: N7, text: "A verify-skill feature for the plugin's restore and backfill; deferred to the separate feature-map change."}
 anti_goals:
   - {id: A1, text: "A missed event lost without a trace, including one the feed has already deleted."}
   - {id: A2, text: "The same GoodFlows event appended to a thread twice, by a backfill and a live delivery or by two loads."}
@@ -145,6 +148,12 @@ decisions:
     by: agent
     why: "Found while building: claims were kept per instance, so an append in flight in a disposed instance was appended again by the new instance's backfill at reload (A2). Skipping a claim the old backfill holds would lose the event when that append fails (A1). An append in a disposed instance that never settles would otherwise stop every later backfill of that change request at that event, and fail every live retry of it, for the life of the process. A disposed instance's live append that never settled was worse: the backfill skipped the event as live-held and moved the number past it, and every live retry failed until GoodFlows dropped it, so the event was lost with no message (A1). No one can tell whether a stuck append will still land, so after 60 seconds a rare duplicate (A2) is preferred to a permanent stall or a silent loss."
     rejected: ["keep claims per instance", "skip an event whose claim another backfill holds", "wait for the other backfill's append", "keep another backfill's claim until its append settles"]
+  - id: U9
+    question: Should a backfill take over a stuck claim after 60 seconds, at the cost of a rare duplicate append?
+    answer: "Yes. A rare duplicate, when a replaced instance's stuck append lands after the takeover, is accepted over a watch that stalls until the process restarts (D15)."
+    by: user
+    why: "Accepted recommendation: no design was found that avoids both a lost or stalled event and the duplicate; this narrows anti-goal A2 for that case."
+    rejected: ["keep another instance's claim until its append settles"]
 left_to_builder:
   - "The order and paging of the feed reads (`--limit`, `--wait 0`), as long as a load reads at most 1000 events after the number per change request; events before the webhook's creation are passed over without counting toward the cap or any message."
   - "How covered events are kept from being read or appended again, as long as covering them never pushes out the appended event ids of the thread's other change requests."
@@ -163,6 +172,8 @@ On 2026-12-01 a person answered change request #4 on the dashboard after the pro
 The plugin in `.amp/plugins/goodflows.ts` restores each recorded watch when it loads (`restoreOne`): it reads `cr status`, lists the change request's webhooks with `cr webhooks list -n N`, finds the thread's own webhook by `url_sha256`, and runs `cr webhooks add` again with its current types. That webhook object carries `inserted_at` and `last_delivery`, which goodflows_web sets on every attempt, failed or not; a failed event is retried for 24 hours and then dropped. Live deliveries go through the webhook handler, which skips an event id among the newest 1000 the thread appended, holds an in-flight claim per thread and event, and appends nothing for a `verdict_changed` whose verdict did not move.
 
 `goodflows events -n N --after X --json` reads one change request's events in pages of up to 200. The feed keeps 90 days; a single read whose cursor fell out of retention fails with exit 1 and a message naming `latest_cursor`, which is the project's newest event id.
+
+On 2026-12-02 tbrewer chose to drive every acceptance scenario in the plugin test host: driving scenarios 1, 2 and 4 by hand needed revoking real API keys.
 
 ## Approaches
 

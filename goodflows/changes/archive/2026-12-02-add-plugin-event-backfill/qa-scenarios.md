@@ -58,28 +58,28 @@ scenarios:
 
 # QA: add-plugin-event-backfill
 
-Run these in an Amp Orb thread with the goodflows plugin loaded, against a GoodFlows server with webhooks and the events change_request filter, or against the fake server in tests/amp-plugin.test.mjs where a step needs a state the real server cannot be forced into. Change request 42 is open and watched by the thread with the default types.
+Run these in the plugin test host of tests/amp-plugin.test.mjs, whose fake GoodFlows server follows goodflows_web's webhook, next_cursor and retention rules. Change request 42 is open and watched by the thread with the default types.
 
 ## Scenarios
 
 ### 1. An answer made while delivery was down wakes the thread at the next load (Must)
 
-1. Revoke the `sk_` key that registered the webhook for change request 42, so deliveries stop.
-2. Answer an item on change request 42 on the dashboard, and wait a minute.
-   - Expect: the thread gets no message for it.
-3. Set a new `sk_` key in the project's secrets and reload plugins.
+1. In the test host, watch change request 42, then stop the thread's webhook from receiving deliveries, as a revoked key or a stopped orb does.
+2. Record an answer_recorded event, an answer_withdrawn event and a task_created event on change request 42 in the feed.
+   - Expect: the thread gets no message for them.
+3. Load the plugin again.
    - Expect: the thread gets exactly one message for the answer_recorded event, naming the answer, with a line saying it arrived late at a plugin load and may be stale.
-   - Expect: a task_created event from that answer, if any, gets its own message; an answer_withdrawn event gets none, since it is not a watched type.
+   - Expect: the task_created event gets its own message; the answer_withdrawn event gets none, since it is not a watched type.
 
 ### 2. Reloading again appends nothing new (Must)
 
-1. After scenario 1, reload plugins twice without any new event.
+1. In the test host, after scenario 1, load the plugin twice without any new event.
    - Expect: no new message in the thread.
-2. Answer an item on the dashboard while delivery works, so the thread wakes live, then reload plugins.
-   - Expect: no second message for that answer.
-3. In the test host, deliver an event live while the backfill of the same event is in flight.
+2. Deliver an event live to the thread's webhook, then load the plugin.
+   - Expect: no second message for that event.
+3. Deliver an event live while the backfill of the same event is in flight.
    - Expect: the thread gets that event once.
-4. After a resync message (scenario 5), call the watch tool again for change request 42 with other types, then reload plugins.
+4. After a resync message (scenario 5), call the watch tool again for change request 42 with other types, then load the plugin.
    - Expect: no second resync message.
 
 ### 3. The window starts at the webhook's creation, then follows what the backfill handled (Must)
@@ -95,9 +95,9 @@ Run these in an Amp Orb thread with the goodflows plugin loaded, against a GoodF
 
 ### 4. Ended watches and merged change requests are not backfilled (Must)
 
-1. Delete the webhook of change request 42 with `goodflows cr webhooks delete <id>`, answer an item, and reload plugins.
+1. In the test host, delete the webhook of change request 42 on the fake server, record an answer_recorded event on change request 42, and load the plugin.
    - Expect: no message, and no `GET .../events` with `change_request=42` reaches the server.
-2. In the test host, mark change request 43 merged with missed events in its window and load the plugin.
+2. Mark change request 43 merged with missed events in its window and load the plugin.
    - Expect: no message for change request 43 and no events read for it.
 
 ### 5. A long gap appends one resync message, once (Must)

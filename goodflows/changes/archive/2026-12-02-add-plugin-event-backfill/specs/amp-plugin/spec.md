@@ -1,11 +1,11 @@
 ## ADDED Requirements
 
 ### Requirement: A load backfills the events a watched change request missed
-Refs: U1, U5, U6, U7, U8, D2, D6, D8, D11, D15, G1
+Refs: U1, U5, U6, U7, U8, D2, D6, D8, D11, D15, U9, G1
 Once every recorded thread's Amp webhook is registered again at load, for each change request a thread watches whose watch has not ended, that `goodflows cr status` does not report as merged or closed, and for which `goodflows cr webhooks add` succeeded in that load, the plugin SHALL read that change request's events after a number it keeps in the watch record, at most 1000 per change request per load, not counting events passed over because they were inserted before the webhook's `inserted_at`. The number SHALL move only past events the backfill handled (appended, skipped, or covered by a resync or retention message) and to a filtered page's `next_cursor`; a live delivery SHALL NOT move it, and calling the watch tool again SHALL keep it. A watch without the number SHALL read from the change request's oldest kept event and pass over events inserted before the thread's webhook's `inserted_at`. When a watch has no number and the webhook has no `inserted_at`, or a read returns another change request's event, the plugin SHALL log that without the URL and skip the backfill, and the watch SHALL stay restored. When a read fails or takes more than 60 seconds, or an append fails, the backfill of that change request SHALL stop for this load, messages already appended SHALL stay, the failure SHALL be logged without the URL, and the next load SHALL continue from the number. A disposed plugin SHALL append nothing more from its backfills.
 
 ### Requirement: A missed event wakes the thread as a delivery would, marked late
-Refs: U2, D1, D9, D12, D15, G1
+Refs: U2, D1, D9, D12, D15, U9, G1
 Each event a backfill reads whose type is among the types `cr webhooks add` returned for that change request in the same load, where an empty list means every type, SHALL be handled as a live delivery of that event, with one added line saying the event arrived late, at a plugin load, and may be stale. It SHALL use the same in-flight claim as a live delivery, so the two append one event once, and SHALL skip an event whose claim a live delivery holds. A live delivery of an event whose claim a backfill holds SHALL fail, so GoodFlows delivers it again.
 
 ### Requirement: A long gap appends one resync message
