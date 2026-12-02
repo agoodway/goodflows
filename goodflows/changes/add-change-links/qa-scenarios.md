@@ -2,7 +2,7 @@
 format: qa-scenarios/2
 source: intent
 change: "add-change-links"
-specs: uncommitted
+specs: 7b4233ccddfb16e37c75074a638b64899b939fd4
 review: null
 scenarios:
   - id: 1
