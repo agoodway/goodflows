@@ -55,14 +55,14 @@ Keep a design tree in your head: each decision branches into the decisions that 
    **Q2. Batch limit.** ...
    ```
 
-   A question whose answer depends on another question in the same round waits for the next round. Ask only about behavior a wrong guess would change. Decide internal names, file layout and output wording yourself and say so. Wording the request itself supplies, such as a title, a button label or a message, is a `by: user` decision: ask each departure from it as its own question, with your reason. The name of a public command, flag, field or exit code is a decision: ask it, or record it as `by: agent`. When a fact you need is still being looked up, ask the rest of the frontier now. After each round, recompute the frontier.
+   Mark a question about a wire contract, stored data, security, or a public command, flag or field `(answer individually)` in the first round it appears, after its title, because a blanket yes does not settle it (the "Record who made each decision" rule above); the user then answers it on its own the first time, not in a repeat round. A question whose answer depends on another question in the same round waits for the next round. Ask only about behavior a wrong guess would change. Decide internal names, file layout and output wording yourself and say so. Wording the request itself supplies, such as a title, a button label or a message, is a `by: user` decision: ask each departure from it as its own question, with your reason. The name of a public command, flag, field or exit code is a decision: ask it, or record it as `by: agent`. When a fact you need is still being looked up, ask the rest of the frontier now. After each round, recompute the frontier.
 6. **Play back each part** as it settles, in about 200 words: what it does, the user's decisions as theirs, your fills marked as yours with the reason. Ask what is wrong or missing, then go on to the next round.
 7. **Quality attributes.** These belong on the frontier for every change, because silence on them is how they get skipped. Settle each that applies as a requirement, a non-goal, or a `left_to_builder` entry with its constraint:
    - performance and resource limits: latency, throughput, memory, sizes and counts;
-   - security and trust: who may do it, which input is untrusted, what must never be logged or echoed;
-   - partial failure: timeouts, retries, idempotency, and what happens to half-done work;
+   - security and trust: who may do it, which input is untrusted, what must never be logged or echoed. A field that must never be logged or echoed is settled only once you have found every path that writes it (insert, update, re-register, rotate) and each has a Must scenario; protecting the insert alone leaves the update path logging it;
+   - partial failure: timeouts, retries, idempotency, and what happens to half-done work. When the change reacts to another system's responses, look up that system's documented codes and limits first. Where they are undocumented, the decision must be safe for any response, and a destructive automatic reaction, such as disabling or revoking something, fires only on causes our own config could produce: a 401 or 403 can also come from a WAF or rate limiter in front of a healthy receiver;
    - concurrency: two callers at once, ordering, locking;
-   - stored data and compatibility: migrations, older clients or servers, rollback, and for each stored answer or state the change touches, which key identifies it and what clears it when the thing it reviews changes;
+   - stored data and compatibility: migrations, older clients or servers, rollback, and for each stored answer or state the change touches, which key identifies it and what clears it when the thing it reviews changes. For a new required or secret field, decide how existing rows get it, what the old code writes while the deploy is rolling out, and whether the migration runner has the runtime services a backfill needs, such as an encryption vault;
    - observability and errors: what a user or operator sees when it goes wrong.
 
    Look up what the code already does for each first, and ask only where the answer changes what users get. A target you pin needs a number a test can measure, such as "a 1 GB save finishes in under 30 s on the CI runner", not "fast".
@@ -173,7 +173,7 @@ No `TBD` or `TODO` anywhere. Every `Refs:` id and `covers` target exists. A smal
    - `has_question: true`: apply the `recommended` option and record it as a `by: agent` decision whose `why` says why it beat the alternatives. When the answer depends on what the user wants and nothing they said points one way, apply nothing and keep the finding for the user's round in step 5.
    - Drop a fix that would add a task, a file list, a function name, or exact wording of output that only people read.
    - Validate again.
-3. **Run the builder and over-spec checks at once**, each in a fresh subagent: the builder check from `builder-check-prompt.md` and the over-spec check from `over-spec-check-prompt.md`, both in this skill's directory. Fill in their placeholders. Each subagent sees only its prompt, never this conversation. Without a subagent tool, do each check yourself, one after the other, reading only the files. The builder check reads the review's decisions like any other line.
+3. **Run the builder and over-spec checks at once**, each in a fresh subagent: the builder check from `builder-check-prompt.md` and the over-spec check from `over-spec-check-prompt.md`, both in this skill's directory. Fill in their placeholders. Each subagent sees only its prompt, never this conversation. Without a subagent tool, do each check yourself, one after the other, reading only the files. The builder check reads the review's decisions like any other line. Wait for both checks to return and sort their findings (step 4) before you end your turn or ask the user anything; a risk you notice while they run goes into step 5's round, so the user gets one round, not two.
 4. **Sort the findings.**
    - Builder questions the conversation or the code already answers: write the answer into the change.
    - Minor builder questions, which a sensible builder could settle without changing what the user gets: settle them yourself, as a `by: agent` decision or a `left_to_builder` entry.
@@ -187,12 +187,15 @@ A later edit to an approved change goes back through steps 1 to 6 and back to `s
 
 ## 5. Next steps
 
-Name these and stop. Implementing starts in a new session, from the files, with the `gf-change-build` skill, which runs the first two commands itself when the change request does not exist yet; approving the intent set stays with the user:
+Name these and stop. Implementing starts in a new session, from the files, with the `gf-change-build` skill, which opens the change request with the change linked and uploads `qa-scenarios.md` as its intent set when the change request does not exist yet:
 
 ```bash
 goodflows cr open --change <id> --title "<title>"
 goodflows cr scenarios upload goodflows/changes/<id>/qa-scenarios.md
-goodflows cr scenarios approve
 ```
+
+Approving the intent set stays with the user, and happens in the agent harness once the set is uploaded: the `gf-change-land` skill shows the uploaded set's digest against the file they approved here and records their approval with the CLI. Do not hand them `goodflows cr scenarios approve` to run.
+
+When the build runs in another thread or orb, it sees only what reaches its checkout. Before handing off, commit the approved change, or say exactly how the builder gets `goodflows/changes/<id>/`, such as which branch to push or which files to copy. After the build archives the change upstream, delete the local `goodflows/changes/<id>/` copy here: a stale unarchived copy reads as a change in flight to step 1's search and to the review check.
 
 The change is archived in its branch, before the change request merges: once the build is verified against the change and `goodflows change verified <id>` has recorded it, `goodflows change archive <id>` merges the deltas into `goodflows/specs/` and moves the change to `goodflows/changes/archive/`. `cr open --change` sends the change's `depends_on` to the server, and the change request stays `pending` (`dependency_not_merged`) until a change request for each dependency merges. If `goodflows cr open --help` has no `--change`, tell the user their goodflows is older than this skill and needs updating.
