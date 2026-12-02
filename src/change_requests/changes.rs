@@ -2125,13 +2125,19 @@ steps
             assert!(errors[0].contains("links.tickets[0]"), "{yaml}: {errors:?}");
             assert!(errors[0].contains("quote it"), "{yaml}: {errors:?}");
         }
-        // An unquoted integer too large for the parser is told to quote it,
-        // without echoing the value.
+        // An unquoted integer too large for the parser, as the ticket or as
+        // a mapping key inside it (serde_yaml_ng reports a key's error at
+        // the mapping's path), is told a ticket is a quoted string, without
+        // echoing the value and without telling it to quote the key.
         for (yaml, at) in [
             ("{tickets: [99999999999999999999999]}", "links.tickets[0]"),
             (
                 "{tickets: [GOO-1, -99999999999999999999999]}",
                 "links.tickets[1]",
+            ),
+            (
+                "{tickets: [{56565656565656565656565: k}]}",
+                "links.tickets[0]",
             ),
         ] {
             let r = with_links(yaml);
@@ -2139,11 +2145,16 @@ steps
             assert_eq!(errors.len(), 1, "{yaml}: {:?}", r.errors);
             assert!(errors[0].contains(at), "{yaml}: {errors:?}");
             assert!(
-                errors[0].contains("is a number in YAML"),
+                errors[0].contains("holds a number too large to read"),
                 "{yaml}: {errors:?}"
             );
-            assert!(errors[0].contains("quote it"), "{yaml}: {errors:?}");
+            assert!(
+                errors[0].contains("a ticket is a quoted string"),
+                "{yaml}: {errors:?}"
+            );
+            assert!(!errors[0].contains("quote it"), "{yaml}: {errors:?}");
             assert!(!errors[0].contains("99999"), "{yaml}: {errors:?}");
+            assert!(!errors[0].contains("56565"), "{yaml}: {errors:?}");
         }
         // The same integer nested inside a ticket is not the ticket, so
         // quoting it would not help.
@@ -2160,7 +2171,7 @@ steps
             assert!(errors[0].contains(at), "{yaml}: {errors:?}");
             assert!(errors[0].contains("cannot be read"), "{yaml}: {errors:?}");
             assert!(
-                !errors[0].contains("is a number in YAML"),
+                !errors[0].contains("holds a number too large to read"),
                 "{yaml}: {errors:?}"
             );
             assert!(!errors[0].contains("55555"), "{yaml}: {errors:?}");

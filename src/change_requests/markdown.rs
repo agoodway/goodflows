@@ -106,8 +106,10 @@ fn yaml_error(error: &serde_yaml_ng::Error) -> String {
         return message;
     };
     // serde_yaml_ng reads an integer beyond 64 bits as u128 or i128, which
-    // its Value refuses. Only a ticket that is itself that integer, with
-    // nothing after its index in the path, is told to quote it.
+    // its Value refuses. With nothing after the ticket's index in the path,
+    // the integer is the ticket itself or a key of a mapping that is the
+    // ticket, as a key's error is reported at its mapping's path, so the
+    // message holds for both.
     let too_big = message.contains("integer `")
         && (message.contains("` as u128,") || message.contains("` as i128,"));
     let is_ticket = at.starts_with("links.tickets[") && message.starts_with(&format!("{at}:"));
@@ -115,8 +117,8 @@ fn yaml_error(error: &serde_yaml_ng::Error) -> String {
         ("repeats a key", "; delete the duplicate")
     } else if too_big && is_ticket {
         (
-            "is a number in YAML, too large to read,",
-            ", but tickets are strings; quote it, such as \"291\"",
+            "holds a number too large to read",
+            "; a ticket is a quoted string, such as \"291\"",
         )
     } else {
         ("cannot be read", "; fix the YAML there")
