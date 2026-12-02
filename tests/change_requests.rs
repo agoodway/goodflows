@@ -2217,3 +2217,357 @@ fn events_number_refuses_a_page_of_another_change_request() {
         stdout(&output)
     );
 }
+
+/// A server for `cr reapply` on change request 42 at head `cccc…`: the
+/// OpenAPI describes the route when `describes`, the review packet holds
+/// `items` at head `aaaa…`, and the reapply route answers with `post`.
+fn reapply_server(
+    describes: bool,
+    items: Value,
+    post: impl Fn(&Request) -> Reply + Send + Sync + 'static,
+) -> Mock {
+    Mock::start(
+        move |r: &Request, _| match (r.method.as_str(), r.path.as_str()) {
+            ("GET", "/api/v1/openapi") => {
+                let mut paths = json!({"/api/v1/projects/{project}/change-requests/{number}/review/items/{item_id}/answers": {"post": {}}});
+                if describes {
+                    paths["/api/v1/projects/{project}/change-requests/{number}/review/reapply"] =
+                        json!({"post": {}});
+                }
+                ok(json!({"paths": paths}))
+            }
+            ("GET", "/api/v1/projects/goodcases/change-requests/42") => {
+                let mut row = cr(42, "open", None);
+                row["head"] = json!("c".repeat(40));
+                ok(json!({"data": row}))
+            }
+            ("GET", "/api/v1/projects/goodcases/change-requests/42/review") => ok(json!({"data": {
+                "verdict": "needs_review", "head": "a".repeat(40), "items": items.clone()}})),
+            ("POST", "/api/v1/projects/goodcases/change-requests/42/review/reapply") => post(r),
+            (method, path) => panic!("unexpected {method} {path}"),
+        },
+    )
+}
+
+/// Stores each posted id's approval, re-applied from head `eeee…`.
+fn store_all(r: &Request) -> Reply {
+    let body = r.json();
+    let answers: Vec<_> = body["item_ids"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|id| json!({"answer": "approve", "note": id, "head": body["head"],
+                         "reapplied_from": {"answer_id": 1, "head": "e".repeat(40),
+                             "answered_by": {"user_id": 7, "key_id": null}, "answered_at": "2026-11-30T10:00:00Z"}}))
+        .collect();
+    created(json!({"data": answers}))
+}
+
+fn earlier_item(id: &str, reapplicable: bool, since: Value, content: Value) -> Value {
+    json!({"id": id, "kind": "path_match", "message": id, "answers": ["approve"], "answer": null,
+           "earlier_answer": {"answer": {"answer": "approve", "head": "e".repeat(40)},
+               "reapplicable": reapplicable,
+               "not_reapplicable_reason": if reapplicable { Value::Null } else { json!("answer") },
+               "changed_since": since, "content_changed": content}})
+}
+
+fn since(changed: Value) -> Value {
+    json!({"commits": 1, "item_paths": ["lib/x.ex"], "item_paths_changed": changed})
+}
+
+#[test]
+fn reapply_usage_errors_send_nothing() {
+    let p = checkout();
+    let mock = reapply_server(true, json!([]), store_all);
+    let many: Vec<String> = (0..201).map(|i| format!("q:{i}")).collect();
+    let mut many_args = vec!["cr", "reapply"];
+    many_args.extend(many.iter().map(String::as_str));
+    for args in [
+        vec!["cr", "reapply"],
+        vec!["cr", "reapply", "q:1", "--untouched"],
+        vec!["cr", "reapply", "q:1", "q:2", "q:1"],
+        many_args,
+    ] {
+        let output = run(&p, &mock, &args);
+        assert_eq!(
+            output.status.code(),
+            Some(2),
+            "{args:?}: {}",
+            stderr(&output)
+        );
+        if args.len() == 5 {
+            assert!(
+                stderr(&output).contains("names item q:1 twice"),
+                "{}",
+                stderr(&output)
+            );
+        }
+    }
+    assert!(
+        mock.requests().is_empty(),
+        "nothing was sent, not even the branch lookup"
+    );
+}
+
+#[test]
+fn reapply_posts_named_ids_at_the_change_requests_head() {
+    let p = checkout();
+    let mock = reapply_server(true, json!([]), store_all);
+    let output = run(
+        &p,
+        &mock,
+        &[
+            "cr",
+            "reapply",
+            "-n",
+            "42",
+            "path_match:77de",
+            "q:9",
+            "--json",
+        ],
+    );
+    assert_eq!(output.status.code(), Some(0), "{}", stderr(&output));
+    let requests = mock.requests();
+    let paths: Vec<_> = requests
+        .iter()
+        .map(|r| format!("{} {}", r.method, r.path))
+        .collect();
+    assert_eq!(
+        paths,
+        [
+            "GET /api/v1/openapi",
+            "GET /api/v1/projects/goodcases/change-requests/42",
+            "POST /api/v1/projects/goodcases/change-requests/42/review/reapply"
+        ]
+    );
+    assert_eq!(
+        requests[2].json(),
+        json!({"head": "c".repeat(40), "item_ids": ["path_match:77de", "q:9"]})
+    );
+    let event = last_event(&output);
+    assert_eq!(event["type"], "review_reapply");
+    assert_eq!(event["number"], 42);
+    assert_eq!(event["head"], "c".repeat(40));
+    assert_eq!(event["answers"][1]["item_id"], "q:9");
+    assert_eq!(event["answers"][1]["answer"]["note"], "q:9");
+    assert_eq!(event["skipped"], json!([]));
+
+    let text = run(
+        &p,
+        &mock,
+        &[
+            "cr",
+            "reapply",
+            "-n",
+            "42",
+            "q:9",
+            "--head",
+            &"d".repeat(40),
+        ],
+    );
+    assert_eq!(text.status.code(), Some(0), "{}", stderr(&text));
+    assert_eq!(
+        mock.requests().len(),
+        5,
+        "--head skips the change request lookup"
+    );
+    assert_eq!(mock.requests()[4].json()["head"], "d".repeat(40));
+    assert!(
+        stdout(&text).contains("Re-applied 1 answer at head `dddddddddddd`:\n- `q:9`: approve; re-applied from head `eeeeeeeeeeee`, first answered by user 7 at 2026-11-30T10:00:00Z"),
+        "{}",
+        stdout(&text)
+    );
+}
+
+#[test]
+fn reapply_untouched_picks_only_items_whose_paths_and_content_did_not_change() {
+    let p = checkout();
+    let items = json!([
+        earlier_item("a:1", true, since(json!(false)), json!(false)),
+        earlier_item("b:2", true, since(json!(true)), json!(false)),
+        earlier_item(
+            "q:3",
+            true,
+            json!({"commits": 1, "item_paths": null, "item_paths_changed": null}),
+            json!(false)
+        ),
+        earlier_item("c:4", true, since(json!(false)), json!(true)),
+        earlier_item("u:5", true, since(json!(false)), Value::Null),
+        earlier_item("h:6", true, Value::Null, json!(false)),
+        earlier_item("r:7", false, since(json!(false)), json!(false)),
+        earlier_item(
+            "m:8",
+            true,
+            json!({"commits": 1, "item_paths": ["x"]}),
+            json!(false)
+        ),
+        earlier_item("a:9", true, since(json!(false)), json!(false)),
+    ]);
+    let mock = reapply_server(true, items, store_all);
+    let output = run(
+        &p,
+        &mock,
+        &["cr", "reapply", "-n", "42", "--untouched", "--json"],
+    );
+    assert_eq!(output.status.code(), Some(0), "{}", stderr(&output));
+    let post = mock
+        .requests()
+        .into_iter()
+        .find(|r| r.method == "POST")
+        .unwrap();
+    assert_eq!(
+        post.json(),
+        json!({"head": "a".repeat(40), "item_ids": ["a:1", "a:9"]})
+    );
+    let event = last_event(&output);
+    assert_eq!(event["head"], "a".repeat(40));
+    assert_eq!(
+        event["skipped"],
+        json!([
+            {"item_id": "b:2", "reason": "item_paths_changed"},
+            {"item_id": "q:3", "reason": "item_paths_unknown"},
+            {"item_id": "c:4", "reason": "content_changed"},
+            {"item_id": "u:5", "reason": "content_unknown"},
+            {"item_id": "h:6", "reason": "history_rewritten"},
+            {"item_id": "m:8", "reason": "item_paths_unknown"},
+        ])
+    );
+
+    // The count cr review shows is the number --untouched posted.
+    let review = run(&p, &mock, &["cr", "review", "-n", "42"]);
+    assert!(
+        stdout(&review).contains(&format!(
+            "2 items are untouched since their earlier answer (same paths, same content): `goodflows cr reapply -n 42 --untouched --head {}`",
+            "a".repeat(40)
+        )),
+        "{}",
+        stdout(&review)
+    );
+    assert!(
+        stdout(&review).contains("6 more items have"),
+        "{}",
+        stdout(&review)
+    );
+
+    let before = mock.requests().len();
+    let mismatch = run(
+        &p,
+        &mock,
+        &[
+            "cr",
+            "reapply",
+            "-n",
+            "42",
+            "--untouched",
+            "--head",
+            &"b".repeat(40),
+        ],
+    );
+    assert_eq!(mismatch.status.code(), Some(1));
+    let message = stderr(&mismatch);
+    assert!(
+        message.contains(&"b".repeat(40)) && message.contains(&"a".repeat(40)),
+        "{message}"
+    );
+    assert!(
+        mock.requests()[before..].iter().all(|r| r.method == "GET"),
+        "nothing posted"
+    );
+}
+
+#[test]
+fn reapply_untouched_with_nothing_untouched_only_reads() {
+    let p = checkout();
+    // As from a server without re-apply: no earlier_answer at all.
+    let items = json!([{"id": "q:1", "kind": "question", "message": "q", "answers": ["choose"], "answer": null}]);
+    let mock = reapply_server(false, items, |_| panic!("no POST"));
+    let output = run(&p, &mock, &["cr", "reapply", "-n", "42", "--untouched"]);
+    assert_eq!(output.status.code(), Some(0), "{}", stderr(&output));
+    assert!(
+        stdout(&output).contains("Nothing re-applied"),
+        "{}",
+        stdout(&output)
+    );
+    assert!(mock.requests().iter().all(|r| r.method == "GET"));
+}
+
+#[test]
+fn reapply_says_when_the_server_does_not_describe_the_route() {
+    let p = checkout();
+    let mock = reapply_server(false, json!([]), |_| panic!("no POST"));
+    let output = run(&p, &mock, &["cr", "reapply", "-n", "42", "q:1"]);
+    assert_eq!(output.status.code(), Some(1));
+    assert!(
+        stderr(&output).contains("the server does not support re-apply yet"),
+        "{}",
+        stderr(&output)
+    );
+    let paths: Vec<_> = mock.requests().iter().map(|r| r.path.clone()).collect();
+    assert_eq!(paths, ["/api/v1/openapi"]);
+}
+
+#[test]
+fn reapply_names_refused_items_and_the_new_head() {
+    let p = checkout();
+    let refused = reapply_server(true, json!([]), |_| {
+        Reply::Status(
+            422,
+            vec![],
+            json!({"errors": {"item_ids[1]": ["is not reapplicable: answer"]}}).to_string(),
+        )
+    });
+    let output = run(&p, &refused, &["cr", "reapply", "-n", "42", "a:1", "b:2"]);
+    assert_eq!(output.status.code(), Some(1));
+    assert!(
+        stderr(&output).contains("cr reapply failed: nothing was re-applied; the server refused b:2: is not reapplicable: answer"),
+        "{}",
+        stderr(&output)
+    );
+    assert!(!stderr(&output).contains("a:1"), "{}", stderr(&output));
+
+    let stale = reapply_server(true, json!([]), |_| {
+        Reply::Status(
+            409,
+            vec![],
+            json!({"errors": {"detail": "stale", "head": "f".repeat(40)}}).to_string(),
+        )
+    });
+    let output = run(
+        &p,
+        &stale,
+        &[
+            "cr",
+            "reapply",
+            "-n",
+            "42",
+            "a:1",
+            "--head",
+            &"0".repeat(40),
+        ],
+    );
+    assert_eq!(output.status.code(), Some(1));
+    assert!(
+        stderr(&output).contains(&format!(
+            "cr reapply failed: change request #42 moved to head {}; nothing was re-applied; read goodflows cr review again",
+            "f".repeat(40)
+        )),
+        "{}",
+        stderr(&output)
+    );
+
+    let merged = reapply_server(true, json!([]), |_| {
+        Reply::Status(
+            409,
+            vec![],
+            json!({"errors": {"detail": "merged"}}).to_string(),
+        )
+    });
+    let output = run(&p, &merged, &["cr", "reapply", "-n", "42", "a:1"]);
+    assert_eq!(output.status.code(), Some(1));
+    assert!(
+        stderr(&output)
+            .contains(r#"cr reapply failed: conflict (HTTP 409): {"errors":{"detail":"merged"}}"#),
+        "{}",
+        stderr(&output)
+    );
+}

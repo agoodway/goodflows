@@ -6,6 +6,7 @@ When the policy flags something for a person, the change request's review packet
 
 - `review-packet` shows the packet in Markdown and JSON.
 - `review-answer` answers an item; a stale head is refused with a clear message.
+- `review-reapply` re-applies earlier answers after a push, by id or with `--untouched`.
 - `review-tasks` lists tasks and marks one done.
 - `cr-wait` waits for a verdict state and exits `75` on timeout.
 - `events-page` reads events and resumes from the integer cursor.
@@ -15,7 +16,7 @@ When the policy flags something for a person, the change request's review packet
 
 ## How to get to it (user POV)
 
-- `goodflows cr review`, `goodflows cr answer <item> <approve|reject|choose|request_change> [--option o] [--note n] [--head sha]`, `goodflows cr tasks [--state s]`, `goodflows cr tasks done <id>`, `goodflows cr wait --until <states> [--timeout s]`, `goodflows events [-n N] [--after c] [--wait s] [--follow]`, `goodflows cr lease acquire|heartbeat|release`, `goodflows cr merged --commit <rev>`, each with `--json`.
+- `goodflows cr review`, `goodflows cr answer <item> <approve|reject|choose|request_change> [--option o] [--note n] [--head sha]`, `goodflows cr reapply <item>… [--head sha]`, `goodflows cr reapply --untouched [--head sha]`, `goodflows cr tasks [--state s]`, `goodflows cr tasks done <id>`, `goodflows cr wait --until <states> [--timeout s]`, `goodflows events [-n N] [--after c] [--wait s] [--follow]`, `goodflows cr lease acquire|heartbeat|release`, `goodflows cr merged --commit <rev>`, each with `--json`.
 
 ## Driving it with control-goodflows-cli
 
@@ -23,6 +24,7 @@ Preconditions: builds on [Change request lifecycle](./change-request-lifecycle.m
 
 - **Packet.** `$C cli review cr review` and `$C cli review-json cr review --json`. Exit `0`; `.packet.items` has one `unproven_claim` item for rule `proof_below_minimum` with `answers` `["approve", "request_change"]`, and the Markdown prints a `goodflows cr answer -n 1 <id> … --head <HEAD>` line per answer.
 - **Answer.** Take the item's id (`jq -r '.packet.items[0].id'`) and run `$C cli answer cr answer <id> request_change --note Add-a-test --json`. Exit `0`. `$C cli answer-stale cr answer <id> approve --head 0000000000000000000000000000000000000000` exits `1` with `change request #1 moved to head <HEAD> since the answer's head; read goodflows cr review again`.
+- **Re-apply.** Needs a goodflows_web build with `add-review-answer-reapply`; check that `/api/v1/openapi` has a `post` on `.../review/reapply` first. Approve the packet item, commit a change to a file the item does not name, and `cr push`. `$C cli review-earlier cr review` prints `- earlier answer: approve by user <id> at head <old>`, a `- since then:` line, and the `goodflows cr reapply -n 1 <id> --head <HEAD>` command; `review-earlier-json` with `--json` has `.packet.items[0].earlier_answer`. `$C cli reapply-untouched cr reapply --untouched --json` posts the untouched items and lists the others under `skipped` with a reason; its count equals the untouched count `cr review` printed. `$C cli reapply-stale cr reapply <id> --head 0000000000000000000000000000000000000000` exits `1` naming the new head; `$C cli reapply-again cr reapply <id>` exits `1` naming `<id>` with `answered_at_head`. Against a server without the route, `cr reapply <id>` exits `1` with `the server does not support re-apply yet` after only the OpenAPI read; `reapply_says_when_the_server_does_not_describe_the_route` in `tests/change_requests.rs` covers it when no such server runs.
 - **Tasks.** `$C cli tasks cr tasks --json` lists one task (`.tasks[0].state` `open`, `answer` `request_change`); `$C cli task-done cr tasks done <task id>` exits `0`, and `$C cli tasks-done cr tasks --state done` lists it.
 - **Wait.** `$C cli wait cr wait --until mergeable --timeout 3 --interval 1`. Exit `75` with `Timed out before the verdict reached mergeable.` while it is not. `$C cli wait-now cr wait --until needs_review,blocked,pending --timeout 3` exits `0` at once.
 - **Events.** `$C cli events events --limit 5 --json`; it holds five events and `next_cursor` is the integer `5`. `$C cli events-next events --after <that cursor> --limit 200 --json` returns the later events, starting at id `6`. `$C cli events-wait events --after <latest cursor> --wait 2` returns after about two seconds with no events and prints `next cursor: <same>`.

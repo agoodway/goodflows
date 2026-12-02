@@ -24,6 +24,7 @@ scenarios:
     priority: must
     covers:
       - {capability: change-request-review, requirement: The packet shows earlier answers and counts untouched items, scenario: Server without re-apply}
+      - {capability: change-request-review, requirement: cr reapply with ids posts them in one request, scenario: Server without re-apply}
   - id: 5
     name: Usage errors send nothing
     priority: must
@@ -74,14 +75,14 @@ Expected: the item's `- answered:` line shows `choose`, the option `b` and the h
 2. Push a commit that changes only `lib/b.ex`.
 3. Run `goodflows cr review -n 42`.
 
-Expected: each of the three items shows who answered, at which earlier head, the commit and file counts since, and whether its own paths changed (unchanged, changed with `lib/b.ex` named, no item paths). Each has a `goodflows cr reapply -n 42 <id> --head <full head>` command. Below `## Items to answer`, the summary counts 1 untouched item with `goodflows cr reapply -n 42 --untouched --head <full head>` and 2 items to re-apply by id. An item whose earlier answer was `reject` says why it cannot be re-applied and has no `cr reapply` command.
+Expected: each of the three items shows who answered, at which earlier head, the commit count since, whether its own paths changed (unchanged, changed with `lib/b.ex` named, no item paths) and whether its content changed. Each has a `goodflows cr reapply -n 42 <id> --head <full head>` command. Below `## Items to answer`, the summary counts 1 untouched item with `goodflows cr reapply -n 42 --untouched --head <full head>` and 2 items to re-apply by id. An item whose earlier answer was `reject` says why it cannot be re-applied and has no `cr reapply` command.
 
 ### 4. Older server packet renders as before (Must)
 
 1. Against a goodflows_web build without `add-review-answer-reapply`, run `goodflows cr review -n 42` with this build and with the previous release.
 2. Run `goodflows cr reapply -n 42 --untouched`, then `goodflows cr reapply -n 42 <id>`.
 
-Expected: the two `cr review` outputs are byte for byte equal. `--untouched` sends only `GET` requests and exits 0. The named id fails with the generic `404` message and exits 1.
+Expected: the two `cr review` outputs are byte for byte equal. `--untouched` sends only `GET` requests and exits 0. The named id sends only `GET /api/v1/openapi`, says the server does not support re-apply yet, and exits 1.
 
 ### 5. Usage errors send nothing (Must)
 
@@ -98,7 +99,7 @@ Expected: each exits 2; the third names `q:1`; the server logs no request, not e
 
 1. After the push in scenario 3, run `goodflows cr reapply -n 42 <lib/b.ex item id> <question id> --json`.
 
-Expected: goodflows sends `GET .../change-requests/42`, then one `POST .../change-requests/42/review/reapply` with body `{"head": "<current head>", "item_ids": ["<lib/b.ex item id>", "<question id>"]}`. It prints one `review_reapply` event with `number` 42, that `head`, two `answers` in that order each with `item_id` and the stored answer, and `skipped` `[]`; it exits 0. Running it again with `--head <current head>` sends only the `POST`.
+Expected: goodflows sends `GET /api/v1/openapi` and `GET .../change-requests/42`, then one `POST .../change-requests/42/review/reapply` with body `{"head": "<current head>", "item_ids": ["<lib/b.ex item id>", "<question id>"]}`. It prints one `review_reapply` event with `number` 42, that `head`, two `answers` in that order each with `item_id` and the stored answer, and `skipped` `[]`; it exits 0. Running it again with `--head <current head>` sends only the OpenAPI read and the `POST`.
 
 ### 7. Untouched re-applies only items whose paths did not change (Must)
 
