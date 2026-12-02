@@ -17,7 +17,7 @@ jobs:
         os: [ubuntu-24.04, macos-15]
         rust: ["1.88.0", stable]
     runs-on: ${{ matrix.os }}
-    timeout-minutes: 15
+    timeout-minutes: 25
     steps:
       - uses: actions/checkout@v6
       - name: Install Rust
@@ -46,7 +46,6 @@ jobs:
           echo "$bin" >> "$GITHUB_PATH"
       - run: cargo fmt --check
       - run: cargo clippy --locked --all-targets -- -D warnings
-      - run: cargo nextest run --locked
       - run: cargo build --release --locked
       - uses: actions/setup-node@v6
         with:
@@ -55,6 +54,7 @@ jobs:
         run: cargo build --locked
       - name: Test Amp plugin
         run: node --test tests/amp-plugin.test.mjs
+      # Runs goodflows.toml, whose test job is this workflow's only test run.
       # Uploads the test-timings report and run record when both secrets are set.
       - name: Run goodflows's own checks
         env:
