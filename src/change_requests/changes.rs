@@ -739,8 +739,9 @@ pub(super) fn front_matter(text: &str, file: &str, errors: &mut Vec<String>) -> 
 
 fn meta(fields: &Value, dir_id: &str, file: &str, report: &mut Report) -> Meta {
     let errors = &mut report.errors;
+    errors.extend(links(fields, file));
     for key in fields.as_object().into_iter().flat_map(|o| o.keys()) {
-        if !KEYS.contains(&key.as_str()) {
+        if !KEYS.contains(&key.as_str()) && key != "links" {
             errors.push(format!("{file}: unknown field {key}"));
         }
     }
@@ -855,6 +856,97 @@ fn meta(fields: &Value, dir_id: &str, file: &str, report: &mut Report) -> Meta {
         capabilities,
         ids,
     }
+}
+
+/// The first problem with the front matter's optional `links`, held to the
+/// upload check for a run record's `links`. Errors name the field or entry
+/// at fault and never echo a key or value written inside `links`, other
+/// than a thread URL's normalized form.
+pub(super) fn links(fields: &Value, file: &str) -> Option<String> {
+    let value = fields.get("links")?;
+    if value.is_null() {
+        return Some(format!(
+            "{file}: links has no value; list tickets or threads under it, or delete the line"
+        ));
+    }
+    let tickets = value.get("tickets").and_then(Value::as_array);
+    for (i, ticket) in tickets.into_iter().flatten().enumerate() {
+        let at = format!("links.tickets[{i}]");
+        if ticket.is_number() {
+            return Some(format!(
+                "{file}: {at} is a number in YAML, but tickets are strings; quote it, such as \"291\". A ticket of only digits with a leading zero, such as 007, is refused quoted or not"
+            ));
+        }
+        if ticket.is_boolean() {
+            return Some(format!(
+                "{file}: {at} is true or false in YAML, but tickets are strings; quote it, such as \"True\""
+            ));
+        }
+        if ticket.is_null() {
+            return Some(format!(
+                "{file}: {at} is null in YAML, but tickets are strings; quote it, such as \"~\", or delete the entry if it is empty"
+            ));
+        }
+        if ticket.as_str().is_some_and(leading_zero) {
+            return Some(format!(
+                "{file}: {at} is only digits with a leading zero, which goodflows_web reads as a number, and quoting does not help; write the ticket with its prefix, such as GOO-007, or leave it out"
+            ));
+        }
+    }
+    let violation = crate::reporting::run_contract::check_links(value).err()?;
+    let at = violation.path.as_str();
+    let thread = at.starts_with("links.threads[");
+    let problem = match (violation.code, at) {
+        ("invalid_field", "links") => "must be a mapping with tickets, threads or both".to_owned(),
+        ("unsupported_field", "links") => {
+            "may hold only the keys tickets and threads; delete any other key".to_owned()
+        }
+        ("null_field", _) => "has no value; list at least one entry, or delete the line".to_owned(),
+        ("empty_list", _) => "is empty; list at least one entry, or delete the line".to_owned(),
+        ("too_many_entries", _) => {
+            format!(
+                "lists more than {max} entries; keep at most {max} and delete the rest",
+                max = crate::links::MAX_ENTRIES
+            )
+        }
+        ("invalid_field", "links.tickets" | "links.threads") => "must be a list".to_owned(),
+        ("duplicate_entry", _) if thread => "repeats an earlier thread URL; delete it".to_owned(),
+        ("duplicate_entry", _) => "repeats an earlier ticket, ignoring case; delete it".to_owned(),
+        ("field_too_long", _) => format!(
+            "is longer than {} bytes; link a shorter URL or leave it out",
+            crate::reporting::run_contract::MAX_URL_BYTES
+        ),
+        (_, _) if thread => {
+            let normalized = value
+                .pointer(&format!("/threads/{}", index(at)))
+                .and_then(Value::as_str)
+                .and_then(crate::links::thread_url);
+            match normalized {
+                Some(url) => format!("is not in normalized form; write it as {url}"),
+                None => {
+                    "must be an https URL with a host and no user name, password, query or fragment"
+                        .to_owned()
+                }
+            }
+        }
+        (_, _) => {
+            "must be 1 to 64 bytes of printable ASCII with no spaces or commas, such as GOO-291"
+                .to_owned()
+        }
+    };
+    Some(format!("{file}: {at} {problem}"))
+}
+
+/// The index in a path such as `links.threads[3]`.
+fn index(path: &str) -> &str {
+    path.rsplit_once('[')
+        .map_or("", |(_, i)| i.trim_end_matches(']'))
+}
+
+/// Only digits, after an optional sign, with a leading zero, such as `007`.
+fn leading_zero(ticket: &str) -> bool {
+    let digits = ticket.strip_prefix(['+', '-']).unwrap_or(ticket);
+    digits.len() > 1 && digits.starts_with('0') && digits.bytes().all(|b| b.is_ascii_digit())
 }
 
 fn list<'a>(fields: &'a Value, key: &str, file: &str, errors: &mut Vec<String>) -> &'a [Value] {
@@ -1938,6 +2030,244 @@ steps
             report.warnings,
             vec!["goodflows/changes/add-login/change.md: decision D2 is cited by no requirement; it may decide something the builder could"]
         );
+    }
+
+    /// The report of the valid change with `links` set to `yaml`.
+    fn with_links(yaml: &str) -> Report {
+        report(with(
+            "change.md",
+            "left_to_builder: [The form's layout]\n",
+            &format!("left_to_builder: [The form's layout]\nlinks: {yaml}\n"),
+        ))
+    }
+
+    /// The errors about `links` in `report`.
+    fn link_errors(report: &Report) -> Vec<&String> {
+        report
+            .errors
+            .iter()
+            .filter(|e| e.contains("links"))
+            .collect()
+    }
+
+    // QA scenario 1
+    #[test]
+    fn well_formed_links_validate() {
+        let r = with_links(
+            r#"{tickets: ["GOO-291", "eng-7"], threads: ["https://ampcode.com/threads/T-3bb6cad7-8c04-413a-b23c-5fca67cd4f7b"]}"#,
+        );
+        assert_eq!(r.errors, Vec::<String>::new());
+        for yaml in [
+            r#"{tickets: ["291"]}"#,
+            "{tickets: [GOO-1]}",
+            r#"{threads: ["https://h.example/a%7Eb%2fc"]}"#,
+            "\n  tickets:\n    - GOO-1\n    - \"0\"\n    - \"+7\"\n",
+        ] {
+            assert_eq!(with_links(yaml).errors, Vec::<String>::new(), "{yaml}");
+        }
+    }
+
+    // QA scenario 2
+    #[test]
+    fn malformed_links_are_errors_at_the_entry_at_fault() {
+        let r = with_links("{tickets: [291]}");
+        assert!(has(&r.errors, "links.tickets[0]"), "{:?}", r.errors);
+        assert!(has(&r.errors, "quote"), "{:?}", r.errors);
+        let r = with_links("{tickets: [0x1F]}");
+        assert!(has(&r.errors, "links.tickets[0]"), "{:?}", r.errors);
+        for yaml in [
+            "{tickets: [007]}",
+            r#"{tickets: ["007"]}"#,
+            "{tickets: [-01]}",
+            r#"{tickets: ["+00"]}"#,
+        ] {
+            let r = with_links(yaml);
+            let errors = link_errors(&r);
+            assert_eq!(errors.len(), 1, "{yaml}: {:?}", r.errors);
+            assert!(errors[0].contains("links.tickets[0]"), "{yaml}: {errors:?}");
+            assert!(errors[0].contains("quoting"), "{yaml}: {errors:?}");
+        }
+        let many: Vec<String> = (1..=33).map(|n| format!("GOO-{n}")).collect();
+        let many = format!("{{tickets: [{}]}}", many.join(", "));
+        let long = format!("{{tickets: [{}]}}", "G".repeat(65));
+        for (yaml, at) in [
+            ("", "links"),
+            ("{}", "links"),
+            (r#"{tickets: ["GOO-1"], prs: [4]}"#, "links"),
+            ("{tickets: []}", "links.tickets"),
+            (r#"{tickets: ["GOO-1", "goo-1"]}"#, "links.tickets[1]"),
+            (r#"{tickets: ["GOO,2"]}"#, "links.tickets[0]"),
+            (r#"{tickets: ["GOO 1"]}"#, "links.tickets[0]"),
+            (many.as_str(), "links.tickets"),
+            ("[GOO-1]", "links"),
+            ("{tickets: GOO-1}", "links.tickets"),
+            ("{tickets: [{a: b}]}", "links.tickets[0]"),
+            ("{threads: [7]}", "links.threads[0]"),
+            (r#"{tickets: [""]}"#, "links.tickets[0]"),
+            (long.as_str(), "links.tickets[0]"),
+            (r#"{tickets: ["GOO-é"]}"#, "links.tickets[0]"),
+            (r#"{tickets: ["GOO-\x85"]}"#, "links.tickets[0]"),
+            (r#"{tickets: ["GOO-\x01"]}"#, "links.tickets[0]"),
+            (r#"{tickets: ["GOO-\t1"]}"#, "links.tickets[0]"),
+        ] {
+            let r = with_links(yaml);
+            let errors = link_errors(&r);
+            assert!(!errors.is_empty(), "{yaml}: {:?}", r.errors);
+            assert!(errors.iter().all(|e| e.contains(at)), "{yaml}: {errors:?}");
+        }
+        let r = with_links(&format!("{{tickets: [{}]}}", "G".repeat(64)));
+        assert_eq!(r.errors, Vec::<String>::new());
+        // A ticket YAML reads as a bool or null is told to quote it.
+        for yaml in ["{tickets: [True]}", "{tickets: [NULL]}", "{tickets: [~]}"] {
+            let r = with_links(yaml);
+            let errors = link_errors(&r);
+            assert_eq!(errors.len(), 1, "{yaml}: {:?}", r.errors);
+            assert!(errors[0].contains("links.tickets[0]"), "{yaml}: {errors:?}");
+            assert!(errors[0].contains("quote it"), "{yaml}: {errors:?}");
+        }
+        // An unquoted integer too large for the parser is told to quote it,
+        // without echoing the value.
+        for (yaml, at) in [
+            ("{tickets: [99999999999999999999999]}", "links.tickets[0]"),
+            (
+                "{tickets: [GOO-1, -99999999999999999999999]}",
+                "links.tickets[1]",
+            ),
+        ] {
+            let r = with_links(yaml);
+            let errors = link_errors(&r);
+            assert_eq!(errors.len(), 1, "{yaml}: {:?}", r.errors);
+            assert!(errors[0].contains(at), "{yaml}: {errors:?}");
+            assert!(
+                errors[0].contains("is a number in YAML"),
+                "{yaml}: {errors:?}"
+            );
+            assert!(errors[0].contains("quote it"), "{yaml}: {errors:?}");
+            assert!(!errors[0].contains("99999"), "{yaml}: {errors:?}");
+        }
+        // The same integer nested inside a ticket is not the ticket, so
+        // quoting it would not help.
+        for (yaml, at) in [
+            ("{tickets: [[55555555555555555555555]]}", "links.tickets[0]"),
+            (
+                "{tickets: [GOO-1, {k: 66666666666666666666666}]}",
+                "links.tickets[1]",
+            ),
+        ] {
+            let r = with_links(yaml);
+            let errors = link_errors(&r);
+            assert_eq!(errors.len(), 1, "{yaml}: {:?}", r.errors);
+            assert!(errors[0].contains(at), "{yaml}: {errors:?}");
+            assert!(errors[0].contains("cannot be read"), "{yaml}: {errors:?}");
+            assert!(
+                !errors[0].contains("is a number in YAML"),
+                "{yaml}: {errors:?}"
+            );
+            assert!(!errors[0].contains("55555"), "{yaml}: {errors:?}");
+            assert!(!errors[0].contains("66666"), "{yaml}: {errors:?}");
+        }
+        // Entry limits say what to do next.
+        let r = with_links(&many);
+        assert!(has(&r.errors, "keep at most 32"), "{:?}", r.errors);
+        let r = with_links(&format!(
+            r#"{{threads: ["https://h.example/{}"]}}"#,
+            "a".repeat(2048)
+        ));
+        assert!(
+            has(
+                &r.errors,
+                "links.threads[0] is longer than 2048 bytes; link a shorter URL"
+            ),
+            "{:?}",
+            r.errors
+        );
+        // Today's unreadable front matter error stays for a fraction.
+        let r = with_links("{tickets: [1.5]}");
+        assert!(has(&r.errors, "only integer numbers"), "{:?}", r.errors);
+    }
+
+    // QA scenario 3
+    #[test]
+    fn validate_and_the_run_upload_check_agree_on_the_links_fixture() {
+        let fixture: Value = serde_json::from_str(include_str!(
+            "../../tests/fixtures/workflow-runs/links.json"
+        ))
+        .unwrap();
+        let valid = &fixture["record"]["links"];
+        assert_eq!(crate::reporting::run_contract::check_links(valid), Ok(()));
+        assert_eq!(with_links(&valid.to_string()).errors, Vec::<String>::new());
+        for case in fixture["invalid"].as_array().unwrap() {
+            let links = &case["links"];
+            let violation = crate::reporting::run_contract::check_links(links).unwrap_err();
+            let r = with_links(&links.to_string());
+            let errors = link_errors(&r);
+            assert!(!errors.is_empty(), "{}", case["case"]);
+            assert!(
+                errors.iter().any(|e| e.contains(&violation.path)),
+                "{}: {errors:?}",
+                case["case"]
+            );
+        }
+    }
+
+    // QA scenario 4
+    #[test]
+    fn thread_errors_give_the_normalized_form_and_never_the_rejected_url() {
+        let r = with_links(r#"{threads: ["https://AmpCode.com:443/threads/T-x"]}"#);
+        let errors = link_errors(&r);
+        assert_eq!(errors.len(), 1, "{:?}", r.errors);
+        assert!(errors[0].contains("links.threads[0]"), "{errors:?}");
+        assert!(
+            errors[0].contains("https://ampcode.com/threads/T-x"),
+            "{errors:?}"
+        );
+        assert!(!errors[0].contains("AmpCode.com:443"), "{errors:?}");
+
+        for (yaml, secret) in [
+            (
+                r#"{threads: ["https://ampcode.com/threads/T-x?token=s3cret#m"]}"#,
+                "s3cret",
+            ),
+            (r#"{threads: ["https://u:s3cret@h.example/x"]}"#, "s3cret"),
+            (r#"{threads: ["http://h.example/s3cret"]}"#, "s3cret"),
+            (
+                r#"{threads: ["https://h.example/a", "https://h.example/a"]}"#,
+                "h.example",
+            ),
+            (r#"{threads: [{"https://h/x?t=s3cret": b}]}"#, "s3cret"),
+            (r#"{tickets: ["s3cret,"], s3cret: [1]}"#, "s3cret"),
+            (r#"{"https://h/x?t=s3cret": [1]}"#, "s3cret"),
+            (
+                r#"{threads: [{"https://h/x?t=s3cret": 1, "https://h/x?t=s3cret": 2}]}"#,
+                "s3cret",
+            ),
+            (
+                r#"{"https://h/x?t=s3cret": [1], "https://h/x?t=s3cret": [2]}"#,
+                "s3cret",
+            ),
+            (r#"{"https://h/x?t=s3cret": {a: 1, a: 2}}"#, "s3cret"),
+        ] {
+            let r = with_links(yaml);
+            let errors = link_errors(&r);
+            assert!(!errors.is_empty(), "{yaml}");
+            assert!(
+                r.errors.iter().all(|e| !e.contains(secret)),
+                "{yaml}: {:?}",
+                r.errors
+            );
+        }
+        let r = with_links(r#"{threads: ["https://ampcode.com/threads/T-x?token=s3cret#m"]}"#);
+        assert!(has(&r.errors, "links.threads[0]"), "{:?}", r.errors);
+        // A repeated key fails the YAML parse; the error keeps the position.
+        let r =
+            with_links(r#"{threads: [{"https://h/x?t=s3cret": 1, "https://h/x?t=s3cret": 2}]}"#);
+        assert!(
+            has(&r.errors, "links.threads[0] repeats a key"),
+            "{:?}",
+            r.errors
+        );
+        let r = with_links(r#"{"https://h/x?t=s3cret": [1], "https://h/x?t=s3cret": [2]}"#);
+        assert!(has(&r.errors, "links repeats a key"), "{:?}", r.errors);
     }
 
     #[test]

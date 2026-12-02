@@ -84,12 +84,81 @@ pub fn split(text: &str) -> Option<FrontMatter<'_>> {
 /// The front matter as JSON. YAML anchors, aliases and tags are refused, as
 /// the server refuses them in claims.
 pub fn parse(yaml: &str, file: &str) -> Result<Value> {
-    let value: serde_yaml_ng::Value = serde_yaml_ng::from_str(yaml)
-        .map_err(|e| anyhow!("{file}: the front matter is not valid YAML: {e}"))?;
+    let value: serde_yaml_ng::Value = serde_yaml_ng::from_str(yaml).map_err(|e| {
+        anyhow!(
+            "{file}: the front matter is not valid YAML: {}",
+            yaml_error(&e)
+        )
+    })?;
     if !value.is_mapping() {
         bail!("{file}: the front matter is not a YAML mapping");
     }
     to_json(value).with_context(|| format!("{file}: unsupported front matter"))
+}
+
+/// serde_yaml_ng's message, except that an error at or under `links` keeps
+/// only the path's `tickets` or `threads` and index: its message and the
+/// rest of its path can quote a key written inside `links`, such as a
+/// thread URL with a token in its query.
+fn yaml_error(error: &serde_yaml_ng::Error) -> String {
+    let message = error.to_string();
+    let Some(at) = links_path(&message) else {
+        return message;
+    };
+    // serde_yaml_ng reads an integer beyond 64 bits as u128 or i128, which
+    // its Value refuses. Only a ticket that is itself that integer, with
+    // nothing after its index in the path, is told to quote it.
+    let too_big = message.contains("integer `")
+        && (message.contains("` as u128,") || message.contains("` as i128,"));
+    let is_ticket = at.starts_with("links.tickets[") && message.starts_with(&format!("{at}:"));
+    let (problem, fix) = if message.contains("duplicate entry") {
+        ("repeats a key", "; delete the duplicate")
+    } else if too_big && is_ticket {
+        (
+            "is a number in YAML, too large to read,",
+            ", but tickets are strings; quote it, such as \"291\"",
+        )
+    } else {
+        ("cannot be read", "; fix the YAML there")
+    };
+    match error.location() {
+        Some(l) => format!(
+            "{at} {problem} at line {} column {}{fix}",
+            l.line(),
+            l.column()
+        ),
+        None => format!("{at} {problem}{fix}"),
+    }
+}
+
+/// The part of the path that starts `message` that names no key written
+/// inside `links`, such as `links.threads[0]`, or `None` when the path is
+/// not under `links`.
+fn links_path(message: &str) -> Option<String> {
+    let rest = message.strip_prefix("links")?;
+    if !rest.starts_with(['.', '[', ':']) {
+        return None;
+    }
+    let mut path = "links".to_owned();
+    for key in [".tickets", ".threads"] {
+        let Some(rest) = rest
+            .strip_prefix(key)
+            .filter(|r| r.starts_with(['.', '[', ':']))
+        else {
+            continue;
+        };
+        path.push_str(key);
+        let index = rest
+            .strip_prefix('[')
+            .and_then(|r| r.split_once(']'))
+            .map(|(i, _)| i)
+            .filter(|i| !i.is_empty() && i.bytes().all(|b| b.is_ascii_digit()));
+        if let Some(index) = index {
+            path.push_str(&format!("[{index}]"));
+        }
+        break;
+    }
+    Some(path)
 }
 
 fn to_json(value: serde_yaml_ng::Value) -> Result<Value> {

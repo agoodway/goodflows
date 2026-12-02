@@ -277,6 +277,13 @@ pub fn render(event: &Value, out: &mut impl Write) -> Result<()> {
                 provenance(&v["source"])
             )?;
             writeln!(out, "Change requests: {}", linked(&v["change_requests"]))?;
+            if let Some(links) = v["links"].as_object() {
+                for (key, label) in [("tickets", "Tickets"), ("threads", "Threads")] {
+                    if let Some(items) = links.get(key).filter(|i| i.is_array()) {
+                        writeln!(out, "{label}: {}", list(items))?;
+                    }
+                }
+            }
             writeln!(out, "Files:")?;
             for file in v["files"].as_array().into_iter().flatten() {
                 writeln!(out, "  {}", s(&file["path"]))?;

@@ -549,6 +549,13 @@ fn ci(value: &Value, path: &Path) -> Check {
     Ok(())
 }
 
+/// The upload check for a record's `links` value alone, reported under
+/// `links` as [`validate`] reports it. `goodflows change validate` holds a
+/// change's `links` to the same check.
+pub fn check_links(value: &Value) -> Result<(), Violation> {
+    links(value, &Path::Key(&Path::Body, "links"))
+}
+
 /// The rules goodflows_web shares: thread URLs already in normalized form
 /// with RFC 3986 host and path characters, tickets unique ignoring ASCII
 /// case, and each list 1 to 32 entries.

@@ -432,6 +432,71 @@ fn the_agent_guide_points_at_schema_list() {
     }
 }
 
+// add-change-links QA scenario 7
+#[test]
+fn the_agent_guide_documents_change_links() {
+    let output = Project::new("").run(&["agents"]);
+    success(&output);
+    let guide = stdout(&output);
+    let start = guide
+        .find("## Goodflows changes: `goodflows-change/1`")
+        .unwrap();
+    let section = &guide[start..];
+    let section = &section[..section[3..].find("\n## ").map_or(section.len(), |i| i + 3)];
+    let section = section.split_whitespace().collect::<Vec<_>>().join(" ");
+    for part in [
+        "`links`",
+        "the one optional key",
+        "`tickets`",
+        "`threads`",
+        "1 to 32",
+        "1 to 64 bytes of printable ASCII other than a space or comma",
+        "ignoring ASCII case",
+        "normalized form",
+        "leading zero",
+    ] {
+        assert!(section.contains(part), "{part}: {section}");
+    }
+}
+
+// add-change-links QA scenarios 8, 9 and 10 (D11): the shipped skill states
+// each rule from D5, D7, D8, D12 and D14.
+#[test]
+fn gf_change_write_records_its_planning_thread_in_links() {
+    let p = Project::new("");
+    install(&p, &[]);
+    let skill = p.read(".agents/skills/gf-change-write/SKILL.md");
+    for part in [
+        // D5 and how the URL is read.
+        "links.threads",
+        "AMP_CURRENT_THREAD_ID",
+        "AMP_THREAD_ID",
+        "AMP_URL",
+        "never a subagent's or parent thread's",
+        "only when the user named one",
+        "never a tracker URL",
+        // D7.
+        "after the URLs already listed",
+        "32 entries",
+        "Never remove or reorder",
+        // D8.
+        "write no thread",
+        "do not ask the user for a thread URL",
+        // D12.
+        "0.12.0 and older",
+        "upgrade goodflows",
+        "keep any `links` already in `change.md` unchanged",
+        "reports `unknown field links`: leave that error",
+        "fix every error except `unknown field links`",
+        "printable ASCII other than a space or comma",
+        // D14.
+        "Never drop an entry",
+        "normalized form",
+    ] {
+        assert!(skill.contains(part), "{part}");
+    }
+}
+
 #[test]
 fn cr_validate_warns_about_server_only_claims_rules_without_failing() {
     let p = Project::new("");

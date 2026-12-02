@@ -101,6 +101,18 @@ decisions:
     by: agent
     why: "D7 says it never removes entries, and its own validate step must pass; the normalized form is the only fix that cannot change which thread a link points to"
     rejected: [drop failing entries, leave them and stop]
+  - id: D15
+    question: Which YAML decides whether a ticket reads as a number?
+    answer: "goodflows's own YAML 1.2 parser, the one change validate reads change.md with; it reads unquoted 291 and 0x1F as numbers, and unquoted 1_000, 12:30 and yes as strings"
+    by: agent
+    why: "Found while building: the requirement said a ticket that YAML reads as a number, without saying which YAML, and YAML 1.1 parsers read 1_000 and 12:30 as numbers too. D10's answer names the CLI's YAML, so the requirement now names it"
+    rejected: [name YAML 1.1's number forms as well]
+  - id: D16
+    question: Does printable ASCII in a ticket include the space?
+    answer: "No; a ticket is printable ASCII other than a space or a comma, the `!` to `~` range the upload check accepts"
+    by: agent
+    why: "Found while building: the requirement said printable ASCII other than a comma, which reads as allowing a space, but D1 says exactly the upload check's rules, and that check, the guide and the skill refuse a space. The requirement now says so"
+    rejected: [allow a space in a ticket]
 left_to_builder:
   - "The wording of every new error, with the bar that each names the field and position at fault and what to do next: an unquoted integer in tickets says to quote it, a leading-zero all-digit ticket says quoting does not help, and a thread URL that has a normalized form says to write that form. A non-integer number such as 1.5 keeps failing with today's unreadable front matter error."
   - "Whether validate reuses the run upload check in reporting::run_contract or builds on crate::links directly, as long as both apply the same rules."

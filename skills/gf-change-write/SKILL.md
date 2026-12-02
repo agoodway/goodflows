@@ -127,6 +127,24 @@ left_to_builder:
   - how each requirement is tested is the builder's, with the bar that breaking the behavior of any Must scenario fails an automated test.
 - The body: `## Why` in the user's terms, `## Context` with how things work today (it may name today's code), and `## Approaches` with the ways considered, what each trades off, and which was picked. Approaches is the only record of the approach, so do not also make it a decision, and do not restate the decisions in the body.
 
+### links
+
+`links` is the one optional front matter key. It lets the change's page in goodflows web link back to the threads that planned it and its tickets:
+
+```yaml
+links:
+  threads: ["https://ampcode.com/threads/T-3bb6cad7-8c04-413a-b23c-5fca67cd4f7b"]
+  tickets: ["GOO-500"]
+```
+
+First check that the installed goodflows accepts `links`: it does when the `goodflows-change/1` section of `goodflows agents` describes `links`. goodflows 0.12.0 and older do not. When it does not, add no `links` entries, keep any `links` already in `change.md` unchanged, and tell the user to upgrade goodflows to record the planning thread and tickets. When `change.md` already has `links`, `goodflows change validate` in step 4 reports `unknown field links`: leave that error, tell the user it clears once goodflows is upgraded, and fix every other error. Otherwise:
+
+- **The planning thread.** Read the current thread's ID from `AMP_CURRENT_THREAD_ID`, else `AMP_THREAD_ID`. It must be `T-` followed by a lowercase UUID. Its URL is `<origin>/threads/<id>`, where the origin is `AMP_URL` (an `https` URL with a host and no path, query or fragment) or `https://ampcode.com` when `AMP_URL` is unset. This is the thread the user is planning in, never a subagent's or parent thread's: read the variables in the session that talks with the user, not in a subagent. Add the URL to `links.threads` after the URLs already listed, unless it is already listed or the list has 32 entries. Never remove or reorder entries.
+- **Outside Amp.** When neither variable holds a thread ID, or `AMP_URL` is not a usable origin, write no thread for the current thread, and do not ask the user for a thread URL. When that leaves `links` with no entries, leave the key out.
+- **Tickets.** Add a ticket to `links.tickets` only when the user named one, such as GOO-500. Write the ticket ID, never a tracker URL. A ticket is 1 to 64 bytes of printable ASCII other than a space or comma, unique ignoring ASCII case; quote it in YAML. Skip, with a note to the user, a ticket that breaks this rule or is only digits with a leading zero, such as `007`.
+- **Existing entries.** Never drop an entry already in `links`. When `goodflows change validate` reports a thread URL that is not in normalized form, replace it with the normalized form the error gives, which points to the same thread. Report any other failing entry to the user and leave it for them to fix.
+- The `links` you write must pass `goodflows change validate`. Write no `links` key at all rather than an empty one.
+
 ### Spec deltas: `specs/<capability>/spec.md`
 
 One file per capability, in the headings `goodflows change archive` merges into the durable spec: `## ADDED Requirements`, `## MODIFIED Requirements`, `## REMOVED Requirements`, `## RENAMED Requirements`. Use only the headings you need.
@@ -167,7 +185,7 @@ No `TBD` or `TODO` anywhere. Every `Refs:` id and `covers` target exists. A smal
 
 ## 4. Check and hand over
 
-1. **Validate.** Run `goodflows change validate <id>` when `goodflows change --help` lists it, and fix every error. Otherwise check the rules in section 3 yourself and tell the user the validator is not in their goodflows yet. Either way, run `goodflows cr validate goodflows/changes/<id>/qa-scenarios.md`.
+1. **Validate.** Run `goodflows change validate <id>` when `goodflows change --help` lists it, and fix every error except `unknown field links` on a goodflows that does not accept `links` (see `### links`). Otherwise check the rules in section 3 yourself and tell the user the validator is not in their goodflows yet. Either way, run `goodflows cr validate goodflows/changes/<id>/qa-scenarios.md`.
 2. **Review and patch.** Run the review check from `review-check-prompt.md` in a fresh subagent first, so the other two checks read a change without mistakes; it reports mistakes in structure, consistency and claims about the code, one row per finding. Re-read a file before you edit it.
    - `has_question: false`: apply the fix. Before fixing a claim about the code, search the code yourself to confirm it. Skip a fix whose text no longer matches, and say so.
    - `has_question: true`: apply the `recommended` option and record it as a `by: agent` decision whose `why` says why it beat the alternatives. When the answer depends on what the user wants and nothing they said points one way, apply nothing and keep the finding for the user's round in step 5.
