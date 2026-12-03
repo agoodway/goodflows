@@ -208,6 +208,39 @@ fn installed_gf_change_build_ship_refuses_a_pass_the_artifact_check_did_not_give
     );
 }
 
+/// Scenario 17 of add-change-artifacts: the installed gf-change-land shows
+/// each artifact the intent set cites in the item the person approves, and
+/// recommends nothing when one does not match, was replaced, or cannot be
+/// viewed.
+#[test]
+fn installed_gf_change_land_shows_cited_artifacts_before_the_intent_set_is_approved() {
+    let p = Project::new("");
+    success(&install(&p, &[], &[]));
+    let land = p.read(".agents/skills/gf-change-land/SKILL.md");
+    let start = land
+        .find("## 4. Present one round\n")
+        .expect("gf-change-land has step 4");
+    let rest = &land[start + 1..];
+    let step = &rest[..rest.find("\n## ").unwrap_or(rest.len())];
+    let section = &step[step
+        .find("**Artifacts the intent set cites.**")
+        .expect("step 4 covers the artifacts the intent set cites")..];
+    assert_holds(
+        "gf-change-land, step 4",
+        section,
+        &[
+            "approving the set approves every mockup and bug screenshot it cites",
+            "`git show <packet head>:<change dir>/artifacts/<path>`",
+            "Compute its SHA-256",
+            "A mismatch means the set cites bytes the change does not hold: recommend nothing",
+            "Show each image as a Markdown image",
+            "under the scenario numbers that cite it",
+            "the artifact was replaced after the person approved it: write the old file from that commit too, show both, and recommend nothing",
+            "When you cannot view a cited artifact, say which one and recommend nothing for the set",
+        ],
+    );
+}
+
 #[test]
 fn skills_install_harness_flag_unknown_fallback_and_ambiguity() {
     let p = Project::new("");

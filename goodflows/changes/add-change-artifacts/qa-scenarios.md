@@ -113,6 +113,13 @@ scenarios:
       - capability: "change-skills"
         requirement: "gf-change-build ship never uploads a pass the artifact check failed"
         implied: true
+  - id: 17
+    name: "Land shows cited artifacts before the intent set is approved"
+    priority: must
+    covers:
+      - capability: "change-skills"
+        requirement: "gf-change-land shows cited artifacts before the intent set is approved"
+        implied: true
   - id: 15
     name: "A pk_ key cannot download artifacts"
     priority: should
@@ -264,6 +271,13 @@ Run these against a GoodFlows Web server with add-change-artifacts and an object
 
 1. After the local QA check fails a scenario against its mockup, give the ship step a verify run from the project's verify skill that marks that scenario passed.
    - Expect: no run is uploaded, and `held.md` holds that scenario's question.
+
+### 17. Land shows cited artifacts before the intent set is approved (Must)
+
+1. Open a change request for `add-login` whose intent set waits for approval, and run `gf-change-land` on it.
+   - Expect: the intent set's item shows `login-mockup.png` and `bug/error.png` inline, each with the scenarios that cite it and that its SHA-256 matches its citation.
+2. Replace `login-mockup.png` and its citation after the set was approved in gf-change-write, push, and run `gf-change-land` again.
+   - Expect: the item shows the old and new mockup and gives no recommendation for the set.
 
 ### 15. A pk_ key cannot download artifacts (Should)
 

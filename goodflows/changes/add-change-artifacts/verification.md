@@ -1,39 +1,41 @@
 ---
 format: goodflows-verification/1
 change: add-change-artifacts
-base: e5a143f760ef8b366e0f2ed8f3ce4460ccb9432a
+base: dc06a06a7987328ba302203fd3f4aa9d9326369d
 deltas:
-  "change-skills": 7d724159f1bbd2878bf10de897fb5550b5b21e8c04f33fd20b73ae3105de49f1
+  "change-skills": 22c4c6639d22fd53896ebb10b62daf68a91fb23d56dfd4a35b4e688847de7ab6
   "change-validation": 432c4f17f49b03470bf767b3867d3078ac2e8c7ba6eaa2a75f661baf84e7b588
   "stored-changes": 9165354f86e613eedf96ee1ee6db4d003b7f1646bb4fc5853df937a25c75fb63
 files:
-  "README.md": 808e9c85e5ba9deb2ccf50c38fb35c5bbb94d723e59755fde42c60b45de9600e
-  "skills/gf-change-build/SKILL.md": 81dfcb210caad8d0de924122ee58c94b27ff7d1afe6df9cebbd8265c213d8399
+  "README.md": eb1e99a5f148d43ee5d4a6c97dd7da65c474a6cf23bff6388e6e673176e1752e
+  "skills/gf-change-build/SKILL.md": 5cc8526a2d70b09183d5825f18ac7b1a9bdabdbcc9ffbf93218437931cb3c3f0
   "skills/gf-change-build/artifacts-prompt.md": 4c88f9f060de6ac6f9f0c2617708407ccb58f02939599915c0367d0d8af0fafb
   "skills/gf-change-build/build-prompt.md": 610cabd6b18621a90d6e841f7afa78872c98494045925c4f52b0a4ce2b38ff2f
   "skills/gf-change-build/fix-prompt.md": f6e269c5af17fade99c39d1fb1d0a276b94495773dee4e19cc53eefcd59dc709
   "skills/gf-change-build/ship-prompt.md": 70b6c222c27819f8b157f80cee3610b71cf7279fb6ab47ffd0a4d131a81ddc97
   "skills/gf-change-build/verify-prompt.md": 5c5fa966e453848791d244eebc8edc0f49aaec276b301b1c41ad6833c21313db
-  "skills/gf-change-write/SKILL.md": 58122d58d9619f9b13543ecf96f2c860135b97ba0672f52615799c9813b6e97f
-  "src/agents_guide.md": 5c2581e31cd26522b8c4ab8b18880df3493f2c0271bf66ceba894f18d51001c6
-  "src/change_requests/api.rs": caa82999d635dd84e2573e75cfe887fce8dc40109eff557eb80a4da61ba46eb0
+  "skills/gf-change-land/SKILL.md": c37156343dcd938ee59be580c5f056952ebcf9c2626e63aa609bcea9822c5291
+  "skills/gf-change-write/SKILL.md": 0a53ac17ade3354ebfda89bf44662334d43d7afface3063f8123af406719ce3d
+  "src/agents_guide.md": 5faeb82de65c12d574d4a7442acb5b29e8d5d77410b7907e25c11216fd1211b6
+  "src/change_requests/api.rs": 1c2437d4ae96766601226f78fc2dca5bde5dc5b08fa0bc547f9f06f397f7e7f6
   "src/change_requests/changes.rs": d5f784b22ecc75087514421a98239e38419ae9abdb9808bac590d4af735bcaf7
-  "src/change_requests/mod.rs": 3a7c5000987d533a5c8496413eccb8d9b54a8b24cbe8a5add75d52351ad1057c
+  "src/change_requests/mod.rs": a98793967bef5ddb446c645580a6ab955167014b2cebddaaaf635eda262a71f1
   "src/change_requests/stored.rs": 7e5cc2d970648cc02004bb9436adfce9671f512f7c5110b2088e8844267ce525
   "src/change_requests/verify_run.rs": 9230afe3405e4db43f7b6602281cc75a426af5575b7c86e9c150eaacf1daa168
-  "src/output/change_requests.rs": 38a6f4e2e9f95adde2d0c16913227c0c31c8685c173f78c55f887d2045cce0de
-  "src/skills.rs": 18c8cc381c66695e8cc30ce9b8d420c88d2d2e96bd12b3660df758e34f9b7c76
-  "tests/agents.rs": 0eb20883e277dc6d4f847b8aaee89d99b1ec77ff8830d7fa89bc50e3c3f1f7af
+  "src/output/change_requests.rs": 736037251c824fe82b0533cb71982fcf3b8f902552c14de10bedd36a0bfe13c8
+  "src/skills.rs": 963175d0b68c767f51202696e06295505234b75ef1a67cad10b619551a911899
+  "tests/agents.rs": 5c1cc1bff458b9043ffd5c6677a64b57494449547f7dd4956c7771785c82bd2f
   "tests/stored_changes.rs": 74b235bde4415443433756a820394bfe4c5487b4b0ced74b5f06169cfdede71d
 open:
   - "scenario 16 | not_verified | .goodflows/build/add-change-artifacts/verify-qa-1.md | Not driven: needs the ship step given artifact-checks.md with a failed scenario and a verify run that passes it | Recommend: a person drives it (tbrewer, item 4); the skill-text test covers the prompt"
   - "scenario 16 | question | .goodflows/build/add-change-artifacts/verify-4.md | Scenario 16 drives only the failed case; should it gain a step for a run that passes a scenario the QA check held as not_verified (needs qa-scenarios.md edited and the intent set approved again)? | Recommend: none; the skill-text test covers it"
   - "gf-change-build ship never uploads a pass the artifact check failed | question | .goodflows/build/add-change-artifacts/verify-4.md | The requirement's name still says only \"failed\" though its text now covers \"could not check\"; rename it and scenario 16's covers entry? | Recommend: none"
+  - "scenario 17 | not_verified | skills/gf-change-land/SKILL.md | Not driven: needs gf-change-land run on a change request whose intent set cites artifacts and waits for approval | Recommend: a person drives it; installed_gf_change_land_shows_cited_artifacts_before_the_intent_set_is_approved covers the skill text"
 ---
 
 # Verification: add-change-artifacts
 
-Seven verifier reports, the production-risk review and two close gates cover this change. Nothing in them is still open except the three held items above.
+Seven verifier reports, the production-risk review and two close gates cover this change. Nothing in them is still open except the held items above. D60, its gf-change-land requirement and scenario 17 came after those reports, at tbrewer's request; no verifier has read them.
 
 ## What each verifier checked
 
@@ -55,5 +57,7 @@ The owner accepted the skill-text tests as the check for scenarios 13 and 14. No
 - **Scenario 14.** gf-change-build's verify step compares a built page with a cited mockup. `installed_gf_change_build_verify_compares_captures_with_cited_artifacts` checks it.
 
 ## Not verified
+
+- **Scenario 17.** gf-change-land shows the artifacts the intent set cites before the person approves it. No agent drove it. Only `installed_gf_change_land_shows_cited_artifacts_before_the_intent_set_is_approved` checks the skill text. Adding it changed `qa-scenarios.md`, so the intent set needs approval again.
 
 - **Scenario 16.** The ship step refuses to upload a pass that the artifact check failed or could not give. A person still has to drive it, with an agent run of the ship step given a failed `artifact-checks.md`. Until then only `installed_gf_change_build_ship_refuses_a_pass_the_artifact_check_did_not_give` checks the prompt. The scenario's steps cover only the failed case, so the not_verified case rests on that test alone. Whether to add a step for it is one of the held questions.

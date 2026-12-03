@@ -362,6 +362,12 @@ decisions:
     by: user
     why: "Found while building: D49 covered only a failed check, so a run could still report a pass for a mockup nobody compared, the risk D48 names. tbrewer accepted the recommendation."
     rejected: ["Refuse only a run the check failed"]
+  - id: D60
+    question: How does gf-change-land show the artifacts an intent set cites when a person approves it?
+    answer: "In the intent set's item: each cited file from the change directory at the packet head, checked against its citation's SHA-256, images shown inline with the scenarios that cite them. It recommends nothing for the set when a cited file does not match its citation, was replaced since gf-change-write, or cannot be viewed."
+    by: user
+    why: "Found while building: a citation pins the artifact's bytes (D5), so approving the set approves the mockups it cites, and the approval step showed only the scenario text. tbrewer asked for the step."
+    rejected: ["Show only the scenario text and its digest"]
 left_to_builder:
   - "Wording of errors a person reads, with the bar that each names the input or state at fault (the change id, the artifact path, the version) and what to do next."
   - "How each requirement is tested, with the bar that breaking the behavior of any Must scenario fails an automated test."

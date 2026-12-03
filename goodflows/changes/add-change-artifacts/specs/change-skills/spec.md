@@ -15,3 +15,7 @@ The QA scenarios check in the verify step of the `gf-change-build` skill SHALL l
 ### Requirement: gf-change-build ship never uploads a pass the artifact check failed
 Refs: D49, D59, A1
 The ship step of the `gf-change-build` skill SHALL NOT upload a verify run that marks passed a scenario the local QA check failed, or could not check because it could not view the cited artifact or its capture, against a cited artifact; it SHALL stop with that scenario's question held in `held.md`.
+
+### Requirement: gf-change-land shows cited artifacts before the intent set is approved
+Refs: D60, D5, A1
+The scenario-set approval item of the `gf-change-land` skill SHALL show each artifact the intent set cites, read from the change directory at the packet head, with whether its SHA-256 matches its citation, images inline, and the scenarios that cite it. It SHALL give no recommendation for the set when a cited artifact does not match its citation, was replaced since gf-change-write, or cannot be viewed.
