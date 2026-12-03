@@ -152,6 +152,18 @@ fn data(id: &str, v: &Version) -> Value {
            "pushed_at": pushed_at(v), "source": v.source, "pushed_by": {"user_id": "u1"}})
 }
 
+/// The version's `links` as goodflows_web stores them from change.md's
+/// front matter, null when it has none.
+fn version_links(v: &Version) -> Value {
+    let text = v.files["change.md"].as_str().unwrap();
+    let yaml = text.split("---\n").nth(1).unwrap_or_default();
+    serde_yaml_ng::from_str::<Value>(yaml)
+        .ok()
+        .and_then(|fields| fields.get("links").cloned())
+        .filter(Value::is_object)
+        .unwrap_or(Value::Null)
+}
+
 /// The version's files as the server sends them: `[{path, text}]` by path.
 fn file_list(v: &Version) -> Value {
     json!(v
@@ -272,6 +284,7 @@ fn store(state: Shared, page: usize) -> Mock {
                     let latest = versions.last().unwrap();
                     let mut out = data(id, latest);
                     out["files"] = file_list(latest);
+                    out["links"] = version_links(latest);
                     out["change_requests"] = links(&state, id);
                     reply(200, json!({"data": out}))
                 }
@@ -304,6 +317,7 @@ fn store(state: Shared, page: usize) -> Mock {
                     Some((v, latest)) => {
                         let mut out = data(id, v);
                         out["files"] = file_list(v);
+                        out["links"] = version_links(v);
                         out["latest_status"] = json!(latest.status);
                         reply(200, json!({"data": out}))
                     }
@@ -1622,4 +1636,182 @@ fn stored_change_commands_follow_the_change_request_conventions() {
         );
     }
     assert_eq!(read_dir(&dir), local);
+}
+
+const THREAD: &str = "https://ampcode.com/threads/T-3bb6cad7-8c04-413a-b23c-5fca67cd4f7b";
+
+/// `change.md` of `id` with `links: <yaml>` added to its front matter.
+fn with_links(id: &str, status: &str, yaml: &str) -> String {
+    change_md(id, status).replace(
+        "left_to_builder: [The form]\n",
+        &format!("left_to_builder: [The form]\nlinks: {yaml}\n"),
+    )
+}
+
+// QA scenarios 1, 2 and 6 (add-change-links)
+#[test]
+fn links_are_pushed_shown_and_checked_before_sending() {
+    let p = checkout();
+    let dir = write_change(&p, "add-login");
+    let state = Shared::default();
+    let mock = store(state.clone(), 50);
+
+    // Without links, show says nothing about them and the JSON carries null.
+    success(&run(&p, &mock, &["change", "push", "add-login"]));
+    let text = run(&p, &mock, &["change", "show", "add-login"]);
+    success(&text);
+    let text = stdout(&text);
+    for word in ["Tickets", "Threads", "Links", "links"] {
+        assert!(!text.contains(word), "{word}: {text}");
+    }
+    let shown = run(&p, &mock, &["--json", "change", "show", "add-login"]);
+    success(&shown);
+    assert_eq!(event(&shown)["links"], Value::Null);
+
+    // A token URL is named by position and never echoed, in text or JSON,
+    // nor when it is a key YAML finds repeated.
+    for (yaml, at) in [
+        (
+            r#"{threads: ["https://ampcode.com/threads/T-x?token=s3cret#m"]}"#,
+            "links.threads[0]",
+        ),
+        (
+            r#"{threads: [{"https://h/x?t=s3cret": 1, "https://h/x?t=s3cret": 2}]}"#,
+            "links.threads[0] repeats a key",
+        ),
+        (
+            r#"{"https://h/x?t=s3cret": [1], "https://h/x?t=s3cret": [2]}"#,
+            "links repeats a key",
+        ),
+    ] {
+        std::fs::write(
+            dir.join("change.md"),
+            with_links("add-login", "proposed", yaml),
+        )
+        .unwrap();
+        let before = mock.requests().len();
+        for output in [
+            p.run(&["change", "validate", "add-login"]),
+            p.run(&["change", "validate", "add-login", "--json"]),
+            run(&p, &mock, &["change", "push", "add-login"]),
+            run(&p, &mock, &["--json", "change", "push", "add-login"]),
+        ] {
+            assert_eq!(code(&output), 1);
+            let all = format!("{}{}", stdout(&output), stderr(&output));
+            assert!(all.contains(at), "{yaml}: {all}");
+            assert!(!all.contains("s3cret"), "{yaml}: {all}");
+        }
+        assert_eq!(mock.requests().len(), before);
+    }
+
+    // Malformed links: push exits 1 and sends nothing.
+    std::fs::write(
+        dir.join("change.md"),
+        with_links("add-login", "proposed", r#"{tickets: ["GOO,2"]}"#),
+    )
+    .unwrap();
+    let before = mock.requests().len();
+    let output = run(&p, &mock, &["change", "push", "add-login"]);
+    assert_eq!(code(&output), 1);
+    assert!(
+        stderr(&output).contains("links.tickets[0]"),
+        "{}",
+        stderr(&output)
+    );
+    assert_eq!(mock.requests().len(), before);
+    assert_eq!(state.lock().unwrap().changes["add-login"].len(), 1);
+
+    // Well-formed links validate, push, and come back from show.
+    let links = format!(r#"{{tickets: ["GOO-291", "eng-7"], threads: ["{THREAD}"]}}"#);
+    std::fs::write(
+        dir.join("change.md"),
+        with_links("add-login", "proposed", &links),
+    )
+    .unwrap();
+    success(&p.run(&["change", "validate", "add-login"]));
+    success(&run(&p, &mock, &["change", "push", "add-login"]));
+    let shown = run(&p, &mock, &["--json", "change", "show", "add-login"]);
+    success(&shown);
+    assert_eq!(
+        event(&shown)["links"],
+        json!({"tickets": ["GOO-291", "eng-7"], "threads": [THREAD]})
+    );
+    let text = run(&p, &mock, &["change", "show", "add-login"]);
+    success(&text);
+    let text = stdout(&text);
+    for part in ["GOO-291", "eng-7", THREAD] {
+        assert!(text.contains(part), "{part}: {text}");
+    }
+    // An older version without links still shows none.
+    let old = run(
+        &p,
+        &mock,
+        &["change", "show", "add-login", "--version", "1"],
+    );
+    success(&old);
+    assert!(!stdout(&old).contains("GOO-291"), "{}", stdout(&old));
+}
+
+// QA scenario 5 (add-change-links)
+#[test]
+fn push_checks_links_in_an_archived_change() {
+    let p = checkout();
+    let state = Shared::default();
+    let mock = store(state.clone(), 50);
+    let archived = p
+        .dir
+        .join("goodflows/changes/archive/2026-12-02-try-archived");
+    let mut files = change_files("try-archived", "archived");
+    files.insert(
+        "change.md".into(),
+        with_links(
+            "try-archived",
+            "archived",
+            r#"{threads: ["https://ampcode.com/threads/T-x/"], tickets: ["GOO 1"]}"#,
+        ),
+    );
+    write_files(&archived, &files);
+    let output = run(&p, &mock, &["change", "push", "try-archived"]);
+    assert_eq!(code(&output), 1);
+    assert!(
+        stderr(&output).contains("links.tickets[0]"),
+        "{}",
+        stderr(&output)
+    );
+    assert!(posts(&mock).is_empty());
+    assert_eq!(
+        code(&run(&p, &mock, &["change", "show", "try-archived"])),
+        1
+    );
+
+    // A thread URL that is not normalized is caught too, without echoing it.
+    std::fs::write(
+        archived.join("change.md"),
+        with_links(
+            "try-archived",
+            "archived",
+            r#"{threads: ["https://ampcode.com/threads/T-x?token=s3cret"]}"#,
+        ),
+    )
+    .unwrap();
+    let output = run(&p, &mock, &["--json", "change", "push", "try-archived"]);
+    assert_eq!(code(&output), 1);
+    let all = format!("{}{}", stdout(&output), stderr(&output));
+    assert!(all.contains("links.threads[0]"), "{all}");
+    assert!(!all.contains("s3cret"), "{all}");
+    assert!(posts(&mock).is_empty());
+
+    std::fs::write(
+        archived.join("change.md"),
+        with_links(
+            "try-archived",
+            "archived",
+            r#"{threads: ["https://ampcode.com/threads/T-x/"], tickets: ["GOO-1"]}"#,
+        ),
+    )
+    .unwrap();
+    success(&run(&p, &mock, &["change", "push", "try-archived"]));
+    let shown = run(&p, &mock, &["--json", "change", "show", "try-archived"]);
+    success(&shown);
+    assert_eq!(event(&shown)["links"]["tickets"], json!(["GOO-1"]));
 }

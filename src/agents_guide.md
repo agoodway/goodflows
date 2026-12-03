@@ -126,7 +126,7 @@ A change is planned before code in `goodflows/changes/<id>/` (`<id>` is
 1-64 characters of a-z, 0-9 and -) and linked with `cr open --change <id>`.
 It holds every decision the builder cannot make alone, and nothing else:
 
-- `change.md`: YAML front matter with exactly these keys, then prose (why,
+- `change.md`: YAML front matter with these required keys, then prose (why,
   context, the approaches considered). `format: goodflows-change/1`; `id`
   (the directory name); `status` (`proposed`, `approved` or `archived`);
   `size` (`small` or `project`); `door` (`one_way` or `two_way`);
@@ -136,6 +136,16 @@ It holds every decision the builder cannot make alone, and nothing else:
   `{id, text}`); `decisions` (lists of `{id, question, answer, by, why}`
   plus optional `rejected`, a list of strings; `by` is `user` or `agent`);
   `left_to_builder` (strings). Goal and decision ids share one namespace.
+  `links` is the one optional key: the threads that planned the change and
+  its tickets, which the server stores with each pushed version. It is a
+  mapping with `tickets`, `threads` or both, each a list of 1 to 32
+  strings, under the rules a workflow run's `links` follow. A ticket is 1 to
+  64 bytes of printable ASCII other than a space or comma, such as
+  `GOO-291`, unique ignoring ASCII case; quote one made only of digits,
+  such as `"291"`, and do not use one of only digits with a leading zero,
+  such as `007`, quoted or not. A thread is an `https` URL with no user
+  name, query or fragment, already in normalized form (lowercase host, no
+  default port, a path), listed once. `links` with no value is an error; leave the key out instead.
 - `specs/<capability>/spec.md`: a delta with `## ADDED Requirements`,
   `## MODIFIED Requirements`, `## REMOVED Requirements` (each holding
   `### Requirement: <name>` blocks) and `## RENAMED Requirements` (pairs of
