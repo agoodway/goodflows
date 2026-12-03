@@ -1,7 +1,7 @@
 ---
 format: goodflows-change/1
 id: add-change-links
-status: approved
+status: archived
 size: small
 door: one_way
 capabilities: [goodflows-changes, stored-changes]
