@@ -3,6 +3,7 @@
 //! untrusted: strings pass through [`visible`].
 
 use super::visible;
+use crate::change_requests::untouched;
 use anyhow::Result;
 use serde_json::Value;
 use std::io::Write;
@@ -38,6 +39,7 @@ pub fn renders(kind: &str) -> bool {
             | "verify_run"
             | "review_packet"
             | "review_answer"
+            | "review_reapply"
             | "review_policy"
             | "review_policy_versions"
             | "calibration"
@@ -342,6 +344,7 @@ pub fn render(event: &Value, out: &mut impl Write) -> Result<()> {
             next_cursor(event, out)?;
         }
         "review_packet" => packet(event, out)?,
+        "review_reapply" => reapplied(event, out)?,
         "change_request_tasks" => {
             let tasks = event["tasks"].as_array().cloned().unwrap_or_default();
             if tasks.is_empty() {
@@ -1087,6 +1090,25 @@ fn packet(event: &Value, out: &mut impl Write) -> Result<()> {
     let items = packet["items"].as_array().cloned().unwrap_or_default();
     writeln!(out, "\n## Items to answer ({})", items.len())?;
     let head = packet["head"].as_str();
+    let choices: Vec<_> = items.iter().filter_map(untouched).collect();
+    let untouched_count = choices.iter().filter(|c| c.is_ok()).count();
+    let by_id = choices.len() - untouched_count;
+    if let Some(head) = head.filter(|_| untouched_count > 0) {
+        writeln!(
+            out,
+            "\n{} untouched since {} earlier answer (same paths, same content): `goodflows cr reapply -n {number} --untouched --head {}`",
+            count(untouched_count, "item is", "items are"),
+            if untouched_count == 1 { "its" } else { "their" },
+            visible(head)
+        )?;
+    }
+    if by_id > 0 {
+        writeln!(
+            out,
+            "\n{} an earlier answer that can be re-applied but changed or may have changed since; read each and re-apply it by id.",
+            count(by_id, "more item has", "more items have")
+        )?;
+    }
     for item in &items {
         writeln!(out, "\n### {}: {}\n", s(&item["kind"]), s(&item["message"]))?;
         writeln!(out, "- id: `{}`", s(&item["id"]))?;
@@ -1095,8 +1117,15 @@ fn packet(event: &Value, out: &mut impl Write) -> Result<()> {
             let carried = &answer["carried_from"];
             writeln!(
                 out,
-                "- answered: {}{}{}",
+                "- answered: {}{}{}{}{}",
                 s(&answer["answer"]),
+                // Servers with re-apply send `reapplied_from` on every
+                // answer; older ones keep their line unchanged.
+                answer["option"]
+                    .as_str()
+                    .filter(|_| answer.get("reapplied_from").is_some())
+                    .map(|o| format!(" `{}`", visible(o)))
+                    .unwrap_or_default(),
                 answer["note"]
                     .as_str()
                     .map(|n| format!(" ({})", visible(n)))
@@ -1109,9 +1138,11 @@ fn packet(event: &Value, out: &mut impl Write) -> Result<()> {
                     )
                 } else {
                     String::new()
-                }
+                },
+                reapplied_from(&answer["reapplied_from"])
             )?;
         }
+        earlier_answer(number, &item["id"], &item["earlier_answer"], head, out)?;
         item_data(&item["data"], out)?;
         for answer in item["answers"].as_array().into_iter().flatten() {
             let answer = s(answer);
@@ -1126,6 +1157,181 @@ fn packet(event: &Value, out: &mut impl Write) -> Result<()> {
                 s(&item["id"]),
                 head.map(|h| format!(" --head {}", visible(h)))
                     .unwrap_or_default()
+            )?;
+        }
+    }
+    Ok(())
+}
+
+fn count(n: usize, one: &str, many: &str) -> String {
+    format!("{n} {}", if n == 1 { one } else { many })
+}
+
+/// Who gave an answer: the user, or the key when no user is named.
+fn answered_by(by: &Value) -> String {
+    match (&by["user_id"], &by["key_id"]) {
+        (user, _) if !user.is_null() => format!("user {}", s(user)),
+        (_, key) if !key.is_null() => format!("key {}", s(key)),
+        _ => "unknown".to_owned(),
+    }
+}
+
+/// `; re-applied from head …` for an answer whose `reapplied_from` is an
+/// object, else nothing.
+fn reapplied_from(from: &Value) -> String {
+    if !from.is_object() {
+        return String::new();
+    }
+    format!(
+        "; re-applied from head `{}`, first answered by {} at {}",
+        short(&from["head"]),
+        answered_by(&from["answered_by"]),
+        s(&from["answered_at"])
+    )
+}
+
+/// The item's earlier answer, what changed since, and the command to
+/// re-apply it or why it cannot be.
+fn earlier_answer(
+    number: &Value,
+    id: &Value,
+    earlier: &Value,
+    head: Option<&str>,
+    out: &mut impl Write,
+) -> Result<()> {
+    if !earlier.is_object() {
+        return Ok(());
+    }
+    let answer = &earlier["answer"];
+    writeln!(
+        out,
+        "- earlier answer: {}{}{} by {} at head `{}`{}",
+        s(&answer["answer"]),
+        answer["option"]
+            .as_str()
+            .map(|o| format!(" `{}`", visible(o)))
+            .unwrap_or_default(),
+        answer["note"]
+            .as_str()
+            .map(|n| format!(" ({})", visible(n)))
+            .unwrap_or_default(),
+        answered_by(&answer["answered_by"]),
+        short(&answer["head"]),
+        reapplied_from(&answer["reapplied_from"])
+    )?;
+    let since = &earlier["changed_since"];
+    let history = if since.is_object() {
+        let commits = since["commits"].as_u64();
+        let commits = commits.map_or_else(
+            || format!("{} commits", s(&since["commits"])),
+            |n| count(n as usize, "commit", "commits"),
+        );
+        let paths = since["item_paths"].as_array().map(|paths| {
+            paths
+                .iter()
+                .map(|p| format!("`{}`", s(p)))
+                .collect::<Vec<_>>()
+                .join(", ")
+        });
+        let verdict = match (&since["item_paths_changed"], paths) {
+            (Value::Bool(false), Some(paths)) => format!("its paths ({paths}) did not change"),
+            (Value::Bool(true), Some(paths)) => format!("its paths ({paths}) changed"),
+            (_, None) => "it has no paths to compare".to_owned(),
+            (_, Some(paths)) => format!("whether its paths ({paths}) changed is unknown"),
+        };
+        format!("{commits}; {verdict}")
+    } else {
+        "history was rewritten (the earlier head is not in this head's history)".to_owned()
+    };
+    let content = match &earlier["content_changed"] {
+        Value::Bool(false) => "its content did not change",
+        Value::Bool(true) => "its content changed",
+        _ => "whether its content changed is unknown",
+    };
+    writeln!(out, "- since then: {history}; {content}")?;
+    if earlier["reapplicable"] == Value::Bool(true) {
+        writeln!(
+            out,
+            "- `goodflows cr reapply -n {number} {}{}`",
+            s(id),
+            head.map(|h| format!(" --head {}", visible(h)))
+                .unwrap_or_default()
+        )?;
+    } else {
+        let reason = &earlier["not_reapplicable_reason"];
+        let why = match reason.as_str() {
+            Some("kind") => {
+                "answers to this kind of item carry or bind to their head and are not re-applied"
+                    .to_owned()
+            }
+            Some("answer") => "only approve and choose answers are re-applied".to_owned(),
+            Some("option_removed") => "the chosen option is no longer offered".to_owned(),
+            Some("answered_at_head") => {
+                "the item already has, or had, an answer at this head".to_owned()
+            }
+            _ => s(reason),
+        };
+        writeln!(out, "- cannot re-apply: {why}")?;
+    }
+    Ok(())
+}
+
+/// `cr reapply`: each answer stored, then the items `--untouched` left out.
+fn reapplied(event: &Value, out: &mut impl Write) -> Result<()> {
+    let answers = event["answers"].as_array().cloned().unwrap_or_default();
+    if answers.is_empty() {
+        writeln!(
+            out,
+            "Nothing re-applied: no item is untouched at head `{}`.",
+            short(&event["head"])
+        )?;
+    } else {
+        writeln!(
+            out,
+            "Re-applied {} at head `{}`:",
+            count(answers.len(), "answer", "answers"),
+            short(&event["head"])
+        )?;
+        for entry in &answers {
+            let answer = &entry["answer"];
+            writeln!(
+                out,
+                "- `{}`: {}{}{}",
+                s(&entry["item_id"]),
+                s(&answer["answer"]),
+                answer["option"]
+                    .as_str()
+                    .map(|o| format!(" `{}`", visible(o)))
+                    .unwrap_or_default(),
+                reapplied_from(&answer["reapplied_from"])
+            )?;
+        }
+    }
+    let skipped = event["skipped"].as_array().cloned().unwrap_or_default();
+    if !skipped.is_empty() {
+        writeln!(
+            out,
+            "\nSkipped (read each in goodflows cr review, then re-apply or answer it by id):"
+        )?;
+        for entry in &skipped {
+            let why = match entry["reason"].as_str() {
+                Some("item_paths_changed") => "its paths changed",
+                Some("item_paths_unknown") => "whether its paths changed is unknown",
+                Some("content_changed") => "its content changed",
+                Some("content_unknown") => "whether its content changed is unknown",
+                Some("history_rewritten") => "history was rewritten since its earlier answer",
+                _ => "",
+            };
+            let why = if why.is_empty() {
+                String::new()
+            } else {
+                format!(" ({why})")
+            };
+            writeln!(
+                out,
+                "- `{}`: {}{why}",
+                s(&entry["item_id"]),
+                s(&entry["reason"])
             )?;
         }
     }
@@ -1359,6 +1565,88 @@ mod tests {
             "`goodflows cr answer -n 42 question:9c1b choose --option <option> --head {}`",
             "a".repeat(40)
         )));
+    }
+
+    #[test]
+    fn packet_shows_earlier_answers_and_counts_untouched_items() {
+        let head = "a".repeat(40);
+        let earlier = |answer: Value,
+                       reapplicable: bool,
+                       reason: Value,
+                       since: Value,
+                       content: Value| {
+            json!({"answer": answer, "reapplicable": reapplicable, "not_reapplicable_reason": reason,
+                   "changed_since": since, "content_changed": content})
+        };
+        let approve = json!({"answer": "approve", "option": null, "note": null, "head": "e".repeat(40),
+            "answered_by": {"user_id": 7, "key_id": 3}, "reapplied_from": null});
+        let since = |changed: Value, paths: Value| json!({"commits": 2, "item_paths": paths, "item_paths_changed": changed});
+        let item = |id: &str, earlier: Value| {
+            json!({"id": id, "kind": "path_match", "message": id,
+            "answers": ["approve"], "answer": null, "earlier_answer": earlier, "data": {}})
+        };
+        let rendered = text(json!({"type": "review_packet", "number": 42, "packet": {
+        "verdict": "needs_review", "head": head, "base": null, "policy_version": 1, "pending": [], "blocked": [],
+        "items": [
+            item("a:1", earlier(approve.clone(), true, Value::Null, since(json!(false), json!(["lib/a.ex"])), json!(false))),
+            item("b:2", earlier(approve.clone(), true, Value::Null, since(json!(true), json!(["lib/b.ex"])), json!(false))),
+            item("q:3", earlier(json!({"answer": "choose", "option": "b", "head": "e".repeat(40),
+                "answered_by": {"user_id": null, "key_id": 3},
+                "reapplied_from": {"answer_id": 1, "head": "f".repeat(40),
+                    "answered_by": {"user_id": 9, "key_id": null}, "answered_at": "2026-11-30T10:00:00Z"}}),
+                true, Value::Null, since(Value::Null, Value::Null), Value::Null)),
+            item("c:4", earlier(approve.clone(), true, Value::Null, since(json!(false), json!(["lib/c.ex"])), json!(true))),
+            item("h:5", earlier(approve.clone(), true, Value::Null, Value::Null, json!(false))),
+            item("r:6", earlier(json!({"answer": "reject", "note": "No", "head": "e".repeat(40),
+                "answered_by": {"user_id": 7}}), false, json!("answer"), since(json!(false), json!(["lib/r.ex"])), json!(false))),
+            item("d:7", earlier(approve, true, Value::Null, since(json!(false), json!(["lib/d.ex"])), json!(false))),
+            item("n:8", Value::Null),
+        ]}}));
+        assert!(rendered.contains(&format!(
+            "## Items to answer (8)\n\n2 items are untouched since their earlier answer (same paths, same content): `goodflows cr reapply -n 42 --untouched --head {head}`\n\n4 more items have an earlier answer"
+        )), "{rendered}");
+        assert!(rendered.contains("- earlier answer: approve by user 7 at head `eeeeeeeeeeee`\n- since then: 2 commits; its paths (`lib/b.ex`) changed; its content did not change\n"), "{rendered}");
+        assert!(
+            rendered.contains(&format!("- `goodflows cr reapply -n 42 b:2 --head {head}`")),
+            "{rendered}"
+        );
+        assert!(rendered.contains("- earlier answer: choose `b` by key 3 at head `eeeeeeeeeeee`; re-applied from head `ffffffffffff`, first answered by user 9 at 2026-11-30T10:00:00Z\n- since then: 2 commits; it has no paths to compare; whether its content changed is unknown\n"), "{rendered}");
+        assert!(
+            rendered.contains("its paths (`lib/c.ex`) did not change; its content changed"),
+            "{rendered}"
+        );
+        assert!(
+            rendered.contains("- since then: history was rewritten"),
+            "{rendered}"
+        );
+        assert!(
+            rendered.contains("- earlier answer: reject (No) by user 7"),
+            "{rendered}"
+        );
+        assert!(
+            rendered.contains("- cannot re-apply: only approve and choose answers are re-applied"),
+            "{rendered}"
+        );
+        assert!(!rendered.contains("cr reapply -n 42 r:6"), "{rendered}");
+        assert_eq!(
+            rendered.matches("- earlier answer:").count(),
+            7,
+            "{rendered}"
+        );
+
+        let answered = text(
+            json!({"type": "review_packet", "number": 42, "packet": {"head": head, "items": [
+            {"id": "q:1", "kind": "question", "message": "q", "answers": [], "earlier_answer": null,
+             "answer": {"answer": "choose", "option": "b", "note": "why", "reapplied_from": {"head": "f".repeat(40),
+                 "answered_by": {"user_id": 9}, "answered_at": "2026-11-30T10:00:00Z"}}},
+            {"id": "q:2", "kind": "question", "message": "q", "answers": [],
+             "answer": {"answer": "choose", "option": "b", "note": null}}]}}),
+        );
+        assert!(answered.contains("- answered: choose `b` (why); re-applied from head `ffffffffffff`, first answered by user 9 at 2026-11-30T10:00:00Z\n"), "{answered}");
+        assert!(
+            answered.contains("- answered: choose\n"),
+            "an older server's answer keeps its line: {answered}"
+        );
     }
 
     fn report() -> Value {

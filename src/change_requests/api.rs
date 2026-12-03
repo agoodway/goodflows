@@ -127,6 +127,18 @@ impl Api {
         url
     }
 
+    /// Whether the server's `/api/v1/openapi` describes `method` on a path
+    /// ending in `suffix`, such as `post` on `/review/reapply`.
+    pub async fn describes(&self, method: &str, suffix: &str) -> Result<bool> {
+        let url = self.target.api("/api/v1/openapi");
+        let (_, spec) = self.exchange(Method::GET, url, Body::None).await?;
+        Ok(spec["paths"].as_object().is_some_and(|paths| {
+            paths
+                .iter()
+                .any(|(path, ops)| path.ends_with(suffix) && ops.get(method).is_some())
+        }))
+    }
+
     pub async fn get(&self, segments: &[&str], query: &[(&str, String)]) -> Result<Value> {
         Ok(self.send(Method::GET, segments, query, Body::None).await?.1)
     }
@@ -144,10 +156,14 @@ impl Api {
         query: &[(&str, String)],
         body: Body,
     ) -> Result<(u16, Value)> {
+        self.exchange(method, self.url(segments, query), body).await
+    }
+
+    async fn exchange(&self, method: Method, url: Url, body: Body) -> Result<(u16, Value)> {
         let command = &self.command;
         let mut request = self
             .client
-            .request(method, self.url(segments, query))
+            .request(method, url)
             .header(header::ACCEPT, "application/json")
             .bearer_auth(self.target.key());
         request = match body {
