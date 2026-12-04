@@ -1,6 +1,6 @@
 ---
 name: verify-goodflows-cli
-description: Builds this checkout's goodflows CLI and drives its change request commands (cr open, cr claims, cr push, cr scenarios, cr runs upload, cr verdict, cr review, cr webhooks, policy, features sync, events, change push|list|show|pull|versions|delete) end to end against a fresh, isolated GoodFlows Web server, in a scratch git checkout, capturing proof under .verify/goodflows-cli/. Use to prove a CLI change that talks to the server works against the real server, not just the mock in tests/change_requests.rs. Replaces goodflows_web's scripts/e2e-cli-smoke.sh for change requests.
+description: Builds this checkout's goodflows CLI and drives its change request commands (cr open, cr claims, cr push, cr scenarios, cr runs upload, cr verdict, cr review, cr webhooks, policy, features sync, events, change push|list|show|pull|versions|delete) end to end against a fresh, isolated GoodFlows Web server with a disposable key that scenarios may rotate or revoke (never the production key), in a scratch git checkout, capturing proof under .verify/goodflows-cli/. Use to prove a CLI change that talks to the server works against the real server, not just the mock in tests/change_requests.rs. Replaces goodflows_web's scripts/e2e-cli-smoke.sh for change requests.
 ---
 
 # Verify the goodflows CLI against GoodFlows Web
@@ -35,9 +35,10 @@ Launch does this:
 2. Runs `cargo build`; the binary is `target/debug/goodflows`.
 3. Starts versitygw 1.11.0 (downloaded once to `~/.cache/verify-goodflows-cli/` and checked against its SHA-256) on a free port in 4500–4599, with a `verify-artifacts` bucket on local disk, and exports `CACHE_S3_*` so the server stores verify-run evidence there. moto does not return `x-amz-checksum-sha256` on HEAD, which goodflows_web checks before committing a run, and MinIO no longer publishes binaries.
 4. Runs goodflows_web's `control-goodflows launch`. A cold Phoenix compile takes minutes; it waits up to 180 s once compiled.
-5. Mints an `sk_` key for the seeded owner of `Acme Corp` with `Accounts.create_api_key/2`, the function the dashboard's API Keys page calls. This is setup: the API Keys feature belongs to goodflows_web's own skill.
+5. Mints the run's disposable `sk_` key for the seeded owner of `Acme Corp` with `Accounts.create_api_key/2`, the function the dashboard's API Keys page calls. It exists only in this run's database, so scenarios may rotate or revoke it (see [Disposable key](#disposable-key)). This is setup: the API Keys feature belongs to goodflows_web's own skill.
 6. Creates project `verify-cli-<time>` with `POST /api/v1/projects`. Its `default_branch` is `main`.
-7. Makes a scratch checkout under `/tmp/verify-goodflows-cli-$RUN_ID.*`: `main` with one commit pushed to a bare `origin`, and `feat/verify` one commit ahead, with a `goodflows.toml` whose `[reporting] project` is the new project.
+7. Makes the CLI's own `HOME` under `/tmp/verify-goodflows-cli-$RUN_ID.*/home`, whose `.env` holds the run's URL and key, as Amp's `~/.env` does. The orb's real `~/.env` holds the production key, and the CLI reads `~/.env` after a `401`, so `cli` never runs with the orb's `HOME`.
+8. Makes a scratch checkout under `/tmp/verify-goodflows-cli-$RUN_ID.*`: `main` with one commit pushed to a bare `origin`, and `feat/verify` one commit ahead, with a `goodflows.toml` whose `[reporting] project` is the new project.
 
 It is ready when it prints the `export` line. Each launch has its own server, database, project and checkout, so runs do not collide; they share `target/` and goodflows_web's `app/_build`, so do not launch while another agent is compiling either checkout.
 
@@ -66,6 +67,23 @@ $C api cr-1 GET /api/v1/projects/{project}/change-requests/1
 
 Write files into the scratch checkout (claims, scenario sets, run folders) with ordinary shell redirection into `$GF_CHECKOUT`. The feature files give the exact content.
 
+## Disposable key
+
+Never drive the CLI with the production key, the orb's `GOODFLOWS_API_KEY`, or any server but the run's loopback one: rotating or revoking a shared key leaves every other orb's shell sending a dead key until its processes restart. `cli` refuses a `GF_URL` that is not loopback, and doctor checks both the server and the `HOME`.
+
+A scenario that rotates or revokes a key uses these instead of the dashboard:
+
+```bash
+$C key rotate           # mint a new key, revoke the old one; the CLI and HOME/.env both get the new one
+$C key rotate --stale   # the same, but the CLI keeps sending the revoked key, like a shell started before the rotation
+$C key refresh          # the CLI loads the key from HOME/.env, as `amp orb restart-processes` does
+$C key revoke           # revoke the key the CLI sends
+```
+
+`instance.env` (mode 600) keeps the key and its id; no command prints the key. `key rotate --stale` followed by a `cli` command is how to drive the CLI's stale-key hint: a `401` while the run's `HOME/.env` holds a different key.
+
+goodflows_web change request #30 (branch `verify-second-member-and-cli-key`, [thread](https://ampcode.com/threads/T-59b650b4-bd63-4afa-bc34-6607c72e4dd9)) adds a seeded second Acme Corp member and has goodflows_web's own launch mint a disposable key and write it to `cli.env` in its run folder; its `verify-goodflows` skill documents the names. It is not merged yet, so this skill still mints its own key. Once it merges, check the names it landed in that skill, then use its key and member here.
+
 ## Evidence
 
 Every run writes to `.verify/goodflows-cli/$RUN_ID/` at this repository's root; `.verify/` is gitignored. `run.md` holds the full commit SHA, the branch, a clean or dirty working tree with the changed files, the start time, the server URL and goodflows_web revision, and the project. goodflows_web's own run folder (named in `run.md`) keeps the server log, so a `422` can be traced to the server's reason.
@@ -85,6 +103,7 @@ Proof standards:
 - Capture the command and the resulting state: the CLI's output and exit code, and a server read of the stored record (the change request's `head`, the claims document byte for byte, the scenario set's `digest`, the verify run's `status`).
 - Check side effects outside the server too: `cr open` writes the number into the claims file's `cr`, `cr push` pushes to the bare origin (`$C git ls-remote origin`), `--json` stdout stays one JSON event per line.
 - A server `4xx` is a finding, not noise. Quote the CLI's error and the server log line in the feature's result.
+- A Must scenario that needs a person (a dashboard answer, a reload by hand, a real key) is not drivable here; gf-change-write makes it a Should. Report such a step as not run with the missing helper; never drive it by hand.
 - Never paste the `sk_` key into `run.md` or a reply. It dies when cleanup drops the database, and cleanup blanks it in `instance.env`.
 
 ## Cleanup

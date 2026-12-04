@@ -177,6 +177,7 @@ What to put in it:
 - Every requirement is covered by at least one `must` scenario. Use `should` and `could` for the rest. At most 3 scenarios cover one requirement.
 - Each scenario's steps say what a person does and what they should see in terms of behavior, not exact output text.
 - Every Must scenario ends in at least one expected result that a wrong build would fail and someone can check: an exit code, a stored state, a field's value, what is or is not sent. "It works" or "it behaves correctly" is not an expected result.
+- An agent drives every Must scenario, with no person in the loop: this repository's verify skill (`verify-<app>` under `.agents/skills/`) runs it end to end against the isolated server the skill launches. Read the skill and its feature map to check that it reaches each step. A Must step may not need a person to click, answer or approve on a dashboard, reload a plugin or app by hand, use a real or shared credential, or touch production. When a step rotates or revokes a key, it uses the verify run's disposable key. A scenario that needs any of these becomes a Should whose first line says why a person has to drive it, or, when the verify skill only lacks a seed or helper, a follow-up for that skill that you name in the handover. Either way, the requirement it covered still needs a Must: cover it with the part an agent can drive, such as what the CLI sends and the state the isolated server stores.
 - Do not write `coverage` rows; `covers` does that job.
 
 ### Before you go on

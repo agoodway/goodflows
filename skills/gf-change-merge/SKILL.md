@@ -38,7 +38,7 @@ The user names a change id, or the current branch builds one. Work from the bran
 
 ## 1. Find the change request
 
-The user names a change id, a change request number, or neither (the current branch's). Check that `goodflows` is installed, that the config has a `[reporting]` block with a project, that the variable its `token_env` names is set with an `sk_` key (never print it), and that `git check-ignore -q .goodflows/ .verify/` succeeds, so this skill's files never dirty the tree.
+The user names a change id, a change request number, or neither (the current branch's). Check that `goodflows` is installed, that the config has a `[reporting]` block with a project, that the variable its `token_env` names is set with an `sk_` key (never print it), that `~/.env` does not hold a different key (the check in gf-change-land), and that `git check-ignore -q .goodflows/ .verify/` succeeds, so this skill's files never dirty the tree.
 
 - With a change id, use the current branch when its change request links that id, else a local or remote branch named after the id when its change request links it. When neither does, ask the user for the branch or the change request number.
 - `goodflows cr status --json -n <number>` (without `-n` only to find the current branch's number) must show `.change_request` open with a `change_id`. With no linked change, this skill does not apply: say so, and point to `goodflows cr lease --help` and `goodflows cr merged --help`, which describe merging one by hand. Keep `number`, `change_id`, `head` (the head SHA), `source_branch` and the target branch.

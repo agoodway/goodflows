@@ -9,6 +9,7 @@
 #   control-goodflows-cli cli <name> <goodflows args...>   # in the scratch checkout
 #   control-goodflows-cli git <git args...>               # in the scratch checkout
 #   control-goodflows-cli api <name> <METHOD> <path> [json-body]
+#   control-goodflows-cli key rotate [--stale] | revoke | refresh   # the run's disposable key
 #   control-goodflows-cli old-server                      # stub of a released server, no /changes routes
 #   control-goodflows-cli old-cli <name> <goodflows args...>  # cli, against that stub
 #   control-goodflows-cli record <feature-id> <entry-point> <pass|fail> <artifact>...
@@ -66,6 +67,32 @@ load_run() {
 
 web() { RUN_ID=$WEB_RUN_ID "$WEB_DIR/.agents/skills/verify-goodflows/scripts/control-goodflows" "$@"; }
 
+# Mints a private key for the seeded owner of Acme Corp in the run's own
+# database, the way the dashboard's API Keys page does (Accounts.create_api_key/2),
+# and prints "<key id> <token>". Setup, not proof.
+mint_key() {
+  (cd "$1/app" && env -u PHX_HOST BRANCH_DB="$2" MIX_ENV=dev mix run -e '
+    alias GoodFlows.{Accounts, Repo}
+    user = Accounts.get_user_by_email("user@example.com")
+    account = Repo.get_by!(Accounts.Account, name: "Acme Corp")
+    {:ok, {key, token}} =
+      Accounts.create_api_key(Accounts.get_account_user(user, account), %{
+        "name" => "verify-goodflows-cli", "type" => "private"})
+    IO.puts("KEY=" <> key.id <> " " <> token)' 2>>"$3" | sed -n 's/^KEY=//p')
+}
+
+revoke_key() {
+  (cd "$WEB_DIR/app" && env -u PHX_HOST BRANCH_DB="$GF_BRANCH_DB" MIX_ENV=dev mix run -e '
+    {:ok, _} = GoodFlows.Repo.get!(GoodFlows.Accounts.ApiKey, "'"$1"'") |> GoodFlows.Accounts.revoke_api_key()
+    IO.puts("REVOKED")' 2>>"$run_dir/mint-key.log" | grep -qx REVOKED)
+}
+
+# Replaces one NAME=value line in instance.env without echoing the value.
+set_instance() { sed -i "/^$1=/d" "$run_dir/instance.env" && printf '%s=%s\n' "$1" "$2" >>"$run_dir/instance.env"; }
+
+# The run's HOME/.env, as Amp's sandbox manager writes ~/.env.
+write_home_env() { printf "# verify-goodflows-cli run home\nGOODFLOWS_URL='%s'\nGOODFLOWS_API_KEY='%s'\n" "$GF_URL" "$1" >"$GF_HOME/.env"; chmod 600 "$GF_HOME/.env"; }
+
 cmd_launch() {
   local web_dir=${GOODFLOWS_WEB_DIR:-$repo/../goodflows_web}
   [[ -x "$web_dir/.agents/skills/verify-goodflows/scripts/control-goodflows" ]] ||
@@ -115,15 +142,11 @@ cmd_launch() {
 
   # Setup, not proof: the key is minted the way the dashboard's API Keys page
   # does it (Accounts.create_api_key/2), as goodflows_web's CLI smoke does.
-  local key
-  key=$(cd "$web_dir/app" && env -u PHX_HOST BRANCH_DB="$GF_BRANCH_DB" MIX_ENV=dev mix run -e '
-    alias GoodFlows.{Accounts, Repo}
-    user = Accounts.get_user_by_email("user@example.com")
-    account = Repo.get_by!(Accounts.Account, name: "Acme Corp")
-    {:ok, {_key, token}} =
-      Accounts.create_api_key(Accounts.get_account_user(user, account), %{
-        "name" => "verify-goodflows-cli", "type" => "private"})
-    IO.puts("TOKEN=" <> token)' 2>"$run_dir/mint-key.log" | sed -n 's/^TOKEN=//p')
+  # The disposable key: it lives only in this run's database, so scenarios
+  # may rotate or revoke it (`key ...`) without touching any other orb.
+  local minted key key_id
+  minted=$(mint_key "$web_dir" "$GF_BRANCH_DB" "$run_dir/mint-key.log")
+  key_id=${minted%% *} key=${minted#* }
   [[ $key == sk_* ]] || die "could not mint an sk_ key; see $run_dir/mint-key.log"
 
   local project="verify-cli-${stamp,,}"
@@ -138,6 +161,10 @@ cmd_launch() {
   local scratch checkout
   scratch=$(mktemp -d "/tmp/verify-goodflows-cli-$run_id.XXXX")
   checkout="$scratch/checkout"
+  # The CLI's HOME: the orb's own ~/.env holds the production key, which a
+  # run must never read, so the CLI reads this run's .env instead.
+  GF_HOME="$scratch/home" GF_URL=$web_url
+  mkdir -m 700 "$GF_HOME" && write_home_env "$key"
   git init -q --bare "$scratch/origin.git"
   git init -q -b main "$checkout"
   (
@@ -161,6 +188,9 @@ GF_PROJECT=$project
 GF_SCRATCH=$scratch
 GF_CHECKOUT=$checkout
 GF_SHA=$sha
+GF_HOME=$GF_HOME
+GF_BRANCH_DB=$GF_BRANCH_DB
+GOODFLOWS_API_KEY_ID=$key_id
 GF_S3_PID=$s3_pid
 GF_S3_DIR=$s3_dir
 GF_S3_URL=http://127.0.0.1:$s3_port
@@ -202,6 +232,8 @@ cmd_doctor() {
   check "the key reads project $GF_PROJECT" bash -c "[[ \$(curl -s -o /dev/null -w '%{http_code}' \
     -H 'Authorization: Bearer $GOODFLOWS_API_KEY' $GF_URL/api/v1/projects/$GF_PROJECT) == 200 ]]"
   check "scratch checkout $GF_CHECKOUT exists" test -d "$GF_CHECKOUT/.git"
+  check "the server is this run's loopback server, not production" bash -c "[[ '$GF_URL' =~ ^http://(127\\.0\\.0\\.1|localhost): ]]"
+  check "the CLI's HOME is the run's own ($GF_HOME)" test -f "$GF_HOME/.env"
   check "versitygw $GF_S3_PID serves $GF_S3_URL" bash -c "kill -0 $GF_S3_PID 2>/dev/null && (exec 3<>/dev/tcp/127.0.0.1/${GF_S3_URL##*:})"
   return $ok
 }
@@ -213,7 +245,8 @@ cmd_cli() {
   shift
   mkdir -p "$run_dir/cli"
   printf 'goodflows %s\n' "$*" >"$out.cmd"
-  (cd "$GF_CHECKOUT" && GOODFLOWS_URL=${cli_url:-$GF_URL} GOODFLOWS_API_KEY=$GOODFLOWS_API_KEY NO_COLOR=1 \
+  [[ $GF_URL =~ ^http://(127\.0\.0\.1|localhost): ]] || die "GF_URL is not this run's loopback server; never drive another server"
+  (cd "$GF_CHECKOUT" && HOME=$GF_HOME GOODFLOWS_URL=${cli_url:-$GF_URL} GOODFLOWS_API_KEY=$GOODFLOWS_API_KEY NO_COLOR=1 \
     "$binary" "$@") >"$out.stdout" 2>"$out.stderr" || code=$?
   echo "$code" >"$out.exit"
   echo "exit $code  ($out.stdout)"
@@ -293,6 +326,40 @@ cmd_api() {
   jq -c . "$out.json" 2>/dev/null || cat "$out.json"
 }
 
+# The disposable key. rotate mints a new key, revokes the old one and writes
+# the new one to the run's HOME/.env and to instance.env, as rotating a key
+# in Amp's settings and restarting the orb's processes would. rotate --stale
+# leaves instance.env on the revoked key, like a shell started before the
+# rotation; refresh then loads the key from HOME/.env, as
+# `amp orb restart-processes` does. revoke revokes the key in use. No key is printed.
+cmd_key() {
+  load_run
+  case ${1:-} in
+    rotate)
+      local minted
+      minted=$(mint_key "$WEB_DIR" "$GF_BRANCH_DB" "$run_dir/mint-key.log")
+      [[ ${minted#* } == sk_* ]] || die "could not mint an sk_ key; see $run_dir/mint-key.log"
+      revoke_key "$GOODFLOWS_API_KEY_ID" || die "could not revoke key $GOODFLOWS_API_KEY_ID; see $run_dir/mint-key.log"
+      write_home_env "${minted#* }"
+      set_instance GF_HOME_KEY_ID "${minted%% *}"
+      if [[ ${2:-} != --stale ]]; then
+        set_instance GOODFLOWS_API_KEY "${minted#* }"
+        set_instance GOODFLOWS_API_KEY_ID "${minted%% *}"
+      fi
+      echo "control-goodflows-cli: revoked key $GOODFLOWS_API_KEY_ID, minted ${minted%% *}${2:+ (the CLI still sends the revoked key)}" >&2 ;;
+    revoke)
+      revoke_key "$GOODFLOWS_API_KEY_ID" || die "could not revoke key $GOODFLOWS_API_KEY_ID; see $run_dir/mint-key.log"
+      echo "control-goodflows-cli: revoked key $GOODFLOWS_API_KEY_ID" >&2 ;;
+    refresh)
+      local key
+      key=$(. "$GF_HOME/.env" && printf %s "$GOODFLOWS_API_KEY")
+      set_instance GOODFLOWS_API_KEY "$key"
+      [[ -n ${GF_HOME_KEY_ID:-} ]] && set_instance GOODFLOWS_API_KEY_ID "$GF_HOME_KEY_ID"
+      echo "control-goodflows-cli: the CLI now sends the key in $GF_HOME/.env" >&2 ;;
+    *) die "usage: key rotate [--stale] | revoke | refresh" ;;
+  esac
+}
+
 cmd_record() {
   load_run
   [[ $# -ge 3 ]] || die "usage: record <feature-id> <entry-point> <pass|fail> <artifact>..."
@@ -327,7 +394,7 @@ cmd_cleanup() {
 command=${1:-}
 shift || true
 case $command in
-  launch | doctor | cli | git | api | record | finish | cleanup) "cmd_$command" "$@" ;;
+  launch | doctor | cli | git | api | key | record | finish | cleanup) "cmd_$command" "$@" ;;
   old-server | old-cli) "cmd_${command//-/_}" "$@" ;;
   *) sed -n '2,20p' "${BASH_SOURCE[0]}" | sed 's/^# \{0,1\}//'; exit 2 ;;
 esac
