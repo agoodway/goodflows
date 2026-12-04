@@ -17,7 +17,7 @@ Build it:
 - When the code must do something the spec does not say, such as a fallback, a limit, a refusal or a field, and a user or another system would notice it, update the delta as you go under "Who owns the spec": change the text of the requirement already in the delta that covers it, and record a by: agent decision whose why starts with "Found while building:", cited on its Refs: line. Write the requirement text and the decision through the gs-unslop skill when it is installed; it changes wording only, never an id, a name or SHALL. When no requirement in the delta covers the behavior, or the edit is otherwise a person's, set it aside and report the question with the requirement text you would recommend.
 - Run the tests that cover what you changed, and fix what fails.
 
-Do not commit, push, archive, or run goodflows cr commands. Do not edit qa-scenarios.md, add, remove or rename a requirement, or rename or remove a spec scenario.
+Do not commit, push, archive, or run goodflows cr commands. Do not add, remove or rename a requirement, or rename or remove a spec scenario. The only edit you may make to qa-scenarios.md is adding a scenario that covers a requirement already in the delta, removing, demoting and rewording no existing scenario, recorded as a by: agent decision whose why starts with "Found while building:"; set aside any other edit to it.
 
 Write to <REPORT>: what you built for each requirement with file paths, the tests you added and that you watched each fail first, every delta edit and the decision id it added, and each set-aside with the question and what you would recommend. End the file with the same block you return. Then end with exactly this block:
 

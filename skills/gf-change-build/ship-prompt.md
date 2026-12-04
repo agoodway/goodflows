@@ -12,7 +12,7 @@ Change no code, spec, test or scenario. A failing scenario or workflow is a resu
 This round must also supply: <VERDICT_ROWS>.
 
 1. The tree must be clean and HEAD must hold the build. When the branch has no change request, first run goodflows cr open --change <CHANGE_ID> --title "<TITLE>". Push with goodflows cr push -- <git push arguments, such as -u origin HEAD>; a plain git push leaves the server on the old head.
-2. When goodflows cr scenarios list shows no intent set, upload <CHANGE_DIR>/qa-scenarios.md with goodflows cr scenarios upload <file>.
+2. When goodflows cr scenarios list shows no intent set, or its current version's digest is not the SHA-256 of <CHANGE_DIR>/qa-scenarios.md (the build added a covering scenario), upload that file with goodflows cr scenarios upload <file> --json. For an approved or archived change it pushes the change first and asks the server to approve the set from it; copy the event's change_approval into your report: recorded, or its reason, shown as the server sent it. Never approve the set yourself.
 3. When the policy requires a workflow (goodflows policy get --effective), run it at HEAD through the run-ci skill with reporting history on, so the server receives the run for this head.
 4. From the clean tree at HEAD, drive the intent set through the verify skill's run mode, unless a run folder for HEAD already exists (above). The run lists only non-empty evidence files; an empty capture is not evidence. goodflows cr validate <run folder>, then goodflows cr runs upload <run folder>.
 5. When the branch changed files under a feature map's directory, or the verdict reports unmapped_area or feature_index_missing, follow gs-maintain-verification-skill, then goodflows features validate and goodflows features sync. A feature file change is committed and pushed with goodflows cr push, and then steps 3 and 4 run again for the new head.
@@ -32,6 +32,7 @@ URL: <url from goodflows cr status --json, or none when it is null>
 BRANCH: <the branch pushed>
 HEAD: <sha pushed>
 VERDICT: pending|blocked|needs_review|mergeable
+CHANGE_APPROVAL: <approved from change <id> version <n>, or not approved: <reason>, or no upload this round>
 REASONS:
 - <rule> | <subject> | <message>
 REVIEW:

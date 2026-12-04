@@ -433,6 +433,9 @@ pub enum ScenariosCommand {
 approval. Each scenario's section digest covers its heading under ## Scenarios (### 3. Name, or
 #### 3. Name under a group heading) up to the next heading at its level or higher. A diff set
 whose revision ends +dirty is refused. Results never go into the set: upload them with cr runs upload.
+An intent set whose change is approved or archived in the checkout, with exactly these bytes as its
+qa-scenarios.md, is approved from the change: the change is pushed first and the server records the
+approval; the output says whether it did, or why not.
 
 Examples:
   goodflows cr scenarios upload               # the default diff set (goodflows cr path --json)
@@ -2164,16 +2167,55 @@ async fn scenarios(ctx: &Ctx<'_>, command: &ScenariosCommand) -> Result<u8> {
             let sections = markdown::sections(&text, &set.ids, &shown)?;
             let digest = markdown::sha256_hex(text.as_bytes());
             let number = ctx.number(*pick).await?;
-            let (status, body) = ctx
+            let mut approval = match (set.source.as_str(), &set.change) {
+                ("intent", Some(change)) => Some(approval_from_change(ctx, change, &text).await?),
+                _ => None,
+            };
+            let requested = approval.as_ref().is_some_and(|a| a["requested"] == true);
+            let segments = ["change-requests", &number.to_string(), "scenario-sets"];
+            let mut body = json!({"content": text, "sections": sections});
+            if requested {
+                body["approval"] = json!("change");
+            }
+            let sent = ctx
                 .api
-                .send(
-                    Method::POST,
-                    &["change-requests", &number.to_string(), "scenario-sets"],
-                    &[],
-                    Body::Json(json!({"content": text, "sections": sections})),
-                )
-                .await?;
+                .send(Method::POST, &segments, &[], Body::Json(body.clone()))
+                .await;
+            // A server older than approval from a change may refuse the field.
+            let (sent, unsupported) = match sent {
+                Err(error)
+                    if requested
+                        && (HttpError::of(&error, 400).is_some()
+                            || HttpError::of(&error, 422).is_some()) =>
+                {
+                    body.as_object_mut().map(|b| b.remove("approval"));
+                    let sent = ctx
+                        .api
+                        .send(Method::POST, &segments, &[], Body::Json(body))
+                        .await?;
+                    (sent, true)
+                }
+                sent => (sent?, false),
+            };
+            let (status, body) = sent;
             let version = data(body, "scenarios upload")?;
+            if let Some(approval) = approval.as_mut().filter(|_| requested) {
+                match version["change_approval"]
+                    .as_object()
+                    .filter(|_| !unsupported)
+                {
+                    Some(answer) => {
+                        let recorded = answer.get("recorded") == Some(&json!(true));
+                        approval["recorded"] = json!(recorded);
+                        approval["reason"] = if recorded {
+                            Value::Null
+                        } else {
+                            answer.get("reason").cloned().unwrap_or(Value::Null)
+                        };
+                    }
+                    None => approval["reason"] = json!("server_unsupported"),
+                }
+            }
             if version["digest"].as_str().is_some_and(|d| d != digest) {
                 bail!(
                     "the server stored digest {} for {shown}, whose SHA-256 is {digest}",
@@ -2190,6 +2232,7 @@ async fn scenarios(ctx: &Ctx<'_>, command: &ScenariosCommand) -> Result<u8> {
                 "version": version["version"],
                 "duplicate": status == 200,
                 "stored": version,
+                "change_approval": approval,
             }))
             .await?;
             Ok(0)
@@ -2271,6 +2314,40 @@ async fn scenarios(ctx: &Ctx<'_>, command: &ScenariosCommand) -> Result<u8> {
             Ok(0)
         }
     }
+}
+
+/// Whether an intent set upload asks the server to approve the set from
+/// its change: only when the checkout's change is approved or archived and
+/// holds exactly these bytes. The change is pushed first, so the server
+/// stores the version it matches against; a failed push is reported, not
+/// fatal, since the server decides from the versions it already has.
+async fn approval_from_change(ctx: &Ctx<'_>, change: &str, text: &str) -> Result<Value> {
+    let mut approval = json!({"requested": false, "recorded": false, "reason": null,
+                              "change": change, "change_version": null});
+    let top = ctx.git.toplevel().await?;
+    let Ok((dir, _)) = stored::locate(&top, change) else {
+        approval["reason"] = json!("change_not_found");
+        return Ok(approval);
+    };
+    let read = |name: &str| std::fs::read(top.join(&dir).join(name)).ok();
+    let status = read("change.md")
+        .and_then(|bytes| String::from_utf8(bytes).ok())
+        .and_then(|md| changes::front_matter(&md, &dir, &mut Vec::new()))
+        .and_then(|fields| fields["status"].as_str().map(str::to_owned));
+    if !matches!(status.as_deref(), Some("approved" | "archived")) {
+        approval["reason"] = json!("change_not_approved");
+        return Ok(approval);
+    }
+    if read("qa-scenarios.md").as_deref() != Some(text.as_bytes()) {
+        approval["reason"] = json!("content_differs");
+        return Ok(approval);
+    }
+    match stored::push(&ctx.api, &ctx.git, change).await {
+        Ok(pushed) => approval["change_version"] = pushed["version"].clone(),
+        Err(error) => approval["change_push_error"] = json!(format!("{error:#}")),
+    }
+    approval["requested"] = json!(true);
+    Ok(approval)
 }
 
 /// `GET …/scenario-sets`: the current version and versions, newest first,

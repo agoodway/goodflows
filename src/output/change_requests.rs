@@ -84,19 +84,22 @@ pub fn render(event: &Value, out: &mut impl Write) -> Result<()> {
             }
         }
         "change_request_path" => writeln!(out, "{}", s(&event["absolute_path"]))?,
-        "scenario_set" => writeln!(
-            out,
-            "{} {} set of change request #{} as version {} (digest {})",
-            if event["duplicate"] == true {
-                "Already stored:"
-            } else {
-                "Uploaded"
-            },
-            s(&event["source"]),
-            event["number"],
-            s(&event["version"]),
-            s(&event["digest"])
-        )?,
+        "scenario_set" => {
+            writeln!(
+                out,
+                "{} {} set of change request #{} as version {} (digest {})",
+                if event["duplicate"] == true {
+                    "Already stored:"
+                } else {
+                    "Uploaded"
+                },
+                s(&event["source"]),
+                event["number"],
+                s(&event["version"]),
+                s(&event["digest"])
+            )?;
+            change_approval(&event["change_approval"], out)?;
+        }
         "scenario_decision" => {
             let decision = &event["decision"];
             let verb = if decision["decision"] == "reject" {
@@ -905,6 +908,44 @@ fn coverage_line(coverage: &Value, out: &mut impl Write) -> Result<()> {
 /// `cr scenarios list`: each set's versions, newest first, marking the
 /// current one, approved intent and accepted diff versions, and the diff
 /// baseline.
+/// Whether an intent set upload was approved from its change, and why not.
+fn change_approval(approval: &Value, out: &mut impl Write) -> Result<()> {
+    if !approval.is_object() {
+        return Ok(());
+    }
+    let change = s(&approval["change"]);
+    if let Some(error) = approval["change_push_error"].as_str() {
+        writeln!(out, "Could not push change {change}: {}", visible(error))?;
+    }
+    if approval["recorded"] == true {
+        writeln!(
+            out,
+            "Approved from change {change} version {}.",
+            s(&approval["change_version"])
+        )?;
+        return Ok(());
+    }
+    let reason = approval["reason"].as_str().unwrap_or("none given");
+    let why = match reason {
+        "change_not_found" => "the checkout has no such change".to_owned(),
+        "change_not_approved" => "the change's status is not approved or archived".to_owned(),
+        "content_differs" => "the set differs from the change's qa-scenarios.md".to_owned(),
+        "server_unsupported" => "the server does not approve sets from a change".to_owned(),
+        "no_approved_change_version" => {
+            "the server stores no approved version of the change".to_owned()
+        }
+        "approver_forbidden" => "the change's pusher may not approve the set".to_owned(),
+        "digest_rejected" => "a person rejected this set".to_owned(),
+        other => visible(other).into_owned(),
+    };
+    writeln!(
+        out,
+        "Not approved from change {change} ({reason}: {why}); a person approves the set with gf-change-land.",
+        reason = visible(reason)
+    )?;
+    Ok(())
+}
+
 fn scenario_sets(event: &Value, out: &mut impl Write) -> Result<()> {
     for source in event["sources"].as_array().into_iter().flatten() {
         let source = source.as_str().unwrap_or_default();

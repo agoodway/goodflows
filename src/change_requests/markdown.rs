@@ -490,6 +490,8 @@ pub struct ScenarioSet {
     pub ids: Vec<String>,
     /// A diff set whose revision includes uncommitted changes (`+dirty`).
     pub dirty: bool,
+    /// The goodflows change an intent set was written from, when it names one.
+    pub change: Option<String>,
 }
 
 pub fn scenario_set(text: &str, file: &str) -> Result<ScenarioSet> {
@@ -538,7 +540,16 @@ pub fn scenario_set(text: &str, file: &str) -> Result<ScenarioSet> {
     let dirty = fields["revision"]
         .as_str()
         .is_some_and(|r| r.ends_with("+dirty"));
-    Ok(ScenarioSet { source, ids, dirty })
+    let change = fields["change"]
+        .as_str()
+        .filter(|c| !c.is_empty())
+        .map(str::to_owned);
+    Ok(ScenarioSet {
+        source,
+        ids,
+        dirty,
+        change,
+    })
 }
 
 /// One `{id, sha256}` per scenario: the SHA-256 of the scenario's section.

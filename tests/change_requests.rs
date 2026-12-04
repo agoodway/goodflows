@@ -672,6 +672,157 @@ fn scenario_sets_are_uploaded_byte_for_byte_with_section_digests() {
     assert_eq!(request.json(), json!({"digest": sha256(SET.as_bytes())}));
 }
 
+/// A server that stores changes as version 3 and answers an intent set
+/// upload with `answer` as its change_approval when the body asks for it,
+/// or refuses the field with 422 when `refuse` is set.
+fn approval_server(answer: Option<Value>, refuse: bool) -> Mock {
+    Mock::start(move |r, _| {
+        let path = r.path.split('?').next().unwrap();
+        match r.method.as_str() {
+            "GET" if r.path.contains("state=draft") => {
+                ok(json!({"data": [cr(7, "draft", Some("add-login"))], "next_cursor": null}))
+            }
+            "GET" => ok(json!({"data": [], "next_cursor": null})),
+            "POST" if path.ends_with("/changes") => created(
+                json!({"data": {"version": 3, "status": "archived", "replaced_version": 2}}),
+            ),
+            _ => {
+                let asked = r.json().get("approval").is_some();
+                if asked && refuse {
+                    return Reply::Status(
+                        422,
+                        vec![],
+                        json!({"errors": {"approval": ["is invalid"]}}).to_string(),
+                    );
+                }
+                let mut data = json!({"version": 1, "digest": sha256(r.json()["content"].as_str().unwrap().as_bytes()), "source": "intent"});
+                if let (true, Some(answer)) = (asked, &answer) {
+                    data["change_approval"] = answer.clone();
+                }
+                created(json!({"data": data}))
+            }
+        }
+    })
+}
+
+/// An intent set upload asks for approval from its change only when the
+/// checkout's change is approved or archived and holds the same bytes,
+/// pushes the change first, and reports the server's answer, falling back
+/// on servers that refuse or ignore the field.
+#[test]
+fn intent_set_upload_asks_for_approval_from_an_approved_change() {
+    let p = checkout();
+    let archived = p.dir.join("goodflows/changes/archive/2026-12-01-add-login");
+    std::fs::create_dir_all(&archived).unwrap();
+    std::fs::write(
+        archived.join("change.md"),
+        "---\nformat: goodflows-change/1\nid: add-login\nstatus: archived\n---\n",
+    )
+    .unwrap();
+    std::fs::write(archived.join("qa-scenarios.md"), SET).unwrap();
+    std::fs::write(p.dir.join("qa.md"), SET).unwrap();
+    let set = "goodflows/changes/archive/2026-12-01-add-login/qa-scenarios.md";
+    let posts = |mock: &Mock| -> Vec<(String, Value)> {
+        mock.requests()
+            .into_iter()
+            .filter(|r| r.method == "POST")
+            .map(|r| (r.path.rsplit('/').next().unwrap().to_owned(), r.json()))
+            .collect()
+    };
+
+    // Recorded: the change is pushed before the set, which asks for approval.
+    let mock = approval_server(Some(json!({"recorded": true, "reason": null})), false);
+    let output = run(&p, &mock, &["cr", "scenarios", "upload", set, "--json"]);
+    success(&output);
+    let sent = posts(&mock);
+    assert_eq!(
+        sent.iter().map(|(p, _)| p.as_str()).collect::<Vec<_>>(),
+        ["changes", "scenario-sets"]
+    );
+    assert_eq!(sent[1].1["approval"], "change");
+    assert_eq!(
+        last_event(&output)["change_approval"],
+        json!({"requested": true, "recorded": true, "reason": null, "change": "add-login", "change_version": 3})
+    );
+    let text = run(&p, &mock, &["cr", "scenarios", "upload", set]);
+    assert!(
+        stdout(&text).contains("Approved from change add-login version 3."),
+        "{}",
+        stdout(&text)
+    );
+
+    // The server's reason is passed on as sent, an unknown one too.
+    for reason in ["digest_rejected", "some_new_reason"] {
+        let mock = approval_server(Some(json!({"recorded": false, "reason": reason})), false);
+        let output = run(&p, &mock, &["cr", "scenarios", "upload", set]);
+        success(&output);
+        assert!(
+            stdout(&output).contains(&format!("Not approved from change add-login ({reason}")),
+            "{}",
+            stdout(&output)
+        );
+    }
+
+    // A server that refuses the field gets the upload again without it; one
+    // that ignores it leaves the set unapproved. Both succeed.
+    let mock = approval_server(None, true);
+    let output = run(&p, &mock, &["cr", "scenarios", "upload", set, "--json"]);
+    success(&output);
+    let sent = posts(&mock);
+    assert_eq!(sent.len(), 3);
+    assert!(sent[2].1.get("approval").is_none());
+    assert_eq!(
+        last_event(&output)["change_approval"]["reason"],
+        "server_unsupported"
+    );
+    let mock = approval_server(None, false);
+    let output = run(&p, &mock, &["cr", "scenarios", "upload", set, "--json"]);
+    success(&output);
+    assert_eq!(last_event(&output)["change_approval"]["recorded"], false);
+    assert_eq!(
+        last_event(&output)["change_approval"]["reason"],
+        "server_unsupported"
+    );
+
+    // Other bytes than the change's, or a change nobody approved: no push,
+    // no approval field.
+    std::fs::write(p.dir.join("qa.md"), SET.replace("Click", "Press")).unwrap();
+    let mock = approval_server(Some(json!({"recorded": true, "reason": null})), false);
+    let output = run(&p, &mock, &["cr", "scenarios", "upload", "qa.md", "--json"]);
+    success(&output);
+    assert_eq!(posts(&mock).len(), 1);
+    assert_eq!(
+        posts(&mock)[0].1.as_object().unwrap().len(),
+        2,
+        "only content and sections"
+    );
+    assert_eq!(
+        last_event(&output)["change_approval"]["reason"],
+        "content_differs"
+    );
+    std::fs::write(
+        archived.join("change.md"),
+        "---\nformat: goodflows-change/1\nid: add-login\nstatus: proposed\n---\n",
+    )
+    .unwrap();
+    let output = run(&p, &mock, &["cr", "scenarios", "upload", set, "--json"]);
+    success(&output);
+    assert_eq!(
+        last_event(&output)["change_approval"]["reason"],
+        "change_not_approved"
+    );
+    std::fs::remove_dir_all(&archived).unwrap();
+    let output = run(&p, &mock, &["cr", "scenarios", "upload", "qa.md", "--json"]);
+    assert_eq!(
+        last_event(&output)["change_approval"]["reason"],
+        "change_not_found"
+    );
+    assert_eq!(
+        posts(&mock).iter().filter(|(p, _)| p == "changes").count(),
+        0
+    );
+}
+
 /// A change request with only a diff set: the default set file, versions
 /// with the baseline, a comparison from the baseline, and approve pointing
 /// at the review.

@@ -119,7 +119,7 @@ fn archived_dirs(top: &Path, id: &str) -> Result<Vec<String>> {
 
 /// The directory push reads for `id`, relative to the top level, and
 /// whether it is archived.
-fn locate(top: &Path, id: &str) -> Result<(String, bool)> {
+pub(super) fn locate(top: &Path, id: &str) -> Result<(String, bool)> {
     let archived = archived_dirs(top, id)?;
     let active = format!("{CHANGES}/{id}");
     no_symlink(top, &active)?;
@@ -323,7 +323,7 @@ async fn without_routes(api: &Api, error: anyhow::Error) -> anyhow::Error {
     }
 }
 
-async fn push(api: &Api, git: &Git, id: &str) -> Result<Value> {
+pub(super) async fn push(api: &Api, git: &Git, id: &str) -> Result<Value> {
     let top = git.toplevel().await?;
     let (dir, archived) = locate(&top, id)?;
     let files = read_change(&top, &dir, id, archived)?;

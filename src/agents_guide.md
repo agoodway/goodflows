@@ -187,11 +187,25 @@ the text of requirements already in the delta where that text comes from
 `by: agent` decisions or `left_to_builder`, or says nothing about a
 behavior the code needs, without changing a goal or anti-goal; it records
 each edit as a `by: agent` decision whose `why` starts with "Found while
-building:" and keeps `status: approved`. Adding, removing or renaming a
-requirement, editing `qa-scenarios.md` (every added or modified
-requirement needs a Must scenario there), or changing what a `by: user`
-decision, a goal or an anti-goal says goes back to the user, and the
-change is `proposed` until they approve it again.
+building:" and keeps `status: approved`. It may also add a scenario to
+`qa-scenarios.md` that covers a requirement already in the delta, when it
+removes, demotes and rewords no existing scenario, recorded the same way.
+Adding, removing or renaming a requirement, any other edit to
+`qa-scenarios.md` (every added or modified requirement needs a Must
+scenario there), or changing what a `by: user` decision, a goal or an
+anti-goal says goes back to the user, and the change is `proposed` until
+they approve it again.
+
+`goodflows cr scenarios upload` of an intent set whose `change` is an
+`approved` or `archived` change in the checkout with exactly the uploaded
+`qa-scenarios.md` pushes the change first (as `change push` does) and asks
+the server to approve the set from it, so the person's approval of the
+change covers the set. The event's `change_approval` says whether the
+server recorded it, and its `reason` when not: `change_not_found`,
+`change_not_approved` or `content_differs` when the CLI did not ask,
+`server_unsupported` for a server without the feature, or the server's own
+reason, such as `content_differs` or `digest_rejected`. Ask a person to
+approve the set only when the verdict lists `scenario_set_approval`.
 
 `goodflows change verified <id> [--base <rev>]` runs once the code has been
 verified against the change. It writes
