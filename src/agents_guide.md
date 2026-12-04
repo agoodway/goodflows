@@ -50,7 +50,7 @@ these codes:
 
 | `code` | Exit | Meaning |
 |---|---|---|
-| `usage` | `2` | The arguments did not parse or do not go together, such as `--env cannot be used with cr commands`, `--state cannot be used with cr tasks done`, `--base` with `--no-fetch`, a `cr answer` value other than `approve`, `reject`, `request_change` or `choose`, or `cr webhooks add` with stdin that is a terminal, empty, more than one non-empty line, not UTF-8, or longer than 64 KiB |
+| `usage` | `2` | The arguments did not parse or do not go together, such as `--env cannot be used with cr commands`, `--state cannot be used with cr tasks done`, `--base` with `--no-fetch`, a `cr answer` value other than `approve`, `reject`, `request_change` or `choose`, `cr reapply` with no item id and no `--untouched`, with both, with more than 200 ids or with an id named twice, or `cr webhooks add` with stdin that is a terminal, empty, more than one non-empty line, not UTF-8, or longer than 64 KiB |
 | `missing_config`, `config_parse`, `config_invalid` | `2` | The config, as for a run. `cr validate` and `features validate` read no config |
 | `runtime` | `1` | Everything else: no `[reporting]` block, `GOODFLOWS_URL` or `GOODFLOWS_API_KEY` unset, a file that fails its checks, a git failure, or an error from the server |
 
@@ -77,7 +77,22 @@ and exits `1`, so match the conflict in `message`, not `code`. Any other
 | Different Git facts for the head | `cr open`, `cr claims`, `cr push` | That HEAD was reported against the target with another merge base; make a new commit, or retarget, and report again |
 | Different claims for the head | `cr open`, `cr claims` | Claims are fixed per head; commit the change, set the file's `head` to the new HEAD, and upload again |
 | The change request moved to another head | `cr answer` | Read `goodflows cr review` again and answer at the new head |
+| The change request moved to another head | `cr reapply` | Nothing was re-applied; read `goodflows cr review` again and re-apply or answer the items at the new head |
 | `previous_version` is not current | `policy set` | Another write landed first; read `goodflows policy get`, make the change again, and set it |
+
+`cr reapply` is all or nothing. A `422` that refuses some items fails
+with exit `1`, says nothing was re-applied and names each refused id
+with the server's message, which gives its `not_reapplicable_reason`
+(`kind`, `answer`, `option_removed` or `answered_at_head`); drop those ids
+or answer them with `cr answer`, then re-apply the rest. Against a server
+whose `/api/v1/openapi` does not describe the reapply route, it fails
+with exit `1` before posting and says the server does not support
+re-apply yet. `cr reapply --untouched` re-applies only items whose
+`changed_since.item_paths_changed` and `content_changed` are both
+`false`; its `review_reapply` event lists each other re-applicable item
+under `skipped` with `reason` `item_paths_changed`, `item_paths_unknown`,
+`content_changed`, `content_unknown` or `history_rewritten`. Read those
+in `cr review` before re-applying them by id.
 
 `events` without `--follow` fails the same way when the server deleted the
 events after `--after` (`410` with `latest_cursor`): resync from the
@@ -111,7 +126,7 @@ A change is planned before code in `goodflows/changes/<id>/` (`<id>` is
 1-64 characters of a-z, 0-9 and -) and linked with `cr open --change <id>`.
 It holds every decision the builder cannot make alone, and nothing else:
 
-- `change.md`: YAML front matter with exactly these keys, then prose (why,
+- `change.md`: YAML front matter with these required keys, then prose (why,
   context, the approaches considered). `format: goodflows-change/1`; `id`
   (the directory name); `status` (`proposed`, `approved` or `archived`);
   `size` (`small` or `project`); `door` (`one_way` or `two_way`);
@@ -121,6 +136,16 @@ It holds every decision the builder cannot make alone, and nothing else:
   `{id, text}`); `decisions` (lists of `{id, question, answer, by, why}`
   plus optional `rejected`, a list of strings; `by` is `user` or `agent`);
   `left_to_builder` (strings). Goal and decision ids share one namespace.
+  `links` is the one optional key: the threads that planned the change and
+  its tickets, which the server stores with each pushed version. It is a
+  mapping with `tickets`, `threads` or both, each a list of 1 to 32
+  strings, under the rules a workflow run's `links` follow. A ticket is 1 to
+  64 bytes of printable ASCII other than a space or comma, such as
+  `GOO-291`, unique ignoring ASCII case; quote one made only of digits,
+  such as `"291"`, and do not use one of only digits with a leading zero,
+  such as `007`, quoted or not. A thread is an `https` URL with no user
+  name, query or fragment, already in normalized form (lowercase host, no
+  default port, a path), listed once. `links` with no value is an error; leave the key out instead.
 - `specs/<capability>/spec.md`: a delta with `## ADDED Requirements`,
   `## MODIFIED Requirements`, `## REMOVED Requirements` (each holding
   `### Requirement: <name>` blocks) and `## RENAMED Requirements` (pairs of

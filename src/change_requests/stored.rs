@@ -13,7 +13,7 @@
 
 use super::api::{data, explain_conflict, presigned, quoted, Api, Body, HttpError};
 use super::changes::{
-    archived_id, capability_name, check, front_matter, ChangeCommand, StoredStatus, CHANGES,
+    archived_id, capability_name, check, front_matter, links, ChangeCommand, StoredStatus, CHANGES,
 };
 use super::git::Git;
 use super::{markdown, verify_run, COMMIT_RETRIES};
@@ -434,6 +434,9 @@ fn read_change(top: &Path, dir: &str, id: &str, archived: bool) -> Result<Change
                 "{shown} is change {}, not {id}; fix its id and push again",
                 quoted(&fields["id"])
             );
+        }
+        if let Some(problem) = links(&fields, &shown) {
+            bail!("change {id} has errors, so nothing was sent; fix them and push again:\n  {problem}");
         }
     }
     Ok(ChangeDir { files, artifacts })

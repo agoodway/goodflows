@@ -36,6 +36,8 @@ const TIMED_OUT: u8 = 75;
 /// The server's `409` details for a different report at the same head.
 const GIT_FACTS_CONFLICT: &str = "Different Git facts are stored for this head and target";
 const POLICY_CONFLICT: &str = "previous_version is not the current policy version";
+/// Most item ids one `POST review/reapply` takes.
+const MAX_REAPPLY: usize = 200;
 /// The `format` of a review policy document; `policy set` fills it in.
 pub(crate) const POLICY_FORMAT: &str = "review-policy/1";
 const CLAIMS_CONFLICT: &str = "Different claims are stored for this head";
@@ -285,6 +287,36 @@ Examples:
         #[arg(long)]
         note: Option<String>,
         /// The head the answer is for (default: the change request's current head)
+        #[arg(long, value_name = "SHA")]
+        head: Option<String>,
+    },
+    /// Re-apply earlier answers at the head: the items named, or with --untouched every item whose paths and content did not change
+    #[command(
+        after_help = "All or nothing: the server stores every answer or none. Only approve and choose answers given
+at an earlier head can be re-applied; cr review shows each item's earlier answer, what changed
+since, and the command to re-apply it. --untouched never picks an item whose paths or content
+changed, whose change is unknown, or whose earlier head is not in this head's history; it lists
+those as skipped. Needs a server whose /api/v1/openapi describes POST .../review/reapply.
+
+Examples:
+  goodflows cr reapply -n 42 path_match:77de                  # re-apply one item at the current head
+  goodflows cr reapply -n 42 a:1 q:9 --head <SHA>             # two items at that head
+  goodflows cr reapply -n 42 --untouched --head <SHA>         # every untouched item, as cr review counts them"
+    )]
+    Reapply {
+        #[command(flatten)]
+        pick: Pick,
+        /// Item ids from cr review, up to 200, each named once
+        #[arg(
+            value_name = "ITEM_ID",
+            required_unless_present = "untouched",
+            conflicts_with = "untouched"
+        )]
+        item_ids: Vec<String>,
+        /// Every re-applicable item whose paths and content did not change since its earlier answer
+        #[arg(long)]
+        untouched: bool,
+        /// The head to store the answers at (default: the change request's current head; with --untouched, the review packet's head, which this must equal)
         #[arg(long, value_name = "SHA")]
         head: Option<String>,
     },
@@ -1168,6 +1200,21 @@ pub async fn cr(
     {
         return Err(crate::usage("--state cannot be used with cr tasks done"));
     }
+    if let CrCommand::Reapply { item_ids, .. } = command {
+        if item_ids.len() > MAX_REAPPLY {
+            return Err(crate::usage(format!(
+                "cr reapply takes at most {MAX_REAPPLY} item ids, got {}; re-apply them in batches",
+                item_ids.len()
+            )));
+        }
+        let mut seen = std::collections::HashSet::new();
+        if let Some(twice) = item_ids.iter().find(|id| !seen.insert(id.as_str())) {
+            return Err(crate::usage(format!(
+                "cr reapply names item {} twice; name each item once",
+                crate::output::visible(twice)
+            )));
+        }
+    }
     if let CrCommand::Validate { paths } = command {
         // Needs no server.
         let git = Git::new(reporting.map_or("GOODFLOWS_API_KEY", |r| r.token_env.as_str()));
@@ -1331,6 +1378,12 @@ pub async fn cr(
                 .await?;
             Ok(0)
         }
+        CrCommand::Reapply {
+            pick,
+            item_ids,
+            untouched,
+            head,
+        } => reapply(&ctx, *pick, item_ids, *untouched, head.as_deref()).await,
         CrCommand::Tasks {
             pick,
             state,
@@ -1676,6 +1729,7 @@ fn command_name(command: &CrCommand) -> &'static str {
         CrCommand::Runs { .. } => "runs upload",
         CrCommand::Review { .. } => "review",
         CrCommand::Answer { .. } => "answer",
+        CrCommand::Reapply { .. } => "reapply",
         CrCommand::Tasks { .. } => "tasks",
         CrCommand::Merged { .. } => "merged",
         CrCommand::Retarget { .. } => "retarget",
@@ -1692,6 +1746,167 @@ fn command_name(command: &CrCommand) -> &'static str {
             WebhooksCommand::Delete { .. } => "webhooks delete",
         },
     }
+}
+
+/// How `cr reapply --untouched` and `cr review` treat a packet item:
+/// `None` when it has no re-applicable earlier answer, `Some(Ok(()))` when
+/// it is untouched (its earlier head is in this head's history, and neither
+/// its paths nor its content changed since), and otherwise `Some(Err)` with
+/// the reason it is left out. Only the JSON value `false` counts as
+/// unchanged, so every unknown shape is left out.
+pub(crate) fn untouched(item: &Value) -> Option<Result<(), &'static str>> {
+    let earlier = &item["earlier_answer"];
+    if earlier["reapplicable"] != Value::Bool(true) {
+        return None;
+    }
+    let since = &earlier["changed_since"];
+    Some(if !since.is_object() {
+        Err("history_rewritten")
+    } else {
+        match (
+            since.get("item_paths_changed"),
+            earlier.get("content_changed"),
+        ) {
+            (Some(Value::Bool(true)), _) => Err("item_paths_changed"),
+            (Some(Value::Bool(false)), Some(Value::Bool(false))) => Ok(()),
+            (Some(Value::Bool(false)), Some(Value::Bool(true))) => Err("content_changed"),
+            (Some(Value::Bool(false)), _) => Err("content_unknown"),
+            _ => Err("item_paths_unknown"),
+        }
+    })
+}
+
+/// `cr reapply`: post the named items, or the packet's untouched ones, in
+/// one all-or-nothing request, once the server describes the route.
+async fn reapply(
+    ctx: &Ctx<'_>,
+    pick: Pick,
+    item_ids: &[String],
+    untouched_only: bool,
+    head: Option<&str>,
+) -> Result<u8> {
+    let number = ctx.number(pick).await?;
+    let command = ctx.api.command();
+    let (packet_head, ids, skipped) = if untouched_only {
+        let body = ctx
+            .api
+            .get(&["change-requests", &number.to_string(), "review"], &[])
+            .await?;
+        let packet = data(body, "review")?;
+        let mut ids = Vec::new();
+        let mut skipped = Vec::new();
+        for item in packet["items"].as_array().into_iter().flatten() {
+            match untouched(item) {
+                Some(Ok(())) => ids.push(item["id"].as_str().unwrap_or_default().to_owned()),
+                Some(Err(reason)) => skipped.push(json!({"item_id": item["id"], "reason": reason})),
+                None => {}
+            }
+        }
+        let packet_head = packet["head"].clone();
+        if let Some(given) = head.filter(|given| packet_head.as_str() != Some(given)) {
+            bail!(
+                "{command} failed: --head {} is not the review packet's head {}; nothing was re-applied; read goodflows cr review again",
+                crate::output::visible(given),
+                quoted(&packet_head)
+            );
+        }
+        if ids.is_empty() {
+            ctx.emit(
+                json!({"type": "review_reapply", "number": number, "head": packet_head,
+                            "answers": [], "skipped": skipped}),
+            )
+            .await?;
+            return Ok(0);
+        }
+        if packet_head.is_null() {
+            bail!("{command} failed: change request #{number} has no head yet; nothing was re-applied");
+        }
+        if ids.len() > MAX_REAPPLY {
+            bail!(
+                "{command} failed: {} items are untouched, more than the {MAX_REAPPLY} one request takes; nothing was re-applied; re-apply them by id in batches of up to {MAX_REAPPLY}",
+                ids.len()
+            );
+        }
+        (packet_head, ids, skipped)
+    } else {
+        (Value::Null, item_ids.to_vec(), Vec::new())
+    };
+    if !ctx.api.describes("post", "/review/reapply").await? {
+        bail!(
+            "{command} failed: the server does not support re-apply yet (its /api/v1/openapi does not describe POST .../review/reapply); nothing was sent; answer each item with goodflows cr answer"
+        );
+    }
+    let head = match (untouched_only, head) {
+        (true, _) => packet_head,
+        (false, Some(given)) => json!(given),
+        (false, None) => ctx.show(number).await?["head"].clone(),
+    };
+    let response = ctx
+        .api
+        .post(
+            &["change-requests", &number.to_string(), "review", "reapply"],
+            Body::Json(json!({"head": head, "item_ids": ids})),
+        )
+        .await
+        .map_err(|error| {
+            if let Some(message) = HttpError::of(&error, 422)
+                .and_then(|e| refused_items(command, &e.body["errors"], &ids))
+            {
+                return anyhow!(message);
+            }
+            explain_conflict(error, |errors| {
+                (errors.get("head").is_some() && errors.get("error").is_none()).then(|| {
+                    format!(
+                        "{command} failed: change request #{number} moved to head {}; nothing was re-applied; read goodflows cr review again and re-apply or answer the items at the new head",
+                        quoted(&errors["head"])
+                    )
+                })
+            })
+        })?;
+    let stored = data(response, "reapply")?;
+    let Some(stored) = stored.as_array() else {
+        bail!("{command} failed: the server's response is not a list of answers");
+    };
+    let answers: Vec<Value> = ids
+        .iter()
+        .zip(stored)
+        .map(|(id, answer)| json!({"item_id": id, "answer": answer}))
+        .collect();
+    ctx.emit(
+        json!({"type": "review_reapply", "number": number, "head": head,
+                    "answers": answers, "skipped": skipped}),
+    )
+    .await?;
+    Ok(0)
+}
+
+/// A `422` whose `errors` keys are all `item_ids[<i>]` for a sent index,
+/// as one message naming each refused id with the server's messages.
+fn refused_items(command: &str, errors: &Value, ids: &[String]) -> Option<String> {
+    let errors = errors.as_object().filter(|e| !e.is_empty())?;
+    let mut refused = Vec::new();
+    for (key, messages) in errors {
+        let index: usize = key
+            .strip_prefix("item_ids[")?
+            .strip_suffix(']')?
+            .parse()
+            .ok()?;
+        let id = ids.get(index)?;
+        let text = match messages {
+            Value::Array(list) => list.iter().map(quoted).collect::<Vec<_>>().join("; "),
+            other => quoted(other),
+        };
+        refused.push((index, format!("{}: {text}", crate::output::visible(id))));
+    }
+    refused.sort();
+    Some(format!(
+        "{command} failed: nothing was re-applied; the server refused {}",
+        refused
+            .into_iter()
+            .map(|(_, line)| line)
+            .collect::<Vec<_>>()
+            .join(", ")
+    ))
 }
 
 async fn open(

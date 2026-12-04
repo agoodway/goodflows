@@ -21,17 +21,22 @@ function plugin(t, cacheDirectory, workspace) {
   const webhooks = new Map()
   const appended = new Map()
   const logs = []
-  const failing = { appends: 0 }
+  const failing = { appends: 0, match: undefined, hold: undefined, held: 0 }
   let dispose
   install({
     threads: {
       get: (id) => ({
         id,
         appendUserMessage: async (message, options) => {
+          if (failing.hold) {
+            failing.held++
+            await failing.hold
+          }
           if (failing.appends > 0) {
             failing.appends--
             throw new Error('Amp could not append the message')
           }
+          if (failing.match?.test(message.content)) throw new Error('Amp could not append the message')
           if (!appended.has(id)) appended.set(id, [])
           appended.get(id).push({ message, options })
         },
@@ -50,8 +55,10 @@ function plugin(t, cacheDirectory, workspace) {
     logger: { log: (...args) => { logs.push(args.join(' ')) } },
   })
   t.after(() => dispose?.())
-  // `failing.appends` appends fail before the next one succeeds.
-  return { commands, tools, webhooks, appended, logs, failing }
+  // `failing.appends` appends fail before the next one succeeds, and every
+  // append whose content `failing.match` matches fails. While `failing.hold`
+  // is a pending promise, appends wait for it, counted in `failing.held`.
+  return { commands, tools, webhooks, appended, logs, failing, dispose: () => dispose?.() }
 }
 
 // Only Amp's host is simulated: config discovery and GoodFlows execution are real.
@@ -350,12 +357,15 @@ async function goodflowsServer(t, reply) {
     request.on('data', (chunk) => { body += chunk })
     request.on('end', () => {
       requests.push({ method: request.method, path: request.url, body: body ? JSON.parse(body) : null })
-      const [status, data] = reply(requests.at(-1)) ?? [404, { errors: { detail: 'Not Found' } }]
-      response.writeHead(status, { 'content-type': 'application/json' }).end(JSON.stringify(data))
+      // A reply may be a promise, to hold or hang the response.
+      Promise.resolve(reply(requests.at(-1))).then((answer) => {
+        const [status, data] = answer ?? [404, { errors: { detail: 'Not Found' } }]
+        response.writeHead(status, { 'content-type': 'application/json' }).end(JSON.stringify(data))
+      })
     })
   })
   await new Promise((resolve) => server.listen(0, '127.0.0.1', resolve))
-  t.after(() => server.close())
+  t.after(() => { server.closeAllConnections(); server.close() })
   const cwd = await mkdtemp(join(tmpdir(), 'goodflows webhooks '))
   t.after(() => rm(cwd, { recursive: true, force: true }))
   await writeFile(join(cwd, 'goodflows.toml'), "[reporting]\nproject = 'goodcases'\n\n[[jobs]]\nname = 'check'\ncommand = 'true'\n")
@@ -375,15 +385,49 @@ const hookUrl = (thread) => `https://hooks.ampcode.example/w/${encodeURIComponen
 // and its webhooks, upserted on (URL, change request) and listed without the
 // URL, as goodflows_web's are. `refuse(request)` may answer a registration
 // instead; `failList` and `failStatus` fail those reads.
+//
+// The event feed holds `events`, from `add`; ids up to `deletedThrough` were
+// deleted by retention. A read filtered by change request returns only its
+// events, and a page shorter than its limit has as `next_cursor` the highest
+// of `after`, its last id and the project's newest id, as goodflows_web's
+// does. `failEvents` answers reads instead, a promise holds them, `unfiltered`
+// ignores the filter, and `served[n]` counts the events returned for `n`.
 function project(states) {
-  const world = { states, webhooks: [], refuse: undefined, failList: undefined, failStatus: false }
+  const world = {
+    states, webhooks: [], refuse: undefined, failList: undefined, failStatus: false,
+    events: [], deletedThrough: 0, failEvents: undefined, unfiltered: false, served: {},
+  }
   let next = 0
+  let lastEvent = 0
+  world.add = (number, type = 'answer_recorded', fields = {}) => {
+    const data = type === 'verdict_changed' ? { from: 'needs_review', to: 'blocked' } : { item_id: `item-${lastEvent + 1}`, answer: 'request_change', option: null, note: null }
+    const event = { id: ++lastEvent, type, number, actor: { user_id: 'u-tim' }, data, inserted_at: '2026-11-30T00:00:00Z', ...fields }
+    world.events.push(event)
+    return event
+  }
   const view = (w) => ({
     id: w.id, change_request: w.change_request, types: w.types, url_host: 'hooks.ampcode.example', url_sha256: w.url_sha256,
-    state: w.state, disabled_reason: w.state === 'disabled' ? 'key_revoked' : null, inserted_at: '2026-11-29T00:00:00Z', last_delivery: null,
+    state: w.state, disabled_reason: w.state === 'disabled' ? 'key_revoked' : null,
+    ...(w.inserted_at === null ? {} : { inserted_at: w.inserted_at ?? '2026-11-29T00:00:00Z' }), last_delivery: w.last_delivery ?? null,
   })
+  const feed = (url) => {
+    const after = url.searchParams.has('after') ? Number(url.searchParams.get('after')) : undefined
+    const limit = Number(url.searchParams.get('limit') ?? 100)
+    const n = url.searchParams.has('change_request') ? Number(url.searchParams.get('change_request')) : undefined
+    if (after !== undefined && after < world.deletedThrough) return [410, { errors: { detail: 'Gone' }, latest_cursor: lastEvent }]
+    const page = world.events
+      .filter((e) => e.id > world.deletedThrough && (after === undefined || e.id > after) && (n === undefined || world.unfiltered || e.number === n))
+      .slice(0, limit)
+    world.served[n] = (world.served[n] ?? 0) + page.length
+    const cursor = page.length === limit ? page.at(-1).id : Math.max(after ?? 0, page.at(-1)?.id ?? 0, lastEvent)
+    return [200, { data: page, next_cursor: cursor }]
+  }
   world.reply = (r) => {
     const url = new URL(r.path, 'http://stub')
+    if (r.method === 'GET' && url.pathname === '/api/v1/projects/goodcases/events') {
+      if (world.failEvents instanceof Promise) return world.failEvents.then(() => feed(url))
+      return world.failEvents ?? feed(url)
+    }
     const cr = /^\/api\/v1\/projects\/goodcases\/change-requests\/(\d+)$/.exec(url.pathname)
     if (r.method === 'GET' && cr) {
       if (world.failStatus) return [500, { errors: { detail: 'Internal Server Error' } }]
@@ -444,11 +488,14 @@ async function until(condition) {
   assert.ok(condition())
 }
 
+// Whether a load has restored every recorded watch and finished its backfills.
+const finished = (amp) => amp.logs.some((l) => /GoodFlows finished backfilling/.test(l))
+
 // Loads the plugin again, as a reload or a restarted orb does, and waits until
-// it has restored every recorded watch.
+// it has restored every recorded watch and backfilled what each missed.
 async function reload(t, s) {
   const amp = plugin(t, s.cache, s.cwd)
-  await until(() => amp.logs.some((l) => /GoodFlows restored/.test(l)))
+  await until(() => finished(amp))
   return amp
 }
 
@@ -792,4 +839,772 @@ test('a load that reads a merged change request open again clears its merged tim
   t.mock.timers.setTime(start + 13 * day)
   await reload(t, s)
   assert.equal(await kept(), false)
+})
+
+// Backfills: a load reads the events a watched change request missed.
+
+// The messages appended to `thread`, and the GoodFlows event id each names.
+const messagesOf = (amp, thread) => (amp.appended.get(thread) ?? []).map((m) => m.message.content)
+const idsOf = (amp, thread) => messagesOf(amp, thread).map((m) => Number(/^GoodFlows event (\d+):/.exec(m)?.[1]))
+// Whether `r` reads change request `n`'s events, and the cursor it reads after.
+const isRead = (r, n) => {
+  const url = new URL(r.path, 'http://stub')
+  return r.method === 'GET' && url.pathname === '/api/v1/projects/goodcases/events' && (n === undefined || url.searchParams.get('change_request') === String(n))
+}
+const afterOf = (r) => new URL(r.path, 'http://stub').searchParams.get('after')
+const noUrl = (amp) => assert.ok(amp.logs.every((l) => !/secret-token|hooks\.ampcode\.example\/w/.test(l)), amp.logs.join('\n'))
+
+test('backfill scenario 1: an answer made while delivery was down wakes the thread at the next load', async (t) => {
+  const s = await watching(t, { 42: 'open', 43: 'open' })
+  const amp = plugin(t, s.cache, s.cwd)
+  await call(amp, { number: 42 }, 'T-1')
+  // An empty type list is every type, as it is for the webhook.
+  await call(amp, { number: 43, types: [] }, 'T-2')
+  // The key was revoked: the server disabled both webhooks and delivered nothing.
+  for (const w of s.world.webhooks) w.state = 'disabled'
+  const answered = s.world.add(42, 'answer_recorded', { data: { item_id: 'path_match:77de', answer: 'request_change', option: null, note: 'Add a down migration' } })
+  s.world.add(42, 'answer_withdrawn', { data: { item_id: 'path_match:77de' } })
+  const task = s.world.add(42, 'task_created', { data: { task_id: 'task-9', item_id: 'path_match:77de', note: null } })
+  const withdrawn43 = s.world.add(43, 'answer_withdrawn', { data: { item_id: 'x' } })
+  const after = s.since()
+  const loaded = await reload(t, s)
+
+  const messages = messagesOf(loaded, 'T-1')
+  assert.deepEqual(idsOf(loaded, 'T-1'), [answered.id, task.id])
+  assert.match(messages[0], /answer_recorded on change request #42/)
+  assert.match(messages[0], /Answer: request_change/)
+  assert.match(messages[0], /Add a down migration/)
+  assert.match(messages[0], /goodflows cr review -n 42/)
+  for (const m of messages) assert.match(m, /arrived late, at a plugin load[^.]*may be stale/i)
+  assert.match(messages[1], /Task task-9 created/)
+  assert.deepEqual(loaded.appended.get('T-1').map((m) => m.options), [{ steer: true }, { steer: true }])
+  assert.deepEqual(idsOf(loaded, 'T-2'), [withdrawn43.id])
+
+  // Each read follows the registration of the same change request (U7).
+  const requests = after()
+  for (const n of [42, 43]) {
+    const add = requests.findIndex((r) => r.method === 'POST' && r.body?.change_request === n)
+    const read = requests.findIndex((r) => isRead(r, n))
+    assert.ok(add >= 0 && read > add, `#${n}: registered at ${add}, read at ${read}`)
+  }
+  noUrl(loaded)
+})
+
+test('backfill scenario 2: a reload, a live delivery, and a delivery racing the backfill append each event once', async (t) => {
+  const s = await watching(t)
+  const amp = plugin(t, s.cache, s.cwd)
+  await call(amp, { number: 42 }, 'T-1')
+  const missed = s.world.add(42)
+  let loaded = await reload(t, s)
+  assert.deepEqual(idsOf(loaded, 'T-1'), [missed.id])
+
+  // 1. Two more loads without a new event append nothing.
+  for (let i = 0; i < 2; i++) {
+    loaded = await reload(t, s)
+    assert.equal(messagesOf(loaded, 'T-1').length, 0)
+  }
+
+  // 2. An event delivered live is not appended again by the next load.
+  const { ctx } = handlerContext()
+  const live = s.world.add(42)
+  await loaded.webhooks.get('change-request-events:T-1')(delivery(live), ctx)
+  assert.equal(messagesOf(loaded, 'T-1').length, 1)
+  loaded = await reload(t, s)
+  assert.equal(messagesOf(loaded, 'T-1').length, 0)
+
+  // 3. A live delivery of an event is appending it when the backfill reaches it.
+  const raced = s.world.add(42)
+  let open
+  s.world.failEvents = new Promise((resolve) => { open = resolve })
+  const after = s.since()
+  loaded = plugin(t, s.cache, s.cwd)
+  await until(() => after().some((r) => isRead(r, 42)))
+  let release
+  loaded.failing.hold = new Promise((resolve) => { release = resolve })
+  const delivered = loaded.webhooks.get('change-request-events:T-1')(delivery(raced), ctx)
+  await until(() => loaded.failing.held === 1)
+  s.world.failEvents = undefined
+  open()
+  // The backfill either finishes, or tries a second append of the event.
+  await until(() => finished(loaded) || loaded.failing.held > 1)
+  loaded.failing.hold = undefined
+  release()
+  await delivered
+  await until(() => finished(loaded))
+  assert.deepEqual(idsOf(loaded, 'T-1'), [raced.id])
+  assert.doesNotMatch(messagesOf(loaded, 'T-1')[0], /arrived late/)
+  loaded = await reload(t, s)
+  assert.equal(messagesOf(loaded, 'T-1').length, 0)
+})
+
+test('backfill scenario 3: the window starts at the webhook\'s creation, then follows what the backfill handled', async (t) => {
+  const s = await watching(t, { 42: 'open', 43: 'open' })
+  const amp = plugin(t, s.cache, s.cwd)
+  await call(amp, { number: 42 }, 'T-1')
+  // 1. A watch with no stored number passes over events from before its webhook.
+  s.world.add(42, 'answer_recorded', { inserted_at: '2026-11-29T10:00:00Z' })
+  s.world.webhooks[0].inserted_at = '2026-11-29T10:00:00.500Z'
+  const e10 = s.world.add(42, 'answer_recorded', { inserted_at: '2026-11-29T10:00:01Z' })
+  const e11 = s.world.add(42, 'task_created', { inserted_at: '2026-11-29T10:00:02Z' })
+  let loaded = await reload(t, s)
+  assert.deepEqual(idsOf(loaded, 'T-1'), [e10.id, e11.id])
+
+  // 2. The webhook's last_delivery plays no part: it names the newest event,
+  // which a window starting after it would miss with the one before.
+  const e12 = s.world.add(42)
+  const e13 = s.world.add(42)
+  s.world.webhooks[0].last_delivery = { event_id: e13.id, status: 500, at: '2026-11-29T10:00:03Z' }
+  loaded = await reload(t, s)
+  assert.deepEqual(idsOf(loaded, 'T-1'), [e12.id, e13.id])
+
+  // 3. A verdict that did not move appends nothing and is not read again.
+  const still = s.world.add(42, 'verdict_changed', { data: { from: 'blocked', to: 'blocked' } })
+  loaded = await reload(t, s)
+  assert.equal(messagesOf(loaded, 'T-1').length, 0)
+  let after = s.since()
+  loaded = await reload(t, s)
+  const reads = after().filter((r) => isRead(r, 42))
+  assert.ok(reads.length > 0 && reads.every((r) => Number(afterOf(r)) >= still.id), JSON.stringify(reads))
+
+  // 4. The number follows the feed past other change requests' events, so
+  // their deletion by retention is no loss for #42.
+  for (let i = 0; i < 100; i++) s.world.add(43)
+  loaded = await reload(t, s)
+  s.world.deletedThrough = s.world.events.at(-1).id
+  after = s.since()
+  loaded = await reload(t, s)
+  assert.equal(messagesOf(loaded, 'T-1').length, 0)
+  assert.deepEqual(after().filter((r) => isRead(r, 42)).map(afterOf), [String(s.world.deletedThrough)])
+})
+
+test('backfill scenario 4: ended watches and merged or closed change requests are not backfilled', async (t) => {
+  const s = await watching(t, { 42: 'open', 43: 'open', 44: 'open' })
+  const amp = plugin(t, s.cache, s.cwd)
+  for (const number of [42, 43, 44]) await call(amp, { number }, 'T-1')
+  // 1. A person deleted 42's webhook. 2. 43 was merged, and 44 closed.
+  s.world.webhooks = s.world.webhooks.filter((w) => w.change_request !== 42)
+  s.world.add(42)
+  s.world.states[43] = 'merged'
+  s.world.add(43)
+  s.world.states[44] = 'closed'
+  s.world.add(44)
+  for (let i = 0; i < 2; i++) {
+    const after = s.since()
+    const loaded = await reload(t, s)
+    assert.equal(messagesOf(loaded, 'T-1').length, 0)
+    for (const number of [42, 43, 44]) assert.equal(after().filter((r) => isRead(r, number)).length, 0, `#${number}`)
+  }
+})
+
+test('backfill scenario 5: a long gap appends one resync message, once, and a load reads at most 1000 events', async (t) => {
+  const s = await watching(t, { 42: 'open', 43: 'open' })
+  const amp = plugin(t, s.cache, s.cwd)
+  await call(amp, { number: 42 }, 'T-1')
+  // The first load stores a number; nothing was missed yet.
+  let loaded = await reload(t, s)
+  assert.equal(messagesOf(loaded, 'T-1').length, 0)
+
+  // 1. 25 missed events append one message.
+  for (let i = 0; i < 25; i++) s.world.add(42, i % 2 ? 'task_created' : 'answer_recorded')
+  loaded = await reload(t, s)
+  let messages = messagesOf(loaded, 'T-1')
+  assert.equal(messages.length, 1)
+  assert.match(messages[0], /\b25 events\b/)
+  for (const command of ['review', 'tasks', 'verdict']) assert.match(messages[0], new RegExp(`goodflows cr ${command} -n 42`))
+  assert.doesNotMatch(messages[0], /^GoodFlows event \d+:/m)
+  assert.doesNotMatch(messages[0], /more/i)
+
+  // 2. Not again on the next load, nor after the watch tool changed the types.
+  loaded = await reload(t, s)
+  assert.equal(messagesOf(loaded, 'T-1').length, 0)
+  await call(loaded, { number: 42, types: ['answer_recorded', 'verdict_changed'] }, 'T-1')
+  loaded = await reload(t, s)
+  assert.equal(messagesOf(loaded, 'T-1').length, 0)
+
+  // 3. 43, whose events the thread appended live, is backfilled after 42 in
+  // the same load; covering 1200 events of 42 reads at most 1000.
+  await call(loaded, { number: 43 }, 'T-1')
+  const { ctx } = handlerContext()
+  for (let i = 0; i < 3; i++) await loaded.webhooks.get('change-request-events:T-1')(delivery(s.world.add(43)), ctx)
+  for (let i = 0; i < 1200; i++) s.world.add(42)
+  s.world.served = {}
+  loaded = await reload(t, s)
+  assert.ok(s.world.served[42] <= 1000, `${s.world.served[42]} events read`)
+  messages = messagesOf(loaded, 'T-1')
+  assert.equal(messages.length, 1)
+  assert.match(messages[0], /\b1000 events\b/)
+  assert.match(messages[0], /more/i)
+
+  // 5. The next load covers the other 200, and 43's events stay appended.
+  s.world.served = {}
+  loaded = await reload(t, s)
+  assert.equal(s.world.served[42], 200)
+  messages = messagesOf(loaded, 'T-1')
+  assert.equal(messages.length, 1)
+  assert.match(messages[0], /\b200 events\b/)
+  assert.doesNotMatch(messages[0], /more/i)
+})
+
+test('backfill scenario 5: 20 missed events get a message each, and 21 one resync message', async (t) => {
+  const s = await watching(t)
+  const amp = plugin(t, s.cache, s.cwd)
+  await call(amp, { number: 42 }, 'T-1')
+  await reload(t, s)
+  const twenty = Array.from({ length: 20 }, () => s.world.add(42))
+  let loaded = await reload(t, s)
+  assert.deepEqual(idsOf(loaded, 'T-1'), twenty.map((e) => e.id))
+  for (let i = 0; i < 21; i++) s.world.add(42)
+  loaded = await reload(t, s)
+  const messages = messagesOf(loaded, 'T-1')
+  assert.equal(messages.length, 1)
+  assert.match(messages[0], /\b21 events\b/)
+  assert.doesNotMatch(messages[0], /^GoodFlows event \d+:/m)
+})
+
+test('backfill scenario 5: events delivered live while the backfill reads do not count as missed', async (t) => {
+  const s = await watching(t)
+  const amp = plugin(t, s.cache, s.cwd)
+  await call(amp, { number: 42 }, 'T-1')
+  await reload(t, s)
+  const events = Array.from({ length: 21 }, () => s.world.add(42))
+  let open
+  s.world.failEvents = new Promise((resolve) => { open = resolve })
+  const after = s.since()
+  const loaded = plugin(t, s.cache, s.cwd)
+  await until(() => after().some((r) => isRead(r, 42)))
+  const { ctx } = handlerContext()
+  for (const e of events.slice(0, 3)) await loaded.webhooks.get('change-request-events:T-1')(delivery(e), ctx)
+  s.world.failEvents = undefined
+  open()
+  await until(() => finished(loaded))
+  assert.deepEqual(idsOf(loaded, 'T-1'), events.map((e) => e.id))
+  assert.ok(messagesOf(loaded, 'T-1').slice(3).every((m) => /arrived late/.test(m)))
+})
+
+test('backfill scenario 5, step 4: a busy change request whose events arrived live gets only the missed ones', async (t) => {
+  const s = await watching(t)
+  const amp = plugin(t, s.cache, s.cwd)
+  await call(amp, { number: 42 }, 'T-1')
+  const { ctx } = handlerContext()
+  const handler = amp.webhooks.get('change-request-events:T-1')
+  const events = Array.from({ length: 1203 }, () => s.world.add(42))
+  const missed = [events[100], events[500], events[900]]
+  // In id order, as GoodFlows delivers them.
+  for (const e of events.filter((e) => !missed.includes(e))) await handler(delivery(e), ctx)
+  let loaded = await reload(t, s)
+  assert.deepEqual(idsOf(loaded, 'T-1'), missed.map((e) => e.id))
+  loaded = await reload(t, s)
+  assert.equal(messagesOf(loaded, 'T-1').length, 0)
+})
+
+// The ids of change request `n`'s events that the watch of `thread` records, and its number.
+const watchState = async (s, thread, n) => {
+  const watched = JSON.parse(await readFile(join(s.cache, 'change-request-webhooks.json'), 'utf8')).threads[thread].watching[n]
+  return { after: watched.after, ids: (JSON.stringify(watched.appendedRanges ?? []).match(/\d+/g) ?? []).map(Number) }
+}
+
+test('backfill scenario 5, step 4: 2400 events that arrived live in id order append nothing over three loads', async (t) => {
+  const s = await watching(t)
+  const amp = plugin(t, s.cache, s.cwd)
+  await call(amp, { number: 42 }, 'T-1')
+  const { ctx } = handlerContext()
+  const handler = amp.webhooks.get('change-request-events:T-1')
+  for (let i = 0; i < 2400; i++) await handler(delivery(s.world.add(42)), ctx)
+  for (let i = 0; i < 3; i++) {
+    const loaded = await reload(t, s)
+    assert.deepEqual(messagesOf(loaded, 'T-1'), [], `load ${i + 1}`)
+  }
+})
+
+test('backfill scenario 5, step 4: 3500 events that arrived live in id order append nothing over four loads', async (t) => {
+  const s = await watching(t)
+  const amp = plugin(t, s.cache, s.cwd)
+  await call(amp, { number: 42 }, 'T-1')
+  const { ctx } = handlerContext()
+  const handler = amp.webhooks.get('change-request-events:T-1')
+  for (let i = 0; i < 3500; i++) await handler(delivery(s.world.add(42)), ctx)
+  for (let i = 0; i < 4; i++) {
+    const loaded = await reload(t, s)
+    assert.deepEqual(messagesOf(loaded, 'T-1'), [], `load ${i + 1}`)
+  }
+})
+
+test('backfill scenario 5, step 4: a second busy period after a capped load gets no false resync message', async (t) => {
+  const s = await watching(t)
+  const amp = plugin(t, s.cache, s.cwd)
+  await call(amp, { number: 42 }, 'T-1')
+  const { ctx } = handlerContext()
+  const events = Array.from({ length: 1203 }, () => s.world.add(42))
+  const missed = [events[100], events[500], events[900]]
+  for (const e of events.filter((e) => !missed.includes(e))) await amp.webhooks.get('change-request-events:T-1')(delivery(e), ctx)
+  let loaded = await reload(t, s)
+  assert.deepEqual(idsOf(loaded, 'T-1'), missed.map((e) => e.id))
+  for (let i = 0; i < 1200; i++) await loaded.webhooks.get('change-request-events:T-1')(delivery(s.world.add(42)), ctx)
+  loaded = await reload(t, s)
+  assert.deepEqual(messagesOf(loaded, 'T-1'), [])
+})
+
+test('backfill scenario 5, step 4: the watch drops the ids at or below its number when the number moves', async (t) => {
+  const s = await watching(t)
+  const amp = plugin(t, s.cache, s.cwd)
+  await call(amp, { number: 42 }, 'T-1')
+  const { ctx } = handlerContext()
+  const events = Array.from({ length: 1000 }, () => s.world.add(42))
+  for (const e of events.slice(1)) await amp.webhooks.get('change-request-events:T-1')(delivery(e), ctx)
+  let loaded = await reload(t, s)
+  assert.deepEqual(idsOf(loaded, 'T-1'), [events[0].id])
+  for (let i = 0; i < 1200; i++) await loaded.webhooks.get('change-request-events:T-1')(delivery(s.world.add(42)), ctx)
+  loaded = await reload(t, s)
+  assert.deepEqual(messagesOf(loaded, 'T-1'), [])
+  const { after, ids } = await watchState(s, 'T-1', 42)
+  assert.ok(ids.every((id) => id > after), `${after}: ${ids.slice(0, 4)}`)
+})
+
+test('backfill scenario 5: a live append in flight when the backfill counts is not counted as missed', async (t) => {
+  const s = await watching(t)
+  const amp = plugin(t, s.cache, s.cwd)
+  await call(amp, { number: 42 }, 'T-1')
+  await reload(t, s)
+  const events = Array.from({ length: 21 }, () => s.world.add(42))
+  let open
+  s.world.failEvents = new Promise((resolve) => { open = resolve })
+  const after = s.since()
+  const loaded = plugin(t, s.cache, s.cwd)
+  await until(() => after().some((r) => isRead(r, 42)))
+  let release
+  loaded.failing.hold = new Promise((resolve) => { release = resolve })
+  const { ctx } = handlerContext()
+  const live = loaded.webhooks.get('change-request-events:T-1')(delivery(events[0]), ctx)
+  await until(() => loaded.failing.held === 1)
+  s.world.failEvents = undefined
+  open()
+  await until(() => loaded.failing.held === 2)
+  loaded.failing.hold = undefined
+  release()
+  await live
+  await until(() => finished(loaded))
+  assert.deepEqual(idsOf(loaded, 'T-1').sort((a, b) => a - b), events.map((e) => e.id))
+})
+
+test('backfill scenario 6: events lost to retention are reported once, then the kept ones are handled', async (t) => {
+  const s = await watching(t, { 42: 'open', 43: 'open' })
+  const amp = plugin(t, s.cache, s.cwd)
+  await call(amp, { number: 42 }, 'T-1')
+  let loaded = await reload(t, s)
+  for (let i = 0; i < 94; i++) s.world.add(43)
+  const kept = s.world.add(42)
+  s.world.deletedThrough = kept.id - 1
+  loaded = await reload(t, s)
+  const messages = messagesOf(loaded, 'T-1')
+  assert.equal(messages.length, 2)
+  assert.match(messages[0], /change request #42[^.]*lost to retention/i)
+  assert.match(messages[0], /goodflows cr review -n 42/)
+  assert.match(messages[0], /goodflows cr verdict -n 42/)
+  assert.match(messages[1], new RegExp(`^GoodFlows event ${kept.id}: answer_recorded`))
+  assert.match(messages[1], /arrived late/)
+
+  // 2. The project's newest event moves on; the loss is not reported again.
+  for (let i = 0; i < 5; i++) s.world.add(43)
+  loaded = await reload(t, s)
+  assert.equal(messagesOf(loaded, 'T-1').length, 0)
+})
+
+test('backfill scenario 6, step 3: a loss with no kept events is reported once', async (t) => {
+  const s = await watching(t, { 42: 'open', 43: 'open' })
+  const amp = plugin(t, s.cache, s.cwd)
+  await call(amp, { number: 42 }, 'T-1')
+  await reload(t, s)
+  for (let i = 0; i < 50; i++) s.world.add(43)
+  s.world.deletedThrough = 50
+  let loaded = await reload(t, s)
+  assert.equal(messagesOf(loaded, 'T-1').length, 1)
+  assert.match(messagesOf(loaded, 'T-1')[0], /lost to retention/)
+  loaded = await reload(t, s)
+  assert.equal(messagesOf(loaded, 'T-1').length, 0)
+})
+
+test('backfill scenario 6: events deleted by retention after a page was read are reported once, at the next load', async (t) => {
+  const s = await watching(t)
+  const amp = plugin(t, s.cache, s.cwd)
+  await call(amp, { number: 42 }, 'T-1')
+  await reload(t, s)
+  const events = Array.from({ length: 300 }, () => s.world.add(42))
+  // Retention deletes the first 250 once the load has read its first page.
+  const after = s.since()
+  Object.defineProperty(s.world, 'deletedThrough', { get: () => after().filter((r) => isRead(r, 42)).length > 1 ? events[249].id : 0 })
+  let loaded = await reload(t, s)
+  assert.equal(messagesOf(loaded, 'T-1').length, 0)
+  assert.ok(loaded.logs.some((l) => /#42/.test(l) && /stopped/.test(l) && /retention/.test(l)), loaded.logs.join('\n'))
+  loaded = await reload(t, s)
+  const messages = messagesOf(loaded, 'T-1')
+  assert.equal(messages.length, 2)
+  assert.match(messages[0], /lost to retention/)
+  assert.match(messages[1], /\b50 events\b/)
+  loaded = await reload(t, s)
+  assert.equal(messagesOf(loaded, 'T-1').length, 0)
+})
+
+test('backfill scenario 6: without a number, events deleted by retention after a page was read are reported once', async (t) => {
+  const s = await watching(t)
+  const amp = plugin(t, s.cache, s.cwd)
+  await call(amp, { number: 42 }, 'T-1')
+  const events = Array.from({ length: 300 }, () => s.world.add(42))
+  // Retention deletes the first 290 once the first load has read its first page.
+  const after = s.since()
+  Object.defineProperty(s.world, 'deletedThrough', { get: () => after().filter((r) => isRead(r, 42)).length > 1 ? events[289].id : 0 })
+  let loaded = await reload(t, s)
+  assert.equal(messagesOf(loaded, 'T-1').length, 0)
+  loaded = await reload(t, s)
+  const messages = messagesOf(loaded, 'T-1')
+  assert.match(messages[0] ?? '', /lost to retention/)
+  assert.deepEqual(idsOf(loaded, 'T-1').slice(1), events.slice(290).map((e) => e.id))
+  loaded = await reload(t, s)
+  assert.equal(messagesOf(loaded, 'T-1').length, 0)
+})
+
+test('a missed event whose claim a backfill holds fails its live delivery, so the retry appends it when the backfill cannot', async (t) => {
+  const s = await watching(t)
+  const amp = plugin(t, s.cache, s.cwd)
+  await call(amp, { number: 42 }, 'T-1')
+  await reload(t, s)
+  const missed = s.world.add(42)
+  const loaded = plugin(t, s.cache, s.cwd)
+  let release
+  loaded.failing.hold = new Promise((resolve) => { release = resolve })
+  await until(() => loaded.failing.held === 1)
+  const { ctx } = handlerContext()
+  const handler = loaded.webhooks.get('change-request-events:T-1')
+  await assert.rejects(handler(delivery(missed), ctx), /already being delivered/)
+  loaded.failing.appends = 1
+  loaded.failing.hold = undefined
+  release()
+  await until(() => finished(loaded))
+  assert.equal(messagesOf(loaded, 'T-1').length, 0)
+  await handler(delivery(missed), ctx)
+  assert.deepEqual(idsOf(loaded, 'T-1'), [missed.id])
+  assert.doesNotMatch(messagesOf(loaded, 'T-1')[0], /arrived late/)
+})
+
+test('backfill scenario 7: a failed read or append is logged without the URL, the watch stays, and the next load goes on', async (t) => {
+  const s = await watching(t)
+  const amp = plugin(t, s.cache, s.cwd)
+  await call(amp, { number: 42 }, 'T-1')
+  await reload(t, s)
+  const five = Array.from({ length: 5 }, () => s.world.add(42))
+
+  // 1. The read fails.
+  s.world.failEvents = [503, { errors: { detail: 'Service Unavailable' } }]
+  let after = s.since()
+  let loaded = await reload(t, s)
+  assert.equal(posted(after(), 42).length, 1)
+  assert.equal(messagesOf(loaded, 'T-1').length, 0)
+  assert.ok(loaded.logs.some((l) => /#42/.test(l) && /T-1/.test(l) && /503/.test(l)), loaded.logs.join('\n'))
+  noUrl(loaded)
+
+  // 2. Appending the third event fails: the first two stay.
+  s.world.failEvents = undefined
+  loaded = plugin(t, s.cache, s.cwd)
+  loaded.failing.match = new RegExp(`^GoodFlows event ${five[2].id}:`)
+  await until(() => finished(loaded))
+  assert.deepEqual(idsOf(loaded, 'T-1'), [five[0].id, five[1].id])
+  assert.ok(loaded.logs.some((l) => /#42/.test(l) && /could not append/.test(l)), loaded.logs.join('\n'))
+  noUrl(loaded)
+
+  // 3. The next load goes on from the third.
+  after = s.since()
+  loaded = await reload(t, s)
+  assert.deepEqual(idsOf(loaded, 'T-1'), [five[2].id, five[3].id, five[4].id])
+})
+
+test('backfill scenario 7, step 4: a read that hangs fails after 60 seconds, after every webhook was registered again', async (t) => {
+  const s = await watching(t, { 42: 'open', 43: 'open' })
+  const amp = plugin(t, s.cache, s.cwd)
+  await call(amp, { number: 42 }, 'T-1')
+  await call(amp, { number: 43 }, 'T-2')
+  for (const w of s.world.webhooks) w.state = 'disabled'
+  s.world.failEvents = new Promise(() => {})
+  t.mock.timers.enable({ apis: ['setTimeout'] })
+  // setTimeout is mocked: poll on setImmediate against the real clock.
+  const settle = async (condition) => {
+    const deadline = Date.now() + 30_000
+    while (!condition() && Date.now() < deadline) await new Promise((r) => setImmediate(r))
+    assert.ok(condition())
+  }
+  const after = s.since()
+  const loaded = plugin(t, s.cache, s.cwd)
+  await settle(() => after().filter((r) => isRead(r)).length === 1)
+  assert.equal(posted(after(), 42).length, 1)
+  assert.equal(posted(after(), 43).length, 1)
+  assert.deepEqual(s.world.webhooks.map((w) => w.state), ['active', 'active'])
+  t.mock.timers.tick(60_000)
+  await settle(() => after().filter((r) => isRead(r)).length === 2)
+  assert.ok(loaded.logs.some((l) => /more than 60 seconds/.test(l)), loaded.logs.join('\n'))
+  t.mock.timers.tick(60_000)
+  await settle(() => finished(loaded))
+  assert.equal(loaded.logs.filter((l) => /more than 60 seconds/.test(l)).length, 2)
+  noUrl(loaded)
+})
+
+test('backfill scenario 7, steps 5 and 6: a webhook without inserted_at or a server without the filter skips the backfill', async (t) => {
+  const s = await watching(t, { 42: 'open', 43: 'open' })
+  const amp = plugin(t, s.cache, s.cwd)
+  await call(amp, { number: 42 }, 'T-1')
+  await call(amp, { number: 43 }, 'T-1')
+  // 5. 42 has no stored number and its webhook no inserted_at.
+  s.world.webhooks.find((w) => w.change_request === 42).inserted_at = null
+  s.world.add(42)
+  let after = s.since()
+  let loaded = await reload(t, s)
+  assert.equal(posted(after(), 42).length, 1)
+  assert.equal(after().filter((r) => isRead(r, 42)).length, 0)
+  assert.ok(loaded.logs.some((l) => /#42/.test(l) && /skipped/.test(l) && /inserted_at/.test(l) && /Update the GoodFlows server/.test(l)), loaded.logs.join('\n'))
+  assert.equal(messagesOf(loaded, 'T-1').length, 0)
+
+  // 6. A server without the change request filter returns 42's event to 43's read.
+  s.world.unfiltered = true
+  s.world.add(42)
+  after = s.since()
+  loaded = await reload(t, s)
+  assert.equal(after().filter((r) => isRead(r, 43)).length, 1)
+  assert.equal(messagesOf(loaded, 'T-1').length, 0)
+  assert.ok(loaded.logs.some((l) => /#43/.test(l) && /skipped/.test(l) && /filter/.test(l) && /Update the GoodFlows server/.test(l)), loaded.logs.join('\n'))
+  noUrl(loaded)
+  after = s.since()
+  await reload(t, s)
+  assert.equal(posted(after(), 43).length, 1)
+})
+
+test('a disposed plugin appends nothing more from its backfills', async (t) => {
+  const s = await watching(t)
+  const amp = plugin(t, s.cache, s.cwd)
+  await call(amp, { number: 42 }, 'T-1')
+  const missed = s.world.add(42)
+  let open
+  s.world.failEvents = new Promise((resolve) => { open = resolve })
+  const after = s.since()
+  const old = plugin(t, s.cache, s.cwd)
+  await until(() => after().some((r) => isRead(r, 42)))
+  old.dispose()
+  s.world.failEvents = undefined
+  open()
+  await until(() => finished(old))
+  assert.equal(messagesOf(old, 'T-1').length, 0)
+  const loaded = await reload(t, s)
+  assert.deepEqual(idsOf(loaded, 'T-1'), [missed.id])
+})
+
+test('a disposed plugin leaves the backfill\'s number to the instance that replaced it', async (t) => {
+  const s = await watching(t)
+  const amp = plugin(t, s.cache, s.cwd)
+  await call(amp, { number: 42 }, 'T-1')
+  await reload(t, s)
+  const state = async () => JSON.parse(await readFile(join(s.cache, 'change-request-webhooks.json'), 'utf8'))
+  const missed = s.world.add(42)
+  // The read's next_cursor is the project's newest event, past the missed one.
+  s.world.add(43)
+  const old = plugin(t, s.cache, s.cwd)
+  let release
+  old.failing.hold = new Promise((resolve) => { release = resolve })
+  await until(() => old.failing.held === 1)
+  old.dispose()
+  old.failing.hold = undefined
+  release()
+  await until(() => finished(old))
+  assert.deepEqual(idsOf(old, 'T-1'), [missed.id])
+  assert.equal((await state()).threads['T-1'].watching[42].after, missed.id)
+})
+
+test('a reload does not append again an event the disposed instance\'s backfill is appending', async (t) => {
+  const s = await watching(t)
+  const amp = plugin(t, s.cache, s.cwd)
+  await call(amp, { number: 42 }, 'T-1')
+  await reload(t, s)
+  const missed = s.world.add(42)
+  const old = plugin(t, s.cache, s.cwd)
+  let release
+  old.failing.hold = new Promise((resolve) => { release = resolve })
+  await until(() => old.failing.held === 1)
+  old.dispose()
+  let loaded = await reload(t, s)
+  old.failing.hold = undefined
+  release()
+  await until(() => finished(old))
+  assert.deepEqual([...idsOf(old, 'T-1'), ...idsOf(loaded, 'T-1')], [missed.id])
+  assert.ok(loaded.logs.some((l) => /#42/.test(l) && /stopped/.test(l) && new RegExp(`event ${missed.id}`).test(l)), loaded.logs.join('\n'))
+  loaded = await reload(t, s)
+  assert.equal(messagesOf(loaded, 'T-1').length, 0)
+})
+
+test('a reload appends an event the disposed instance\'s backfill failed to append', async (t) => {
+  const s = await watching(t)
+  const amp = plugin(t, s.cache, s.cwd)
+  await call(amp, { number: 42 }, 'T-1')
+  await reload(t, s)
+  const missed = s.world.add(42)
+  const old = plugin(t, s.cache, s.cwd)
+  let release
+  old.failing.hold = new Promise((resolve) => { release = resolve })
+  await until(() => old.failing.held === 1)
+  old.dispose()
+  let loaded = await reload(t, s)
+  old.failing.appends = 1
+  old.failing.hold = undefined
+  release()
+  await until(() => finished(old))
+  assert.deepEqual([...idsOf(old, 'T-1'), ...idsOf(loaded, 'T-1')], [])
+  loaded = await reload(t, s)
+  assert.deepEqual(idsOf(loaded, 'T-1'), [missed.id])
+})
+
+test('a disposed instance\'s backfill append that never settles stops later loads for at most 60 seconds', async (t) => {
+  const s = await watching(t)
+  const amp = plugin(t, s.cache, s.cwd)
+  await call(amp, { number: 42 }, 'T-1')
+  await reload(t, s)
+  const missed = [s.world.add(42), s.world.add(42), s.world.add(42)]
+  const old = plugin(t, s.cache, s.cwd)
+  old.failing.hold = new Promise(() => {})
+  await until(() => old.failing.held === 1)
+  old.dispose()
+  t.mock.timers.enable({ apis: ['Date'], now: Date.now() })
+  let loaded = await reload(t, s)
+  assert.deepEqual(idsOf(loaded, 'T-1'), [])
+  t.mock.timers.tick(61_000)
+  loaded = await reload(t, s)
+  assert.deepEqual(idsOf(loaded, 'T-1'), missed.map((e) => e.id))
+  loaded = await reload(t, s)
+  assert.equal(messagesOf(loaded, 'T-1').length, 0)
+})
+
+test('a disposed instance\'s live append that never settles is not passed over, and is taken over after 60 seconds', async (t) => {
+  const s = await watching(t)
+  const amp = plugin(t, s.cache, s.cwd)
+  await call(amp, { number: 42 }, 'T-1')
+  const old = await reload(t, s)
+  const before = (await watchState(s, 'T-1', 42)).after
+  const e = s.world.add(42)
+  old.failing.hold = new Promise(() => {})
+  const { ctx } = handlerContext()
+  void old.webhooks.get('change-request-events:T-1')(delivery(e), ctx)
+  await until(() => old.failing.held === 1)
+  old.dispose()
+  t.mock.timers.enable({ apis: ['Date'], now: Date.now() })
+  let loaded = await reload(t, s)
+  assert.deepEqual(idsOf(loaded, 'T-1'), [])
+  // The number stays below the event, so a later load still reads it.
+  assert.equal((await watchState(s, 'T-1', 42)).after, before)
+  await assert.rejects(loaded.webhooks.get('change-request-events:T-1')(delivery(e), ctx), /already being delivered/)
+  t.mock.timers.tick(61_000)
+  loaded = await reload(t, s)
+  assert.deepEqual(idsOf(loaded, 'T-1'), [e.id])
+  loaded = await reload(t, s)
+  assert.equal(messagesOf(loaded, 'T-1').length, 0)
+})
+
+test('an old append that settles after its claim was taken over leaves the new claim held', async (t) => {
+  const s = await watching(t)
+  const amp = plugin(t, s.cache, s.cwd)
+  await call(amp, { number: 42 }, 'T-1')
+  await reload(t, s)
+  const missed = s.world.add(42)
+  const old = plugin(t, s.cache, s.cwd)
+  let releaseOld
+  old.failing.hold = new Promise((resolve) => { releaseOld = resolve })
+  await until(() => old.failing.held === 1)
+  old.dispose()
+  t.mock.timers.enable({ apis: ['Date'], now: Date.now() })
+  t.mock.timers.tick(61_000)
+  // The new instance's backfill takes the stale claim over and holds its append.
+  const loaded = plugin(t, s.cache, s.cwd)
+  let releaseNew
+  loaded.failing.hold = new Promise((resolve) => { releaseNew = resolve })
+  await until(() => loaded.failing.held === 1)
+  old.failing.hold = undefined
+  releaseOld()
+  await until(() => finished(old))
+  // setTimeout is real: a delivery that neither rejects nor settles in 2 s is pending.
+  const outcome = await Promise.race([
+    loaded.webhooks.get('change-request-events:T-1')(delivery(missed), handlerContext().ctx).then(() => 'settled', (error) => error.message),
+    new Promise((resolve) => setTimeout(() => resolve('pending'), 2000)),
+  ])
+  assert.match(outcome, /already being delivered/)
+  loaded.failing.hold = undefined
+  releaseNew()
+  await until(() => finished(loaded))
+})
+
+test('a reload does not append again an event the disposed instance is appending live', async (t) => {
+  const s = await watching(t)
+  const amp = plugin(t, s.cache, s.cwd)
+  await call(amp, { number: 42 }, 'T-1')
+  const old = await reload(t, s)
+  const e = s.world.add(42)
+  let release
+  old.failing.hold = new Promise((resolve) => { release = resolve })
+  const { ctx } = handlerContext()
+  const live = old.webhooks.get('change-request-events:T-1')(delivery(e), ctx)
+  await until(() => old.failing.held === 1)
+  old.dispose()
+  const loaded = await reload(t, s)
+  old.failing.hold = undefined
+  release()
+  await live
+  assert.deepEqual([...idsOf(old, 'T-1'), ...idsOf(loaded, 'T-1')], [e.id])
+})
+
+test('two plugin instances writing the state at once keep every id they record', async (t) => {
+  const s = await watching(t)
+  const amp = plugin(t, s.cache, s.cwd)
+  await call(amp, { number: 42 }, 'T-1')
+  const other = await reload(t, s)
+  const { ctx } = handlerContext()
+  const events = Array.from({ length: 40 }, () => s.world.add(42))
+  await Promise.all(events.map((e, i) => [amp, other][i % 2].webhooks.get('change-request-events:T-1')(delivery(e), ctx)))
+  const state = JSON.parse(await readFile(join(s.cache, 'change-request-webhooks.json'), 'utf8'))
+  assert.deepEqual([...state.threads['T-1'].seen].sort((a, b) => a - b), events.map((e) => e.id))
+  const loaded = await reload(t, s)
+  assert.equal(messagesOf(loaded, 'T-1').length, 0)
+})
+
+test('a disposed plugin\'s late record never moves the number back', async (t) => {
+  const s = await watching(t)
+  const amp = plugin(t, s.cache, s.cwd)
+  await call(amp, { number: 42 }, 'T-1')
+  await reload(t, s)
+  const missed = s.world.add(42)
+  const newest = s.world.add(43)
+  const old = plugin(t, s.cache, s.cwd)
+  let release
+  old.failing.hold = new Promise((resolve) => { release = resolve })
+  await until(() => old.failing.held === 1)
+  old.dispose()
+  // The new instance moves the number to the read's next_cursor, past 43's
+  // event, as one that shares no claims with the old instance would.
+  const shared = globalThis.goodflowsClaims
+  delete globalThis.goodflowsClaims
+  t.after(() => { globalThis.goodflowsClaims = shared })
+  await reload(t, s)
+  globalThis.goodflowsClaims = shared
+  assert.equal((await watchState(s, 'T-1', 42)).after, newest.id)
+  old.failing.hold = undefined
+  release()
+  await until(() => finished(old))
+  assert.equal((await watchState(s, 'T-1', 42)).after, newest.id)
+})
+
+test('backfill scenario 6: a retention notice is not repeated when the rest of that backfill fails', async (t) => {
+  const s = await watching(t, { 42: 'open', 43: 'open' })
+  const amp = plugin(t, s.cache, s.cwd)
+  await call(amp, { number: 42 }, 'T-1')
+  await reload(t, s)
+  for (let i = 0; i < 10; i++) s.world.add(43)
+  const kept = s.world.add(42)
+  s.world.deletedThrough = kept.id - 1
+  let loaded = plugin(t, s.cache, s.cwd)
+  loaded.failing.match = new RegExp(`^GoodFlows event ${kept.id}:`)
+  await until(() => finished(loaded))
+  assert.equal(messagesOf(loaded, 'T-1').length, 1)
+  assert.match(messagesOf(loaded, 'T-1')[0], /lost to retention/)
+  loaded = await reload(t, s)
+  assert.deepEqual(idsOf(loaded, 'T-1'), [kept.id])
 })
