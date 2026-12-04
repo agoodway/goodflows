@@ -1930,6 +1930,28 @@ fn sha(bytes: &[u8]) -> String {
         .collect()
 }
 
+/// Whether two of `names` differ only in the case of one path component.
+/// A case-insensitive filesystem, such as macOS's default, cannot hold
+/// both, so a case where they collide can only run where it can.
+fn collides_in_case(names: &[&str]) -> bool {
+    names.iter().any(|a| {
+        names.iter().any(|b| {
+            a.split('/')
+                .zip(b.split('/'))
+                .find(|(x, y)| x != y)
+                .is_some_and(|(x, y)| x.eq_ignore_ascii_case(y))
+        })
+    })
+}
+
+fn case_sensitive(dir: &Path) -> bool {
+    let probe = dir.join("case-probe");
+    std::fs::write(&probe, b"").unwrap();
+    let sensitive = !dir.join("CASE-PROBE").exists();
+    std::fs::remove_file(probe).unwrap();
+    sensitive
+}
+
 fn write_artifact(dir: &Path, path: &str, bytes: &[u8]) {
     let path = dir.join(path);
     std::fs::create_dir_all(path.parent().unwrap()).unwrap();
@@ -2031,8 +2053,8 @@ fn on_terminal(p: &Project, mock: &Mock, args: &[&str]) -> Output {
             &mut master,
             &mut slave,
             std::ptr::null_mut(),
-            std::ptr::null(),
-            std::ptr::null(),
+            std::ptr::null_mut(),
+            std::ptr::null_mut(),
         )
     };
     assert_eq!(opened, 0);
@@ -2077,7 +2099,11 @@ fn push_refuses_bad_artifact_paths_and_sends_nothing() {
         (&["artifacts/.DS_Store"], &["artifacts/.DS_Store"]),
         (&[&long], &[&long, "512"]),
     ];
+    let case_sensitive = case_sensitive(&dir);
     for (extra, named) in cases {
+        if !case_sensitive && collides_in_case(named) {
+            continue;
+        }
         for path in extra {
             write_artifact(&dir, path, b"x");
         }
@@ -2937,7 +2963,12 @@ fn peak_kib(p: &Project, mock: &Mock, args: &[&str]) -> i64 {
         libc::WIFEXITED(status) && libc::WEXITSTATUS(status) == 0,
         "{args:?}"
     );
-    usage.ru_maxrss
+    // macOS reports ru_maxrss in bytes, Linux in KiB.
+    if cfg!(target_os = "macos") {
+        usage.ru_maxrss / 1024
+    } else {
+        usage.ru_maxrss
+    }
 }
 
 // Scenario 8, step 5 of add-change-artifacts
@@ -2948,7 +2979,7 @@ fn pull_holds_at_most_one_artifact_in_memory() {
     let state = Shared::default();
     let big: Vec<(&str, Vec<u8>)> = ["a", "b", "c"]
         .iter()
-        .zip([b'a', b'b', b'c'])
+        .zip(*b"abc")
         .map(|(_, fill)| vec![fill; SIZE])
         .zip(["artifacts/a.mp4", "artifacts/b.mp4", "artifacts/c.mp4"])
         .map(|(bytes, path)| (path, bytes))
@@ -3429,7 +3460,11 @@ fn validate_checks_citations_and_skips_artifacts_for_leftover_markers() {
         &["artifacts/Login-Mockup.png", "artifacts/login-mockup.png"],
         &["artifacts/Bug/a.png", "artifacts/bug/error.png"],
     ];
+    let case_sensitive = case_sensitive(&dir);
     for (paths, names) in refused.iter().zip(named) {
+        if !case_sensitive && collides_in_case(names) {
+            continue;
+        }
         for path in *paths {
             write_artifact(&dir, path, b"x");
         }
