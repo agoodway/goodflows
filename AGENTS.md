@@ -13,3 +13,11 @@ skill's default format:
 
 After writing, run the validator the schema names and fix every error it lists.
 <!-- /goodflows:formats -->
+
+## Verification drivers
+
+Drive verification runs on the first of these models the harness reaches:
+
+1. DeepSeek V4.1 Flash, max effort.
+2. GPT-6 Luna, high effort.
+3. Gemini 4 Neon, low effort.
