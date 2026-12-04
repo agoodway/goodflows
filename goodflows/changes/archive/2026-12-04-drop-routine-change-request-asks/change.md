@@ -1,7 +1,7 @@
 ---
 format: goodflows-change/1
 id: drop-routine-change-request-asks
-status: approved
+status: archived
 size: project
 door: two_way
 capabilities: [change-skills, file-schemas]

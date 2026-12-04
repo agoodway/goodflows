@@ -14,8 +14,7 @@ files:
   "skills/gf-change-write/SKILL.md": 23cce5719a4d9f7fe19233eef3171ae486fe5609c72f8278bf2e3b1c0d245569
   "src/skills.rs": efe827c2e633a939d0abc2f6e2bab9584da36d72698f8602fada36880ed6fdae
   "tests/agents.rs": 809c3f5c7c35eef9846b1ef5ba5d7f48f06deccca01986d625ff4eb4044346cf
-open:
-  - "An approved change authorizes the steps up to the verdict | question | .goodflows/build/drop-routine-change-request-asks/verify-bars-4.md | After three fix rounds, the scenario 2 test (tests/agents.rs asks_before_a_routine_step) still misses some paraphrased asks, such as \"Never push without asking the person first.\" or \"Get a yes from the person before pushing.\"; English paraphrase is unbounded, so a word-list test cannot catch every wording. Accept the current test as the automated guard for scenario 2, with the verify and review checks reading the skill text each build? | Recommend: yes, accept it; the current skill text has no such ask, and every wording the checks named so far is a self-check except the last round's"
+open: []
 ---
 
 # Verification
