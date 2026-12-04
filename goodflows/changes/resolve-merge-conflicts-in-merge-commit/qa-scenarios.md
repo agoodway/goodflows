@@ -2,7 +2,7 @@
 format: qa-scenarios/2
 source: intent
 change: "resolve-merge-conflicts-in-merge-commit"
-specs: uncommitted
+specs: 842b419a8637a07aeafeb44c4a0b1d62f7a5dbc0
 review: null
 scenarios:
   - id: 1
