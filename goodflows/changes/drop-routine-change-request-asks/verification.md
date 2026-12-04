@@ -1,7 +1,7 @@
 ---
 format: goodflows-verification/1
 change: drop-routine-change-request-asks
-base: 5320a09d457bca4da6d953cffd975803048262f6
+base: cd6f5a7a46ef87969a96c50bdb859eaf58daa8b9
 deltas:
   "change-skills": 4d701104f17beb18ac494732abdc36efd3283a61c4b81ca4c7f0e608ee4ed949
   "file-schemas": 3855bed39b4322f3a011762c424e65510ca088026110950a76115384296c351f

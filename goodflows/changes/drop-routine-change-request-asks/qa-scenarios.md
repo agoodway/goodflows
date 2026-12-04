@@ -2,7 +2,7 @@
 format: qa-scenarios/2
 source: intent
 change: "drop-routine-change-request-asks"
-specs: uncommitted
+specs: 3a72141f5f521832cd29374a2b5c828be1b685c4
 review: null
 scenarios:
   - id: 1
