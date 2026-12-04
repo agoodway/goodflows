@@ -382,11 +382,19 @@ fn shell_word(raw: &str) -> Option<String> {
     let mut chars = raw.chars();
     while let Some(c) = chars.next() {
         match c {
-            '\'' => out.extend(chars.by_ref().take_while(|&c| c != '\'')),
+            '\'' => loop {
+                match chars.next()? {
+                    '\'' => break,
+                    c => out.push(c),
+                }
+            },
             '"' => loop {
                 match chars.next()? {
                     '"' => break,
-                    '\\' => out.push(chars.next()?),
+                    '\\' => match chars.next()? {
+                        c @ ('$' | '`' | '"' | '\\') => out.push(c),
+                        c => out.extend(['\\', c]),
+                    },
                     '$' | '`' => return None,
                     c => out.push(c),
                 }
@@ -454,6 +462,13 @@ mod tests {
         assert_eq!(env_file_value("KEY=$OTHER\n", "KEY"), None);
         assert_eq!(env_file_value("KEY=\"a$B\"\n", "KEY"), None);
         assert_eq!(env_file_value("KEY='a$B'\n", "KEY").as_deref(), Some("a$B"));
+        assert_eq!(env_file_value("KEY=a`b`\n", "KEY"), None);
+        assert_eq!(env_file_value("KEY='abc\n", "KEY"), None);
+        assert_eq!(env_file_value("KEY=a\\ b\n", "KEY").as_deref(), Some("a b"));
+        assert_eq!(
+            env_file_value(r#"KEY="a\b\$c""#, "KEY").as_deref(),
+            Some(r"a\b$c")
+        );
     }
 
     #[test]

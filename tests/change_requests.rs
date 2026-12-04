@@ -645,16 +645,23 @@ fn an_unauthorized_key_points_at_a_rotated_key_in_the_env_file() {
         event["message"],
         r#"cr status failed: unauthorized (HTTP 401): {"errors":{"detail":"Unauthorized"}}"#
     );
+    assert_eq!(event["code"], "runtime");
     let hint = event["hint"].as_str().unwrap();
-    assert!(
-        hint.contains("different GOODFLOWS_API_KEY") && hint.contains("amp orb restart-processes"),
-        "{hint}"
-    );
+    for part in [
+        "different GOODFLOWS_API_KEY",
+        "amp orb restart-processes",
+        "source ~/.env",
+    ] {
+        assert!(hint.contains(part), "{part}: {hint}");
+    }
     let text = cr_status(&["cr", "status", "-n", "4"]);
-    assert!(
-        stderr(&text).contains("\nHint: ~/.env holds a different GOODFLOWS_API_KEY"),
-        "{}",
-        stderr(&text)
+    assert_eq!(text.status.code(), Some(1));
+    assert_eq!(
+        stderr(&text),
+        format!(
+            "Error: {}\nHint: {hint}\n",
+            event["message"].as_str().unwrap()
+        )
     );
     for out in [&output, &text] {
         let all = format!("{}{}", stdout(out), stderr(out));
@@ -687,6 +694,40 @@ fn an_unauthorized_key_points_at_a_rotated_key_in_the_env_file() {
         );
         assert_eq!(event.get("hint"), None, "{line}: {event}");
     }
+
+    // A file over 1 MiB, one that is not UTF-8, an empty HOME, and a
+    // ~/.env that is not a regular file are not read.
+    let rotated = "GOODFLOWS_API_KEY=other\n";
+    let no_hint = |output: Output| {
+        let event = last_event(&output);
+        assert_eq!(output.status.code(), Some(1));
+        assert_eq!(event.get("hint"), None, "{event}");
+    };
+    std::fs::write(
+        home.join(".env"),
+        format!("{}{rotated}", "#\n".repeat(600_000)),
+    )
+    .unwrap();
+    no_hint(cr_status(&["cr", "status", "-n", "4", "--json"]));
+    std::fs::write(
+        home.join(".env"),
+        [b"# \xff\n".as_slice(), rotated.as_bytes()].concat(),
+    )
+    .unwrap();
+    no_hint(cr_status(&["cr", "status", "-n", "4", "--json"]));
+    std::fs::write(home.join(".env"), rotated).unwrap();
+    no_hint(
+        p.command()
+            .env("GOODFLOWS_URL", &mock.url)
+            .env("GOODFLOWS_API_KEY", "sk_sent")
+            .env("HOME", "")
+            .args(["cr", "status", "-n", "4", "--json"])
+            .output()
+            .unwrap(),
+    );
+    std::fs::remove_file(home.join(".env")).unwrap();
+    std::fs::create_dir(home.join(".env")).unwrap();
+    no_hint(cr_status(&["cr", "status", "-n", "4", "--json"]));
 }
 
 const SET: &str = "---\r\nformat: qa-scenarios/2\r\nsource: intent\r\nchange: add-login\r\nspecs: uncommitted\r\nreview: null\r\nscenarios:\r\n  - {id: 1, name: Sign in, priority: must}\r\n  - {id: 2, name: Wrong password, priority: should}\r\n---\r\n# QA: add-login  \r\n\r\n## Scenarios\r\n\r\n### 1. Sign in (Must)\r\n\r\n1. Click **Sign in**.\r\n\r\n### 2. Wrong password (Should)\r\n\r\n1. Enter `x`.\r\n";
