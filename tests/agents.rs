@@ -642,8 +642,23 @@ fn installed_gf_change_build_says_an_approved_change_authorizes_the_steps_up_to_
 /// server makes ("when the person asks"), and "confirm the verdict" do not
 /// count. Steps count only as verbs: commit after a determiner is a noun, and
 /// open, create or mark count only before it, the, a or this, or after cr.
+/// A one-word code span, such as the `commit` field of a run.md, names a
+/// field or value, not a step, and is skipped; a quoted command such as
+/// `goodflows cr push` still counts.
 fn asks_before_a_routine_step(line: &str) -> bool {
-    let lower = line.to_lowercase();
+    let prose: String = line
+        .split('`')
+        .enumerate()
+        .map(|(i, part)| {
+            if i % 2 == 1 && !part.contains(char::is_whitespace) {
+                " "
+            } else {
+                part
+            }
+        })
+        .collect::<Vec<_>>()
+        .join(" ");
+    let lower = prose.to_lowercase();
     lower.split(['.', ';', '!', '?']).any(|sentence| {
         let words: Vec<_> = sentence
             .split_whitespace()
@@ -750,6 +765,7 @@ fn no_change_request_skill_asks_before_commit_push_open_or_ready() {
         "Ask the person whether they want you to open the change request.",
         "Ask the person before you create the change request.",
         "Confirm the person wants you to push.",
+        "Leave `commit` as it is, then ask the person before you commit.",
     ] {
         assert!(asks_before_a_routine_step(asking), "{asking}");
     }
@@ -764,6 +780,7 @@ fn no_change_request_skill_asks_before_commit_push_open_or_ready() {
         "The server dropped its merge-result check with it, so never push on it.",
         "Leave these open: ask them again, alone, and wait.",
         "Compare it with the file in the first commit that has it, pinned to a commit after approval.",
+        "Leave `commit`, `dirty` and `merge_result` as they are, then ask to merge again.",
     ] {
         assert!(!asks_before_a_routine_step(not_asking), "{not_asking}");
     }
