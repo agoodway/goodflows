@@ -1,7 +1,7 @@
 ---
 format: goodflows-change/1
 id: add-stale-key-hint
-status: proposed
+status: approved
 size: small
 door: two_way
 capabilities: [change-requests]
