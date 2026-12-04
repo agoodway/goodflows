@@ -1,7 +1,7 @@
 ---
 format: goodflows-change/1
 id: report-changed-file-blobs
-status: approved
+status: archived
 size: small
 door: one_way
 capabilities: [change-requests]

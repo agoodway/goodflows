@@ -610,28 +610,6 @@ fn facts_name_each_commit_file_content_at_that_commit() {
 }
 
 #[test]
-fn facts_keep_the_blob_across_a_rename_without_edits() {
-    let p = branch_off(&[], &[("priv/migrations/001_add.exs", b"create table\n")]);
-    let before = git(&p, &["rev-parse", "main:priv/migrations/001_add.exs"]);
-    git(
-        &p,
-        &[
-            "mv",
-            "priv/migrations/001_add.exs",
-            "priv/migrations/002_add.exs",
-        ],
-    );
-    git(&p, &["commit", "-q", "-m", "renumber"]);
-
-    let mock = server(vec![cr(7, "draft", None)]);
-    let (output, sent) = claims_facts(&p, &mock, &[]);
-    success(&output);
-    let moved = entry(&sent[0]["diff"]["files"], "priv/migrations/002_add.exs");
-    assert_eq!(moved["status"], "renamed");
-    assert_eq!(moved["blob"], before);
-}
-
-#[test]
 fn facts_in_a_sha256_repository_have_64_character_blobs() {
     let p = branch_off(
         &["--object-format=sha256"],

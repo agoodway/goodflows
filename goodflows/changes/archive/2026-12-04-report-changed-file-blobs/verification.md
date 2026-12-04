@@ -7,9 +7,8 @@ deltas:
 files:
   "src/change_requests/git.rs": 6abe1ac7da4f05a4d8c1510c2c634d3ab9960b31a357f90b9612d53622a8e397
   "src/change_requests/mod.rs": 0c96f3f3c3c095bb63bcab5e8dc2d8bf5327fb9e2de2c7fa04fb9fcceb9b0f95
-  "tests/change_requests.rs": 032d023461106afe79e2b3793f595efea13b8953396aa5a15e46c8248256c070
-open:
-  - "test tests/change_requests.rs::facts_keep_the_blob_across_a_rename_without_edits | question | .goodflows/build/report-changed-file-blobs/verify-review-1.md | gs-review would delete it as a duplicate: the open_creates_a_draft test already asserts an unedited rename's blob, and the edited-rename test guards new-id vs old-id. Delete it? | Recommend: delete it"
+  "tests/change_requests.rs": 51ae19272eda44bb1859e3078424b77d587bf7b75d392de05874982ece109b8a
+open: []
 ---
 
 # Verification: report-changed-file-blobs
@@ -28,3 +27,5 @@ open:
 - Whether old servers write unknown-field errors as flat `diff.files[<i>]` and `commits[<i>].changed_files[<j>]` keys. gs-review could not check this from this repository. Scenario 4 confirmed the shape for today's goodflows_web main only.
 - D7, the release gate. Release waits for the parent thread to confirm the `blob` contract and for goodflows_web's carry-answers change to merge. No code enforces that order.
 - No automated test counts git processes per commit. The bars verifier judged "no more git processes per commit" from the code: `--raw` replaced `--name-status`.
+
+Settled by tbrewer on 2026-12-04 (coordinating thread T-c80c00e3-8be8-46a7-be74-5d5ba796ada3, message 179): delete facts_keep_the_blob_across_a_rename_without_edits, which this commit does; the rename-with-edits test still guards the new id over the old one. cargo test --test change_requests: 49 passed after the deletion.
