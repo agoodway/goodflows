@@ -982,8 +982,28 @@ impl<'a> Ctx<'a> {
             .api
             .send(Method::POST, &segments, &[], Body::Json(facts.clone()))
             .await;
+        // A server older than blob refuses it as an unknown field of each
+        // file entry, and may refuse diff.patch_id in the same answer:
+        // report once more without what it named.
+        let has_patch_id = facts["diff"].get("patch_id").is_some();
+        let refused = sent.as_ref().err().and_then(|error| {
+            HttpError::of(error, 422).and_then(|e| refuses_blob(&e.body["errors"], has_patch_id))
+        });
+        if let Some(names_diff) = refused {
+            strip_blobs(&mut facts);
+            if names_diff {
+                if let Some(diff) = facts["diff"].as_object_mut() {
+                    diff.remove("patch_id");
+                }
+            }
+            sent = self
+                .api
+                .send(Method::POST, &segments, &[], Body::Json(facts.clone()))
+                .await;
+        }
         // A server older than diff.patch_id refuses it as an unknown field
-        // of diff; report without it, which carries no review answers.
+        // of diff; report without it, which carries no review answers on an
+        // identical diff.
         let unknown = |error: &anyhow::Error| {
             HttpError::of(error, 422).is_some_and(|e| {
                 e.body["errors"]["diff"]
@@ -1879,6 +1899,61 @@ async fn reapply(
     )
     .await?;
     Ok(0)
+}
+
+/// `Some(names_diff)` when every key of a `422`'s `errors` is a file entry,
+/// `diff.files[<i>]` or `commits[<i>].changed_files[<j>]`, or `diff` while
+/// the facts have `diff.patch_id`, each with only `has an unknown field`,
+/// and at least one is a file entry: a server older than `blob`.
+fn refuses_blob(errors: &Value, has_patch_id: bool) -> Option<bool> {
+    let errors = errors.as_object().filter(|e| !e.is_empty())?;
+    let index = |s: &str| !s.is_empty() && s.bytes().all(|b| b.is_ascii_digit());
+    let file_entry = |key: &str| {
+        let indexed = |rest: &str, prefix: &str| {
+            rest.strip_prefix(prefix)
+                .and_then(|r| r.strip_suffix(']'))
+                .is_some_and(index)
+        };
+        if indexed(key, "diff.files[") {
+            return true;
+        }
+        key.strip_prefix("commits[")
+            .and_then(|r| r.split_once("].changed_files["))
+            .is_some_and(|(i, j)| index(i) && j.strip_suffix(']').is_some_and(index))
+    };
+    let mut names_diff = false;
+    let mut entries = false;
+    for (key, messages) in errors {
+        let unknown = messages
+            .as_array()
+            .is_some_and(|m| !m.is_empty() && m.iter().all(|m| m == "has an unknown field"));
+        if !unknown {
+            return None;
+        }
+        if file_entry(key) {
+            entries = true;
+        } else if key == "diff" && has_patch_id {
+            names_diff = true;
+        } else {
+            return None;
+        }
+    }
+    entries.then_some(names_diff)
+}
+
+/// Removes `blob` from every file entry of a `git-facts/1` document.
+fn strip_blobs(facts: &mut Value) {
+    let strip = |files: &mut Value| {
+        for file in files.as_array_mut().into_iter().flatten() {
+            if let Some(file) = file.as_object_mut() {
+                file.remove("blob");
+            }
+        }
+    };
+    strip(&mut facts["diff"]["files"]);
+    for commit in facts["commits"].as_array_mut().into_iter().flatten() {
+        strip(&mut commit["changed_files"]);
+    }
 }
 
 /// A `422` whose `errors` keys are all `item_ids[<i>]` for a sent index,
@@ -3094,6 +3169,64 @@ pub async fn events(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn blob_refusals_need_only_unknown_fields_on_file_entries() {
+        let unknown = json!(["has an unknown field"]);
+        let refused = |errors: Value, patch_id| refuses_blob(&errors, patch_id);
+        assert_eq!(
+            refused(json!({"diff.files[0]": unknown}), true),
+            Some(false)
+        );
+        assert_eq!(
+            refused(
+                json!({"commits[12].changed_files[3]": unknown, "diff.files[10]": unknown}),
+                false
+            ),
+            Some(false)
+        );
+        assert_eq!(
+            refused(json!({"diff.files[0]": unknown, "diff": unknown}), true),
+            Some(true)
+        );
+        // diff alone is the patch_id fallback's, and diff without patch_id is
+        // something else.
+        assert_eq!(refused(json!({"diff": unknown}), true), None);
+        assert_eq!(
+            refused(json!({"diff.files[0]": unknown, "diff": unknown}), false),
+            None
+        );
+        for key in [
+            "diff.files[]",
+            "diff.files[a]",
+            "diff.files[0].blob",
+            "diff.files[-1]",
+            "commits[0].changed_files[]",
+            "commits[].changed_files[0]",
+            "commits[0].changed_files[0]x",
+            "commits[0]",
+            "head",
+        ] {
+            assert_eq!(refused(json!({key: unknown}), true), None, "{key}");
+        }
+        assert_eq!(
+            refused(json!({"diff.files[0]": ["is invalid"]}), true),
+            None
+        );
+        assert_eq!(
+            refused(
+                json!({"diff.files[0]": ["has an unknown field", "is invalid"]}),
+                true
+            ),
+            None
+        );
+        assert_eq!(
+            refused(json!({"diff.files[0]": unknown, "head": unknown}), true),
+            None
+        );
+        assert_eq!(refused(json!({}), true), None);
+        assert_eq!(refused(json!("has an unknown field"), true), None);
+    }
 
     #[test]
     fn change_ids_follow_the_server_rule() {
