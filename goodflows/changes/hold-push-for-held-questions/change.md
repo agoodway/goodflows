@@ -89,6 +89,18 @@ decisions:
     by: user
     why: "Accepted recommendation (tbrewer, Q9): gf-change-land reads only the server, so without this it would rerun a held build and never show the question."
     rejected: [keep the edit inside gf-change-build]
+  - id: D13
+    question: Does a held run's final report say where the held work is?
+    answer: "Yes. It names close's commit and the branch, and says the commit and the build's reports exist only in this checkout until the answers ship, so the checkout must be kept."
+    by: agent
+    why: "Found while building: a held first push leaves close's commit and .goodflows/build/<id>/ only in the local checkout, so a discarded sandbox would lose the build before the person answers."
+    rejected: [say only that nothing was pushed]
+  - id: D14
+    question: What does the run that sends the change back to proposed do after that?
+    answer: "It writes the edit the answer names into the change, sets status proposed, discards the saved approved text, removes the answer's question line, and ends without verify, close or a push, saying the change waits on the person's approval. The run after the approval verifies, closes and pushes what changed since close's last commit."
+    by: agent
+    why: "Found while building: keeping the question line made every later run collect the same answer and send the change back again, so the push held forever, and verifying or closing a proposed change checks text the person has not approved."
+    rejected: [keep the question line until the re-approval, go on to verify and close the proposed change]
 left_to_builder:
   - "Where in the skill and its prompt files the hold is written, with the bar that the edit stays inside gf-change-build plus D12's one rule in gf-change-land, and does not rewrite text other in-flight edits to gf-change-build, gf-change-land or gf-change-merge touch."
   - "Wording of the final report's questions, with the bar that it says how to ship anyway."

@@ -111,7 +111,7 @@ After recording, run `goodflows cr wait -n <number> --until mergeable,needs_revi
 
 ## 7. Hand agent reasons to gf-change-build
 
-Missing input and failures are gf-change-build's: it resumes from `.goodflows/build/<id>/log.md`, ships, and returns a new verdict. When the person's request covers getting the change request mergeable, such as "get it mergeable", run gf-change-build on the change, then come back to step 2 with its verdict. Otherwise name each reason and offer to run it.
+Missing input and failures are gf-change-build's: it resumes from `.goodflows/build/<id>/log.md`, ships, and returns a new verdict. When the person's request covers getting the change request mergeable, such as "get it mergeable", run gf-change-build on the change, then come back to step 2 with its verdict. Otherwise name each reason and offer to run it. When gf-change-build returns held, it pushed nothing because questions only the person can answer are open: show the person the held questions from its final report, and do not run gf-change-build again until the person answers them or says to ship anyway.
 
 ## 8. Ask before merging
 
