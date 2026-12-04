@@ -66,4 +66,8 @@ The plugin records each thread's watches in its cache directory. When it loads, 
 
 Losing the plugin's cache directory, as in a new orb, loses the watches: the agent calls the tool again for each change request still under review. Webhooks need an Orb thread, a server with change request webhooks, and an `sk_` key in the orb.
 
-To install it, copy the file to a project's `.amp/plugins/` or to `~/.config/amp/plugins/`, then run `plugins: reload`.
+The plugin is built into the goodflows binary, so it matches the goodflows you run. `goodflows skills install --harness amp`, or `goodflows skills install` run inside Amp, writes it to `.amp/plugins/goodflows.ts` along with the skills. An install for any other harness, or with no harness detected, does not write it. After upgrading goodflows, `goodflows skills update` rewrites the plugin when the repository already has `.amp/plugins/goodflows.ts`, and never creates it. Both commands replace local edits to the file. To keep your own plugin, give it another file name. Then run `plugins: reload`.
+
+Commit `.amp/plugins/goodflows.ts` like the installed skills. Amp loads project plugins from the checkout, so a new orb has the plugin only if it is committed.
+
+If you copied the plugin to `~/.config/amp/plugins/goodflows.ts` by hand before, delete that copy. Otherwise Amp loads two copies, and both register the same tool and webhook handler. The skills commands never read or write `~/.config/amp/plugins/`.

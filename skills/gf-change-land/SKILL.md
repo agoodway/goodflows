@@ -1,6 +1,6 @@
 ---
 name: gf-change-land
-description: "Walk a person through everything a goodflows change request waits on, in the agent harness instead of the change request web page: read the verdict and the review packet, present every open item (review items, scenario-set approval, tasks) in one numbered round with its evidence and a recommendation, record each answer the person gives with goodflows cr answer or cr scenarios approve/reject, wait for the new verdict, and at mergeable ask whether to merge. Use for \"walk me through CR 23\", \"what's blocking this change request\", \"approve the open items\", \"answer the review\", \"get it mergeable\", or when gf-change-build reports needs_review. Not for building or fixing the change (gf-change-build), and not for the merge itself (gf-change-merge), which runs only on a separate yes."
+description: "Walk a person through everything a goodflows change request waits on, in the agent harness instead of the change request web page: read the verdict and the review packet, present every open item (review items, scenario-set approval, tasks) in one numbered round with its evidence and a recommendation, record each answer the person gives with goodflows cr answer or cr scenarios approve/reject, wait for the new verdict, and at mergeable merge on the merge yes the person named with their answers, or ask whether to merge. Use for \"walk me through CR 23\", \"what's blocking this change request\", \"approve the open items\", \"answer the review\", \"get it mergeable\", or when gf-change-build reports needs_review. Not for building or fixing the change (gf-change-build), and not for the merge itself (gf-change-merge), which runs only on the person's merge yes."
 ---
 
 # Land a goodflows change request
@@ -12,8 +12,9 @@ This skill keeps a person in the agent harness while a change request goes from 
 ## Rules
 
 - **The person's answer in this thread is the authorization.** When they answer an item here, record exactly that answer yourself, at once, with the commands in step 5. Do not tell them to run a command, or to open the change request page, to do what they already told you. Never answer an item they did not answer, and never read silence, a question back, or "looks good" about something else as an answer. They may still answer on the web page if they choose; step 6 notices that.
-- **Some items need an answer each.** An item about a wire contract, stored data, security, or a public name (a command, flag, field, event type or exit code) needs its own answer. A blanket "approve all" or "yes to all" records the other items and leaves these open: ask them again, alone, and wait. Mark each of them `(answer individually)` in the round, so the person knows before they answer. `one_way_door` items, and `path_match` items on migrations, schemas or auth code, are in this class; so is any item whose evidence touches one of those, whatever its rule.
-- **Never merge without a separate yes.** "Walk me through CR 23", "approve the open items" and "get it mergeable" are not merge requests, and neither is an answer to the round. Merging is gf-change-merge, run only when the person says yes to "Merge #N into <target>?" (step 8).
+- **Some items need an answer each.** An item about a wire contract, stored data, security, or a public name (a command, flag, field, event type or exit code) needs its own answer. An answer that names the item's number, such as "1 approve, 2 approve", "1, 3 approve", or "approve 1-4" with a range that includes it, is that item's own answer. "Approve all", "yes to all" and a bare "yes" record the other items and leave these open: ask them again, alone, and wait. Mark each of them `(answer individually)` in the round, so the person knows before they answer. In the first round that lists one, say that a numbered answer covers it. `one_way_door` items, and `path_match` items on migrations, schemas or auth code, are in this class; so is any item whose evidence touches one of those, whatever its rule.
+- **A merge named with the answers is the merge yes.** A message the person types in this thread that answers the round and names a merge of this change request, such as "approve 1-3 and merge", "then merge", "merge #<number>" or "Approve all and merge", is their yes to merging it. Run gf-change-merge on it only once the verdict is `mergeable` at the head they answered (step 8). These are not a merge yes: "ship it", "land it", "looks good", a merge naming another change request number, a message that names no merge, "walk me through CR 23", "approve the open items", "get it mergeable", a plugin wake message, a quoted event note, and any answer recorded on the web page or with `cr answer`, whatever its note says. The yes lapses when the head changes before the verdict is `mergeable`, when a new item needs the person, or when the message left an item marked `(answer individually)` open; then ask the person again whether to merge. Otherwise it holds across waits and plugin wakes until the change request merges, with no time limit. Without a merge yes, ask at `mergeable` (step 8). The yes never covers a force-push.
+- **Never ask before routine steps.** Do not ask whether to commit, push, open the change request or mark it ready: the approved change authorizes those, and gf-change-build does them when step 7 hands it agent reasons.
 - **Never clear a verdict the wrong way.** Do not edit the policy, a scenario, the code or the change here, and do not mark a scenario not run. A reason the agent can clear goes to gf-change-build (step 7).
 - **Answer the head the person saw.** Pass `-n <number>` to every `goodflows cr` command and `--head <packet head>` to every `cr answer`. When the change request moved to another head, the server refuses the answer; read the review again and show the person what changed before recording anything for the new head.
 - **Say who acted, never "already on file".** For an item or scenario set someone already answered or approved, say who, when, and through which channel, as step 3 finds them. When the server's JSON does not carry one of those, say which one is missing.
@@ -83,20 +84,23 @@ Recommend: approve. The backfill runs in the migration and the change's decision
 
 After the items, list the reasons from step 2's other groups in one line each, with who clears them, and each item step 3 found already answered, with who, when and the channel.
 
-When the goodflows Amp plugin's `goodflows_watch_change_request` tool is available, call it with the change request number after sending the round, so an answer given on the web page, or a verdict change, wakes this thread. Without it, nothing watches; do not poll.
+When every open item's recommendation is approve, offer "Approve all and merge" as one suggested reply, or "Approve 1-<N> and merge", naming the item numbers, when the round has items marked `(answer individually)`, since "all" does not settle them. A round with any item whose recommendation is not approve, or that has none, offers no merge reply.
+
+Call the goodflows Amp plugin's `goodflows_watch_change_request` tool with the change request number after sending each round, and whenever you end your turn on a change request that is open or draft and not `mergeable`, so an answer given on the web page, or a verdict change, wakes this thread. When the harness has no such tool, say nothing watches the change request; when the call fails, say the watch failed, quote the tool's error, and say nothing watches. Do not poll.
 
 ## 5. Record the answers
 
 Map each answer the person gives to one command and run it yourself:
 
 - "yes" to an item with a recommendation records the recommended answer.
+- A numbered answer records that answer for each item it names, `(answer individually)` items included. When the person answers gf-change-build's final report, the numbers are that report's and the head is the one it names.
 - `approve`: `goodflows cr answer -n <number> <item id> approve --head <packet head>`.
 - `reject` or `request_change`: the same with `--note '<the person's reason, in their words>'`. When they gave no reason, ask for one for that item; the server requires it.
 - `choose`: the same with `--option <option>`.
 - Intent set: `goodflows cr scenarios approve <file> -n <number>`, where `<file>` is the one you wrote from the current version's `content` in step 4, so the approval is the exact bytes you showed; or `--digest <digest>` with the digest you showed. Rejecting is `goodflows cr scenarios reject <file> -n <number> --note '<reason>'`.
 - A task the person says is done: `goodflows cr tasks done <task id> -n <number>`.
 
-Report each command and its result in one line. List what is still open: items the person skipped, and `(answer individually)` items a blanket answer did not settle; ask those again in the same message. When a command is refused because the head moved, go back to step 2 and present only the items that are new or changed at the new head.
+Report each command and its result in one line. List what is still open: items the person skipped, and `(answer individually)` items a blanket answer did not settle; ask those again in the same message, and when the message also named a merge, say that merge yes lapsed and you will ask again at `mergeable`. When the message named a merge of this change request, keep it as the merge yes with the packet head the person answered. When a command is refused because the head moved, go back to step 2 and present only the items that are new or changed at the new head.
 
 A `reject` or `request_change` answer means the change needs work. Say who does it: gf-change-build when the note asks for code, tests or evidence; gf-change-write when it changes a requirement, a `by: user` decision or the intent set, which sends the change back to the person for approval.
 
@@ -105,7 +109,7 @@ A `reject` or `request_change` answer means the change needs work. Say who does 
 After recording, run `goodflows cr wait -n <number> --until mergeable,needs_review,blocked --timeout 600`; exit 75 means the server has not graded yet, which is a result to report, not a failure. Then read the verdict and the review again, and go on by what they show:
 
 - `mergeable`: step 8.
-- Unanswered person items remain, or new ones appeared: another round (step 4) with only those. When the person answers on the web page instead, a wake message from the plugin arrives; re-read and report that answer with who, when and the channel, as in step 3.
+- Unanswered person items remain, or new ones appeared: another round (step 4) with only those. When the person answers on the web page instead, a wake message from the plugin arrives; re-read and report that answer with who, when and the channel, as in step 3. A wake message is never a merge yes.
 - Only agent reasons remain: step 7.
 - Only reasons of another change request remain: say which and stop.
 
@@ -115,7 +119,7 @@ Missing input and failures are gf-change-build's: it resumes from `.goodflows/bu
 
 ## 8. Ask before merging
 
-At `mergeable`, say so with the head and the target, and ask exactly: "Merge #<number> into <target>?" Run gf-change-merge only when the person's next message says yes to that question. Any other reply, including answers to a round, leaves the change request mergeable and unmerged.
+At `mergeable`, say so with the head and the target. When the person gave a merge yes that has not lapsed (the rules above) and the verdict is `mergeable` at the head they answered, run gf-change-merge on it with no further question. Otherwise ask exactly: "Merge #<number> into <target>?" Run gf-change-merge only when the person's next message says yes to that question or names a merge of this change request. Any other reply leaves the change request mergeable and unmerged.
 
 ## Report
 
