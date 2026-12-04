@@ -1,7 +1,7 @@
 ---
 format: goodflows-change/1
 id: fix-gf-change-merge-follow-ups
-status: approved
+status: archived
 size: small
 door: two_way
 capabilities: [change-merge]
