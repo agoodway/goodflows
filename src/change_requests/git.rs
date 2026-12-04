@@ -238,7 +238,7 @@ impl Git {
             Some(None) => {}
             None => eprintln!(
                 "goodflows: warning: could not fingerprint the diff (git 2.41 or later computes it); \
-                 reporting git facts without diff.patch_id, so no review answers carry to or from this head"
+                 reporting git facts without diff.patch_id, so this head's review answers do not carry on an identical diff"
             ),
         }
         Ok(json!({
@@ -256,7 +256,7 @@ impl Git {
     /// whatever their git config. `Some(None)` when the diff has no patch
     /// text, and `None` when git cannot compute it (`--attr-source` needs
     /// git 2.41); either way the server carries no review answers to or from
-    /// this head.
+    /// this head on an identical diff.
     async fn patch_id(&self, from: &str, to: &str) -> Option<Option<String>> {
         let attr_source = format!("--attr-source={to}");
         let mut diff = self
@@ -315,7 +315,8 @@ impl Git {
             .then(|| Some(id.to_owned()))
     }
 
-    /// The files changed between two commits, with rename detection.
+    /// The files changed between two commits, with rename detection, each
+    /// with its object id at `to` unless deleted or a submodule.
     async fn changed_files(&self, from: &str, to: &str) -> Result<Vec<Value>> {
         let diff = |format: &'static str| {
             let (from, to) = (from.to_owned(), to.to_owned());
@@ -326,6 +327,8 @@ impl Git {
                     "--no-textconv",
                     "-M",
                     "-z",
+                    // Full object ids in --raw, whatever core.abbrev says.
+                    "--no-abbrev",
                     format,
                     &from,
                     &to,
@@ -334,7 +337,7 @@ impl Git {
                 .await
             }
         };
-        let (statuses, counts) = tokio::try_join!(diff("--name-status"), diff("--numstat"))?;
+        let (statuses, counts) = tokio::try_join!(diff("--raw"), diff("--numstat"))?;
         let files = file_entries(&statuses, &counts)?;
         if files.len() > MAX_FILES {
             bail!(
@@ -365,13 +368,37 @@ impl ClaimsPath {
     }
 }
 
-/// Joins `git diff -z --name-status` and `--numstat` output, which list the
-/// same files in the same order, into `git-facts/1` file entries.
-fn file_entries(statuses: &str, counts: &str) -> Result<Vec<Value>> {
-    const UNREADABLE: &str = "could not read git diff output";
-    let mut tokens = statuses.split('\0').filter(|t| !t.is_empty());
+/// Joins `git diff -z --raw --no-abbrev` and `--numstat` output, which list
+/// the same files in the same order, into `git-facts/1` file entries.
+fn file_entries(raw: &str, counts: &str) -> Result<Vec<Value>> {
+    const UNREADABLE: &str = "could not read git diff output (`git diff --raw` and `--numstat` \
+         disagree or are cut short); report this as a goodflows bug with the output of `git --version`";
+    let mut tokens = raw.split('\0').filter(|t| !t.is_empty());
     let mut changed = Vec::new();
-    while let Some(code) = tokens.next() {
+    while let Some(line) = tokens.next() {
+        let bad_line = || {
+            anyhow!(
+                "could not read git diff output: `git diff --raw --no-abbrev` printed {line:?}, \
+                 not `:<old mode> <new mode> <old id> <new id> <status>` with full lowercase ids; \
+                 report this as a goodflows bug with the output of `git --version`"
+            )
+        };
+        let fields: Vec<&str> = line
+            .strip_prefix(':')
+            .ok_or_else(bad_line)?
+            .split(' ')
+            .collect();
+        let [_, mode, _, id, code] = fields[..] else {
+            return Err(bad_line());
+        };
+        if !(matches!(id.len(), 40 | 64)
+            && id.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f')))
+        {
+            return Err(bad_line());
+        }
+        // A deleted file has no content, and a submodule's (gitlink's) id
+        // names a commit, not content.
+        let blob = (mode != "000000" && mode != "160000").then_some(id);
         let status = match code.as_bytes().first() {
             Some(b'A') => "added",
             Some(b'M') => "modified",
@@ -387,11 +414,11 @@ fn file_entries(statuses: &str, counts: &str) -> Result<Vec<Value>> {
             None
         };
         let path = tokens.next().context(UNREADABLE)?;
-        changed.push((status, old_path, path));
+        changed.push((status, old_path, path, blob));
     }
     let mut tokens = counts.split('\0');
     let mut files = Vec::with_capacity(changed.len());
-    for (status, old_path, path) in changed {
+    for (status, old_path, path, blob) in changed {
         let head = tokens.next().context(UNREADABLE)?;
         let mut fields = head.splitn(3, '\t');
         let count = |field: Option<&str>| -> Result<u64> {
@@ -423,6 +450,9 @@ fn file_entries(statuses: &str, counts: &str) -> Result<Vec<Value>> {
         if let Some(old_path) = old_path {
             entry["old_path"] = json!(old_path);
         }
+        if let Some(blob) = blob {
+            entry["blob"] = json!(blob);
+        }
         files.push(entry);
     }
     Ok(files)
@@ -433,24 +463,69 @@ mod tests {
     use super::*;
 
     #[test]
-    fn file_entries_join_statuses_and_counts() {
-        let statuses = "M\0src/a.rs\0R087\0old/b.rs\0new/b.rs\0A\0img.png\0D\0gone.txt\0T\0link\0";
+    fn file_entries_join_raw_statuses_and_counts_with_blobs() {
+        let (a, b, z) = ("a".repeat(40), "b".repeat(40), "0".repeat(40));
+        let c = "c".repeat(64);
+        let raw = [
+            format!(":100644 100644 {a} {b} M\0src/a.rs\0"),
+            format!(":100644 100644 {a} {a} R087\0old/b.rs\0new/b.rs\0"),
+            format!(":000000 100644 {z} {b} A\0img.png\0"),
+            format!(":100644 000000 {a} {z} D\0gone.txt\0"),
+            format!(":100644 120000 {a} {b} T\0link\0"),
+            format!(":000000 160000 {z} {b} A\0vendor/lib\0"),
+            format!(":100644 100755 {c} {c} M\0run.sh\0"),
+        ]
+        .concat();
         let counts = "3\t1\tsrc/a.rs\0".to_owned()
             + "2\t2\t\0old/b.rs\0new/b.rs\0-\t-\timg.png\0"
             + "0\t4\tgone.txt\0"
-            + "1\t1\tlink\0";
-        let files = file_entries(statuses, &counts).unwrap();
+            + "1\t1\tlink\0"
+            + "1\t0\tvendor/lib\0"
+            + "0\t0\trun.sh\0";
+        let files = file_entries(&raw, &counts).unwrap();
         assert_eq!(
             Value::Array(files),
             json!([
-                {"path": "src/a.rs", "status": "modified", "additions": 3, "deletions": 1},
-                {"path": "new/b.rs", "status": "renamed", "additions": 2, "deletions": 2, "old_path": "old/b.rs"},
-                {"path": "img.png", "status": "added", "additions": 0, "deletions": 0},
+                {"path": "src/a.rs", "status": "modified", "additions": 3, "deletions": 1, "blob": b},
+                {"path": "new/b.rs", "status": "renamed", "additions": 2, "deletions": 2, "old_path": "old/b.rs", "blob": a},
+                {"path": "img.png", "status": "added", "additions": 0, "deletions": 0, "blob": b},
                 {"path": "gone.txt", "status": "deleted", "additions": 0, "deletions": 4},
-                {"path": "link", "status": "type_changed", "additions": 1, "deletions": 1},
+                {"path": "link", "status": "type_changed", "additions": 1, "deletions": 1, "blob": b},
+                {"path": "vendor/lib", "status": "added", "additions": 1, "deletions": 0},
+                {"path": "run.sh", "status": "modified", "additions": 0, "deletions": 0, "blob": c},
             ])
         );
-        assert!(file_entries("M\0a\0", "1\t1\tb\0").is_err());
+        let line = format!(":100644 100644 {a} {b} M\0a\0");
+        let error = file_entries(&line, "1\t1\tb\0").unwrap_err().to_string();
+        assert!(
+            error.contains("`git diff --raw` and `--numstat`"),
+            "{error}"
+        );
+        // An abbreviated id is refused, not sent, and the error names the
+        // line git printed and what to do.
+        let short = format!(":100644 100644 {a} {} M\0a\0", &b[..12]);
+        let error = file_entries(&short, "1\t1\ta\0").unwrap_err().to_string();
+        assert!(
+            error.starts_with(
+                "could not read git diff output: `git diff --raw --no-abbrev` printed"
+            ) && error.contains(&short[..short.len() - 3])
+                && error
+                    .ends_with("report this as a goodflows bug with the output of `git --version`"),
+            "{error}"
+        );
+        let error = file_entries("M\0a\0", "1\t1\ta\0").unwrap_err().to_string();
+        assert!(error.contains("printed \"M\""), "{error}");
+        // Uppercase and non-hex full-length ids are refused the same way.
+        for id in ["B".repeat(40), "g".repeat(40)] {
+            let line = format!(":100644 100644 {a} {id} M\0a\0");
+            let error = file_entries(&line, "1\t1\ta\0").unwrap_err().to_string();
+            assert!(
+                error.starts_with(
+                    "could not read git diff output: `git diff --raw --no-abbrev` printed"
+                ) && error.contains(&id),
+                "{error}"
+            );
+        }
         assert!(file_entries("", "").unwrap().is_empty());
     }
 }

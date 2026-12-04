@@ -17,8 +17,8 @@ The CLI SHALL report a `git-facts/1` document to `POST .../change-requests/<N>/g
 - **THEN** the posted document has no `diff.patch_id`, stderr has the warning once, and the command exits 0
 
 ### Requirement: Git facts file entries
-Refs: G1, A2, D1, D2
-Each file entry SHALL have `path`, `status` (`added`, `modified`, `deleted`, `renamed`, `copied` or `type_changed`), `additions` and `deletions`, and `old_path` for renames and copies, from `git diff -M` without external diff or textconv. A binary file SHALL count 0 additions and 0 deletions. Each entry other than a `deleted` one or a submodule SHALL have `blob`, the full object id, in lowercase hex, of `path` at the diff's later commit: the head for `diff.files`, and the commit itself for that commit's `changed_files`. A `deleted` entry, and an entry whose `path` is a submodule (gitlink) at the diff's later commit, SHALL NOT have `blob`.
+Refs: G1, A2, D1, D2, D8
+Each file entry SHALL have `path`, `status` (`added`, `modified`, `deleted`, `renamed`, `copied` or `type_changed`), `additions` and `deletions`, and `old_path` for renames and copies, from `git diff -M` without external diff or textconv. A binary file SHALL count 0 additions and 0 deletions. Each entry other than a `deleted` one or a submodule SHALL have `blob`, the full object id, in lowercase hex, of `path` at the diff's later commit: the head for `diff.files`, and the commit itself for that commit's `changed_files`. A `deleted` entry, and an entry whose `path` is a submodule (gitlink) at the diff's later commit, SHALL NOT have `blob`. When git prints an object id that is not a full lowercase hex id, or a line it cannot read, the CLI SHALL fail before sending anything, with an error that names the git output it could not read and says to report it as a goodflows bug with the output of `git --version`.
 
 #### Scenario: Binary image
 - **WHEN** a commit adds `img.png`
@@ -27,5 +27,5 @@ Each file entry SHALL have `path`, `status` (`added`, `modified`, `deleted`, `re
 ## ADDED Requirements
 
 ### Requirement: Older servers that refuse blob
-Refs: A1, D3, D5, D6
-When the server answers `422` and every error in `errors` is `has an unknown field` on a file entry key, which the server writes as `diff.files[<i>]` or `commits[<i>].changed_files[<j>]` with decimal indexes, or on `diff` while the document has `diff.patch_id`, and at least one is on a file entry key, the CLI SHALL remove `blob` from every file entry, and `diff.patch_id` when `diff` was named, and send the same body once more with nothing else changed, printing nothing about `blob`. The `diff.patch_id` fallback SHALL still apply to the next answer, so one report SHALL send at most three requests to the git-facts route. A `422` whose `errors` hold any error other than these SHALL NOT be retried. A `413` SHALL NOT be retried.
+Refs: A1, D3, D5, D6, D9
+When the server answers `422` and every error in `errors` is `has an unknown field` on a file entry key, which the server writes as `diff.files[<i>]` or `commits[<i>].changed_files[<j>]` with decimal indexes, or on `diff` while the document has `diff.patch_id`, and at least one is on a file entry key, the CLI SHALL remove `blob` from every file entry, and `diff.patch_id` when `diff` was named, and send the same body once more with nothing else changed, printing nothing about `blob`. The `diff.patch_id` fallback SHALL still apply to the next answer, so one report SHALL send at most three requests to the git-facts route. A `422` whose `errors` hold any error other than these SHALL NOT get this retry; the `diff.patch_id` fallback still applies to it as "Git facts describe HEAD against the target" says. A `413` SHALL NOT be retried.

@@ -60,6 +60,18 @@ decisions:
     by: agent
     why: "Found in review: a CLI released first would tell users on old git that only identical-diff carry is lost while no answers carry at all."
     rejected: [hedge the warning for both server versions]
+  - id: D8
+    question: What happens when git prints an object id the CLI cannot use, or a diff line it cannot read?
+    answer: "The report fails before anything is sent, with an error that names the git output it could not read and says to report a goodflows bug with the output of git --version. An abbreviated or uppercase id is never sent."
+    by: agent
+    why: "Found while building: reading blob from git diff --raw adds a way for the report to fail that no requirement stated, and the old error said neither which output was unreadable nor what to do next. With --no-abbrev git always prints full ids, so this only fires on a git bug or an unexpected git."
+    rejected: [send the id as git printed it, leave blob out of that entry and report anyway]
+  - id: D9
+    question: Does the rule that other 422 answers get no blob retry stop the diff.patch_id fallback?
+    answer: "No. A 422 that does not qualify gets no blob retry, but the diff.patch_id fallback still applies to it as before."
+    by: agent
+    why: "Found while building: the text said such a 422 SHALL NOT be retried at all, yet the unchanged patch_id fallback, which D3 keeps, still resends a 422 that names an unknown field on diff alongside other errors."
+    rejected: [narrow the patch_id fallback to match]
 left_to_builder:
   - "The new ending of the patch_id warning, with the bar that it says only identical-diff carry is lost and does not say that no answers carry."
   - "How the object ids are read from git, with the bar that they are full ids whatever core.abbrev or other git config the user has, and that a report costs no more git processes per commit than today."

@@ -198,20 +198,22 @@ fn open_creates_a_draft_reports_facts_and_uploads_claims_with_its_number() {
         facts["target"],
         json!({"branch": "main", "merge_base": base})
     );
+    let login = git(&p, &["rev-parse", "HEAD:lib/login.ex"]);
+    let moved = git(&p, &["rev-parse", "HEAD:docs/new.txt"]);
     assert_eq!(
         facts["commits"],
         json!([
             {"sha": first, "parents": [base], "changed_files": [
-                {"path": "lib/login.ex", "status": "added", "additions": 2, "deletions": 0}]},
+                {"path": "lib/login.ex", "status": "added", "additions": 2, "deletions": 0, "blob": login}]},
             {"sha": head, "parents": [first], "changed_files": [
-                {"path": "docs/new.txt", "status": "renamed", "additions": 0, "deletions": 0, "old_path": "old.txt"}]},
+                {"path": "docs/new.txt", "status": "renamed", "additions": 0, "deletions": 0, "old_path": "old.txt", "blob": moved}]},
         ])
     );
     assert_eq!(
         facts["diff"]["files"],
         json!([
-            {"path": "docs/new.txt", "status": "renamed", "additions": 0, "deletions": 0, "old_path": "old.txt"},
-            {"path": "lib/login.ex", "status": "added", "additions": 2, "deletions": 0},
+            {"path": "docs/new.txt", "status": "renamed", "additions": 0, "deletions": 0, "old_path": "old.txt", "blob": moved},
+            {"path": "lib/login.ex", "status": "added", "additions": 2, "deletions": 0, "blob": login},
         ])
     );
     // The number is written into the file before the upload, so the
@@ -377,9 +379,27 @@ fn facts_fingerprint_the_diff_whatever_the_git_config_and_go_without_it_on_old_g
             .filter(|r| r.path.ends_with("/git-facts"))
             .map(|r| r.json()["diff"]["patch_id"].clone())
             .collect();
-        let warnings = stderr(&output)
-            .matches("goodflows: warning: could not fingerprint the diff")
-            .count();
+        let warning = "goodflows: warning: could not fingerprint the diff";
+        let warnings: Vec<String> = stderr(&output)
+            .lines()
+            .filter(|l| l.starts_with(warning))
+            .map(str::to_owned)
+            .collect();
+        // Every live entry of the last body sent names its content.
+        let last = mock
+            .requests()
+            .iter()
+            .rfind(|r| r.path.ends_with("/git-facts"))
+            .unwrap()
+            .json();
+        assert!(
+            last["diff"]["files"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .all(|f| f["blob"].as_str().is_some_and(|b| b.len() == 40)),
+            "{last}"
+        );
         (
             sent,
             last_event(&output)["git_facts"]["patch_id"].clone(),
@@ -389,15 +409,395 @@ fn facts_fingerprint_the_diff_whatever_the_git_config_and_go_without_it_on_old_g
 
     assert_eq!(
         reported(true, false),
-        (vec![json!(expected)], json!(expected), 0)
+        (vec![json!(expected)], json!(expected), vec![])
     );
     // A server that refuses the field gets the report again without it.
     assert_eq!(
         reported(false, false),
-        (vec![json!(expected), Value::Null], Value::Null, 0)
+        (vec![json!(expected), Value::Null], Value::Null, vec![])
     );
-    // Old git: one warning, and the facts go without the field.
-    assert_eq!(reported(true, true), (vec![Value::Null], Value::Null, 1));
+    // Old git: one warning, and the facts go without the field but with
+    // blobs. The warning says only identical-diff carry is lost.
+    let (sent, patch_id, warnings) = reported(true, true);
+    assert_eq!((sent, patch_id), (vec![Value::Null], Value::Null));
+    assert_eq!(warnings.len(), 1, "{warnings:?}");
+    assert_eq!(
+        warnings[0],
+        "goodflows: warning: could not fingerprint the diff (git 2.41 or later computes it); \
+         reporting git facts without diff.patch_id, so this head's review answers do not carry on an identical diff"
+    );
+}
+
+/// A checkout of `main` holding `files`, on a new branch `feat/login`, with
+/// `cr.md` naming change request 7 at whatever HEAD will be.
+fn branch_off(init: &[&str], files: &[(&str, &[u8])]) -> Project {
+    let p = Project::new(CONFIG);
+    let mut args = vec!["init", "-q", "-b", "main"];
+    args.extend(init);
+    git(&p, &args);
+    std::fs::write(p.dir.join(".gitignore"), ".goodflows/\ncr.md\n").unwrap();
+    for (path, content) in files {
+        let path = p.dir.join(path);
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(path, content).unwrap();
+    }
+    git(&p, &["add", "."]);
+    git(&p, &["commit", "-q", "-m", "base"]);
+    git(&p, &["checkout", "-q", "-b", "feat/login"]);
+    p
+}
+
+/// Runs `cr claims cr.md --json` against `mock` at the current HEAD, with
+/// `env` added, and returns the output and every git-facts body sent.
+fn claims_facts(p: &Project, mock: &Mock, env: &[(&str, &str)]) -> (Output, Vec<Value>) {
+    let head = git(p, &["rev-parse", "HEAD"]);
+    std::fs::write(
+        p.dir.join("cr.md"),
+        claims_file(&head).replacen("cr: null", "cr: 7", 1),
+    )
+    .unwrap();
+    let mut command = p.command();
+    for (name, value) in env {
+        command.env(name, value);
+    }
+    let output = command
+        .env("GOODFLOWS_URL", &mock.url)
+        .env("GOODFLOWS_API_KEY", "sk_test")
+        .args(["cr", "claims", "cr.md", "--json"])
+        .output()
+        .unwrap();
+    let sent = mock
+        .requests()
+        .iter()
+        .filter(|r| r.path.ends_with("/git-facts"))
+        .map(Request::json)
+        .collect();
+    (output, sent)
+}
+
+fn entry<'a>(files: &'a Value, path: &str) -> &'a Value {
+    files
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|f| f["path"] == path)
+        .unwrap_or_else(|| panic!("no entry for {path} in {files}"))
+}
+
+fn is_hex(blob: &Value, len: usize) -> bool {
+    blob.as_str().is_some_and(|b| {
+        b.len() == len && b.bytes().all(|c| matches!(c, b'0'..=b'9' | b'a'..=b'f'))
+    })
+}
+
+#[test]
+fn facts_name_each_live_file_content_at_the_head_whatever_core_abbrev() {
+    let old = (1..=12).map(|n| format!("line {n}\n")).collect::<String>();
+    let p = branch_off(
+        &[],
+        &[("README.md", b"hello\n"), ("old.txt", old.as_bytes())],
+    );
+    std::fs::create_dir_all(p.dir.join("src")).unwrap();
+    std::fs::write(p.dir.join("src/a.rs"), "fn a() {}\n").unwrap();
+    std::fs::write(p.dir.join("README.md"), "hello\nworld\n").unwrap();
+    std::fs::write(p.dir.join("img.png"), b"\x89PNG\r\n\x1a\n\0\0\0\rIHDR").unwrap();
+    std::os::unix::fs::symlink("src/a.rs", p.dir.join("link")).unwrap();
+    git(&p, &["mv", "old.txt", "docs-new.txt"]);
+    std::fs::create_dir_all(p.dir.join("docs")).unwrap();
+    git(&p, &["mv", "docs-new.txt", "docs/new.txt"]);
+    std::fs::write(
+        p.dir.join("docs/new.txt"),
+        old.replace("line 12", "line twelve"),
+    )
+    .unwrap();
+    git(&p, &["add", "-A"]);
+    git(&p, &["commit", "-q", "-m", "change"]);
+
+    let config = p.dir.join(".goodflows/gitconfig");
+    std::fs::create_dir_all(config.parent().unwrap()).unwrap();
+    std::fs::write(&config, "[core]\n\tabbrev = 12\n").unwrap();
+    for env in [
+        vec![],
+        vec![("GIT_CONFIG_GLOBAL", config.to_str().unwrap())],
+    ] {
+        let mock = server(vec![cr(7, "draft", None)]);
+        let (output, sent) = claims_facts(&p, &mock, &env);
+        success(&output);
+        let files = &sent[0]["diff"]["files"];
+        assert_eq!(entry(files, "docs/new.txt")["status"], "renamed", "{files}");
+        assert_eq!(entry(files, "docs/new.txt")["old_path"], "old.txt");
+        assert_eq!(entry(files, "img.png")["additions"], 0);
+        for path in ["src/a.rs", "README.md", "img.png", "link", "docs/new.txt"] {
+            let blob = &entry(files, path)["blob"];
+            assert!(is_hex(blob, 40), "{path}: {blob}");
+            assert_eq!(
+                blob,
+                &json!(git(&p, &["rev-parse", &format!("HEAD:{path}")]))
+            );
+        }
+        assert_eq!(files.as_array().unwrap().len(), 5, "{files}");
+    }
+}
+
+#[test]
+fn facts_leave_blob_out_of_deleted_files_and_submodules() {
+    let p = branch_off(&[], &[("gone.txt", b"bye\n"), ("keep.txt", b"keep\n")]);
+    let base = git(&p, &["rev-parse", "HEAD"]);
+    git(&p, &["rm", "-q", "gone.txt"]);
+    std::fs::write(
+        p.dir.join(".gitmodules"),
+        "[submodule \"vendor/lib\"]\n\tpath = vendor/lib\n\turl = ../lib\n",
+    )
+    .unwrap();
+    git(&p, &["add", ".gitmodules"]);
+    git(
+        &p,
+        &[
+            "update-index",
+            "--add",
+            "--cacheinfo",
+            &format!("160000,{base},vendor/lib"),
+        ],
+    );
+    git(&p, &["commit", "-q", "-m", "vendor lib"]);
+
+    let mock = server(vec![cr(7, "draft", None)]);
+    let (output, sent) = claims_facts(&p, &mock, &[]);
+    success(&output);
+    let facts = &sent[0];
+    for files in [
+        &facts["diff"]["files"],
+        &facts["commits"][0]["changed_files"],
+    ] {
+        assert_eq!(files.as_array().unwrap().len(), 3, "{files}");
+        let gone = entry(files, "gone.txt");
+        assert_eq!(gone["status"], "deleted");
+        assert!(gone.get("blob").is_none(), "{gone}");
+        let lib = entry(files, "vendor/lib");
+        assert!(lib.get("blob").is_none(), "{lib}");
+        assert_eq!(
+            entry(files, ".gitmodules")["blob"],
+            json!(git(&p, &["rev-parse", "HEAD:.gitmodules"]))
+        );
+    }
+}
+
+#[test]
+fn facts_name_each_commit_file_content_at_that_commit() {
+    let p = branch_off(&[], &[("base.txt", b"base\n")]);
+    std::fs::write(p.dir.join("a.txt"), "one\n").unwrap();
+    git(&p, &["add", "a.txt"]);
+    git(&p, &["commit", "-q", "-m", "one"]);
+    std::fs::write(p.dir.join("a.txt"), "two\n").unwrap();
+    git(&p, &["commit", "-q", "-am", "two"]);
+    let one = git(&p, &["rev-parse", "HEAD~1:a.txt"]);
+    let two = git(&p, &["rev-parse", "HEAD:a.txt"]);
+    assert_ne!(one, two);
+
+    let mock = server(vec![cr(7, "draft", None)]);
+    let (output, sent) = claims_facts(&p, &mock, &[]);
+    success(&output);
+    let facts = &sent[0];
+    assert_eq!(
+        entry(&facts["commits"][0]["changed_files"], "a.txt")["blob"],
+        one
+    );
+    assert_eq!(
+        entry(&facts["commits"][1]["changed_files"], "a.txt")["blob"],
+        two
+    );
+    assert_eq!(entry(&facts["diff"]["files"], "a.txt")["blob"], two);
+}
+
+#[test]
+fn facts_keep_the_blob_across_a_rename_without_edits() {
+    let p = branch_off(&[], &[("priv/migrations/001_add.exs", b"create table\n")]);
+    let before = git(&p, &["rev-parse", "main:priv/migrations/001_add.exs"]);
+    git(
+        &p,
+        &[
+            "mv",
+            "priv/migrations/001_add.exs",
+            "priv/migrations/002_add.exs",
+        ],
+    );
+    git(&p, &["commit", "-q", "-m", "renumber"]);
+
+    let mock = server(vec![cr(7, "draft", None)]);
+    let (output, sent) = claims_facts(&p, &mock, &[]);
+    success(&output);
+    let moved = entry(&sent[0]["diff"]["files"], "priv/migrations/002_add.exs");
+    assert_eq!(moved["status"], "renamed");
+    assert_eq!(moved["blob"], before);
+}
+
+#[test]
+fn facts_in_a_sha256_repository_have_64_character_blobs() {
+    let p = branch_off(
+        &["--object-format=sha256"],
+        &[("a.txt", b"a\n"), ("b.txt", b"b\n")],
+    );
+    std::fs::write(p.dir.join("a.txt"), "aa\n").unwrap();
+    std::fs::write(p.dir.join("b.txt"), "bb\n").unwrap();
+    git(&p, &["commit", "-q", "-am", "edit"]);
+
+    let mock = server(vec![cr(7, "draft", None)]);
+    let (output, sent) = claims_facts(&p, &mock, &[]);
+    success(&output);
+    for path in ["a.txt", "b.txt"] {
+        let blob = &entry(&sent[0]["diff"]["files"], path)["blob"];
+        assert!(is_hex(blob, 64), "{path}: {blob}");
+        assert_eq!(
+            blob,
+            &json!(git(&p, &["rev-parse", &format!("HEAD:{path}")]))
+        );
+    }
+}
+
+/// A git-facts server older than `blob`: it answers 422 with `has an
+/// unknown field` on each file entry that has one, and on `diff` when it
+/// also refuses `patch_id`. `at_once` names both kinds in one answer;
+/// otherwise it names file entries first and `diff` only once they pass.
+fn old_server(refuses_patch_id: bool, at_once: bool) -> Mock {
+    Mock::start(move |r: &Request, _| {
+        let path = r.path.strip_prefix("/api/v1/projects/goodcases").unwrap();
+        match (r.method.as_str(), path) {
+            ("GET", "/change-requests/7") => ok(json!({"data": cr(7, "draft", None)})),
+            ("POST", "/change-requests/7/git-facts") => {
+                let facts = r.json();
+                let mut errors = serde_json::Map::new();
+                let unknown = json!(["has an unknown field"]);
+                for (i, file) in facts["diff"]["files"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .enumerate()
+                {
+                    if file.get("blob").is_some() {
+                        errors.insert(format!("diff.files[{i}]"), unknown.clone());
+                    }
+                }
+                for (i, commit) in facts["commits"].as_array().unwrap().iter().enumerate() {
+                    for (j, file) in commit["changed_files"]
+                        .as_array()
+                        .unwrap()
+                        .iter()
+                        .enumerate()
+                    {
+                        if file.get("blob").is_some() {
+                            errors.insert(
+                                format!("commits[{i}].changed_files[{j}]"),
+                                unknown.clone(),
+                            );
+                        }
+                    }
+                }
+                if refuses_patch_id
+                    && facts["diff"].get("patch_id").is_some()
+                    && (at_once || errors.is_empty())
+                {
+                    errors.insert("diff".into(), unknown.clone());
+                }
+                if errors.is_empty() {
+                    created(json!({"data": full(cr(7, "draft", None), facts["head"].clone())}))
+                } else {
+                    Reply::Status(422, vec![], json!({"errors": errors}).to_string())
+                }
+            }
+            ("POST", "/change-requests/7/claims") => {
+                created(json!({"data": full(cr(7, "draft", None), json!(git_head(&r.body)))}))
+            }
+            _ => Reply::Status(404, vec![], String::new()),
+        }
+    })
+}
+
+fn without_blobs(mut facts: Value) -> Value {
+    let strip = |files: &mut Value| {
+        for file in files.as_array_mut().unwrap() {
+            file.as_object_mut().unwrap().remove("blob");
+        }
+    };
+    strip(&mut facts["diff"]["files"]);
+    for commit in facts["commits"].as_array_mut().unwrap() {
+        strip(&mut commit["changed_files"]);
+    }
+    facts
+}
+
+#[test]
+fn facts_go_again_without_blob_to_a_server_that_refuses_it() {
+    let p = checkout();
+    let no_blob = |facts: &Value| !facts.to_string().contains("\"blob\"");
+
+    // Refuses blob, accepts patch_id: two requests, the second the same
+    // body without blob, and nothing said about blob.
+    let mock = old_server(false, true);
+    let (output, sent) = claims_facts(&p, &mock, &[]);
+    success(&output);
+    assert_eq!(sent.len(), 2);
+    assert!(!no_blob(&sent[0]));
+    assert!(sent[0]["diff"]["patch_id"].is_string());
+    assert_eq!(sent[1], without_blobs(sent[0].clone()));
+    assert!(!stderr(&output).contains("blob"), "{}", stderr(&output));
+    assert_eq!(last_event(&output)["git_facts"]["status"], "reported");
+
+    // Refuses both in one answer: one retry drops both.
+    let mock = old_server(true, true);
+    let (output, sent) = claims_facts(&p, &mock, &[]);
+    success(&output);
+    assert_eq!(sent.len(), 2);
+    let mut expected = without_blobs(sent[0].clone());
+    expected["diff"].as_object_mut().unwrap().remove("patch_id");
+    assert_eq!(sent[1], expected);
+    assert_eq!(last_event(&output)["git_facts"]["status"], "reported");
+    assert!(stderr(&output).is_empty(), "{}", stderr(&output));
+
+    // Refuses blob first and patch_id next: three requests at most.
+    let mock = old_server(true, false);
+    let (output, sent) = claims_facts(&p, &mock, &[]);
+    success(&output);
+    assert_eq!(sent.len(), 3);
+    assert_eq!(sent[1], without_blobs(sent[0].clone()));
+    assert!(no_blob(&sent[2]) && sent[2]["diff"].get("patch_id").is_none());
+    let mut expected = sent[1].clone();
+    expected["diff"].as_object_mut().unwrap().remove("patch_id");
+    assert_eq!(sent[2], expected);
+    assert_eq!(last_event(&output)["git_facts"]["status"], "reported");
+}
+
+#[test]
+fn facts_are_not_retried_on_other_refusals() {
+    let p = checkout();
+    let unknown = json!(["has an unknown field"]);
+    let refusals = [
+        (422, json!({"errors": {"head": unknown}})),
+        (
+            422,
+            json!({"errors": {"diff.files[0]": unknown, "head": ["is invalid"]}}),
+        ),
+        (422, json!({"errors": {"diff.files[0]": ["is invalid"]}})),
+        (422, json!({"errors": {"diff.files[0].blob": unknown}})),
+        (422, json!({"errors": {"diff.files[x]": unknown}})),
+        (
+            422,
+            json!({"errors": {"commits[0].changed_files[]": unknown}}),
+        ),
+        (
+            413,
+            json!({"errors": {"detail": "Request Entity Too Large"}}),
+        ),
+    ];
+    for (code, body) in refusals {
+        let reply = body.to_string();
+        let mock = Mock::start(move |r: &Request, _| match r.method.as_str() {
+            "POST" => Reply::Status(code, vec![], reply.clone()),
+            _ => ok(json!({"data": cr(7, "draft", None)})),
+        });
+        let (output, sent) = claims_facts(&p, &mock, &[]);
+        assert_eq!(output.status.code(), Some(1), "{body}");
+        assert_eq!(sent.len(), 1, "{body}");
+    }
 }
 
 #[test]
@@ -1514,6 +1914,15 @@ fn claims_fetch_the_target_first_and_explain_a_moved_merge_base() {
     });
     let output = run(&p, &conflict, &["cr", "claims", "cr.md", "--no-fetch"]);
     assert_eq!(output.status.code(), Some(1));
+    // A conflict is not retried.
+    assert_eq!(
+        conflict
+            .requests()
+            .iter()
+            .filter(|r| r.path.ends_with("/git-facts"))
+            .count(),
+        1
+    );
     assert!(
         stderr(&output).contains(&format!(
             "cr claims failed: Git facts for HEAD {} against main were already reported with a different merge base; make a new commit (or retarget) and report again",
