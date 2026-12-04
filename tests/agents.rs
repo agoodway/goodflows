@@ -246,6 +246,156 @@ fn installed_gf_change_land_shows_cited_artifacts_before_the_intent_set_is_appro
     );
 }
 
+/// The text of `skill` from the line `heading` to the next `## ` heading.
+fn section<'a>(skill: &'a str, heading: &str) -> &'a str {
+    let start = skill
+        .find(heading)
+        .unwrap_or_else(|| panic!("{heading:?} is in the skill"));
+    let rest = &skill[start + 1..];
+    &rest[..rest.find("\n## ").unwrap_or(rest.len())]
+}
+
+/// Scenarios 1, 2 and 5 of hold-push-for-held-questions: the installed
+/// gf-change-build runs no ship, first or in the verdict loop, while a
+/// question is held, except for not_verified lines and a server-only
+/// scenario failure, and its final report asks instead of offering
+/// gf-change-land.
+#[test]
+fn installed_gf_change_build_holds_every_ship_while_a_question_is_open() {
+    let p = Project::new("");
+    success(&install(&p, &[], &[]));
+    let skill = p.read(".agents/skills/gf-change-build/SKILL.md");
+    let close = section(&skill, "## 6. Close\n");
+    assert_holds(
+        "SKILL.md, step 6",
+        close,
+        &[
+            "the run still ships the unarchived change, so the verdict and the review packet exist, unless a `question` line holds the push",
+            "Before every ship, the first and each one the verdict loop starts, read `held.md`",
+            "While it has a `question` line, do not run ship: push nothing, upload nothing and write no claims",
+            "append `held | .goodflows/build/<id>/held.md | held` to `log.md` and go to the final report",
+            "Two kinds of line do not hold: `not_verified` lines, because a check that could not run makes no new head",
+            "a `must_failed` or `should_failed` scenario that fails on the server but passes locally, because only another push can check it again",
+            "Every other `question` line holds, including a test the review would delete",
+        ],
+    );
+    assert_holds(
+        "SKILL.md, step 8",
+        section(&skill, "## 8. The verdict loop\n"),
+        &["Every ship this loop starts goes through the hold in step 6 first"],
+    );
+    assert_holds(
+        "SKILL.md, step 9",
+        section(&skill, "## 9. Final report\n"),
+        &[
+            "nothing was pushed because the questions in item 2 are open",
+            "Ask each held question in item 2",
+            "Do not offer to record review answers through `gf-change-land` while `held.md` has a `question` line",
+            "name close's commit as a short SHA and the branch, and say that the commit and `.goodflows/build/<id>/` exist only in this checkout until the answers ship, so the checkout must be kept",
+            "After a held run, the last two paragraphs of this step do not apply while `held.md` has a `question` line: offer no `gf-change-land`, and leave the answers to `question` lines for the next run's step 1",
+        ],
+    );
+}
+
+/// Scenario 3 of hold-push-for-held-questions: the run after a held run
+/// applies every answer through the fix step, verifies and closes again, and
+/// ships the answers in one head; a re-approval replaces the saved approved
+/// text.
+#[test]
+fn installed_gf_change_build_applies_held_answers_in_one_push() {
+    let p = Project::new("");
+    success(&install(&p, &[], &[]));
+    let read = |file: &str| p.read(&format!(".agents/skills/gf-change-build/{file}"));
+    let skill = read("SKILL.md");
+    assert_holds(
+        "SKILL.md, step 1",
+        section(&skill, "## 1. Pick the change and preflight\n"),
+        &[
+            "When `log.md`'s last line is `held`, the earlier run held its push",
+            "Collect every answer the person has given to a `question` line in `held.md`",
+            "with route `answer`",
+            "remove the `question` line of each row it fixed",
+            "Before archiving, an answer that changes a `by: user` decision, a requirement or `qa-scenarios.md` is not a fix row: it sends the change back to `status: proposed` before any push",
+            "For such an answer, first write the edit it names into `change.md`, the delta or `qa-scenarios.md`, so the person's approval reviews it",
+            "a changed decision stays `by: user`, with the person's answer as its `why`",
+            "Then set `status: proposed` in `change.md`, delete `.goodflows/build/<id>/change-approved.md`, and remove that answer's `question` line from `held.md`: the person's re-approval settles it, so the run after re-approval does not collect it again",
+            "end the run at the final report, without verify, close or ship",
+            "Whether or not other answers were given, append `proposed | .goodflows/build/<id>/findings-<n>.md | waiting on approval` to `log.md` as that run's last line",
+            "A run whose `log.md` ends with that line starts at build (step 2), scoped to the requirements, decisions and scenarios the answer edited, then runs verify scoped to everything changed since close's last commit, the person's edit included",
+            "close (step 6), which archives when nothing is held",
+            "All the answers land in one pushed head",
+            "a question with no answer yet holds the push again",
+        ],
+    );
+    assert_holds(
+        "SKILL.md, step 9",
+        section(&skill, "## 9. Final report\n"),
+        &[
+            "also deletes `.goodflows/build/<id>/change-approved.md`",
+            "edits `goodflows/specs/` directly, with the person's answer as the approval",
+            "the next run writes it into the change and sends the change back for approval, so the person approves after that run, not before",
+        ],
+    );
+    assert_holds(
+        "fix-prompt.md",
+        &read("fix-prompt.md"),
+        &[
+            "A row with route answer carries a person's answer to a question <HELD> lists",
+            "edits goodflows/specs/<capability>/spec.md directly, and the archived change.md is not reopened",
+            "Before archiving, an answer that changes a by: user decision, a requirement or qa-scenarios.md is not yours: list it unfixed",
+        ],
+    );
+    assert_holds(
+        "preflight-prompt.md",
+        &read("preflight-prompt.md"),
+        &["When .goodflows/build/<CHANGE_ID>/change-approved.md does not exist, copy change.md there"],
+    );
+}
+
+/// Scenario 4 of hold-push-for-held-questions: a person's ship-anyway
+/// instruction ships with the questions kept open, for that run and those
+/// questions only.
+#[test]
+fn installed_gf_change_build_ships_anyway_only_when_told() {
+    let p = Project::new("");
+    success(&install(&p, &[], &[]));
+    let skill = p.read(".agents/skills/gf-change-build/SKILL.md");
+    assert_holds(
+        "SKILL.md, step 6",
+        section(&skill, "## 6. Close\n"),
+        &[
+            "Read from the request's prose, as `--local` is, whether the person says to ship with questions open",
+            "the subjects of the `question` lines open at that moment",
+            "its verdict loop included",
+            "The lines stay in `held.md` and in `verification.md`'s `open` list",
+            "A question added after the instruction holds, and so does every question in a later run that does not repeat it",
+        ],
+    );
+    assert_holds(
+        "SKILL.md, step 9",
+        section(&skill, "## 9. Final report\n"),
+        &["or tell it to ship with the questions open"],
+    );
+}
+
+/// Scenario 6 of hold-push-for-held-questions: the installed gf-change-land
+/// shows a held build's questions instead of running the build again.
+#[test]
+fn installed_gf_change_land_shows_a_held_builds_questions() {
+    let p = Project::new("");
+    success(&install(&p, &[], &[]));
+    let land = p.read(".agents/skills/gf-change-land/SKILL.md");
+    assert_holds(
+        "gf-change-land, step 7",
+        section(&land, "## 7. Hand agent reasons to gf-change-build\n"),
+        &[
+            "When gf-change-build returns held",
+            "show the person the held questions",
+            "do not run gf-change-build again until the person answers them or says to ship anyway",
+        ],
+    );
+}
+
 #[test]
 fn skills_install_harness_flag_unknown_fallback_and_ambiguity() {
     let p = Project::new("");
