@@ -180,6 +180,16 @@ What to put in it:
 - An agent drives every Must scenario, with no person in the loop: this repository's verify skill (`verify-<app>` under `.agents/skills/`) runs it end to end against the isolated server the skill launches. Read the skill and its feature map to check that it reaches each step. A Must step may not need a person to click, answer or approve on a dashboard, reload a plugin or app by hand, use a real or shared credential, or touch production. When a step rotates or revokes a key, it uses the verify run's disposable key. A scenario that needs any of these becomes a Should whose first line says why a person has to drive it, or, when the verify skill only lacks a seed or helper, a follow-up for that skill that you name in the handover. Either way, the requirement it covered still needs a Must: cover it with the part an agent can drive, such as what the CLI sends and the state the isolated server stores.
 - Do not write `coverage` rows; `covers` does that job.
 
+### Artifacts
+
+When the user has a mockup the build must match, or a screenshot of a bug the build must fix, it goes in the change as an artifact, so the builder sees it before changing code and the verify step checks the result against it.
+
+- Put each one under `goodflows/changes/<id>/artifacts/`, in nested folders if that helps, such as `artifacts/bug/error.png`. Each path segment starts with a letter or digit and uses only letters, digits, `.`, `_` and `-`. A whole path, `artifacts/` included, is at most 512 bytes. No two paths, or leading folders, may differ only by case. `goodflows change validate` and `goodflows change push` refuse other paths, so leave out files such as `.DS_Store`.
+- Crop screenshots to the part that matters and keep clips short. Artifacts are committed with the change, so every byte stays in the repository's history. Any file type is allowed, up to 50 MiB each and 200 per version.
+- Cite each artifact a scenario relies on in that scenario's steps, as `artifacts/<path>#sha256=<64 lowercase hex>` inside backticks, such as `` `artifacts/login-mockup.png#sha256=<the file's SHA-256>` ``. The backticks end the citation; without them, a period or comma right after it becomes part of the citation and validate reports it as malformed. Get the SHA-256 with `sha256sum` or `shasum -a 256`, or write any 64 hex characters and copy the corrected citation from validate's error.
+- The step that cites an artifact says what the build does with it: match the mockup, or reproduce the bug it shows before fixing it. An artifact no scenario cites is background for the builder, and nothing checks against it.
+- The citation is part of `qa-scenarios.md`, so replacing or editing a cited artifact changes its SHA-256, the citation must change with it, and the intent set must be approved again. Settle the artifacts before the user approves the change.
+
 ### Before you go on
 
 No `TBD` or `TODO` anywhere. Every `Refs:` id and `covers` target exists. A small change has at most 8 requirements, a project at most 20; past that, split the change rather than cut requirements.

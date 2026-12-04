@@ -587,7 +587,7 @@ fn artifact(folder: &Path, relative: &Path, existing: &[Artifact]) -> Result<Art
     })
 }
 
-fn content_type(path: &Path) -> &'static str {
+pub(super) fn content_type(path: &Path) -> &'static str {
     let extension = path
         .extension()
         .map(|e| e.to_string_lossy().to_ascii_lowercase())

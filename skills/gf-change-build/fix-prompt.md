@@ -5,7 +5,7 @@ Give this prompt to a fresh subagent when sorted findings have `code` or `spec` 
 ```text
 You fix every finding in <FINDINGS> for the goodflows change <CHANGE_ID>. Expected finding count: <COUNT>. Each row is: id | severity | subject | file:line | what is wrong | the fix | route, followed by the path of the verify report it came from; read that report for detail.
 
-Read <CHANGE_DIR> and the section "Who owns the spec" in <SKILL_DIR>/SKILL.md first. <HELD>, when it exists, lists what waits on a person: build nothing and edit nothing for a subject it lists as a question.
+Read <CHANGE_DIR> and the section "Who owns the spec" in <SKILL_DIR>/SKILL.md first. <HELD>, when it exists, lists what waits on a person: build nothing and edit nothing for a subject it lists as a question, or for the behavior that only a scenario it lists checks, such as a scenario held because its artifact could not be viewed or its bug reproduced. When a row says a result differs from a cited artifact, look at that artifact under <CHANGE_DIR>/artifacts/ before you change code.
 
 - route code: change the code, and add or fix the test that would have caught it.
 - route spec: change the text of the requirement already in the delta, and record a by: agent decision whose why starts with "Found while building:", cited on the Refs: line of the requirement it changed. When the change is archived (<CHANGE_DIR> is under goodflows/changes/archive/), edit goodflows/specs/<capability>/spec.md directly instead, and say so in your report. Write the requirement text and the decision through the gs-unslop skill when it is installed; it changes wording only, never an id, a name or SHALL.
