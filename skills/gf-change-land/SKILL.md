@@ -22,7 +22,7 @@ This skill keeps a person in the agent harness while a change request goes from 
 
 ## 1. Find the change request
 
-The person names a change request number, a change id, or neither (the current branch's). Check that `goodflows` is installed and that the config has a `[reporting]` block whose `token_env` variable is set (never print it). `goodflows cr status --json [-n <number>]` gives the change request: keep its `number`, `head`, `target_branch`, `url`, `state` and `change_id`. With a change id, use the branch whose change request links it, as gf-change-merge does.
+The person names a change request number, a change id, or neither (the current branch's). Check that `goodflows` is installed and that the config has a `[reporting]` block whose `token_env` variable is set (never print it). When `~/.env` exists, also check that it does not hold a different key, without printing either: `[ "$(. ~/.env >/dev/null 2>&1; printf %s "$GOODFLOWS_API_KEY")" = "$GOODFLOWS_API_KEY" ]` (use the `token_env` name when it is not the default). When the test fails, the key was rotated after this shell started and the server will answer 401: run `amp orb restart-processes` in an Amp orb, or `source ~/.env`, before any server command. `goodflows cr status --json [-n <number>]` gives the change request: keep its `number`, `head`, `target_branch`, `url`, `state` and `change_id`. With a change id, use the branch whose change request links it, as gf-change-merge does.
 
 A change request that is merged or closed has nothing to land: say so and stop.
 

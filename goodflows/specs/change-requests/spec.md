@@ -408,3 +408,6 @@ A scenario set SHALL get every problem `cr scenarios upload` would refuse, inclu
 #### Scenario: Dirty diff set
 - **WHEN** a valid set has `revision: "a1b2c3d+dirty"`
 - **THEN** it is ok with warning `<file>: revision ends +dirty, so cr scenarios upload refuses it until the changes are committed and the set is written again`
+
+### Requirement: A 401 points at a different key in ~/.env
+When a command that uses the change request API client gets `401` from the GoodFlows API and `$HOME/.env`, read as D5 says, assigns the `token_env` variable a non-empty value that differs from the key the command sent, the failure SHALL carry a hint that names the variable, says `~/.env` holds a different key, and names `amp orb restart-processes` and `source ~/.env`. With `--json` the hint SHALL be the `error` event's `hint` field; text output SHALL print it on a `Hint:` line after the error. The error message, the exit code and the error event's `code` SHALL stay as they are without the hint. Any other status, the same key, no non-empty assignment, an unset `HOME` or an unreadable file SHALL add no hint. Neither key SHALL appear in the output.

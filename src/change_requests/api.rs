@@ -212,8 +212,12 @@ impl Api {
 
     fn failure(&self, answer: Answer) -> anyhow::Error {
         let body = answer.body.unwrap_or(Value::Null);
+        let hint = (answer.status == StatusCode::UNAUTHORIZED)
+            .then(|| stale_key_hint(&self.token_env, self.target.key()))
+            .flatten();
         HttpError {
             message: http_error(&self.command, answer.status, &body, self.redact.as_ref()),
+            hint,
             status: answer.status.as_u16(),
             body,
             retry_after: answer.retry_after,
@@ -322,6 +326,8 @@ pub struct HttpError {
     pub body: Value,
     /// The `retry-after` header in seconds, when it is one.
     pub retry_after: Option<u64>,
+    /// What to do next, reported apart from the message.
+    pub hint: Option<String>,
     message: String,
 }
 
@@ -416,6 +422,77 @@ fn http_error(
     message
 }
 
+/// After a `401`: when `~/.env` assigns `token_env` a different non-empty
+/// key from `key`, the key was most likely rotated after this process's
+/// environment was loaded. Names the variable, never either key.
+fn stale_key_hint(token_env: &str, key: &str) -> Option<String> {
+    let home = std::env::var_os("HOME").filter(|h| !h.is_empty())?;
+    let path = std::path::Path::new(&home).join(".env");
+    // A FIFO or device could block or never end; only a small file is read.
+    let meta = std::fs::metadata(&path).ok()?;
+    if !meta.is_file() || meta.len() > MAX_ENV_FILE_BYTES {
+        return None;
+    }
+    let text = std::fs::read_to_string(&path).ok()?;
+    let stored = env_file_value(&text, token_env)?;
+    (stored != key).then(|| format!(
+        "~/.env holds a different {token_env} from the one this command sent, so the key was probably rotated after this shell started; in an Amp orb run `amp orb restart-processes`, or `source ~/.env` in this shell, then try again"
+    ))
+}
+
+const MAX_ENV_FILE_BYTES: u64 = 1024 * 1024;
+
+/// The value the last `NAME=` or `export NAME=` line gives `name` in a
+/// shell env file, parsed and never run. `None` when there is none, it is
+/// empty, or it needs expansion (`$` or a backtick outside single quotes).
+fn env_file_value(text: &str, name: &str) -> Option<String> {
+    let mut value = None;
+    for line in text.lines() {
+        let line = line.trim_start();
+        let line = line
+            .strip_prefix("export ")
+            .map_or(line, |rest| rest.trim_start());
+        if let Some(raw) = line.strip_prefix(name).and_then(|r| r.strip_prefix('=')) {
+            value = Some(shell_word(raw));
+        }
+    }
+    value.flatten().filter(|v| !v.is_empty())
+}
+
+/// The first shell word of `raw` with its quoting removed: single quotes
+/// are literal, double quotes and bare text take backslash escapes, and
+/// unquoted whitespace ends it. `None` when it needs expansion.
+fn shell_word(raw: &str) -> Option<String> {
+    let mut out = String::new();
+    let mut chars = raw.chars();
+    while let Some(c) = chars.next() {
+        match c {
+            '\'' => loop {
+                match chars.next()? {
+                    '\'' => break,
+                    c => out.push(c),
+                }
+            },
+            '"' => loop {
+                match chars.next()? {
+                    '"' => break,
+                    '\\' => match chars.next()? {
+                        c @ ('$' | '`' | '"' | '\\') => out.push(c),
+                        c => out.extend(['\\', c]),
+                    },
+                    '$' | '`' => return None,
+                    c => out.push(c),
+                }
+            },
+            '\\' => out.extend(chars.next()),
+            '$' | '`' => return None,
+            c if c.is_whitespace() => break,
+            c => out.push(c),
+        }
+    }
+    Some(out)
+}
+
 /// The `data` of a response, which every documented response has.
 pub fn data(mut body: Value, command: &str) -> Result<Value> {
     match body.get_mut("data") {
@@ -451,6 +528,32 @@ mod tests {
         assert!(long.len() < MAX_ERROR_BYTES + 100);
         let empty = http_error("cr ready", StatusCode::NOT_FOUND, &Value::Null, None);
         assert_eq!(empty, "cr ready failed: not found (HTTP 404)");
+    }
+
+    #[test]
+    fn env_files_are_read_as_the_shell_reads_them() {
+        let text = "KEY=first\n  export KEY='a b'\\''c'\nMY_KEY=other\nKEY_X=x\n# KEY=comment\n";
+        assert_eq!(env_file_value(text, "KEY").as_deref(), Some("a b'c"));
+        assert_eq!(
+            env_file_value("KEY=\"x\\\"y\"", "KEY").as_deref(),
+            Some("x\"y")
+        );
+        assert_eq!(env_file_value("KEY=''\n", "KEY"), None);
+        assert_eq!(env_file_value("XKEY=1\n", "KEY"), None);
+        assert_eq!(
+            env_file_value("KEY=abc # note\n", "KEY").as_deref(),
+            Some("abc")
+        );
+        assert_eq!(env_file_value("KEY=$OTHER\n", "KEY"), None);
+        assert_eq!(env_file_value("KEY=\"a$B\"\n", "KEY"), None);
+        assert_eq!(env_file_value("KEY='a$B'\n", "KEY").as_deref(), Some("a$B"));
+        assert_eq!(env_file_value("KEY=a`b`\n", "KEY"), None);
+        assert_eq!(env_file_value("KEY='abc\n", "KEY"), None);
+        assert_eq!(env_file_value("KEY=a\\ b\n", "KEY").as_deref(), Some("a b"));
+        assert_eq!(
+            env_file_value(r#"KEY="a\b\$c""#, "KEY").as_deref(),
+            Some(r"a\b$c")
+        );
     }
 
     #[test]
