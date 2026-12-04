@@ -918,11 +918,10 @@ fn change_approval(approval: &Value, out: &mut impl Write) -> Result<()> {
         writeln!(out, "Could not push change {change}: {}", visible(error))?;
     }
     if approval["recorded"] == true {
-        writeln!(
-            out,
-            "Approved from change {change} version {}.",
-            s(&approval["change_version"])
-        )?;
+        match approval["change_version"].as_u64() {
+            Some(version) => writeln!(out, "Approved from change {change} version {version}.")?,
+            None => writeln!(out, "Approved from change {change}.")?,
+        }
         return Ok(());
     }
     let reason = approval["reason"].as_str().unwrap_or("none given");

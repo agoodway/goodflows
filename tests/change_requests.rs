@@ -792,7 +792,8 @@ fn intent_set_upload_asks_for_approval_from_an_approved_change() {
         "POST" if r.path.ends_with("/changes") => Reply::Status(404, vec![], String::new()),
         "GET" => ok(json!({"data": [], "next_cursor": null})),
         _ => created(
-            json!({"data": {"version": 1, "digest": sha256(SET.as_bytes()), "source": "intent"}}),
+            json!({"data": {"version": 1, "digest": sha256(SET.as_bytes()), "source": "intent",
+                            "change_approval": {"recorded": true}}}),
         ),
     });
     let output = run(&p, &mock, &["cr", "scenarios", "upload", set, "--json"]);
@@ -807,6 +808,9 @@ fn intent_set_upload_asks_for_approval_from_an_approved_change() {
         "{approval}"
     );
     assert_eq!(approval["change_version"], Value::Null);
+    let text = stdout(&run(&p, &mock, &["cr", "scenarios", "upload", set]));
+    assert!(text.contains("Could not push change add-login"), "{text}");
+    assert!(text.contains("Approved from change add-login.\n"), "{text}");
 
     // Other bytes than the change's, or a change nobody approved: no push,
     // no approval field.
