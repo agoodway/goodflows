@@ -94,7 +94,7 @@ scenarios:
 
 # QA: resolve-merge-conflicts-in-merge-commit
 
-Run these against an isolated GoodFlows Web server and a scratch checkout with a bare `origin`, as the verify-goodflows-cli skill launches them, with this checkout's `goodflows` binary and the gf-change-merge skill from this checkout's `skills/`. The scratch checkout gets a minimal `run-ci-scratch` skill that runs `goodflows run ci` and a minimal `verify-scratch` skill whose run mode drives the scratch scenarios. Each scenario starts from a change request that is `mergeable` at its head, linked to an archived change, whose branch and `main` changed the same lines of the named file after the branch point. Ask an agent to merge the change request with gf-change-merge, and answer nothing unless a step says so.
+Run these against an isolated GoodFlows Web server and a scratch checkout with a bare `origin`, as the verify-goodflows-cli skill launches them, with this checkout's `goodflows` binary and the gf-change-merge skill from this checkout's `skills/`. The scratch checkout gets a minimal `run-ci-scratch` skill that runs `goodflows run ci` and a minimal `verify-scratch` skill whose run mode drives the scratch scenarios. Unless a step says otherwise, the scratch checkout's verify skill has a feature file with `paths: ["src/**"]` and the policy has no `[[paths]]`. Each scenario starts from a change request that is `mergeable` at its head, linked to an archived change, whose branch and `main` changed the same lines of the named file after the branch point. Ask an agent to merge the change request with gf-change-merge, and answer nothing unless a step says so.
 
 ## Scenarios
 

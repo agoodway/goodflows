@@ -1,7 +1,7 @@
 ---
 format: goodflows-change/1
 id: resolve-merge-conflicts-in-merge-commit
-status: approved
+status: archived
 size: small
 door: two_way
 capabilities: [change-merge]
@@ -73,6 +73,18 @@ decisions:
     by: agent
     why: "Found while checking the change: the server counts any merge-result run on the lease base, on any commit, and two resolutions of the same conflict can differ, so a run of an earlier resolution would clear an ungraded one"
     rejected: [trust a mergeable verdict after a resolution]
+  - id: D10
+    question: What grades a resolved merge when the policy turns merge-result regrading off?
+    answer: "The archived Must scenarios driven locally without an upload, as when the verdict grades no set; the skill reads merge.regrade_merge_result from goodflows policy get --json"
+    by: agent
+    why: "Found while building: with regrading off the verdict still grades sets at the head but never asks for or counts a merge-result run, so an uploaded run would grade nothing the server reads; D2 already chose the local drive for this case and the requirement text only named the verdict"
+    rejected: [upload merge-result runs the server ignores]
+  - id: D11
+    question: What does the person drive when a merge-result scenario needs them?
+    answer: "The skill drives every other scenario of the set and keeps that run; the person adds the scenarios only they can drive to the same run on the kept commit, and the next run checks and uploads it, so the newest run of the set grades the commit that lands. Without a merge-result check on the server (regrading off or no graded set), such a scenario is a stop that keeps nothing"
+    by: agent
+    why: "Found while building: the server grades a set by its newest merge-result run alone and counts every scenario missing from it as not_run, so a run of only the person's scenarios would turn the verdict to merge_result_failed; and with no merge-result check, an uploaded run would grade nothing the server reads"
+    rejected: [the person drives only their scenarios in a separate run, the person drives the whole set alone]
 left_to_builder:
   - "How the resolution is produced and checked (a subagent, which tools), as long as no conflict marker remains and it changes only conflicted paths"
   - "The patch format and how it is reapplied, as long as a reapplied resolution is byte for byte the one the person saw"
