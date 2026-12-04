@@ -612,6 +612,83 @@ fn server_errors_name_the_command_and_status() {
     );
 }
 
+#[test]
+fn an_unauthorized_key_points_at_a_rotated_key_in_the_env_file() {
+    let p = checkout();
+    let home = p.dir.join("home");
+    std::fs::create_dir_all(&home).unwrap();
+    let mock = Mock::start(|r: &Request, _| {
+        let status = if r.path.ends_with("/ready") { 403 } else { 401 };
+        Reply::Status(
+            status,
+            vec![],
+            r#"{"errors":{"detail":"Unauthorized"}}"#.into(),
+        )
+    });
+    let cr_status = |args: &[&str]| {
+        p.command()
+            .env("GOODFLOWS_URL", &mock.url)
+            .env("GOODFLOWS_API_KEY", "sk_sent")
+            .env("HOME", &home)
+            .args(args)
+            .output()
+            .unwrap()
+    };
+    let env =
+        |line: &str| std::fs::write(home.join(".env"), format!("# Amp\nA=1\n{line}\n")).unwrap();
+
+    env("GOODFLOWS_API_KEY='new'\\''key'");
+    let output = cr_status(&["cr", "status", "-n", "4", "--json"]);
+    assert_eq!(output.status.code(), Some(1));
+    let event = last_event(&output);
+    assert_eq!(
+        event["message"],
+        r#"cr status failed: unauthorized (HTTP 401): {"errors":{"detail":"Unauthorized"}}"#
+    );
+    let hint = event["hint"].as_str().unwrap();
+    assert!(
+        hint.contains("different GOODFLOWS_API_KEY") && hint.contains("amp orb restart-processes"),
+        "{hint}"
+    );
+    let text = cr_status(&["cr", "status", "-n", "4"]);
+    assert!(
+        stderr(&text).contains("\nHint: ~/.env holds a different GOODFLOWS_API_KEY"),
+        "{}",
+        stderr(&text)
+    );
+    for out in [&output, &text] {
+        let all = format!("{}{}", stdout(out), stderr(out));
+        assert!(
+            !all.contains("sk_sent") && !all.contains("new'key") && !all.contains("newkey"),
+            "{all}"
+        );
+    }
+
+    // The same key, a 403, and no assignment in the file give no hint.
+    for (line, args) in [
+        (
+            "export GOODFLOWS_API_KEY=\"sk_sent\"",
+            ["cr", "status", "-n", "4", "--json"],
+        ),
+        (
+            "GOODFLOWS_API_KEY=other",
+            ["cr", "ready", "-n", "4", "--json"],
+        ),
+        (
+            "OTHER_GOODFLOWS_API_KEY=other",
+            ["cr", "status", "-n", "4", "--json"],
+        ),
+    ] {
+        env(line);
+        let event = last_event(&cr_status(&args));
+        assert!(
+            event["message"].as_str().unwrap().contains("(HTTP 40"),
+            "{event}"
+        );
+        assert_eq!(event.get("hint"), None, "{line}: {event}");
+    }
+}
+
 const SET: &str = "---\r\nformat: qa-scenarios/2\r\nsource: intent\r\nchange: add-login\r\nspecs: uncommitted\r\nreview: null\r\nscenarios:\r\n  - {id: 1, name: Sign in, priority: must}\r\n  - {id: 2, name: Wrong password, priority: should}\r\n---\r\n# QA: add-login  \r\n\r\n## Scenarios\r\n\r\n### 1. Sign in (Must)\r\n\r\n1. Click **Sign in**.\r\n\r\n### 2. Wrong password (Should)\r\n\r\n1. Enter `x`.\r\n";
 
 fn sha256(bytes: &[u8]) -> String {
