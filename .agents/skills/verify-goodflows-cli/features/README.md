@@ -9,7 +9,7 @@ This directory is the maintained source for verifying the goodflows CLI's server
 - `$C doctor` prints only `ok` lines.
 - The project is new: no change requests, no review policy (version 0), no feature index, no verify runs.
 - The scratch checkout is on `feat/verify`, one commit (`add login`, adding `lib/login.ex`) ahead of `main`, and `main` is pushed to `origin`.
-- Never drive a server this run did not launch.
+- Never drive a server this run did not launch, and never with the production key. Rotate or revoke only the run's disposable key, with `$C key` (see SKILL.md).
 
 ## Driving conventions
 
