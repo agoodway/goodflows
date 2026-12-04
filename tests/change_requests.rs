@@ -784,6 +784,30 @@ fn intent_set_upload_asks_for_approval_from_an_approved_change() {
         "server_unsupported"
     );
 
+    // A failed change push is reported and the set still goes up asking.
+    let mock = Mock::start(|r, _| match r.method.as_str() {
+        "GET" if r.path.contains("state=draft") => {
+            ok(json!({"data": [cr(7, "draft", Some("add-login"))], "next_cursor": null}))
+        }
+        "POST" if r.path.ends_with("/changes") => Reply::Status(404, vec![], String::new()),
+        "GET" => ok(json!({"data": [], "next_cursor": null})),
+        _ => created(
+            json!({"data": {"version": 1, "digest": sha256(SET.as_bytes()), "source": "intent"}}),
+        ),
+    });
+    let output = run(&p, &mock, &["cr", "scenarios", "upload", set, "--json"]);
+    success(&output);
+    let sent = posts(&mock);
+    assert_eq!(sent.last().unwrap().1["approval"], "change");
+    let approval = &last_event(&output)["change_approval"];
+    assert!(
+        approval["change_push_error"]
+            .as_str()
+            .is_some_and(|e| e.contains("does not store changes")),
+        "{approval}"
+    );
+    assert_eq!(approval["change_version"], Value::Null);
+
     // Other bytes than the change's, or a change nobody approved: no push,
     // no approval field.
     std::fs::write(p.dir.join("qa.md"), SET.replace("Click", "Press")).unwrap();
