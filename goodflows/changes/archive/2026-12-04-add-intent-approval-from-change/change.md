@@ -86,7 +86,7 @@ A person approves `qa-scenarios.md` when they approve the change in gf-change-wr
 
 ## Context
 
-`goodflows cr scenarios upload` sends `{content, sections}` and never asks for approval; `goodflows cr scenarios approve` records a person's approval. `goodflows change push` stores a change directory as a version on the server with its status. goodflows_web is adding an optional `"approval": "change"` upload field: it looks for the newest stored version of the set's change with status approved or archived whose `qa-scenarios.md` is byte-identical, and records an approve decision with channel `change`, attributed to that version's pusher. The response gains `change_approval: {recorded, reason}`.
+`goodflows cr scenarios upload` sends `{content, sections}` and never asks for approval; `goodflows cr scenarios approve` records a person's approval. `goodflows change push` stores a change directory as a version on the server with its status. goodflows_web is adding an optional `"approval": "change"` upload field: it looks for any stored version of the set's change with status approved or archived whose `qa-scenarios.md` is byte-identical, even when a newer proposed version exists, and records an approve decision with channel `change`, attributed to that version's pusher. The response gains `change_approval`: `{recorded: true}`, or `{recorded: false, reason}` with `digest_rejected`, `no_approved_change_version`, `content_differs` or `approver_forbidden`.
 
 gf-change-write says intent set approval happens later in gf-change-land; gf-change-build sends every `qa-scenarios.md` edit back to the person.
 

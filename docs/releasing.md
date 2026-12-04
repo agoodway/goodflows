@@ -51,6 +51,13 @@ To cut a CLI release:
 3. Push the tag from `main` with `git tag v<version> origin/main`, then
    `git push origin v<version>`.
 
+A CLI change that depends on a goodflows_web change ships after that server
+change deploys. The first such release is the one that sends
+`"approval": "change"` with intent set uploads (add-intent-approval-from-change):
+deploy goodflows_web's add-change-approved-intent-sets first. An earlier
+release does no harm, since the server ignores the field, but it approves
+nothing.
+
 ## Reporter releases
 
 The Reporter release workflow publishes one reporter to its read-only mirror
