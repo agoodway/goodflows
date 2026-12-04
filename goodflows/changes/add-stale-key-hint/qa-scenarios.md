@@ -2,7 +2,7 @@
 format: qa-scenarios/2
 source: intent
 change: "add-stale-key-hint"
-specs: uncommitted
+specs: 44bd8db784c479cd06d5707ecb4ece4c2773bec2
 review: null
 scenarios:
   - id: 1
