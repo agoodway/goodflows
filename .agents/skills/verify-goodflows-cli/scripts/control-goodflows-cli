@@ -241,11 +241,11 @@ cmd_doctor() {
 cmd_cli() {
   load_run
   [[ $# -ge 1 ]] || die "usage: cli <name> <goodflows args...>"
+  [[ $GF_URL =~ ^http://(127\.0\.0\.1|localhost): ]] || die "GF_URL is not this run's loopback server; never drive another server"
   local name=$1 out="$run_dir/cli/$1" code=0
   shift
   mkdir -p "$run_dir/cli"
   printf 'goodflows %s\n' "$*" >"$out.cmd"
-  [[ $GF_URL =~ ^http://(127\.0\.0\.1|localhost): ]] || die "GF_URL is not this run's loopback server; never drive another server"
   (cd "$GF_CHECKOUT" && HOME=$GF_HOME GOODFLOWS_URL=${cli_url:-$GF_URL} GOODFLOWS_API_KEY=$GOODFLOWS_API_KEY NO_COLOR=1 \
     "$binary" "$@") >"$out.stdout" 2>"$out.stderr" || code=$?
   echo "$code" >"$out.exit"
