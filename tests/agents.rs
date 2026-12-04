@@ -506,6 +506,618 @@ fn skills_update_refreshes_every_installed_directory_and_needs_an_install() {
     assert_eq!(output.status.code(), Some(2));
 }
 
+const PLUGIN: &str = ".amp/plugins/goodflows.ts";
+
+/// The plugin this checkout ships, which the binary embeds.
+fn bundled_plugin() -> Vec<u8> {
+    std::fs::read(PLUGIN).unwrap()
+}
+
+fn event_files(output: &std::process::Output) -> Vec<String> {
+    let event: Value = serde_json::from_str(stdout(output).trim()).unwrap();
+    event["files"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|file| file.as_str().unwrap().to_owned())
+        .collect()
+}
+
+/// `skills update --json` in `p` with only `vars` in the environment.
+fn update(p: &Project, vars: &[(&str, &str)]) -> std::process::Output {
+    let mut command = p.command();
+    command.env_clear().envs(vars.iter().copied());
+    command
+        .args(["skills", "update", "--json"])
+        .output()
+        .unwrap()
+}
+
+/// Scenario 10 of drop-routine-change-request-asks: an install for Amp
+/// writes the bundled plugin, and a rerun detected from AGENT=amp replaces a
+/// local edit.
+#[test]
+fn skills_install_for_amp_writes_the_plugin_byte_for_byte() {
+    let p = Project::new("");
+    let output = install(&p, &[], &["--harness", "amp", "--json"]);
+    success(&output);
+    assert_eq!(std::fs::read(p.dir.join(PLUGIN)).unwrap(), bundled_plugin());
+    assert!(event_files(&output).contains(&PLUGIN.to_owned()));
+
+    std::fs::write(p.dir.join(PLUGIN), "local edit").unwrap();
+    let output = install(&p, &[("AGENT", "amp")], &["--json"]);
+    success(&output);
+    assert_eq!(std::fs::read(p.dir.join(PLUGIN)).unwrap(), bundled_plugin());
+    assert!(event_files(&output).contains(&PLUGIN.to_owned()));
+}
+
+/// Scenario 11: an install for no harness, or for one that is not Amp,
+/// writes no plugin.
+#[test]
+fn skills_install_without_amp_writes_no_plugin() {
+    let p = Project::new("");
+    let output = install(&p, &[], &["--json"]);
+    success(&output);
+    assert!(p
+        .dir
+        .join(".agents/skills/gf-change-build/SKILL.md")
+        .exists());
+    assert!(!p.dir.join(".amp").exists());
+    assert!(!event_files(&output).contains(&PLUGIN.to_owned()));
+
+    let p = Project::new("");
+    for harness in ["codex", "claude"] {
+        let output = install(&p, &[], &["--harness", harness, "--json"]);
+        success(&output);
+        assert!(!p.dir.join(".amp").exists(), "{harness}");
+        assert!(!event_files(&output).contains(&PLUGIN.to_owned()));
+    }
+}
+
+/// Scenario 12: update rewrites the plugin a repository has, creates none,
+/// never touches the user's plugin directory, and replaces a symbolic link
+/// instead of writing through it.
+#[test]
+fn skills_update_rewrites_an_existing_plugin_and_creates_none() {
+    let home = Project::new("");
+    let user_plugin = home.dir.join(".config/amp/plugins/goodflows.ts");
+    std::fs::create_dir_all(user_plugin.parent().unwrap()).unwrap();
+    std::fs::write(&user_plugin, "old").unwrap();
+    let home_var = home.dir.to_str().unwrap();
+
+    let with_plugin = Project::new("");
+    success(&install(&with_plugin, &[], &[]));
+    std::fs::create_dir_all(with_plugin.dir.join(".amp/plugins")).unwrap();
+    std::fs::write(with_plugin.dir.join(PLUGIN), "old").unwrap();
+    let output = update(&with_plugin, &[("HOME", home_var)]);
+    success(&output);
+    assert_eq!(
+        std::fs::read(with_plugin.dir.join(PLUGIN)).unwrap(),
+        bundled_plugin()
+    );
+    let event: Value = serde_json::from_str(stdout(&output).trim()).unwrap();
+    assert_eq!(event["type"], "skills_updated");
+    assert!(event_files(&output).contains(&PLUGIN.to_owned()));
+
+    let without = Project::new("");
+    success(&install(&without, &[], &[]));
+    let output = update(&without, &[("HOME", home_var)]);
+    success(&output);
+    assert!(!without.dir.join(".amp").exists());
+    assert!(!event_files(&output).contains(&PLUGIN.to_owned()));
+    assert_eq!(std::fs::read_to_string(&user_plugin).unwrap(), "old");
+
+    #[cfg(unix)]
+    {
+        let link = with_plugin.dir.join(PLUGIN);
+        std::fs::remove_file(&link).unwrap();
+        std::os::unix::fs::symlink(&user_plugin, &link).unwrap();
+        let output = update(&with_plugin, &[("HOME", home_var)]);
+        success(&output);
+        assert!(std::fs::symlink_metadata(&link).unwrap().is_file());
+        assert_eq!(std::fs::read(&link).unwrap(), bundled_plugin());
+        assert!(event_files(&output).contains(&PLUGIN.to_owned()));
+        assert_eq!(std::fs::read_to_string(&user_plugin).unwrap(), "old");
+
+        // Install replaces a link the same way.
+        std::fs::remove_file(&link).unwrap();
+        std::os::unix::fs::symlink(&user_plugin, &link).unwrap();
+        success(&install(&with_plugin, &[], &["--harness", "amp"]));
+        assert!(std::fs::symlink_metadata(&link).unwrap().is_file());
+        assert_eq!(std::fs::read(&link).unwrap(), bundled_plugin());
+        assert_eq!(std::fs::read_to_string(&user_plugin).unwrap(), "old");
+
+        // A linked .amp/plugins directory is refused, not written through.
+        let plugins = with_plugin.dir.join(".amp/plugins");
+        std::fs::remove_dir_all(&plugins).unwrap();
+        std::os::unix::fs::symlink(user_plugin.parent().unwrap(), &plugins).unwrap();
+        for output in [
+            update(&with_plugin, &[("HOME", home_var)]),
+            install(&with_plugin, &[], &["--harness", "amp"]),
+        ] {
+            assert_eq!(output.status.code(), Some(1));
+            let text = format!("{}{}", stdout(&output), stderr(&output));
+            assert!(text.contains(PLUGIN), "{text}");
+            assert!(
+                text.contains(": .amp/plugins is a symbolic link out of this directory"),
+                "{text}"
+            );
+            assert_eq!(std::fs::read_to_string(&user_plugin).unwrap(), "old");
+        }
+
+        // A linked .amp that leads out gets nothing created in its target.
+        let outside = Project::new("");
+        let amp = Project::new("");
+        std::os::unix::fs::symlink(&outside.dir, amp.dir.join(".amp")).unwrap();
+        let output = install(&amp, &[], &["--harness", "amp"]);
+        assert_eq!(output.status.code(), Some(1));
+        let text = format!("{}{}", stdout(&output), stderr(&output));
+        assert!(text.contains(PLUGIN), "{text}");
+        assert!(
+            text.contains(": .amp is a symbolic link out of this directory"),
+            "{text}"
+        );
+        assert!(!outside.dir.join("plugins").exists());
+
+        // Update has no plugin to rewrite there, so it writes nothing and exits 0.
+        success(&update(&amp, &[]));
+        assert!(!outside.dir.join("plugins").exists());
+    }
+}
+
+/// A linked .amp or .amp/plugins that stays inside the directory is
+/// written through, by install and by update.
+#[cfg(unix)]
+#[test]
+fn a_plugin_link_inside_the_directory_is_written() {
+    let p = Project::new("");
+    std::fs::create_dir_all(p.dir.join("sub/amp")).unwrap();
+    std::os::unix::fs::symlink("sub/amp", p.dir.join(".amp")).unwrap();
+    let output = install(&p, &[], &["--harness", "amp", "--json"]);
+    success(&output);
+    assert_eq!(
+        std::fs::read(p.dir.join("sub/amp/plugins/goodflows.ts")).unwrap(),
+        bundled_plugin()
+    );
+    assert!(event_files(&output).contains(&PLUGIN.to_owned()));
+
+    let q = Project::new("");
+    success(&install(&q, &[], &[]));
+    std::fs::create_dir_all(q.dir.join(".amp")).unwrap();
+    std::fs::create_dir_all(q.dir.join("cfg/plugins")).unwrap();
+    std::fs::write(q.dir.join("cfg/plugins/goodflows.ts"), "old").unwrap();
+    std::os::unix::fs::symlink("../cfg/plugins", q.dir.join(".amp/plugins")).unwrap();
+    let output = update(&q, &[]);
+    success(&output);
+    assert_eq!(
+        std::fs::read(q.dir.join("cfg/plugins/goodflows.ts")).unwrap(),
+        bundled_plugin()
+    );
+}
+
+/// Scenario 13: with no goodflows skills installed, update exits 2 and
+/// leaves the plugin alone.
+#[test]
+fn skills_update_with_no_skills_installed_leaves_the_plugin_alone() {
+    let p = Project::new("");
+    std::fs::create_dir_all(p.dir.join(".amp/plugins")).unwrap();
+    std::fs::write(p.dir.join(PLUGIN), "old").unwrap();
+    let output = update(&p, &[]);
+    assert_eq!(output.status.code(), Some(2));
+    let event: Value = serde_json::from_str(stdout(&output).trim()).unwrap();
+    assert_eq!(event["code"], "no_skills_installed");
+    assert_eq!(p.read(PLUGIN), "old");
+}
+
+/// Scenario 14: a plugin path that cannot be written fails install with the
+/// file named, and the skills it wrote stay; update fails the same way.
+#[test]
+fn an_unwritable_plugin_path_fails_with_the_file_named() {
+    let p = Project::new("");
+    std::fs::create_dir_all(p.dir.join(PLUGIN)).unwrap();
+    let output = install(&p, &[], &["--harness", "amp"]);
+    assert_eq!(output.status.code(), Some(1));
+    let text = format!("{}{}", stdout(&output), stderr(&output));
+    assert!(text.contains(PLUGIN), "{text}");
+    assert!(p
+        .dir
+        .join(".agents/skills/gf-change-build/SKILL.md")
+        .exists());
+    assert!(p.read("AGENTS.md").contains("<!-- goodflows:formats -->"));
+
+    let output = update(&p, &[]);
+    assert_eq!(output.status.code(), Some(1));
+    let text = format!("{}{}", stdout(&output), stderr(&output));
+    assert!(text.contains(PLUGIN), "{text}");
+}
+
+/// Scenario 14: a `.amp` that is a regular file or a dangling link fails
+/// install with `.amp` named and told to be a directory.
+#[test]
+fn a_non_directory_amp_fails_with_amp_named() {
+    let file = Project::new("");
+    std::fs::write(file.dir.join(".amp"), "").unwrap();
+    let dangling = Project::new("");
+    std::os::unix::fs::symlink("missing", dangling.dir.join(".amp")).unwrap();
+    for p in [&file, &dangling] {
+        let output = install(p, &[], &["--harness", "amp"]);
+        assert_eq!(output.status.code(), Some(1));
+        let text = format!("{}{}", stdout(&output), stderr(&output));
+        assert!(text.contains(PLUGIN), "{text}");
+        assert!(text.contains(": .amp is "), "{text}");
+        assert!(text.contains("replace it with a directory"), "{text}");
+    }
+}
+
+/// The installed skill file `file`, from an install with no harness.
+fn installed_skill(file: &str) -> String {
+    let p = Project::new("");
+    success(&install(&p, &[], &[]));
+    p.read(&format!(".agents/skills/{file}"))
+}
+
+/// The part of `text` from `heading` up to the next `## ` heading.
+fn step<'a>(text: &'a str, heading: &str) -> &'a str {
+    let start = text
+        .find(heading)
+        .unwrap_or_else(|| panic!("{heading:?} in:\n{text}"));
+    let rest = &text[start + 1..];
+    &rest[..rest.find("\n## ").unwrap_or(rest.len())]
+}
+
+/// Scenario 1 of drop-routine-change-request-asks: gf-change-build says
+/// what an approved change authorizes and how to read a don't-merge brief.
+#[test]
+fn installed_gf_change_build_says_an_approved_change_authorizes_the_steps_up_to_the_verdict() {
+    let skill = installed_skill("gf-change-build/SKILL.md");
+    assert_holds(
+        "gf-change-build, rules",
+        step(&skill, "## Rules for the whole run\n"),
+        &[
+            "An approved change authorizes the steps up to the verdict",
+            "commits, pushes with `goodflows cr push` without force, opens the change request, uploads scenario sets, runs and claims, and runs `goodflows cr ready`, with no further yes from a person",
+            "A brief that says not to merge, or to stop and report, means stopping at the verdict, not before the push",
+            "A brief that explicitly forbids one of these steps, such as \"don't push\", is obeyed",
+            "Merging, force-pushing, secrets, deploys and the first answer on one-way doors, migrations and auth code stay a person's call",
+        ],
+    );
+}
+
+/// Whether `line` asks a person before commit, push, open, create, ready or
+/// mark: some sentence in it holds both an ask and one of those steps, in
+/// either order. An ask is ask, confirm, approval, go-ahead, permission,
+/// says yes, until ... yes, or check with or wait for followed closely by a
+/// person or their yes. An ask directly negated ("never ask", "do not ask",
+/// "don't ask", "without asking", "no further yes"), one the person or the
+/// server makes ("when the person asks"), and "confirm the verdict" do not
+/// count. Steps count only as verbs: commit after a determiner is a noun, and
+/// open, create or mark count only before it, the, a or this, or after cr.
+/// A one-word code span, such as the `commit` field of a run.md, names a
+/// field or value, not a step, and is skipped; a quoted command such as
+/// `goodflows cr push` still counts.
+fn asks_before_a_routine_step(line: &str) -> bool {
+    let prose: String = line
+        .split('`')
+        .enumerate()
+        .map(|(i, part)| {
+            if i % 2 == 1 && !part.contains(char::is_whitespace) {
+                " "
+            } else {
+                part
+            }
+        })
+        .collect::<Vec<_>>()
+        .join(" ");
+    let lower = prose.to_lowercase();
+    lower.split(['.', ';', '!', '?']).any(|sentence| {
+        let words: Vec<_> = sentence
+            .split_whitespace()
+            .map(|word| word.trim_matches(|c: char| !c.is_alphanumeric() && c != '-'))
+            .filter(|word| !word.is_empty())
+            .collect();
+        let before = |i: usize, set: &[&str]| i > 0 && set.contains(&words[i - 1]);
+        let soon = |i: usize, set: &[&str]| {
+            words[i + 1..words.len().min(i + 5)]
+                .iter()
+                .any(|word| set.contains(word))
+        };
+        let someone = [
+            "person",
+            "person's",
+            "user",
+            "user's",
+            "them",
+            "their",
+            "yes",
+            "approval",
+            "go-ahead",
+            "permission",
+        ];
+        let asks = (0..words.len()).any(|i| {
+            let ask = match words[i] {
+                "ask" | "asks" | "asked" | "asking" => {
+                    !before(i, &["person", "user", "they", "people", "server"])
+                }
+                "confirm" | "confirms" | "confirming" => {
+                    !words
+                        .get(i + 1)
+                        .is_some_and(|next| ["the", "that", "a", "its", "this"].contains(next))
+                        || soon(i, &someone)
+                }
+                "approval" | "go-ahead" | "permission" => true,
+                "check" | "checks" | "checking" => {
+                    words.get(i + 1) == Some(&"with") && soon(i + 1, &someone)
+                }
+                "wait" | "waits" | "waiting" => {
+                    words.get(i + 1) == Some(&"for") && soon(i + 1, &someone)
+                }
+                "say" | "says" => words.get(i + 1) == Some(&"yes"),
+                "yes" => words[..i].contains(&"until"),
+                _ => false,
+            };
+            ask && !before(i, &["never", "not", "don't", "without", "no"])
+                && !(i > 1 && words[i - 1] == "further" && words[i - 2] == "no")
+        });
+        let step = (0..words.len()).any(|i| match words[i] {
+            "commit" => !before(
+                i,
+                &[
+                    "the", "a", "an", "its", "first", "last", "this", "that", "each", "merge",
+                    "close's",
+                ],
+            ),
+            "commits" | "committed" | "committing" | "push" | "pushes" | "pushed" | "pushing"
+            | "ready" => true,
+            "open" | "opens" | "opened" | "opening" | "create" | "creates" | "created"
+            | "creating" | "mark" | "marks" | "marked" | "marking" => {
+                before(i, &["cr"])
+                    || words
+                        .get(i + 1)
+                        .is_some_and(|next| ["it", "the", "a", "this"].contains(next))
+            }
+            _ => false,
+        });
+        asks && step
+    })
+}
+
+/// Scenario 2: no change request skill asks before commit, push, open or
+/// ready, and ship still marks a draft ready before it waits.
+#[test]
+fn no_change_request_skill_asks_before_commit_push_open_or_ready() {
+    let p = Project::new("");
+    success(&install(&p, &[], &[]));
+    let mut files = Vec::new();
+    for skill in ["gf-change-build", "gf-change-land", "gf-change-merge"] {
+        for entry in std::fs::read_dir(p.dir.join(".agents/skills").join(skill)).unwrap() {
+            files.push(entry.unwrap().path());
+        }
+    }
+    for asking in [
+        "Ask the person before `goodflows cr push`.",
+        "Confirm before opening the change request.",
+        "Ask whether to mark it ready.",
+        "Wait for a yes before you commit.",
+        "Ask the person before pushing; never ask about secrets.",
+        "Do not ask about tests; ask the person before pushing.",
+        "Ask before you run goodflows cr ready.",
+        "Get approval before it pushes.",
+        "Ask the person before it commits.",
+        "Wait for the person's approval before you push.",
+        "Get the person's go-ahead before opening the change request.",
+        "Ask for permission to mark it ready.",
+        "Do not forget to ask the person before pushing.",
+        "Before pushing, ask the person.",
+        "Do not push until the person says yes.",
+        "Confirm with the person that they want to push.",
+        "Check with the person before pushing.",
+        "Stop and wait for the person before you push.",
+        "Ask the person whether they want you to open the change request.",
+        "Ask the person before you create the change request.",
+        "Confirm the person wants you to push.",
+        "Leave `commit` as it is, then ask the person before you commit.",
+    ] {
+        assert!(asks_before_a_routine_step(asking), "{asking}");
+    }
+    for not_asking in [
+        "Never ask whether to commit, push, open the change request or mark it ready.",
+        "Do not ask whether to commit, push, open the change request or mark it ready.",
+        "- **Never ask in the middle.** Subagents never ask the user anything.",
+        "The person said yes to the work when they approved the change, so the run commits, pushes with `goodflows cr push` without force, opens the change request, uploads scenario sets, runs and claims, and runs `goodflows cr ready`, with no further yes from a person: never ask whether to commit, push, open the change request or mark it ready.",
+        "- **Never ask before routine steps.** Do not ask whether to commit, push, open the change request or mark it ready: the approved change authorizes those, and gf-change-build does them when step 7 hands it agent reasons.",
+        "It pushes, opens the change request, moves the change request to open, and waits for a verdict.",
+        "Merge when a person asks: confirm the verdict is mergeable, grade the merge result when the server asks for it, push.",
+        "The server dropped its merge-result check with it, so never push on it.",
+        "Leave these open: ask them again, alone, and wait.",
+        "Compare it with the file in the first commit that has it, pinned to a commit after approval.",
+        "Leave `commit`, `dirty` and `merge_result` as they are, then ask to merge again.",
+    ] {
+        assert!(!asks_before_a_routine_step(not_asking), "{not_asking}");
+    }
+    for file in &files {
+        let text = std::fs::read_to_string(file).unwrap();
+        for line in text.lines() {
+            assert!(
+                !asks_before_a_routine_step(line),
+                "{} asks before a routine step:\n{line}",
+                file.display()
+            );
+        }
+    }
+    let never_ask = "ask whether to commit, push, open the change request or mark it ready";
+    for file in ["gf-change-build/SKILL.md", "gf-change-land/SKILL.md"] {
+        assert_holds(
+            file,
+            &p.read(&format!(".agents/skills/{file}")),
+            &[never_ask],
+        );
+    }
+    let ship = p.read(".agents/skills/gf-change-build/ship-prompt.md");
+    let ready = ship
+        .find("goodflows cr ready when the change request is a draft")
+        .expect("ship marks a draft ready");
+    let wait = ship.find("goodflows cr wait").expect("ship waits");
+    assert!(ready < wait, "ship must run cr ready before it waits");
+}
+
+/// Scenario 3: gf-change-land takes a merge named with the answers as the
+/// merge yes, only at mergeable, and gf-change-build's final report says so.
+#[test]
+fn installed_gf_change_land_takes_a_merge_named_with_the_answers_as_the_merge_yes() {
+    let land = installed_skill("gf-change-land/SKILL.md");
+    assert!(
+        !land.contains("Never merge without a separate yes"),
+        "{land}"
+    );
+    assert_holds(
+        "gf-change-land, rules",
+        step(&land, "## Rules\n"),
+        &[
+            "A merge named with the answers is the merge yes",
+            "names a merge of this change request, such as \"approve 1-3 and merge\", \"then merge\", \"merge #<number>\" or \"Approve all and merge\"",
+            "only once the verdict is `mergeable` at the head they answered",
+            "\"ship it\", \"land it\", \"looks good\", a merge naming another change request number, a message that names no merge",
+            "a plugin wake message, a quoted event note, and any answer recorded on the web page or with `cr answer`",
+            "The yes lapses when the head changes before the verdict is `mergeable`, when a new item needs the person, or when the message left an item marked `(answer individually)` open",
+            "holds across waits and plugin wakes until the change request merges",
+            "The yes never covers a force-push",
+        ],
+    );
+    assert_holds(
+        "gf-change-land, step 8",
+        step(&land, "## 8. "),
+        &[
+            "run gf-change-merge on it with no further question",
+            "Otherwise ask exactly: \"Merge #<number> into <target>?\"",
+        ],
+    );
+
+    let build = installed_skill("gf-change-build/SKILL.md");
+    let report = step(&build, "## 9. Final report\n");
+    assert!(
+        !report
+            .contains("asks the person whether to merge and runs `gf-change-merge` on their yes"),
+        "{report}"
+    );
+    assert_holds(
+        "gf-change-build, final report",
+        report,
+        &[
+            "say the person can name the merge in their answer, such as \"merge #<number>\"",
+            "Mark each item that needs its own answer `(answer individually)`",
+            "a numbered answer, such as \"1 approve, 3 approve\" or \"approve 1-4\", covers it",
+            "Without a merge yes, gf-change-land asks whether to merge at `mergeable`",
+            "holds across waits and plugin wakes until the change request merges or one of gf-change-land's lapse conditions fires",
+            "at the head this report names",
+        ],
+    );
+}
+
+/// Scenario 4: a round whose every item is recommended approve offers an
+/// approve-and-merge reply.
+#[test]
+fn installed_gf_change_land_offers_an_approve_and_merge_reply() {
+    let land = installed_skill("gf-change-land/SKILL.md");
+    assert_holds(
+        "gf-change-land, step 4",
+        step(&land, "## 4. Present one round\n"),
+        &[
+            "When every open item's recommendation is approve, offer \"Approve all and merge\" as one suggested reply",
+            "or \"Approve 1-<N> and merge\", naming the item numbers, when the round has items marked `(answer individually)`",
+            "A round with any item whose recommendation is not approve, or that has none, offers no merge reply",
+        ],
+    );
+}
+
+/// Scenario 5: a numbered answer settles a marked item; a blanket one does
+/// not.
+#[test]
+fn installed_gf_change_land_takes_a_numbered_answer_for_a_marked_item() {
+    let land = installed_skill("gf-change-land/SKILL.md");
+    assert_holds(
+        "gf-change-land, rules",
+        step(&land, "## Rules\n"),
+        &[
+            "An answer that names the item's number, such as \"1 approve, 2 approve\", \"1, 3 approve\", or \"approve 1-4\" with a range that includes it, is that item's own answer",
+            "\"Approve all\", \"yes to all\" and a bare \"yes\" record the other items and leave these open: ask them again, alone, and wait",
+            "In the first round that lists one, say that a numbered answer covers it",
+        ],
+    );
+    assert_holds(
+        "gf-change-land, step 5",
+        step(&land, "## 5. Record the answers\n"),
+        &["A numbered answer records that answer for each item it names, `(answer individually)` items included"],
+    );
+}
+
+/// Scenario 6: gf-change-build's orchestrator watches a change request it
+/// leaves short of mergeable.
+#[test]
+fn installed_gf_change_build_watches_a_change_request_it_leaves_short_of_mergeable() {
+    let build = installed_skill("gf-change-build/SKILL.md");
+    assert_holds(
+        "gf-change-build, final report",
+        step(&build, "## 9. Final report\n"),
+        &[
+            "other than `mergeable` (`needs_review`, `pending` after the wait timed out, or `blocked`)",
+            "call the goodflows Amp plugin's `goodflows_watch_change_request` tool yourself, the orchestrator, never a subagent, with ship's change request number, before you write the report",
+            "the report says this thread is watching the change request",
+            "When the harness has no such tool, the report says nothing watches the change request",
+            "when the call fails, it says the watch failed, quotes the tool's error, and says nothing watches",
+            "Never poll",
+            "In local mode, and at `mergeable`, call no watch tool",
+            "When a watch wakes this thread, continue as the `gf-change-land` skill from its step 2, reading the verdict",
+        ],
+    );
+}
+
+/// Scenario 7: gf-change-land watches after each round and whenever it
+/// stops short of mergeable.
+#[test]
+fn installed_gf_change_land_watches_whenever_it_stops_short_of_mergeable() {
+    let land = installed_skill("gf-change-land/SKILL.md");
+    assert_holds(
+        "gf-change-land, step 4",
+        step(&land, "## 4. Present one round\n"),
+        &[
+            "Call the goodflows Amp plugin's `goodflows_watch_change_request` tool with the change request number after sending each round, and whenever you end your turn on a change request that is open or draft and not `mergeable`",
+            "When the harness has no such tool, say nothing watches the change request",
+            "when the call fails, say the watch failed, quote the tool's error, and say nothing watches",
+            "Do not poll",
+        ],
+    );
+}
+
+/// Scenario 8: gf-change-merge accepts the merge yes gf-change-land took
+/// and still checks the verdict before pushing.
+#[test]
+fn installed_gf_change_merge_accepts_the_merge_yes_and_still_checks_the_verdict() {
+    let merge = installed_skill("gf-change-merge/SKILL.md");
+    assert_holds(
+        "gf-change-merge",
+        &merge,
+        &[
+            "A merge the person named in a message that gf-change-land took as the merge yes",
+            "is such a request, at the head the person answered",
+            "A verdict turning `mergeable` is not approval by itself; the approval is the person's message",
+            "read the verdict right before pushing, and when it is not `mergeable`, stop",
+            "or force-push",
+        ],
+    );
+}
+
+/// Scenario 9: gf-change-write takes a numbered answer for a marked
+/// question, and a bare yes to all still does not settle it.
+#[test]
+fn installed_gf_change_write_takes_a_numbered_answer_for_a_marked_question() {
+    let write = installed_skill("gf-change-write/SKILL.md");
+    assert_holds(
+        "gf-change-write",
+        &write,
+        &["An answer that names the question's number, such as \"1-9 yes\" or \"Q3 yes\", is that question's own answer and settles a question marked `(answer individually)`; a bare \"yes to all\" still does not"],
+    );
+}
+
 #[test]
 fn mcp_rejects_flags_it_does_not_use() {
     let p = Project::new("");

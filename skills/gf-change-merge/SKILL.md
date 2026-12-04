@@ -5,7 +5,7 @@ description: "Merge a goodflows change's change request into its target branch w
 
 # Merge a goodflows change
 
-This skill merges the change request of a goodflows change once its verdict is `mergeable`. It runs only when a person asks for this merge; their request is the approval. It never runs because a verdict turned `mergeable`, and gf-change-build never starts it.
+This skill merges the change request of a goodflows change once its verdict is `mergeable`. It runs only when a person asks for this merge; their request is the approval. A merge the person named in a message that gf-change-land took as the merge yes, such as "approve 1-3 and merge" or "merge #<number>", is such a request, at the head the person answered: when the head step 1 finds is another, stop and say gf-change-land must ask the person again. It never runs because a verdict turned `mergeable`, and gf-change-build never starts it. A verdict turning `mergeable` is not approval by itself; the approval is the person's message.
 
 The server grades and coordinates, but never merges: this skill merges on the Git host and reports the merged commit. `goodflows agents` lists the server conflicts each command can hit and the next step for each, and every command has `--help` and `--json`.
 
