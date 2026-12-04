@@ -3,7 +3,7 @@ format: goodflows-verification/1
 change: add-change-artifacts
 base: dc06a06a7987328ba302203fd3f4aa9d9326369d
 deltas:
-  "change-skills": 22c4c6639d22fd53896ebb10b62daf68a91fb23d56dfd4a35b4e688847de7ab6
+  "change-skills": b9e4d1e5225e31759072d75d1947f2fa77b4fd00a8f95b078da3a5a96d60047d
   "change-validation": 432c4f17f49b03470bf767b3867d3078ac2e8c7ba6eaa2a75f661baf84e7b588
   "stored-changes": 9165354f86e613eedf96ee1ee6db4d003b7f1646bb4fc5853df937a25c75fb63
 files:
@@ -26,15 +26,28 @@ files:
   "src/skills.rs": 963175d0b68c767f51202696e06295505234b75ef1a67cad10b619551a911899
   "tests/agents.rs": 073a2dbd5a6a64bd86922aff7bc8d9460d7afad3bf62491da974820950e889b6
   "tests/stored_changes.rs": 74b235bde4415443433756a820394bfe4c5487b4b0ced74b5f06169cfdede71d
-open:
-  - "scenario 16 | not_verified | .goodflows/build/add-change-artifacts/verify-qa-1.md | Not driven: needs the ship step given artifact-checks.md with a failed scenario and a verify run that passes it | Recommend: a person drives it (tbrewer, item 4); the skill-text test covers the prompt"
-  - "scenario 16 | question | .goodflows/build/add-change-artifacts/verify-4.md | Scenario 16 drives only the failed case; should it gain a step for a run that passes a scenario the QA check held as not_verified (needs qa-scenarios.md edited and the intent set approved again)? | Recommend: none; the skill-text test covers it"
-  - "gf-change-build ship never uploads a pass the artifact check failed | question | .goodflows/build/add-change-artifacts/verify-4.md | The requirement's name still says only \"failed\" though its text now covers \"could not check\"; rename it and scenario 16's covers entry? | Recommend: none"
+open: []
 ---
 
 # Verification: add-change-artifacts
 
-Seven verifier reports, the production-risk review and two close gates covered the change before D60. A later round covered D60, its gf-change-land requirement and scenario 17. Nothing in either round is still open except the held items above.
+Seven verifier reports, the production-risk review and two close gates covered the change before D60. A later round covered D60, its gf-change-land requirement and scenario 17. Real gf-change-build runs then drove scenarios 13, 14 and 16 at head e4ac525, and tbrewer's answers settled the three held items as D61 and D62. Nothing is open.
+
+## Scenarios 13, 14 and 16 driven at e4ac525
+
+These scenarios were driven with real gf-change-build runs on a fixture login app at head e4ac525. The evidence is under `.verify/goodflows-cli/20261204T082228Z-e4ac525/`. One agent ran each gf-change-build prompt in turn, because no subagents were available.
+
+- **Scenario 13, step 1** (`s13-14/`). Passed. The artifacts step listed all three fixture files with the scenarios citing them, and reproduced the cited empty-submit bug on unchanged code before the first code commit. `git-state-at-repro.txt` shows a clean tree at the base commit, and the build report says the builder looked at every listed file and the capture.
+- **Scenario 13, step 2** (`s13-2/`). Passed. A cited bug that did not reproduce on unchanged code was held as a question in `held.md`, and the build left the sign-in path unchanged for it.
+- **Scenario 14, steps 1 and 2** (`s13-14/`). Passed. The QA check failed a build that left out the mockup's "Forgot password?" link and named the missing link. After the fix round added the link, it passed the build despite small spacing and font differences.
+- **Scenario 14, step 3** (`s14-3/`). Passed. The agent tried to view a `.fig` mockup with every tool it had and could not. The scenario was held as `not_verified` in `artifact-checks.md` and `held.md`, never passed.
+- **Scenario 16** (`s16/`). Passed in both cases against an isolated GoodFlows Web server. When a verify run passed scenario 1 and `artifact-checks.md` listed it as failed, ship uploaded nothing, returned blocked and held the scenario's question. It did the same when `artifact-checks.md` listed the scenario as `not_verified`. In that case the line was written by hand, because the fixture PNG can be viewed. The server listed no verify runs after either case. A control upload of the same run folder outside ship succeeded, so the refusal came from ship.
+
+That run, with every scenario including 17 passed in verify-run-notes/1 format, was uploaded to change request #5, which then became mergeable.
+
+After the upload, tbrewer settled the held items. D61 adds step 2 to scenario 16 for the `not_verified` case, which the s16 drive already covers. D62 renames the ship requirement to "gf-change-build ship never uploads a pass the artifact check did not give" and scenario 16 to "Ship refuses a run that passes a mockup check it failed or could not give". These edits change `qa-scenarios.md`, so the intent set needs approval again.
+
+A close gate after D61 and D62 ran `goodflows change validate`, which passed, and the full check gate (`fmt`, `clippy`, `test`, `doc`), which passed in 3m06s.
 
 ## D60 round: gf-change-land artifacts
 
@@ -56,19 +69,14 @@ The reports for this round live under `.goodflows/build/add-change-artifacts/` a
 - **QA, round 2** (`verify-qa-2.md`). Drove Must scenarios 1 to 12 and Should scenario 15 through the verify-goodflows-cli skill against a real GoodFlows server, a versitygw object store and a misbehaving stub. All passed. It also probed the fix-1 behaviors: a resend answered 201, a local clock ahead of the server, a commit answered 503 forever, and downloads one byte longer or shorter. The run folder is `.verify/goodflows-cli/20261130T200033Z-7ae923e/`.
 - **Review, round 2** (`verify-review-2.md`). The repair reviewer covered correctness, tests and fresh eyes over fix-1 and found nothing.
 - **Verify 3** (`verify-3.md`). Checked fix-2: the widened D57, the new D58, the 2xx branch of `Api::redirect` and the new test cases. All match, and the 31 `stored_changes` tests pass. Its one suggestion was a stale doc comment on `Api::redirect`, and the comment now describes the 2xx error.
-- **Verify 4** (`verify-4.md`). Checked the repair for D59. The owner answered the question held in round 1 (D59, by: user): ship also refuses a run that passes a scenario the local QA check could not check because it could not view the cited artifact or its capture. Step 4 of `ship-prompt.md` reads the artifact checks before any `goodflows cr validate` or `goodflows cr runs upload` call. When the run passes a scenario that file lists as failed or not_verified, ship uploads nothing and returns blocked with that scenario held as a question. The diff of `change.md` against `change-approved.md` only adds decisions, so no `by: user` decision, goal or anti-goal changed. The new test `installed_gf_change_build_ship_refuses_a_pass_the_artifact_check_did_not_give` fails when the upload moves ahead of the check or when the check reads only failed. `cargo test --test agents` passed 14 of 14, and clippy and fmt were clean. It raised two questions for a person, about scenario 16 and the requirement's name. Both are held above.
+- **Verify 4** (`verify-4.md`). Checked the repair for D59. The owner answered the question held in round 1 (D59, by: user): ship also refuses a run that passes a scenario the local QA check could not check because it could not view the cited artifact or its capture. Step 4 of `ship-prompt.md` reads the artifact checks before any `goodflows cr validate` or `goodflows cr runs upload` call. When the run passes a scenario that file lists as failed or not_verified, ship uploads nothing and returns blocked with that scenario held as a question. The diff of `change.md` against `change-approved.md` only adds decisions, so no `by: user` decision, goal or anti-goal changed. The new test `installed_gf_change_build_ship_refuses_a_pass_the_artifact_check_did_not_give` fails when the upload moves ahead of the check or when the check reads only failed. `cargo test --test agents` passed 14 of 14, and clippy and fmt were clean. It raised two questions for a person, about scenario 16 and the requirement's name. D61 and D62 answer them.
 - **Production-risk review** (`gs-review-1.md`). A multi-role review found five should-fix items and no blockers. They covered link refresh against the 15-minute upload URLs, an endless resend when the local clock runs ahead, a blocked artifacts step skipped on resume, missing tests for the memory bound and the size cap, and no guard for scenarios 13, 14 and 16. fix-1 handled all five, and the spec, drift and bars round-2 reports confirmed them. A generic subagent gave the second opinion, because no reviewer from another vendor was reachable.
 - **Close gates.** In both rounds `goodflows change validate` passed and the full check gate (`fmt`, `clippy`, `test`, `doc`) passed. In round 2 the `test` job took 3m20s and included `tests/remote_cache.rs`.
 
-## Checked by skill-text tests
+## Skill-text tests
 
-The owner accepted the skill-text tests as the check for scenarios 13 and 14. No agent drove them.
-
-- **Scenario 13.** gf-change-build shows the builder every artifact and reproduces a cited bug first. `installed_gf_change_build_shows_the_builder_every_artifact_and_reproduces_bugs_first` checks it.
-- **Scenario 14.** gf-change-build's verify step compares a built page with a cited mockup. `installed_gf_change_build_verify_compares_captures_with_cited_artifacts` checks it.
+Besides the drives above, skill-text tests in `tests/agents.rs` check the prompts behind scenarios 13, 14 and 16: `installed_gf_change_build_shows_the_builder_every_artifact_and_reproduces_bugs_first`, `installed_gf_change_build_verify_compares_captures_with_cited_artifacts` and `installed_gf_change_build_ship_refuses_a_pass_the_artifact_check_did_not_give`.
 
 ## Not verified
 
-- **Scenario 17's run as an uploadable verify run.** Scenario 17 passed both steps, but `goodflows cr validate` refuses its run folder (`cr-validate.txt`). verify-goodflows-cli writes its own `run.md` without verify-run-notes/1 front matter and keeps no `scenarios.md`, so the result cannot be uploaded as a verify run. The ship step drives the whole intent set and records it in that format. Adding scenario 17 changed `qa-scenarios.md`, so the intent set needs approval again.
-
-- **Scenario 16.** The ship step refuses to upload a pass that the artifact check failed or could not give. A person still has to drive it, with an agent run of the ship step given a failed `artifact-checks.md`. Until then only `installed_gf_change_build_ship_refuses_a_pass_the_artifact_check_did_not_give` checks the prompt. The scenario's steps cover only the failed case, so the not_verified case rests on that test alone. Whether to add a step for it is one of the held questions.
+Nothing. The `not_verified` case of scenario 16 used a hand-written `artifact-checks.md` line, as noted above, rather than a mockup the QA check truly could not view. Scenario 14 step 3 drove that QA check outcome separately.

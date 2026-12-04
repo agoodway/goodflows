@@ -1,7 +1,7 @@
 ---
 format: goodflows-change/1
 id: add-change-artifacts
-status: approved
+status: archived
 size: project
 door: one_way
 capabilities: [stored-changes, change-validation, change-skills]
@@ -368,6 +368,18 @@ decisions:
     by: user
     why: "Found while building: a citation pins the artifact's bytes (D5), so approving the set approves the mockups it cites, and the approval step showed only the scenario text. tbrewer asked for the step."
     rejected: ["Show only the scenario text and its digest"]
+  - id: D61
+    question: Does scenario 16 drive the case where the QA check could not view the cited artifact?
+    answer: "Yes. Step 2 gives the ship step a run that passes a scenario the local QA check held as not_verified, and expects no upload and the scenario's question in held.md."
+    by: user
+    why: "Found while building: D59 added the not_verified case to the ship requirement, but scenario 16 drove only the failed case. tbrewer accepted the recommendation."
+    rejected: ["Leave the not_verified case to the skill-text test"]
+  - id: D62
+    question: What is the ship requirement called now that it covers checks that could not run?
+    answer: "gf-change-build ship never uploads a pass the artifact check did not give; scenario 16 is renamed to match."
+    by: user
+    why: "Found while building: the name said only failed while the text, after D59, also covers a check that could not view the artifact or its capture. tbrewer accepted the recommendation."
+    rejected: ["Keep the old name"]
 left_to_builder:
   - "Wording of errors a person reads, with the bar that each names the input or state at fault (the change id, the artifact path, the version) and what to do next."
   - "How each requirement is tested, with the bar that breaking the behavior of any Must scenario fails an automated test."

@@ -107,11 +107,11 @@ scenarios:
         requirement: "gf-change-build verify compares results with cited artifacts"
         implied: true
   - id: 16
-    name: "Ship refuses a run that passes a failed mockup check"
+    name: "Ship refuses a run that passes a mockup check it failed or could not give"
     priority: must
     covers:
       - capability: "change-skills"
-        requirement: "gf-change-build ship never uploads a pass the artifact check failed"
+        requirement: "gf-change-build ship never uploads a pass the artifact check did not give"
         implied: true
   - id: 17
     name: "Land shows cited artifacts before the intent set is approved"
@@ -267,9 +267,11 @@ Run these against a GoodFlows Web server with add-change-artifacts and an object
 3. Run verify on a harness that cannot open the cited mockup.
    - Expect: the scenario is held in `held.md` as `not_verified`, not passed.
 
-### 16. Ship refuses a run that passes a failed mockup check (Must)
+### 16. Ship refuses a run that passes a mockup check it failed or could not give (Must)
 
 1. After the local QA check fails a scenario against its mockup, give the ship step a verify run from the project's verify skill that marks that scenario passed.
+   - Expect: no run is uploaded, and `held.md` holds that scenario's question.
+2. Do the same after the local QA check holds the scenario as `not_verified` because it could not view the cited artifact.
    - Expect: no run is uploaded, and `held.md` holds that scenario's question.
 
 ### 17. Land shows cited artifacts before the intent set is approved (Must)
