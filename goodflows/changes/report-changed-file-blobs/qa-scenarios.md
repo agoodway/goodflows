@@ -2,7 +2,7 @@
 format: qa-scenarios/2
 source: intent
 change: "report-changed-file-blobs"
-specs: uncommitted
+specs: "4a2e8c1"
 review: null
 scenarios:
   - id: 1
