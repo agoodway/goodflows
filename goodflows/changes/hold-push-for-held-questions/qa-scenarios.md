@@ -2,7 +2,7 @@
 format: qa-scenarios/2
 source: intent
 change: "hold-push-for-held-questions"
-specs: uncommitted
+specs: "bb84920"
 review: null
 scenarios:
   - id: 1
