@@ -28,7 +28,7 @@ The user names a change id, or the current branch builds one. Work from the bran
 - **Never clear a verdict the wrong way.** Do not lower or edit the policy, approve a scenario set, answer a review item, weaken a scenario, mark one not run, or force-push. A person does those, and the report asks them.
 - **Fast-forward, else a merge commit.** When the target commit is an ancestor of the head, the target moves to the head itself, the commit the server graded. Otherwise create one merge commit with `git merge --no-ff`. Do not squash or rebase: both replace the graded commits with new ones.
 - **Name everything explicitly.** Run every command from the main checkout's root (`<repo>`) unless a step says `<tmp>`. Pass `-n <number>` to every `goodflows cr` command, and use full SHAs, never `HEAD`: in the temporary worktree `HEAD` is whatever is checked out there, and a detached worktree has no branch for `cr` to find its change request by.
-- **Keep the lease alive with a heartbeat loop.** A lease ends at its `expires_at`; a heartbeat sets it to now plus the lease's TTL. Right after acquiring, start the loop in step 3, and stop it at every way out. When the loop has died or has written `heartbeat-failed`, treat the lease as lost: the server dropped its merge-result check with it, so never push on it; restart.
+- **Keep the lease alive with a heartbeat loop.** A lease ends at its `expires_at`; a heartbeat sets it to now plus the lease's TTL. Right after acquiring, start the loop in step 3, and stop it at every way out. When the loop has died or has written `heartbeat-failed`, treat the lease as lost: the server dropped its merge-result check with it, so never push on it; restart. Any failed heartbeat is a lost lease, whatever its error, including an HTTP 409. When the failure names `needs_review` (the loop writes the error to `heartbeat-failed`), the server released the lease because the verdict needs a person: do not restart, which would only loop. Run cleanup and stop, report the verdict's reasons and review items, and route the person to the gf-change-land skill; once they clear them, the next merge request acquires again.
 - **Cleanup.** Cleanup means, in order: stop the heartbeat loop (`kill "$(cat .goodflows/merge/<number>/heartbeat.pid)"`, ignoring an error when it already exited), `goodflows cr lease release <lease id>` (ignoring `lease_not_active`), and `git worktree remove --force <tmp>` when `<tmp>` exists.
 - **Never hold the lease across a wait on a person.** A stop that waits on a person, such as a resolution that needs a yes or a merge-result scenario only a person can drive, runs cleanup first, which releases the lease; the next run acquires again. Never wait for a person while the heartbeat loop runs, and tell every subagent you start under a lease to return instead of waiting.
 - **Before the push, every way out runs cleanup.** That covers a stop and a restart. A restart is cleanup, then step 3 again. Count restarts across the whole run, for any cause; after three, stop and report each cause with its evidence.
@@ -63,7 +63,7 @@ Start the heartbeat loop at once. Its interval is a third of `.lease.expires_at`
 mkdir -p .goodflows/merge/<number>
 rm -f .goodflows/merge/<number>/heartbeat-failed
 setsid nohup bash -c 'while sleep <interval>; do
-  goodflows cr lease heartbeat <lease id> >/dev/null 2>&1 || { sleep 5; goodflows cr lease heartbeat <lease id> >/dev/null 2>&1; } || { date > .goodflows/merge/<number>/heartbeat-failed; exit 1; }
+  out=$(goodflows cr lease heartbeat <lease id> --json 2>&1) || { sleep 5; out=$(goodflows cr lease heartbeat <lease id> --json 2>&1); } || { { date; printf "%s\n" "$out"; } > .goodflows/merge/<number>/heartbeat-failed; exit 1; }
 done' >/dev/null 2>&1 &
 echo $! > .goodflows/merge/<number>/heartbeat.pid
 ```
@@ -165,7 +165,7 @@ A `blocked` drive is a cleanup and a stop. When step 5 uploads merge-result runs
 
 ## 6. Push and report the merge
 
-Right before pushing, check all three, in this order: the loop is alive, `goodflows cr lease heartbeat <lease id>` succeeds (otherwise restart for either), and `.verdict.state` of `goodflows cr verdict --json -n <number>` is `mergeable` (otherwise cleanup and stop). The heartbeat gives at least a full TTL for the push. Then push the merged commit without force: `git push origin <merged sha>:refs/heads/<target>`.
+Right before pushing, check all three, in this order: the loop is alive, `goodflows cr lease heartbeat <lease id>` succeeds (otherwise restart for either, except a failure that names `needs_review`, which stops as the heartbeat rule says), and `.verdict.state` of `goodflows cr verdict --json -n <number>` is `mergeable` (otherwise cleanup and stop). The heartbeat gives at least a full TTL for the push. Then push the merged commit without force: `git push origin <merged sha>:refs/heads/<target>`.
 
 - Rejected because the target moved (non-fast-forward): restart.
 - Rejected by branch protection, such as a rule that the target only takes pull requests: cleanup, then stop and report the host's message. Merging then needs the Git host's own merge flow or a person.
