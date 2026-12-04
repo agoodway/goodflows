@@ -1,7 +1,7 @@
 ---
 format: goodflows-change/1
 id: hold-push-for-held-questions
-status: approved
+status: archived
 size: small
 door: two_way
 capabilities: [goodflows-changes]

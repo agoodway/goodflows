@@ -9,8 +9,7 @@ files:
   "skills/gf-change-build/fix-prompt.md": 688261605c853e8e0812717920b9ad84185270f321bd60fa9c1c6007f7b9493e
   "skills/gf-change-land/SKILL.md": e70a745930cb787cc61ea57ddf1bf6d590bf0bb8b7b6e89ae4cdb64009e430d1
   "tests/agents.rs": 0578c178a1c931404e6a3a67e1fbe2662bf5414e79e6edb5e15774d8b37ccb5b
-open:
-  - "scenarios 1, 2, 3, 4, 6 | not_verified | .goodflows/build/hold-push-for-held-questions/verify-qa-1.md | No harness runs an agent through gf-change-build; the scenarios passed with the verifier walking the installed skill text by hand against an isolated server | Recommend: run them once with a real agent driving the installed skills"
+open: []
 ---
 
 # Verification
@@ -56,3 +55,5 @@ Each repair check ran `cargo test --test agents` (19 passed) and `goodflows chan
 - Scenarios 1, 2, 3, 4 and 6 with a real agent. verify-goodflows-cli drives CLI commands only and cannot run an agent through gf-change-build or gf-change-land. The scenarios passed with the verifier following the installed skill text by hand, so whether an unattended agent obeys the hold is not verified.
 - Scenario 5 (Should) was not run, because it needs a server-side `must_failed` on a scenario that passes locally.
 - verify-repair-2 to verify-repair-4 walked the edited answer paths on paper. They did not run those paths against a server.
+
+Settled by tbrewer on 2026-12-04 (coordinating thread T-c80c00e3-8be8-46a7-be74-5d5ba796ada3, message 179): the hand-walked QA run is enough to merge, and he accepted both open risks on change request #16.
