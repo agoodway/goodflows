@@ -44,7 +44,7 @@ pub(crate) const POLICY_FORMAT: &str = "review-policy/1";
 const CLAIMS_CONFLICT: &str = "Different claims are stored for this head";
 
 /// Retries of `POST verify-runs/:run_id/commit` answered `503`.
-const COMMIT_RETRIES: u32 = 5;
+pub(super) const COMMIT_RETRIES: u32 = 5;
 
 pub const CR_EXAMPLES: &str = "A change request's description is its claims file (change-claims/2, written by gf-change-request):
   CREATE with cr open --claims <file> while the file's cr is null; it writes the new number into cr.

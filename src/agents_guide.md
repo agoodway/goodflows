@@ -167,7 +167,12 @@ MODIFIED, REMOVED or RENAMED target missing from
 `goodflows/specs/<capability>/spec.md`, an ADDED requirement it already
 has, a `depends_on` id that is neither an active change nor archived, a
 `depends_on` cycle among active changes (named as a path, `a → b → a`),
-or `TBD` or `TODO` anywhere. Targets are resolved with the deltas of the
+`TBD` or `TODO` anywhere outside `artifacts/`, an artifact path
+`change push` refuses, or a citation in the body of `qa-scenarios.md`
+(a token starting with `artifacts/` and containing `#sha256=`) that is
+not `artifacts/<path>#sha256=<64 lowercase hex>`, names a missing file,
+or does not match the file's SHA-256; that error prints the citation
+with the current SHA-256. An uncited artifact is fine. Targets are resolved with the deltas of the
 change's active dependencies applied first; a missing target that another
 active change adds names that change to add to `depends_on`. Warnings, which exit `0`, flag likely
 over-specification: more than 8 requirements in a `small` change or 20 in

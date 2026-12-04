@@ -131,7 +131,7 @@ impl Api {
     /// ending in `suffix`, such as `post` on `/review/reapply`.
     pub async fn describes(&self, method: &str, suffix: &str) -> Result<bool> {
         let url = self.target.api("/api/v1/openapi");
-        let (_, spec) = self.exchange(Method::GET, url, Body::None).await?;
+        let (_, spec) = self.json(self.exchange(Method::GET, url, Body::None).await?)?;
         Ok(spec["paths"].as_object().is_some_and(|paths| {
             paths
                 .iter()
@@ -156,10 +156,77 @@ impl Api {
         query: &[(&str, String)],
         body: Body,
     ) -> Result<(u16, Value)> {
-        self.exchange(method, self.url(segments, query), body).await
+        let answer = self
+            .exchange(method, self.url(segments, query), body)
+            .await?;
+        self.json(answer)
     }
 
-    async fn exchange(&self, method: Method, url: Url, body: Body) -> Result<(u16, Value)> {
+    /// A `2xx` answer's status and JSON body; anything else fails with an
+    /// [`HttpError`].
+    fn json(&self, answer: Answer) -> Result<(u16, Value)> {
+        if answer.status.is_success() {
+            let command = &self.command;
+            return answer
+                .body
+                .map(|body| (answer.status.as_u16(), body))
+                .ok_or_else(|| anyhow!("{command} failed: the server's response is not JSON"));
+        }
+        Err(self.failure(answer))
+    }
+
+    /// The URL a `GET` of an artifact download route redirects to, which
+    /// must be `https`, or `http` on a loopback host. The redirect is not
+    /// followed here, so the key never reaches it. A redirect to any other
+    /// link fails as `redirect not followed` naming `what`, the artifact
+    /// being downloaded, without the link or the body. A `2xx` answer fails
+    /// saying the server answered without a redirect, naming `what`, without
+    /// the body. Any other answer fails as [`Api::send`] fails.
+    pub async fn redirect(&self, segments: &[&str], what: &str) -> Result<Url> {
+        let url = self.url(segments, &[]);
+        let mut answer = self.exchange(Method::GET, url.clone(), Body::None).await?;
+        if answer.status.is_redirection() {
+            let target = answer
+                .location
+                .take()
+                .and_then(|l| url.join(&l).ok())
+                .filter(presigned);
+            if let Some(target) = target {
+                return Ok(target);
+            }
+            bail!(
+                "{} failed: redirect not followed (HTTP {}) downloading {what}: the server's link is missing or not https or http on a loopback host, so nothing was written; check the GoodFlows server's object store settings and run the command again",
+                self.command,
+                answer.status.as_u16()
+            );
+        }
+        if answer.status.is_success() {
+            bail!(
+                "{} failed: the server answered HTTP {} without a redirect downloading {what}, so nothing was written; check that GOODFLOWS_URL points at a GoodFlows server and run the command again",
+                self.command,
+                answer.status.as_u16()
+            );
+        }
+        Err(self.failure(answer))
+    }
+
+    fn failure(&self, answer: Answer) -> anyhow::Error {
+        let body = answer.body.unwrap_or(Value::Null);
+        let hint = (answer.status == StatusCode::UNAUTHORIZED)
+            .then(|| stale_key_hint(&self.token_env, self.target.key()))
+            .flatten();
+        HttpError {
+            message: http_error(&self.command, answer.status, &body, self.redact.as_ref()),
+            hint,
+            status: answer.status.as_u16(),
+            body,
+            retry_after: answer.retry_after,
+        }
+        .into()
+    }
+
+    /// Sends one request and reads its answer, which may be any status.
+    async fn exchange(&self, method: Method, url: Url, body: Body) -> Result<Answer> {
         let command = &self.command;
         let mut request = self
             .client
@@ -178,19 +245,24 @@ impl Api {
         let exchange = async {
             let mut response = request.send().await?;
             let status = response.status();
-            let retry_after = response
-                .headers()
-                .get(header::RETRY_AFTER)
-                .and_then(|v| v.to_str().ok())
-                .and_then(|v| v.trim().parse::<u64>().ok());
+            let header = |name| {
+                response
+                    .headers()
+                    .get(name)
+                    .and_then(|v: &header::HeaderValue| v.to_str().ok())
+                    .map(str::to_owned)
+            };
+            let retry_after =
+                header(header::RETRY_AFTER).and_then(|v| v.trim().parse::<u64>().ok());
+            let location = header(header::LOCATION);
             let mut bytes = Vec::new();
             while let Some(chunk) = response.chunk().await? {
                 if bytes.len() + chunk.len() > MAX_RESPONSE_BYTES {
-                    return Ok((status, retry_after, None));
+                    return Ok((status, retry_after, location, None));
                 }
                 bytes.extend_from_slice(&chunk);
             }
-            Ok::<_, reqwest::Error>((status, retry_after, Some(bytes)))
+            Ok::<_, reqwest::Error>((status, retry_after, location, Some(bytes)))
         };
         let mut cancel = self.cancel.clone();
         let result = tokio::select! {
@@ -198,7 +270,7 @@ impl Api {
             _ = cancel.wait_for(Option::is_some) => bail!("{command} interrupted"),
             result = tokio::time::timeout(REQUEST_TIMEOUT, exchange) => result,
         };
-        let (status, retry_after, bytes) = match result {
+        let (status, retry_after, location, bytes) = match result {
             Err(_) => bail!("{command} failed: timed out"),
             Ok(Err(error)) if error.is_timeout() => bail!("{command} failed: timed out"),
             Ok(Err(_)) => bail!("{command} failed: could not reach the server"),
@@ -207,28 +279,41 @@ impl Api {
         let Some(bytes) = bytes else {
             bail!("{command} failed: the response exceeds 16 MiB");
         };
-        let parsed = if bytes.is_empty() {
+        let body = if bytes.is_empty() {
             Some(Value::Null)
         } else {
             serde_json::from_slice(&bytes).ok()
         };
-        if status.is_success() {
-            return parsed
-                .map(|body| (status.as_u16(), body))
-                .ok_or_else(|| anyhow!("{command} failed: the server's response is not JSON"));
-        }
-        let body = parsed.unwrap_or(Value::Null);
-        let hint = (status == StatusCode::UNAUTHORIZED)
-            .then(|| stale_key_hint(&self.token_env, self.target.key()))
-            .flatten();
-        Err(HttpError {
-            message: http_error(command, status, &body, self.redact.as_ref()),
-            hint,
-            status: status.as_u16(),
-            body,
+        Ok(Answer {
+            status,
             retry_after,
-        }
-        .into())
+            location,
+            body,
+        })
+    }
+}
+
+/// A response of any status.
+struct Answer {
+    status: StatusCode,
+    retry_after: Option<u64>,
+    location: Option<String>,
+    /// The JSON body, `Null` when empty, `None` when it is not JSON.
+    body: Option<Value>,
+}
+
+/// Whether a presigned link may be used: `https`, or `http` on a loopback
+/// host, the rule `GOODFLOWS_URL` follows.
+pub fn presigned(url: &Url) -> bool {
+    match url.scheme() {
+        "https" => true,
+        "http" => url.host_str().is_some_and(|h| {
+            h.eq_ignore_ascii_case("localhost")
+                || h.trim_matches(['[', ']'])
+                    .parse::<std::net::IpAddr>()
+                    .is_ok_and(|ip| ip.is_loopback())
+        }),
+        _ => false,
     }
 }
 
@@ -469,6 +554,32 @@ mod tests {
             env_file_value(r#"KEY="a\b\$c""#, "KEY").as_deref(),
             Some(r"a\b$c")
         );
+    }
+
+    #[test]
+    fn presigned_links_are_https_or_http_on_a_loopback_host() {
+        let allowed = |url: &str| presigned(&Url::parse(url).unwrap());
+        for url in [
+            "https://bucket.s3.amazonaws.com/a?X-Amz-Signature=s",
+            "https://example.com/a",
+            "http://localhost:9000/a",
+            "http://LOCALHOST/a",
+            "http://127.0.0.1:9000/a",
+            "http://127.0.0.2/a",
+            "http://[::1]:9000/a",
+        ] {
+            assert!(allowed(url), "{url} is allowed");
+        }
+        for url in [
+            "http://example.com/a",
+            "http://10.0.0.1/a",
+            "http://[::2]/a",
+            "http://localhost.example.com/a",
+            "ftp://127.0.0.1/a",
+            "file:///tmp/a",
+        ] {
+            assert!(!allowed(url), "{url} is refused");
+        }
     }
 
     #[test]

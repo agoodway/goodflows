@@ -2,7 +2,7 @@ mod common;
 use common::mock::{Mock, Reply, Request};
 use common::*;
 use serde_json::{json, Map, Value};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::path::Path;
 use std::process::Output;
 use std::sync::{Arc, Mutex};
@@ -128,6 +128,8 @@ struct Version {
     source: Value,
     /// Path to text, as pushed.
     files: Value,
+    /// `[{path, size, content_type, sha256}]` by path, as the server lists them.
+    artifacts: Value,
 }
 
 #[derive(Default)]
@@ -137,6 +139,56 @@ struct State {
     /// Ids whose list rows leave out `change_requests`, as servers
     /// deployed before the list carried links do.
     unlinked_rows: std::collections::BTreeSet<String>,
+    /// Size and first declared content type of every digest the project
+    /// stores or reserves.
+    types: BTreeMap<String, (u64, String)>,
+    /// The bytes in the object store, by SHA-256.
+    objects: BTreeMap<String, Vec<u8>>,
+    /// Pending pushes by id: the push body.
+    pending: BTreeMap<String, Value>,
+    next_push: u64,
+    /// Where presigned URLs point; the API's own origin when unset.
+    object_base: Option<String>,
+    /// A server with stored changes but not artifacts: `artifacts` is an unknown field.
+    no_artifacts: bool,
+    /// Digests whose upload PUT answers 500.
+    fail_put: BTreeSet<String>,
+    /// Digests whose download answers other bytes of the same size.
+    tamper: BTreeSet<String>,
+    /// Downloads answer the stored bytes with one byte added (`true`) or
+    /// the last byte cut (`false`).
+    resize: Option<bool>,
+    /// Answers to the next commits, before the real one.
+    commit_replies: VecDeque<(u16, Value)>,
+    /// The answer to every push, instead of the real one.
+    push_reply: Option<(u16, Value)>,
+    /// The `retry-after` header of `push_reply`, when it has one.
+    push_retry_after: Option<String>,
+    /// `expires_at` of pending pushes.
+    expires_at: Option<String>,
+    /// The download route answers 403, as for a pk_ key.
+    forbid_downloads: bool,
+    /// The object store answers downloads 403, as for an expired link.
+    fail_download: bool,
+    /// The body of the download route's redirect, empty when unset.
+    redirect_body: Option<String>,
+    /// The download route answers 200 with this body instead of a redirect.
+    download_body: Option<String>,
+    /// Every pending push answer carries an `expires_at` in the past, as a
+    /// local clock ahead of the server's sees it.
+    always_expired: bool,
+    /// A resent pending push finds its digests stored, as when another
+    /// push uploaded them meanwhile.
+    uploaded_meanwhile: bool,
+    /// Pending push answers given with `always_expired`; after 5 the push
+    /// route answers 500, so a push that never stops asking fails.
+    expired_answers: usize,
+    /// Upload PUTs the object store is serving now, and the most at once.
+    puts_in_flight: usize,
+    most_puts_in_flight: usize,
+    /// A file the next push request overwrites, to change an artifact
+    /// after push declared it.
+    rewrite: Option<(std::path::PathBuf, Vec<u8>)>,
 }
 
 type Shared = Arc<Mutex<State>>;
@@ -221,12 +273,182 @@ fn not_found() -> Reply {
     reply(404, json!({"errors": {"detail": "Not Found"}}))
 }
 
+/// A push body's artifacts as `(path, sha256, size, content_type)`.
+fn declared(body: &Value) -> Vec<(String, String, u64, String)> {
+    body["artifacts"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .map(|a| {
+            (
+                a["path"].as_str().unwrap().to_owned(),
+                a["sha256"].as_str().unwrap().to_owned(),
+                a["size"].as_u64().unwrap(),
+                a["content_type"].as_str().unwrap().to_owned(),
+            )
+        })
+        .collect()
+}
+
+/// Stores the push `body` as the next version, or answers that the
+/// latest version is identical or archived.
+fn store_version(state: &mut State, body: Value) -> Reply {
+    let files = body["files"].clone();
+    let text = files["change.md"].as_str().unwrap().to_owned();
+    let id = field(&text, "id").unwrap().to_owned();
+    let status = field(&text, "status").unwrap().to_owned();
+    // A version lists each digest with the type the project stored first.
+    let artifacts: Vec<Value> = declared(&body)
+        .into_iter()
+        .map(|(path, sha, size, _)| {
+            let stored = state.types[&sha].1.clone();
+            json!({"path": path, "size": size, "content_type": stored, "sha256": sha})
+        })
+        .collect();
+    let artifacts = json!(artifacts);
+    let versions = state.changes.entry(id.clone()).or_default();
+    let latest = versions.last().cloned();
+    if let Some(latest) = &latest {
+        if latest.files == files && latest.artifacts == artifacts {
+            let mut out = data(&id, latest);
+            out["duplicate"] = json!(true);
+            out["replaced_version"] = json!(latest.number);
+            return reply(200, json!({"data": out}));
+        }
+        if latest.status == "archived" {
+            let detail =
+                format!("{id} is archived and takes no further pushes; give a new change a new id");
+            return reply(409, json!({"errors": {"detail": detail}}));
+        }
+    }
+    let version = Version {
+        number: latest.as_ref().map_or(1, |l| l.number + 1),
+        status,
+        source: body["source"].clone(),
+        files,
+        artifacts,
+    };
+    versions.push(version.clone());
+    let mut out = data(&id, &version);
+    out["duplicate"] = json!(false);
+    out["replaced_version"] = json!(latest.map(|l| l.number));
+    reply(201, json!({"data": out}))
+}
+
+/// `POST .../changes` as the server with artifacts answers it: a size
+/// mismatch, a pending push with one upload per missing digest, or a
+/// stored version.
+fn push_reply(state: &mut State, body: Value, base: &str) -> Reply {
+    let artifacts = declared(&body);
+    for (_, sha, size, _) in &artifacts {
+        if let Some((stored, _)) = state.types.get(sha) {
+            if stored != size {
+                return reply(
+                    422,
+                    json!({"errors": {"error": "artifact_size_mismatch", "detail": "size",
+                                      "sha256": sha, "size": stored}}),
+                );
+            }
+        }
+    }
+    for (_, sha, size, content_type) in &artifacts {
+        state
+            .types
+            .entry(sha.clone())
+            .or_insert((*size, content_type.clone()));
+    }
+    if state.uploaded_meanwhile && state.pending.values().any(|b| *b == body) {
+        for (_, sha, ..) in &artifacts {
+            state.objects.entry(sha.clone()).or_default();
+        }
+    }
+    let mut missing: BTreeMap<String, Vec<String>> = BTreeMap::new();
+    for (path, sha, ..) in &artifacts {
+        if !state.objects.contains_key(sha) {
+            missing.entry(sha.clone()).or_default().push(path.clone());
+        }
+    }
+    if missing.is_empty() {
+        return store_version(state, body);
+    }
+    // Resending a pending push's body reuses its id.
+    let push_id = match state.pending.iter().find(|(_, b)| **b == body) {
+        Some((id, _)) => id.clone(),
+        None => {
+            state.next_push += 1;
+            let id = format!("00000000-0000-4000-8000-{:012}", state.next_push);
+            state.pending.insert(id.clone(), body);
+            id
+        }
+    };
+    let uploads: Vec<Value> = missing
+        .into_iter()
+        .map(|(sha, paths)| {
+            json!({"sha256": sha, "paths": paths,
+                   "url": format!("{base}/object-store/upload/{sha}?X-Amz-Signature=presigned-secret"),
+                   "headers": {"x-amz-checksum-sha256": "signed-header-secret"}})
+        })
+        .collect();
+    // An expiry set by a test applies to one answer.
+    let expires = match state.expires_at.take() {
+        Some(expires) => expires,
+        None if state.always_expired => "2000-01-01T00:00:00Z".to_owned(),
+        None => "2999-01-01T00:00:00Z".to_owned(),
+    };
+    reply(
+        202,
+        json!({"data": {"push_id": push_id, "expires_at": expires, "uploads": uploads}}),
+    )
+}
+
+/// The object store behind the presigned URLs: PUT stores bytes under
+/// their digest, GET serves them.
+fn object_reply(state: &mut State, r: &Request) -> Reply {
+    let bare = r.path.split('?').next().unwrap();
+    let segments: Vec<&str> = bare.trim_start_matches('/').split('/').collect();
+    match (r.method.as_str(), segments.as_slice()) {
+        ("PUT", ["object-store", "upload", sha]) => {
+            if state.fail_put.contains(*sha) {
+                return Reply::Status(500, vec![], "<Error>signed presigned-secret</Error>".into());
+            }
+            state.objects.insert((*sha).to_owned(), r.body.clone());
+            Reply::Status(200, vec![], String::new())
+        }
+        ("GET", ["object-store", "download", _]) if state.fail_download => Reply::Status(
+            403,
+            vec![],
+            "<Error>Request has expired presigned-secret</Error>".into(),
+        ),
+        ("GET", ["object-store", "download", sha]) => match state.objects.get(*sha) {
+            None => Reply::Status(404, vec![], "<Error>presigned-secret</Error>".into()),
+            Some(bytes) => {
+                let mut bytes = bytes.clone();
+                if state.tamper.contains(*sha) {
+                    bytes[0] ^= 0xff;
+                }
+                match state.resize {
+                    Some(true) => bytes.push(b'!'),
+                    Some(false) => {
+                        bytes.pop();
+                    }
+                    None => {}
+                }
+                Reply::Bytes(200, bytes)
+            }
+        },
+        _ => Reply::Status(404, vec![], String::new()),
+    }
+}
+
 /// The stored changes API of project goodcases as goodflows_web ships it
 /// (StoredChangeController, StoredChangeJSON and FallbackController), in
 /// memory, with `page` rows per page.
 fn store(state: Shared, page: usize) -> Mock {
     Mock::start(move |r: &Request, _| {
         let mut state = state.lock().unwrap();
+        if r.path.starts_with("/object-store/") {
+            return object_reply(&mut state, r);
+        }
         let Some(path) = r.path.strip_prefix(PREFIX) else {
             return not_found();
         };
@@ -235,38 +457,90 @@ fn store(state: Shared, page: usize) -> Mock {
         match (r.method.as_str(), segments.as_slice()) {
             ("GET", ["change-requests"]) => reply(200, json!({"data": [], "next_cursor": null})),
             ("POST", ["changes"]) => {
-                let body = r.json();
-                let files = body["files"].clone();
-                let text = files["change.md"].as_str().unwrap().to_owned();
-                let id = field(&text, "id").unwrap().to_owned();
-                let status = field(&text, "status").unwrap().to_owned();
-                let versions = state.changes.entry(id.clone()).or_default();
-                let latest = versions.last().cloned();
-                if let Some(latest) = &latest {
-                    if latest.files == files {
-                        let mut out = data(&id, latest);
-                        out["duplicate"] = json!(true);
-                        out["replaced_version"] = json!(latest.number);
-                        return reply(200, json!({"data": out}));
-                    }
-                    if latest.status == "archived" {
-                        let detail = format!(
-                            "{id} is archived and takes no further pushes; give a new change a new id"
-                        );
-                        return reply(409, json!({"errors": {"detail": detail}}));
+                if let Some((status, body)) = &state.push_reply {
+                    let headers = state
+                        .push_retry_after
+                        .iter()
+                        .map(|s| ("retry-after".into(), s.clone()))
+                        .collect();
+                    return Reply::Status(*status, headers, body.to_string());
+                }
+                if let Some((path, bytes)) = state.rewrite.take() {
+                    std::fs::write(path, bytes).unwrap();
+                }
+                if state.always_expired {
+                    state.expired_answers += 1;
+                    if state.expired_answers > 5 {
+                        return reply(500, json!({"errors": {"detail": "too many pushes"}}));
                     }
                 }
-                let version = Version {
-                    number: latest.as_ref().map_or(1, |l| l.number + 1),
-                    status,
-                    source: body["source"].clone(),
-                    files,
+                let body = r.json();
+                if state.no_artifacts && body.get("artifacts").is_some() {
+                    return reply(422, json!({"errors": {"body": ["has an unknown field"]}}));
+                }
+                let base = state
+                    .object_base
+                    .clone()
+                    .unwrap_or_else(|| format!("http://{}", r.headers["host"]));
+                push_reply(&mut state, body, &base)
+            }
+            ("POST", ["changes", "pushes", push_id, "commit"]) => {
+                if let Some((status, body)) = state.commit_replies.pop_front() {
+                    return Reply::Status(
+                        status,
+                        vec![("retry-after".into(), "0".into())],
+                        body.to_string(),
+                    );
+                }
+                let Some(body) = state.pending.get(*push_id).cloned() else {
+                    return not_found();
                 };
-                versions.push(version.clone());
-                let mut out = data(&id, &version);
-                out["duplicate"] = json!(false);
-                out["replaced_version"] = json!(latest.map(|l| l.number));
-                reply(201, json!({"data": out}))
+                let missing: Vec<String> = declared(&body)
+                    .into_iter()
+                    .filter(|(_, sha, _, _)| !state.objects.contains_key(sha))
+                    .map(|(path, ..)| path)
+                    .collect();
+                if !missing.is_empty() {
+                    return reply(
+                        409,
+                        json!({"errors": {"error": "uploads_missing", "detail": "missing", "paths": missing}}),
+                    );
+                }
+                state.pending.remove(*push_id);
+                store_version(&mut state, body)
+            }
+            ("GET", ["changes", id, "versions", n, "artifacts", rest @ ..]) => {
+                if state.forbid_downloads {
+                    return reply(403, json!({"errors": {"detail": "Forbidden"}}));
+                }
+                let path = format!("artifacts/{}", rest.join("/"));
+                let found = state.changes.get(*id).and_then(|versions| {
+                    let v = versions.iter().find(|v| v.number.to_string() == *n)?;
+                    v.artifacts
+                        .as_array()
+                        .unwrap()
+                        .iter()
+                        .find(|a| a["path"] == path.as_str())
+                        .cloned()
+                });
+                match found {
+                    None => not_found(),
+                    Some(_) if state.download_body.is_some() => {
+                        Reply::Status(200, Vec::new(), state.download_body.clone().unwrap())
+                    }
+                    Some(artifact) => {
+                        let base = state
+                            .object_base
+                            .clone()
+                            .unwrap_or_else(|| format!("http://{}", r.headers["host"]));
+                        let location = format!(
+                            "{base}/object-store/download/{}?X-Amz-Signature=presigned-secret",
+                            artifact["sha256"].as_str().unwrap()
+                        );
+                        let body = state.redirect_body.clone().unwrap_or_default();
+                        Reply::Status(302, vec![("location".into(), location)], body)
+                    }
+                }
             }
             ("GET", ["changes"]) => {
                 let wanted = query(path, "status");
@@ -284,6 +558,7 @@ fn store(state: Shared, page: usize) -> Mock {
                     let latest = versions.last().unwrap();
                     let mut out = data(id, latest);
                     out["files"] = file_list(latest);
+                    out["artifacts"] = latest.artifacts.clone();
                     out["links"] = version_links(latest);
                     out["change_requests"] = links(&state, id);
                     reply(200, json!({"data": out}))
@@ -317,6 +592,7 @@ fn store(state: Shared, page: usize) -> Mock {
                     Some((v, latest)) => {
                         let mut out = data(id, v);
                         out["files"] = file_list(v);
+                        out["artifacts"] = v.artifacts.clone();
                         out["links"] = version_links(v);
                         out["latest_status"] = json!(latest.status);
                         reply(200, json!({"data": out}))
@@ -380,6 +656,7 @@ fn seed(state: &Shared, id: &str, versions: &[(&str, BTreeMap<String, String>)])
             status: (*status).to_owned(),
             source: json!({"commit": "a".repeat(40), "branch": "main", "dirty": false}),
             files: files_value(files),
+            artifacts: json!([]),
         })
         .collect();
     state.changes.insert(id.to_owned(), rows);
@@ -1636,6 +1913,1540 @@ fn stored_change_commands_follow_the_change_request_conventions() {
         );
     }
     assert_eq!(read_dir(&dir), local);
+}
+
+// add-change-artifacts: artifacts travel with push, show and pull.
+
+/// Bytes a terminal would act on and that are not UTF-8, so a test sees
+/// any escaping or text decoding.
+const MOCKUP: &[u8] = b"\x89PNG\r\n\x1a\n mockup \x1b[2J \xff\xfe\x00";
+const ERROR_SHOT: &[u8] = b"\x89PNG\r\n\x1a\n error screenshot";
+
+fn sha(bytes: &[u8]) -> String {
+    use sha2::Digest;
+    sha2::Sha256::digest(bytes)
+        .iter()
+        .map(|b| format!("{b:02x}"))
+        .collect()
+}
+
+fn write_artifact(dir: &Path, path: &str, bytes: &[u8]) {
+    let path = dir.join(path);
+    std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+    std::fs::write(path, bytes).unwrap();
+}
+
+/// `add-login` with `artifacts/login-mockup.png` and `artifacts/bug/error.png`.
+fn artifact_change(p: &Project) -> std::path::PathBuf {
+    let dir = write_change(p, "add-login");
+    write_artifact(&dir, "artifacts/login-mockup.png", MOCKUP);
+    write_artifact(&dir, "artifacts/bug/error.png", ERROR_SHOT);
+    dir
+}
+
+/// Every file under `dir` with its bytes, by relative path.
+fn read_bytes(dir: &Path) -> BTreeMap<String, Vec<u8>> {
+    files_under(dir)
+        .into_iter()
+        .map(|path| {
+            let relative = path
+                .strip_prefix(dir)
+                .unwrap()
+                .to_string_lossy()
+                .into_owned();
+            (relative, std::fs::read(&path).unwrap())
+        })
+        .collect()
+}
+
+/// The API and, on another port, the object store its presigned URLs name.
+fn stores(state: &Shared) -> (Mock, Mock) {
+    let api = store(state.clone(), 50);
+    let shared = state.clone();
+    // Each PUT holds a moment, so PUTs sent at once would overlap.
+    let objects = Mock::start(move |r: &Request, _| {
+        if r.method != "PUT" {
+            return object_reply(&mut shared.lock().unwrap(), r);
+        }
+        {
+            let mut state = shared.lock().unwrap();
+            state.puts_in_flight += 1;
+            state.most_puts_in_flight = state.most_puts_in_flight.max(state.puts_in_flight);
+        }
+        std::thread::sleep(std::time::Duration::from_millis(50));
+        let mut state = shared.lock().unwrap();
+        state.puts_in_flight -= 1;
+        object_reply(&mut state, r)
+    });
+    state.lock().unwrap().object_base = Some(objects.url.clone());
+    (api, objects)
+}
+
+/// The push requests, without the commits.
+fn pushes(mock: &Mock) -> Vec<Request> {
+    posts(mock)
+        .into_iter()
+        .filter(|r| r.path == format!("{PREFIX}/changes"))
+        .collect()
+}
+
+fn puts(objects: &Mock) -> Vec<Request> {
+    objects
+        .requests()
+        .into_iter()
+        .filter(|r| r.method == "PUT")
+        .collect()
+}
+
+fn downloads(mock: &Mock) -> usize {
+    mock.requests()
+        .iter()
+        .filter(|r| r.path.contains("/artifacts/"))
+        .count()
+}
+
+/// Stores version 1 of `id` with `artifacts`, their bytes in the object store.
+fn seed_artifacts(state: &Shared, id: &str, artifacts: &[(&str, Vec<u8>)]) {
+    seed(state, id, &[("approved", change_files(id, "approved"))]);
+    let mut state = state.lock().unwrap();
+    let mut listed = Vec::new();
+    for (path, bytes) in artifacts {
+        let digest = sha(bytes);
+        listed.push(json!({"path": path, "size": bytes.len(), "content_type": "image/png", "sha256": digest}));
+        state
+            .types
+            .insert(digest.clone(), (bytes.len() as u64, "image/png".into()));
+        state.objects.insert(digest, bytes.clone());
+    }
+    state.changes.get_mut(id).unwrap()[0].artifacts = json!(listed);
+}
+
+/// Runs goodflows with stdout on a pseudo-terminal.
+fn on_terminal(p: &Project, mock: &Mock, args: &[&str]) -> Output {
+    use std::os::fd::FromRawFd;
+    let (mut master, mut slave) = (0, 0);
+    // SAFETY: openpty writes the two descriptors; the null arguments are optional.
+    let opened = unsafe {
+        libc::openpty(
+            &mut master,
+            &mut slave,
+            std::ptr::null_mut(),
+            std::ptr::null(),
+            std::ptr::null(),
+        )
+    };
+    assert_eq!(opened, 0);
+    // SAFETY: slave is an open descriptor this test owns.
+    let terminal = unsafe { std::fs::File::from_raw_fd(slave) };
+    let output = p
+        .command()
+        .env("GOODFLOWS_URL", &mock.url)
+        .env("GOODFLOWS_API_KEY", "sk_test")
+        .args(args)
+        .stdout(terminal)
+        .output()
+        .unwrap();
+    // SAFETY: master is an open descriptor this test owns.
+    unsafe { libc::close(master) };
+    output
+}
+
+// Scenario 1 of add-change-artifacts
+#[test]
+fn push_refuses_bad_artifact_paths_and_sends_nothing() {
+    let p = checkout();
+    let dir = artifact_change(&p);
+    let state = Shared::default();
+    let (mock, objects) = stores(&state);
+    let long = format!(
+        "artifacts/{}/{}/{}.png",
+        "a".repeat(200),
+        "a".repeat(200),
+        "b".repeat(110)
+    );
+    let cases: [(&[&str], &[&str]); 5] = [
+        (&["artifacts/bad name.png"], &["artifacts/bad name.png"]),
+        (
+            &["artifacts/Login-Mockup.png"],
+            &["artifacts/Login-Mockup.png", "artifacts/login-mockup.png"],
+        ),
+        (
+            &["artifacts/Bug/a.png", "artifacts/bug/b.png"],
+            &["artifacts/Bug/a.png", "artifacts/bug/b.png"],
+        ),
+        (&["artifacts/.DS_Store"], &["artifacts/.DS_Store"]),
+        (&[&long], &[&long, "512"]),
+    ];
+    for (extra, named) in cases {
+        for path in extra {
+            write_artifact(&dir, path, b"x");
+        }
+        let output = run(&p, &mock, &["change", "push", "add-login"]);
+        assert_eq!(code(&output), 1, "{extra:?}: {}", stderr(&output));
+        for name in named {
+            assert!(
+                stderr(&output).contains(name),
+                "{name}: {}",
+                stderr(&output)
+            );
+        }
+        assert!(mock.requests().is_empty(), "{extra:?}");
+        assert!(objects.requests().is_empty(), "{extra:?}");
+        for path in extra {
+            std::fs::remove_file(dir.join(path)).unwrap();
+        }
+    }
+    let output = run(&p, &mock, &["--json", "change", "push", "add-login"]);
+    success(&output);
+    assert_eq!(event(&output)["version"], 1);
+    assert_eq!(puts(&objects).len(), 2);
+
+    // An archived directory keeps its binary artifacts and pushes like an active one (D34).
+    let archived = p.dir.join("goodflows/changes/archive/2026-11-20-add-login");
+    std::fs::create_dir_all(archived.parent().unwrap()).unwrap();
+    std::fs::rename(&dir, &archived).unwrap();
+    std::fs::write(
+        archived.join("change.md"),
+        change_md("add-login", "archived"),
+    )
+    .unwrap();
+    let output = run(&p, &mock, &["--json", "change", "push", "add-login"]);
+    success(&output);
+    assert_eq!(event(&output)["version"], 2);
+    assert_eq!(
+        pushes(&mock).last().unwrap().json()["artifacts"]
+            .as_array()
+            .unwrap()
+            .len(),
+        2
+    );
+    // ...and its artifact paths are checked like an active one's.
+    write_artifact(&archived, "artifacts/bad name.png", b"x");
+    let before = mock.requests().len();
+    let output = run(&p, &mock, &["change", "push", "add-login"]);
+    assert_eq!(code(&output), 1);
+    assert!(
+        stderr(&output).contains("artifacts/bad name.png"),
+        "{}",
+        stderr(&output)
+    );
+    assert_eq!(mock.requests().len(), before);
+}
+
+// Scenario 2 of add-change-artifacts
+#[test]
+fn push_declares_artifacts_and_leaves_the_key_out_without_them() {
+    let p = checkout();
+    let dir = artifact_change(&p);
+    let state = Shared::default();
+    let (mock, _objects) = stores(&state);
+    success(&run(&p, &mock, &["--json", "change", "push", "add-login"]));
+    let body = pushes(&mock)[0].json();
+    assert_eq!(
+        body["artifacts"],
+        json!([
+            {"path": "artifacts/bug/error.png", "size": ERROR_SHOT.len(), "content_type": "image/png", "sha256": sha(ERROR_SHOT)},
+            {"path": "artifacts/login-mockup.png", "size": MOCKUP.len(), "content_type": "image/png", "sha256": sha(MOCKUP)},
+        ])
+    );
+    assert_eq!(
+        body["files"],
+        files_value(&change_files("add-login", "proposed"))
+    );
+    let show = run(&p, &mock, &["--json", "change", "show", "add-login"]);
+    success(&show);
+    let shown = event(&show);
+    assert_eq!(
+        shown["files"],
+        files_list(&change_files("add-login", "proposed"))
+    );
+    assert!(shown["artifacts"].as_array().unwrap().contains(&json!(
+        {"path": "artifacts/login-mockup.png", "size": MOCKUP.len(), "content_type": "image/png", "sha256": sha(MOCKUP)}
+    )));
+
+    // dirty covers the artifacts.
+    git(&p, &["add", "."]);
+    git(&p, &["commit", "-q", "-m", "plan"]);
+    success(&run(&p, &mock, &["change", "push", "add-login"]));
+    assert_eq!(
+        pushes(&mock).last().unwrap().json()["source"]["dirty"],
+        false
+    );
+    std::fs::write(dir.join("artifacts/login-mockup.png"), b"edited mockup").unwrap();
+    success(&run(&p, &mock, &["change", "push", "add-login"]));
+    assert_eq!(
+        pushes(&mock).last().unwrap().json()["source"]["dirty"],
+        true
+    );
+
+    // Paths with the same bytes declare one content type: the first path's (D30).
+    let twin = write_change(&p, "add-twin");
+    write_artifact(&twin, "artifacts/a.bin", b"twin bytes");
+    write_artifact(&twin, "artifacts/b.png", b"twin bytes");
+    success(&run(&p, &mock, &["change", "push", "add-twin"]));
+    let declared = pushes(&mock).last().unwrap().json()["artifacts"].clone();
+    for artifact in declared.as_array().unwrap() {
+        assert_eq!(
+            artifact["content_type"], "application/octet-stream",
+            "{declared}"
+        );
+    }
+
+    // A server without artifacts takes a change without them: no artifacts key.
+    let older = Shared::default();
+    older.lock().unwrap().no_artifacts = true;
+    let server = store(older.clone(), 50);
+    write_change(&p, "plain");
+    let output = run(&p, &server, &["--json", "change", "push", "plain"]);
+    success(&output);
+    assert!(pushes(&server)[0].json().get("artifacts").is_none());
+    assert_eq!(older.lock().unwrap().changes["plain"].len(), 1);
+}
+
+// Scenario 3 of add-change-artifacts
+#[test]
+fn show_lists_artifacts_and_writes_one_artifacts_bytes() {
+    let p = checkout();
+    artifact_change(&p);
+    let state = Shared::default();
+    let (mock, objects) = stores(&state);
+    success(&run(&p, &mock, &["change", "push", "add-login"]));
+
+    let text = run(&p, &mock, &["change", "show", "add-login"]);
+    success(&text);
+    let text = stdout(&text);
+    for part in [
+        "artifacts/login-mockup.png".to_owned(),
+        MOCKUP.len().to_string(),
+        "image/png".to_owned(),
+        sha(MOCKUP),
+        "artifacts/bug/error.png".to_owned(),
+    ] {
+        assert!(text.contains(&part), "{part}: {text}");
+    }
+
+    let args = [
+        "change",
+        "show",
+        "add-login",
+        "--file",
+        "artifacts/login-mockup.png",
+    ];
+    let output = run(&p, &mock, &args);
+    success(&output);
+    assert_eq!(output.stdout, MOCKUP);
+    let nested = run(
+        &p,
+        &mock,
+        &[
+            "change",
+            "show",
+            "add-login",
+            "--version",
+            "1",
+            "--file",
+            "artifacts/bug/error.png",
+        ],
+    );
+    success(&nested);
+    assert_eq!(nested.stdout, ERROR_SHOT);
+
+    let (before, fetched) = (mock.requests().len(), objects.requests().len());
+    let output = on_terminal(&p, &mock, &args);
+    assert_eq!(code(&output), 1, "{}", stderr(&output));
+    assert!(stderr(&output).contains("terminal"), "{}", stderr(&output));
+    let mut json = vec!["--json"];
+    json.extend(args);
+    let output = run(&p, &mock, &json);
+    assert_eq!(code(&output), 2, "{}", stderr(&output));
+    assert!(!output.stdout.windows(MOCKUP.len()).any(|w| w == MOCKUP));
+    assert_eq!(event(&output)["type"], "error");
+    assert_eq!(mock.requests().len(), before);
+    assert_eq!(objects.requests().len(), fetched);
+
+    let missing = run(
+        &p,
+        &mock,
+        &[
+            "change",
+            "show",
+            "add-login",
+            "--file",
+            "artifacts/nope.png",
+        ],
+    );
+    assert_eq!(code(&missing), 1);
+    assert!(
+        stderr(&missing).contains("artifacts/nope.png"),
+        "{}",
+        stderr(&missing)
+    );
+    assert!(
+        stderr(&missing).contains("artifacts/login-mockup.png"),
+        "{}",
+        stderr(&missing)
+    );
+
+    // Bytes that do not match the listing are never written.
+    state.lock().unwrap().tamper.insert(sha(MOCKUP));
+    let output = run(&p, &mock, &args);
+    assert_eq!(code(&output), 1);
+    assert!(output.stdout.is_empty());
+    assert!(
+        stderr(&output).contains("artifacts/login-mockup.png"),
+        "{}",
+        stderr(&output)
+    );
+    state.lock().unwrap().tamper.clear();
+
+    // The same bytes under another name keep the type the server stored first.
+    let shot = write_change(&p, "add-shot");
+    write_artifact(&shot, "artifacts/shot.bin", MOCKUP);
+    success(&run(&p, &mock, &["change", "push", "add-shot"]));
+    let output = run(&p, &mock, &["--json", "change", "show", "add-shot"]);
+    success(&output);
+    assert_eq!(event(&output)["artifacts"][0]["path"], "artifacts/shot.bin");
+    assert_eq!(event(&output)["artifacts"][0]["content_type"], "image/png");
+}
+
+// Scenario 4 of add-change-artifacts
+#[test]
+fn pull_refuses_a_version_with_a_bad_artifact_path() {
+    let p = checkout();
+    let config = p.read(".git/config");
+    let dir = write_change(&p, "add-login");
+    let local = read_bytes(&dir);
+    let artifact = |path: &str| json!({"path": path, "size": 1, "content_type": "image/png", "sha256": sha(b"x")});
+    let cases: Vec<(Value, Value, &str)> = vec![
+        (
+            json!([]),
+            json!([artifact("artifacts/../../.git/config")]),
+            "artifacts/../../.git/config",
+        ),
+        (
+            json!([]),
+            json!([artifact("/artifacts/x.png")]),
+            "/artifacts/x.png",
+        ),
+        (
+            json!([]),
+            json!([artifact("artifacts//x.png")]),
+            "artifacts//x.png",
+        ),
+        (
+            json!([]),
+            json!([artifact("artifacts/./x.png")]),
+            "artifacts/./x.png",
+        ),
+        (
+            json!([]),
+            json!([artifact("artifacts/bad name.png")]),
+            "artifacts/bad name.png",
+        ),
+        (
+            json!([]),
+            json!([artifact("specs/auth/spec.md")]),
+            "specs/auth/spec.md",
+        ),
+        (
+            json!([]),
+            json!([
+                artifact("artifacts/Login.png"),
+                artifact("artifacts/login.png")
+            ]),
+            "artifacts/Login.png",
+        ),
+        (
+            json!([]),
+            json!([
+                artifact("artifacts/Bug/a.png"),
+                artifact("artifacts/bug/b.png")
+            ]),
+            "artifacts/Bug/a.png",
+        ),
+        (
+            json!([]),
+            json!([artifact("artifacts/a.png"), artifact("artifacts/a.png")]),
+            "artifacts/a.png",
+        ),
+        (
+            json!([{"path": "artifacts/a.png", "text": "x"}]),
+            json!([]),
+            "artifacts/a.png",
+        ),
+        (
+            json!([{"path": "artifacts/a.png", "text": "x"}]),
+            json!([artifact("artifacts/a.png")]),
+            "artifacts/a.png",
+        ),
+        (
+            json!([]),
+            json!([{"path": "artifacts/a.png", "size": 1, "content_type": "image/png", "sha256": "ABC"}]),
+            "artifacts/a.png",
+        ),
+        (
+            json!([]),
+            json!([{"path": "artifacts/a.png", "size": -1, "content_type": "image/png", "sha256": sha(b"x")}]),
+            "artifacts/a.png",
+        ),
+        (
+            json!([]),
+            json!([{"path": "artifacts/a.png", "content_type": "image/png", "sha256": sha(b"x")}]),
+            "artifacts/a.png",
+        ),
+    ];
+    let serving = |texts: Value, artifacts: Value| {
+        let mut files = vec![json!({"path": "change.md", "text": "---\nid: add-login\n---\n"})];
+        files.extend(texts.as_array().unwrap().iter().cloned());
+        Mock::start(move |r: &Request, _| {
+            let mut data = version_data("approved");
+            data["files"] = json!(files);
+            data["artifacts"] = artifacts.clone();
+            assert!(!r.path.contains("/versions/"), "downloaded {}", r.path);
+            reply(200, json!({"data": data}))
+        })
+    };
+    for (texts, artifacts, named) in cases {
+        let mock = serving(texts, artifacts);
+        let output = run(&p, &mock, &["change", "pull", "add-login", "--force"]);
+        assert_eq!(code(&output), 1, "{named}: {}", stderr(&output));
+        assert!(
+            stderr(&output).contains(named),
+            "{named}: {}",
+            stderr(&output)
+        );
+        assert_eq!(read_bytes(&dir), local, "{named}");
+        assert_eq!(p.read(".git/config"), config);
+        assert_eq!(mock.requests().len(), 1, "{named}");
+    }
+
+    // A text file under artifacts/ is told to be an artifact, not that a
+    // change cannot hold files under artifacts/.
+    let mock = serving(json!([{"path": "artifacts/a.png", "text": "x"}]), json!([]));
+    let output = run(&p, &mock, &["change", "pull", "add-login", "--force"]);
+    assert_eq!(code(&output), 1);
+    let error = stderr(&output);
+    assert!(error.contains("must be listed as an artifact"), "{error}");
+    assert!(!error.contains("a change holds only"), "{error}");
+
+    // An artifact list that is not a list names the command that read it
+    // and how to go on.
+    let mock = serving(json!([]), json!({"path": "artifacts/a.png"}));
+    for (args, command) in [
+        (
+            &["change", "pull", "add-login", "--force"][..],
+            "change pull failed",
+        ),
+        (
+            &["change", "show", "add-login", "--file", "artifacts/a.png"][..],
+            "change show failed",
+        ),
+    ] {
+        let output = run(&p, &mock, args);
+        assert_eq!(code(&output), 1, "{args:?}");
+        let error = stderr(&output);
+        assert!(error.contains(command), "{args:?}: {error}");
+        assert!(
+            error.contains("goodflows change versions add-login"),
+            "{args:?}: {error}"
+        );
+        assert!(stdout(&output).is_empty(), "{args:?}");
+    }
+
+    // show --file refuses the whole version when another artifact's
+    // listing is bad, and downloads nothing, not even the good one.
+    let mock = serving(
+        json!([]),
+        json!([
+            artifact("artifacts/a.png"),
+            {"path": "artifacts/b.png", "content_type": "image/png", "sha256": sha(b"x")}
+        ]),
+    );
+    let output = run(
+        &p,
+        &mock,
+        &["change", "show", "add-login", "--file", "artifacts/a.png"],
+    );
+    assert_eq!(code(&output), 1, "{}", stderr(&output));
+    assert!(
+        stderr(&output).contains("artifacts/b.png"),
+        "{}",
+        stderr(&output)
+    );
+    assert!(stdout(&output).is_empty());
+    assert!(mock
+        .requests()
+        .iter()
+        .all(|r| !r.path.contains("/versions/")));
+    assert_eq!(read_bytes(&dir), local);
+}
+
+// Scenario 5 of add-change-artifacts
+#[test]
+fn push_uploads_only_missing_artifacts_and_a_failed_upload_resumes() {
+    let p = checkout();
+    let dir = artifact_change(&p);
+    let state = Shared::default();
+    let (mock, objects) = stores(&state);
+    success(&run(&p, &mock, &["change", "push", "add-login"]));
+    let sent: Vec<String> = mock.requests().iter().map(|r| r.path.clone()).collect();
+    assert_eq!(sent.len(), 2, "{sent:?}");
+    assert_eq!(sent[0], format!("{PREFIX}/changes"));
+    assert!(
+        sent[1].starts_with(&format!("{PREFIX}/changes/pushes/")) && sent[1].ends_with("/commit")
+    );
+    let uploaded = puts(&objects);
+    assert_eq!(uploaded.len(), 2);
+    for put in &uploaded {
+        assert_eq!(put.headers["x-amz-checksum-sha256"], "signed-header-secret");
+        assert!(!put.headers.contains_key("authorization"));
+        assert!(put.body == MOCKUP || put.body == ERROR_SHOT);
+    }
+    let versions = || state.lock().unwrap().changes["add-login"].len();
+    assert_eq!(versions(), 1);
+
+    // One failed PUT: the others are still tried, and push exits 1 naming it.
+    write_artifact(&dir, "artifacts/third.png", b"third");
+    write_artifact(&dir, "artifacts/fourth.png", b"fourth");
+    state.lock().unwrap().fail_put.insert(sha(b"third"));
+    let output = run(&p, &mock, &["change", "push", "add-login"]);
+    assert_eq!(code(&output), 1);
+    assert!(
+        stderr(&output).contains("artifacts/third.png"),
+        "{}",
+        stderr(&output)
+    );
+    assert!(
+        !stderr(&output).contains("artifacts/fourth.png"),
+        "{}",
+        stderr(&output)
+    );
+    assert!(state.lock().unwrap().objects.contains_key(&sha(b"fourth")));
+    assert_eq!(versions(), 1);
+
+    // Run again: only the missing one is PUT, and the push is stored.
+    state.lock().unwrap().fail_put.clear();
+    let before = puts(&objects).len();
+    success(&run(&p, &mock, &["change", "push", "add-login"]));
+    assert_eq!(puts(&objects).len(), before + 1);
+    assert_eq!(puts(&objects).last().unwrap().body, b"third");
+    assert_eq!(versions(), 2);
+
+    let commits = |mock: &Mock| {
+        mock.requests()
+            .iter()
+            .filter(|r| r.path.ends_with("/commit"))
+            .count()
+    };
+    let mut n = 0;
+    let mut next = |p: &Project| {
+        n += 1;
+        write_artifact(
+            &dir,
+            &format!("artifacts/new-{n}.png"),
+            format!("new {n}").as_bytes(),
+        );
+        let _ = p;
+    };
+
+    // A commit answered 503 is retried.
+    next(&p);
+    state.lock().unwrap().commit_replies.extend([
+        (503, json!({"errors": {"detail": "unavailable"}})),
+        (503, json!({"errors": {"detail": "unavailable"}})),
+    ]);
+    let before = commits(&mock);
+    success(&run(&p, &mock, &["change", "push", "add-login"]));
+    assert_eq!(commits(&mock), before + 3);
+    assert_eq!(versions(), 3);
+
+    // uploads_missing names the paths.
+    next(&p);
+    state.lock().unwrap().commit_replies.push_back((409, json!({"errors": {"error": "uploads_missing", "detail": "missing", "paths": ["artifacts/a.png"]}})));
+    let output = run(&p, &mock, &["change", "push", "add-login"]);
+    assert_eq!(code(&output), 1);
+    assert!(
+        stderr(&output).contains("artifacts/a.png"),
+        "{}",
+        stderr(&output)
+    );
+
+    // A commit 404 says the pending push expired or ended, with no probe.
+    next(&p);
+    state
+        .lock()
+        .unwrap()
+        .commit_replies
+        .push_back((404, json!({"errors": {"detail": "Not Found"}})));
+    let before = mock.requests().len();
+    let output = run(&p, &mock, &["change", "push", "add-login"]);
+    assert_eq!(code(&output), 1);
+    assert!(
+        stderr(&output).contains("expired or ended"),
+        "{}",
+        stderr(&output)
+    );
+    assert!(mock.requests()[before..]
+        .iter()
+        .all(|r| !r.path.contains("change-requests")));
+
+    // A commit 409 change_archived says the stored change is archived.
+    next(&p);
+    state.lock().unwrap().commit_replies.push_back((
+        409,
+        json!({"errors": {"error": "change_archived", "detail": "add-login is archived"}}),
+    ));
+    let output = run(&p, &mock, &["change", "push", "add-login"]);
+    assert_eq!(code(&output), 1);
+    assert!(
+        stderr(&output).contains("stored change add-login is archived"),
+        "{}",
+        stderr(&output)
+    );
+
+    // An expired pending push is sent again for fresh URLs before a PUT.
+    next(&p);
+    state.lock().unwrap().expires_at = Some("2000-01-01T00:00:00Z".into());
+    let before = pushes(&mock)
+        .iter()
+        .filter(|r| r.path == format!("{PREFIX}/changes"))
+        .count();
+    success(&run(&p, &mock, &["change", "push", "add-login"]));
+    let after = pushes(&mock)
+        .iter()
+        .filter(|r| r.path == format!("{PREFIX}/changes"))
+        .count();
+    assert_eq!(after, before + 2);
+
+    // An artifact whose bytes change after push declared them is named, not uploaded.
+    next(&p);
+    let changed = dir.join(format!("artifacts/new-{}.png", 6));
+    state.lock().unwrap().rewrite = Some((changed, b"changed meanwhile".to_vec()));
+    let before = puts(&objects).len();
+    let output = run(&p, &mock, &["change", "push", "add-login"]);
+    assert_eq!(code(&output), 1);
+    assert!(
+        stderr(&output).contains("artifacts/new-6.png"),
+        "{}",
+        stderr(&output)
+    );
+    assert_eq!(puts(&objects).len(), before);
+    std::fs::remove_file(dir.join("artifacts/new-6.png")).unwrap();
+
+    // A commit answered 503 every time is sent 6 times, the first and 5
+    // retries, then push exits 1.
+    next(&p);
+    state.lock().unwrap().commit_replies.extend(
+        std::iter::repeat_with(|| (503, json!({"errors": {"detail": "unavailable"}}))).take(7),
+    );
+    let before = commits(&mock);
+    let output = run(&p, &mock, &["change", "push", "add-login"]);
+    assert_eq!(code(&output), 1, "{}", stderr(&output));
+    assert_eq!(commits(&mock), before + 6);
+    assert_eq!(state.lock().unwrap().commit_replies.len(), 1);
+    state.lock().unwrap().commit_replies.clear();
+    let stored = versions();
+
+    // A resent push answered 201 ends the push with that answer: no PUT,
+    // no commit.
+    next(&p);
+    {
+        let mut state = state.lock().unwrap();
+        state.expires_at = Some("2000-01-01T00:00:00Z".into());
+        state.uploaded_meanwhile = true;
+    }
+    let (before_puts, before_commits) = (puts(&objects).len(), commits(&mock));
+    let output = run(&p, &mock, &["--json", "change", "push", "add-login"]);
+    success(&output);
+    let pushed = event(&output);
+    assert_eq!(pushed["status"], "created");
+    assert_eq!(pushed["artifacts"]["uploaded"], 0);
+    assert_eq!(puts(&objects).len(), before_puts);
+    assert_eq!(commits(&mock), before_commits);
+    assert_eq!(versions(), stored + 1);
+    state.lock().unwrap().uploaded_meanwhile = false;
+
+    // With the local clock ahead of the server's, every answer looks
+    // expired: push asks for fresh links once, then PUTs and commits.
+    next(&p);
+    next(&p);
+    state.lock().unwrap().always_expired = true;
+    let (before_pushes, before_puts) = (pushes(&mock).len(), puts(&objects).len());
+    success(&run(&p, &mock, &["change", "push", "add-login"]));
+    assert_eq!(pushes(&mock).len(), before_pushes + 2);
+    assert_eq!(puts(&objects).len(), before_puts + 2);
+    assert_eq!(versions(), stored + 2);
+    state.lock().unwrap().always_expired = false;
+
+    // Every PUT ran on its own.
+    assert_eq!(state.lock().unwrap().most_puts_in_flight, 1);
+}
+
+// Scenario 6 of add-change-artifacts
+#[test]
+fn push_names_a_full_store_a_size_mismatch_and_a_server_without_artifacts() {
+    let p = checkout();
+    artifact_change(&p);
+    let refused = |state: Shared| {
+        let (mock, _objects) = stores(&state);
+        let output = run(&p, &mock, &["change", "push", "add-login"]);
+        assert_eq!(code(&output), 1, "{}", stderr(&output));
+        stderr(&output)
+    };
+    let full = Shared::default();
+    full.lock().unwrap().push_reply =
+        Some((507, json!({"errors": {"detail": "Insufficient Storage"}})));
+    let error = refused(full);
+    assert!(error.contains("artifact storage is full"), "{error}");
+    assert!(!error.contains("server error (HTTP 507)"), "{error}");
+
+    let mismatch = Shared::default();
+    mismatch
+        .lock()
+        .unwrap()
+        .types
+        .insert(sha(MOCKUP), (999, "image/png".into()));
+    let error = refused(mismatch);
+    assert!(error.contains("artifacts/login-mockup.png"), "{error}");
+    assert!(error.contains("999"), "{error}");
+
+    let older = Shared::default();
+    older.lock().unwrap().no_artifacts = true;
+    let error = refused(older);
+    assert!(error.contains("cannot store artifacts"), "{error}");
+
+    let unavailable = Shared::default();
+    unavailable.lock().unwrap().push_reply =
+        Some((503, json!({"errors": {"detail": "Service Unavailable"}})));
+    let error = refused(unavailable);
+    assert!(error.contains("cannot store artifacts"), "{error}");
+
+    // A 503 with retry-after is the object store being briefly unreachable.
+    let briefly = Shared::default();
+    {
+        let mut state = briefly.lock().unwrap();
+        state.push_reply = Some((503, json!({"errors": {"detail": "Service Unavailable"}})));
+        state.push_retry_after = Some("1".into());
+    }
+    let error = refused(briefly);
+    assert!(error.contains("object store is unavailable"), "{error}");
+    assert!(error.contains("push add-login again"), "{error}");
+    assert!(!error.contains("cannot store artifacts"), "{error}");
+
+    let invalid = Shared::default();
+    invalid.lock().unwrap().push_reply = Some((422, json!({"errors": {"files": ["is invalid"]}})));
+    let error = refused(invalid);
+    assert!(error.contains("request rejected (HTTP 422)"), "{error}");
+
+    // Without artifacts declared, an unknown-field 422 stays the ordinary error.
+    write_change(&p, "plain");
+    let strict = Shared::default();
+    strict.lock().unwrap().push_reply =
+        Some((422, json!({"errors": {"body": ["has an unknown field"]}})));
+    let mock = store(strict, 50);
+    let output = run(&p, &mock, &["change", "push", "plain"]);
+    assert_eq!(code(&output), 1);
+    assert!(
+        stderr(&output).contains("request rejected (HTTP 422)"),
+        "{}",
+        stderr(&output)
+    );
+    assert!(
+        !stderr(&output).contains("cannot store artifacts"),
+        "{}",
+        stderr(&output)
+    );
+}
+
+// Scenario 7 of add-change-artifacts
+#[test]
+fn push_reports_what_it_uploaded() {
+    let p = checkout();
+    let dir = artifact_change(&p);
+    let state = Shared::default();
+    let (mock, _objects) = stores(&state);
+    let pushed = |id: &str| {
+        let output = run(&p, &mock, &["--json", "change", "push", id]);
+        success(&output);
+        event(&output)["artifacts"].clone()
+    };
+    assert_eq!(
+        pushed("add-login"),
+        json!({"count": 2, "uploaded": 2, "bytes_uploaded": MOCKUP.len() + ERROR_SHOT.len()})
+    );
+    std::fs::write(dir.join("change.md"), change_md("add-login", "approved")).unwrap();
+    assert_eq!(
+        pushed("add-login"),
+        json!({"count": 2, "uploaded": 0, "bytes_uploaded": 0})
+    );
+    let text = run(&p, &mock, &["change", "push", "add-login"]);
+    success(&text);
+    assert!(stdout(&text).contains("0 uploaded"), "{}", stdout(&text));
+    assert!(
+        stdout(&text).contains("2 already stored"),
+        "{}",
+        stdout(&text)
+    );
+
+    write_change(&p, "plain");
+    assert_eq!(
+        pushed("plain"),
+        json!({"count": 0, "uploaded": 0, "bytes_uploaded": 0})
+    );
+
+    let twin = write_change(&p, "add-twin");
+    write_artifact(&twin, "artifacts/one.png", b"same bytes");
+    write_artifact(&twin, "artifacts/two.png", b"same bytes");
+    assert_eq!(
+        pushed("add-twin"),
+        json!({"count": 2, "uploaded": 2, "bytes_uploaded": b"same bytes".len()})
+    );
+}
+
+// Scenario 8 of add-change-artifacts
+#[test]
+fn pull_downloads_checks_and_refuses_tampered_artifacts() {
+    let planner = checkout();
+    let source = artifact_change(&planner);
+    let state = Shared::default();
+    let (mock, _objects) = stores(&state);
+    success(&run(&planner, &mock, &["change", "push", "add-login"]));
+
+    let p = checkout();
+    let dir = p.dir.join("goodflows/changes/add-login");
+    success(&run(&p, &mock, &["change", "pull", "add-login"]));
+    assert_eq!(read_bytes(&dir), read_bytes(&source));
+    let pulled = read_bytes(&dir);
+    let no_staging = || {
+        let names: Vec<String> = std::fs::read_dir(p.dir.join("goodflows"))
+            .unwrap()
+            .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+            .collect();
+        assert_eq!(names, ["changes"]);
+    };
+
+    // A download whose SHA-256 differs refuses the whole version.
+    std::fs::remove_file(dir.join("artifacts/login-mockup.png")).unwrap();
+    std::fs::write(dir.join("change.md"), "local edit\n").unwrap();
+    let before = read_bytes(&dir);
+    state.lock().unwrap().tamper.insert(sha(MOCKUP));
+    let output = run(&p, &mock, &["change", "pull", "add-login", "--force"]);
+    assert_eq!(code(&output), 1);
+    assert!(
+        stderr(&output).contains("artifacts/login-mockup.png"),
+        "{}",
+        stderr(&output)
+    );
+    assert_eq!(read_bytes(&dir), before);
+    no_staging();
+    state.lock().unwrap().tamper.clear();
+
+    // A download longer or shorter than the listing is refused the same way,
+    // by pull and by show --file.
+    for longer in [true, false] {
+        state.lock().unwrap().resize = Some(longer);
+        let output = run(&p, &mock, &["change", "pull", "add-login", "--force"]);
+        assert_eq!(code(&output), 1, "longer {longer}");
+        assert!(
+            stderr(&output).contains("artifacts/login-mockup.png"),
+            "longer {longer}: {}",
+            stderr(&output)
+        );
+        assert!(stdout(&output).is_empty(), "longer {longer}");
+        assert_eq!(read_bytes(&dir), before, "longer {longer}");
+        no_staging();
+        let shown = run(
+            &p,
+            &mock,
+            &[
+                "change",
+                "show",
+                "add-login",
+                "--file",
+                "artifacts/login-mockup.png",
+            ],
+        );
+        assert_eq!(code(&shown), 1, "longer {longer}");
+        assert!(
+            stderr(&shown).contains("artifacts/login-mockup.png"),
+            "longer {longer}: {}",
+            stderr(&shown)
+        );
+        assert!(shown.stdout.is_empty(), "longer {longer}");
+    }
+    state.lock().unwrap().resize = None;
+    success(&run(&p, &mock, &["change", "pull", "add-login", "--force"]));
+    assert_eq!(read_bytes(&dir), pulled);
+
+    // A local artifact that differs needs --force, which restores it.
+    std::fs::write(dir.join("artifacts/login-mockup.png"), b"local mockup").unwrap();
+    let before = read_bytes(&dir);
+    let output = run(&p, &mock, &["change", "pull", "add-login"]);
+    assert_eq!(code(&output), 1);
+    assert!(
+        stderr(&output).contains("artifacts/login-mockup.png"),
+        "{}",
+        stderr(&output)
+    );
+    assert_eq!(read_bytes(&dir), before);
+    let fetched = downloads(&mock);
+    success(&run(&p, &mock, &["change", "pull", "add-login", "--force"]));
+    assert_eq!(read_bytes(&dir), pulled);
+    // Only the artifact that differed was downloaded; the matching one was kept.
+    assert_eq!(downloads(&mock), fetched + 1);
+
+    // A local artifact the version lacks needs --force, which deletes it.
+    write_artifact(&dir, "artifacts/mine.png", b"mine");
+    let output = run(&p, &mock, &["change", "pull", "add-login"]);
+    assert_eq!(code(&output), 1);
+    assert!(
+        stderr(&output).contains("artifacts/mine.png"),
+        "{}",
+        stderr(&output)
+    );
+    success(&run(&p, &mock, &["change", "pull", "add-login", "--force"]));
+    assert_eq!(read_bytes(&dir), pulled);
+
+    // Every local file matching: nothing is downloaded.
+    let fetched = downloads(&mock);
+    let output = run(&p, &mock, &["--json", "change", "pull", "add-login"]);
+    success(&output);
+    assert_eq!(downloads(&mock), fetched);
+    no_staging();
+}
+
+/// The peak resident memory of `goodflows args`, in KiB.
+// wait4 reaps the child, which std's wait cannot do while reading its rusage.
+#[allow(clippy::zombie_processes)]
+fn peak_kib(p: &Project, mock: &Mock, args: &[&str]) -> i64 {
+    let child = p
+        .command()
+        .env("GOODFLOWS_URL", &mock.url)
+        .env("GOODFLOWS_API_KEY", "sk_test")
+        .args(args)
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .spawn()
+        .unwrap();
+    let mut status = 0;
+    // SAFETY: rusage is plain data that wait4 fills in for this child.
+    let mut usage: libc::rusage = unsafe { std::mem::zeroed() };
+    let waited = unsafe { libc::wait4(child.id() as i32, &mut status, 0, &mut usage) };
+    assert_eq!(waited, child.id() as i32);
+    assert!(
+        libc::WIFEXITED(status) && libc::WEXITSTATUS(status) == 0,
+        "{args:?}"
+    );
+    usage.ru_maxrss
+}
+
+// Scenario 8, step 5 of add-change-artifacts
+#[test]
+fn pull_holds_at_most_one_artifact_in_memory() {
+    const SIZE: usize = 50 * 1024 * 1024;
+    let p = checkout();
+    let state = Shared::default();
+    let big: Vec<(&str, Vec<u8>)> = ["a", "b", "c"]
+        .iter()
+        .zip([b'a', b'b', b'c'])
+        .map(|(_, fill)| vec![fill; SIZE])
+        .zip(["artifacts/a.mp4", "artifacts/b.mp4", "artifacts/c.mp4"])
+        .map(|(bytes, path)| (path, bytes))
+        .collect();
+    seed_artifacts(&state, "add-big", &big);
+    drop(big);
+    seed(
+        &state,
+        "plain",
+        &[("approved", change_files("plain", "approved"))],
+    );
+    let (mock, _objects) = stores(&state);
+    let baseline = peak_kib(&p, &mock, &["change", "pull", "plain"]);
+    let pulled = peak_kib(&p, &mock, &["change", "pull", "add-big"]);
+    let dir = p.dir.join("goodflows/changes/add-big/artifacts");
+    for name in ["a.mp4", "b.mp4", "c.mp4"] {
+        assert_eq!(
+            std::fs::metadata(dir.join(name)).unwrap().len(),
+            SIZE as u64
+        );
+    }
+    assert!(
+        pulled - baseline < 2 * (SIZE as i64 / 1024),
+        "peak {pulled} KiB against a baseline of {baseline} KiB"
+    );
+}
+
+// Scenario 5 of add-change-artifacts: push holds one artifact at a time.
+#[test]
+fn push_holds_at_most_one_artifact_in_memory() {
+    const SIZE: usize = 50 * 1024 * 1024;
+    let p = checkout();
+    write_change(&p, "plain");
+    let dir = write_change(&p, "add-big");
+    for (name, fill) in [("a.mp4", b'a'), ("b.mp4", b'b'), ("c.mp4", b'c')] {
+        write_artifact(&dir, &format!("artifacts/{name}"), &vec![fill; SIZE]);
+    }
+    let state = Shared::default();
+    let (mock, objects) = stores(&state);
+    let baseline = peak_kib(&p, &mock, &["change", "push", "plain"]);
+    let pushed = peak_kib(&p, &mock, &["change", "push", "add-big"]);
+    assert_eq!(puts(&objects).len(), 3);
+    assert_eq!(state.lock().unwrap().changes["add-big"].len(), 1);
+    assert!(
+        pushed - baseline < 2 * (SIZE as i64 / 1024),
+        "peak {pushed} KiB against a baseline of {baseline} KiB"
+    );
+}
+
+// Scenario 9 of add-change-artifacts
+#[test]
+fn downloads_follow_one_redirect_without_the_key() {
+    let planner = checkout();
+    artifact_change(&planner);
+    let state = Shared::default();
+    let (mock, objects) = stores(&state);
+    success(&run(&planner, &mock, &["change", "push", "add-login"]));
+
+    let p = checkout();
+    let dir = p.dir.join("goodflows/changes/add-login");
+    success(&run(&p, &mock, &["change", "pull", "add-login"]));
+    let gets: Vec<Request> = objects
+        .requests()
+        .into_iter()
+        .filter(|r| r.method == "GET")
+        .collect();
+    assert_eq!(gets.len(), 2);
+    assert!(gets
+        .iter()
+        .all(|r| !r.headers.contains_key("authorization")));
+    let pulled = read_bytes(&dir);
+
+    // A second redirect is not followed.
+    let target = objects.url.clone();
+    let again = Mock::start(move |r: &Request, _| {
+        Reply::Status(
+            302,
+            vec![("location".into(), format!("{target}{}", r.path))],
+            String::new(),
+        )
+    });
+    std::fs::remove_file(dir.join("artifacts/login-mockup.png")).unwrap();
+    let before = read_bytes(&dir);
+    // Each error names the artifact and its version and says what to do,
+    // never the link, nor a JSON body sent with a refused redirect.
+    let leaked = r#"{"url": "http://example.com/leak?X-Amz-Signature=presigned-secret"}"#;
+    for (base, body) in [
+        (again.url.clone(), None),
+        ("http://example.com".to_owned(), None),
+        ("http://example.com".to_owned(), Some(leaked.to_owned())),
+    ] {
+        {
+            let mut state = state.lock().unwrap();
+            state.object_base = Some(base.clone());
+            state.redirect_body = body;
+        }
+        let output = run(&p, &mock, &["change", "pull", "add-login", "--force"]);
+        assert_eq!(code(&output), 1, "{base}");
+        assert_eq!(read_bytes(&dir), before);
+        let shown = run(
+            &p,
+            &mock,
+            &[
+                "change",
+                "show",
+                "add-login",
+                "--file",
+                "artifacts/login-mockup.png",
+            ],
+        );
+        assert_eq!(code(&shown), 1, "{base}");
+        assert!(stdout(&shown).is_empty(), "{base}");
+        for (command, output) in [("change pull", &output), ("change show", &shown)] {
+            let error = stderr(output);
+            for expected in [
+                command,
+                "redirect not followed",
+                "artifacts/login-mockup.png of version 1 of stored change add-login",
+                "object store settings",
+            ] {
+                assert!(error.contains(expected), "{base}: {expected:?} in {error}");
+            }
+            for secret in [
+                "example.com",
+                "presigned-secret",
+                "object-store",
+                again.url.as_str(),
+            ] {
+                assert!(!error.contains(secret), "{base}: {secret:?} in {error}");
+            }
+        }
+    }
+    state.lock().unwrap().redirect_body = None;
+    assert!(again
+        .requests()
+        .iter()
+        .all(|r| !r.headers.contains_key("authorization")));
+    state.lock().unwrap().object_base = Some(objects.url.clone());
+
+    // A 2xx from the download route is not a redirect: nothing is written,
+    // and the error names the artifact, its version and the change.
+    state.lock().unwrap().download_body = Some("not the artifact".to_owned());
+    let fetched = objects.requests().len();
+    let output = run(&p, &mock, &["change", "pull", "add-login", "--force"]);
+    assert_eq!(code(&output), 1, "{}", stderr(&output));
+    assert_eq!(read_bytes(&dir), before);
+    let shown = run(
+        &p,
+        &mock,
+        &[
+            "change",
+            "show",
+            "add-login",
+            "--file",
+            "artifacts/login-mockup.png",
+        ],
+    );
+    assert_eq!(code(&shown), 1, "{}", stderr(&shown));
+    assert!(stdout(&shown).is_empty());
+    for (command, output) in [("change pull", &output), ("change show", &shown)] {
+        let error = stderr(output);
+        for expected in [
+            command,
+            "HTTP 200 without a redirect",
+            "artifacts/login-mockup.png of version 1 of stored change add-login",
+            "GOODFLOWS_URL",
+        ] {
+            assert!(error.contains(expected), "{expected:?} in {error}");
+        }
+        assert!(!error.contains("not the artifact"), "{error}");
+    }
+    assert_eq!(objects.requests().len(), fetched);
+    state.lock().unwrap().download_body = None;
+
+    success(&run(&p, &mock, &["change", "pull", "add-login", "--force"]));
+    assert_eq!(read_bytes(&dir), pulled);
+
+    // Other routes still follow no redirect.
+    let elsewhere = objects.url.clone();
+    let redirecting = Mock::start(move |_: &Request, _| {
+        Reply::Status(
+            302,
+            vec![("location".into(), format!("{elsewhere}/x"))],
+            String::new(),
+        )
+    });
+    let output = run(&p, &redirecting, &["change", "show", "add-login"]);
+    assert_eq!(code(&output), 1);
+    assert!(
+        stderr(&output).contains("redirect not followed"),
+        "{}",
+        stderr(&output)
+    );
+
+    // An upload URL on plain http to a remote host is refused, unprinted.
+    write_artifact(
+        &planner.dir.join("goodflows/changes/add-login"),
+        "artifacts/new.png",
+        b"new",
+    );
+    state.lock().unwrap().object_base = Some("http://example.com".into());
+    let output = run(&planner, &mock, &["change", "push", "add-login"]);
+    assert_eq!(code(&output), 1);
+    assert!(
+        stderr(&output).contains("artifacts/new.png"),
+        "{}",
+        stderr(&output)
+    );
+    assert!(
+        !stderr(&output).contains("example.com"),
+        "{}",
+        stderr(&output)
+    );
+    assert_eq!(state.lock().unwrap().changes["add-login"].len(), 1);
+}
+
+// Scenario 10 of add-change-artifacts
+#[test]
+fn presigned_urls_never_appear_in_output() {
+    let planner = checkout();
+    let source = artifact_change(&planner);
+    let state = Shared::default();
+    let (mock, objects) = stores(&state);
+    let host = objects.url.trim_start_matches("http://").to_owned();
+    let secrets = [
+        host.as_str(),
+        "presigned-secret",
+        "signed-header-secret",
+        "X-Amz",
+        "object-store/",
+    ];
+    let p = checkout();
+    let dir = p.dir.join("goodflows/changes/add-login");
+    let mut n = 0;
+    for fail in [false, true] {
+        for json in [false, true] {
+            n += 1;
+            {
+                let mut s = state.lock().unwrap();
+                s.fail_download = fail;
+                s.fail_put.clear();
+            }
+            write_artifact(
+                &source,
+                &format!("artifacts/run-{n}.png"),
+                format!("run {n}").as_bytes(),
+            );
+            if fail {
+                state
+                    .lock()
+                    .unwrap()
+                    .fail_put
+                    .insert(sha(format!("run {n}").as_bytes()));
+            }
+            let flag: &[&str] = if json { &["--json"] } else { &[] };
+            let push: Vec<&str> = flag
+                .iter()
+                .copied()
+                .chain(["change", "push", "add-login"])
+                .collect();
+            let output = run(&planner, &mock, &push);
+            assert_eq!(code(&output) == 0, !fail, "{}", stderr(&output));
+            let mut seen = vec![stdout(&output) + &stderr(&output)];
+            if fail {
+                assert!(seen[0].contains("object store"), "{}", seen[0]);
+                // Store it for the downloads below.
+                state.lock().unwrap().fail_put.clear();
+                success(&run(&planner, &mock, &["change", "push", "add-login"]));
+            }
+            let _ = std::fs::remove_dir_all(&dir);
+            let pull: Vec<&str> = flag
+                .iter()
+                .copied()
+                .chain(["change", "pull", "add-login", "--force"])
+                .collect();
+            let output = run(&p, &mock, &pull);
+            assert_eq!(code(&output) == 0, !fail, "{}", stderr(&output));
+            seen.push(stdout(&output) + &stderr(&output));
+            if fail {
+                assert!(seen[1].contains("object store"), "{}", seen[1]);
+            }
+            let show: Vec<&str> = flag
+                .iter()
+                .copied()
+                .chain([
+                    "change",
+                    "show",
+                    "add-login",
+                    "--file",
+                    "artifacts/login-mockup.png",
+                ])
+                .collect();
+            let output = run(&p, &mock, &show);
+            seen.push(String::from_utf8_lossy(&output.stdout).into_owned() + &stderr(&output));
+            for text in seen {
+                for secret in secrets {
+                    assert!(!text.contains(secret), "{secret} in {text}");
+                }
+            }
+        }
+    }
+}
+
+// Scenario 15 of add-change-artifacts
+#[test]
+fn a_public_key_cannot_download_artifacts() {
+    let planner = checkout();
+    artifact_change(&planner);
+    let state = Shared::default();
+    let (mock, _objects) = stores(&state);
+    success(&run(&planner, &mock, &["change", "push", "add-login"]));
+    state.lock().unwrap().forbid_downloads = true;
+    let p = checkout();
+    let dir = write_change(&p, "add-login");
+    let local = read_bytes(&dir);
+    let output = run(&p, &mock, &["change", "pull", "add-login", "--force"]);
+    assert_eq!(code(&output), 1);
+    assert!(
+        stderr(&output).contains("change pull failed: forbidden (HTTP 403)"),
+        "{}",
+        stderr(&output)
+    );
+    assert_eq!(read_bytes(&dir), local);
+    let output = run(
+        &p,
+        &mock,
+        &[
+            "change",
+            "show",
+            "add-login",
+            "--file",
+            "artifacts/login-mockup.png",
+        ],
+    );
+    assert_eq!(code(&output), 1);
+    assert!(output.stdout.is_empty());
+    assert!(
+        stderr(&output).contains("change show failed: forbidden (HTTP 403)"),
+        "{}",
+        stderr(&output)
+    );
+}
+
+// add-change-artifacts: change validate checks artifact citations.
+
+/// `add-login`'s `qa-scenarios.md` with `cited` added to its one scenario's steps.
+fn cite(dir: &Path, cited: &str) {
+    let text = qa("add-login").replace("Sign in.\n\n- Expect", &format!("{cited}\n\n- Expect"));
+    std::fs::write(dir.join("qa-scenarios.md"), text).unwrap();
+}
+
+/// The errors and warnings `change validate --json` reports for `add-login`.
+fn validation(p: &Project, mock: &Mock) -> (i32, Vec<String>, Vec<String>) {
+    let output = run(p, mock, &["--json", "change", "validate", "add-login"]);
+    let event = event(&output);
+    let strings = |key: &str| -> Vec<String> {
+        event["files"][0][key]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|e| e.as_str().unwrap().to_owned())
+            .collect()
+    };
+    (code(&output), strings("errors"), strings("warnings"))
+}
+
+#[test]
+fn validate_checks_citations_and_skips_artifacts_for_leftover_markers() {
+    let p = checkout();
+    let dir = artifact_change(&p);
+    let mock = Mock::start(|_: &Request, _| Reply::Status(500, vec![], String::new()));
+    let mockup = format!("artifacts/login-mockup.png#sha256={}", sha(MOCKUP));
+    let error = format!("artifacts/bug/error.png#sha256={}", sha(ERROR_SHOT));
+    let good = format!("Match `{mockup}` and reproduce ({error}).");
+    cite(&dir, &good);
+    assert_eq!(validation(&p, &mock), (0, vec![], vec![]));
+
+    // A changed byte: the error prints the citation with the new SHA-256.
+    let mut changed = MOCKUP.to_vec();
+    changed[9] ^= 1;
+    write_artifact(&dir, "artifacts/login-mockup.png", &changed);
+    let (status, errors, _) = validation(&p, &mock);
+    assert_eq!(status, 1);
+    assert_eq!(errors.len(), 1, "{errors:?}");
+    let fixed = format!("artifacts/login-mockup.png#sha256={}", sha(&changed));
+    assert!(errors[0].contains(&mockup), "{errors:?}");
+    assert!(errors[0].contains(&fixed), "{errors:?}");
+
+    // A stale citation fails push too, and nothing is sent.
+    let output = run(&p, &mock, &["change", "push", "add-login"]);
+    assert_eq!(code(&output), 1, "{}", stderr(&output));
+    assert!(stderr(&output).contains(&fixed), "{}", stderr(&output));
+    assert!(mock.requests().is_empty());
+    write_artifact(&dir, "artifacts/login-mockup.png", MOCKUP);
+
+    // A missing file and a malformed citation are one error each, also in a
+    // code fence and with trailing punctuation the token grammar keeps.
+    let missing = format!("artifacts/missing.png#sha256={}", "a".repeat(64));
+    let cases = [
+        format!("{good} Cite `{missing}`."),
+        format!("{good} Cite artifacts/login-mockup.png#sha256=abc here."),
+        format!("{good}\n\n```\n{mockup}.\n```"),
+        format!("{good} See artifacts/.hidden.png#sha256={}", sha(MOCKUP)),
+        format!(
+            "{good} See artifacts/login-mockup.png#sha256={}",
+            sha(MOCKUP).to_uppercase()
+        ),
+    ];
+    let named = [
+        missing.clone(),
+        "artifacts/login-mockup.png#sha256=abc".to_owned(),
+        format!("{mockup}."),
+        format!("artifacts/.hidden.png#sha256={}", sha(MOCKUP)),
+        sha(MOCKUP).to_uppercase(),
+    ];
+    for (case, name) in cases.iter().zip(named) {
+        cite(&dir, case);
+        let (status, errors, _) = validation(&p, &mock);
+        assert_eq!(status, 1, "{case}");
+        assert_eq!(errors.len(), 1, "{case}: {errors:?}");
+        assert!(errors[0].contains(&name), "{name}: {errors:?}");
+    }
+    cite(
+        &dir,
+        &format!("{good} Cite `{missing}` and artifacts/login-mockup.png#sha256=abc"),
+    );
+    assert_eq!(validation(&p, &mock).1.len(), 2);
+
+    // Square and angle brackets and both quotes end a token too.
+    let wrong = format!("artifacts/login-mockup.png#sha256={}", "0".repeat(64));
+    for (open, close) in [("[", "]"), ("<", ">"), ("\"", "\""), ("'", "'")] {
+        cite(&dir, &format!("{good} See {open}{mockup}{close}."));
+        assert_eq!(validation(&p, &mock), (0, vec![], vec![]), "{open}{close}");
+        cite(&dir, &format!("{good} See {open}{wrong}{close}."));
+        let (status, errors, _) = validation(&p, &mock);
+        assert_eq!(status, 1, "{open}{close}");
+        assert_eq!(errors.len(), 1, "{open}{close}: {errors:?}");
+        assert!(errors[0].contains(&wrong), "{open}{close}: {errors:?}");
+        assert!(
+            !errors[0].contains(&format!("{wrong}{close}")),
+            "{open}{close}: {errors:?}"
+        );
+    }
+
+    // The front matter is not read for citations.
+    let text = qa("add-login").replace(
+        "specs: uncommitted",
+        &format!("specs: uncommitted\n# {missing}"),
+    );
+    std::fs::write(dir.join("qa-scenarios.md"), text).unwrap();
+    assert_eq!(validation(&p, &mock).0, 0);
+
+    // An uncited artifact holding a leftover marker is neither an error nor a warning.
+    cite(&dir, &good);
+    write_artifact(&dir, "artifacts/notes.txt", b"TODO: TBD\n");
+    write_artifact(&dir, "artifacts/logs/run.md", b"# TBD\n");
+    assert_eq!(validation(&p, &mock), (0, vec![], vec![]));
+    let marker = change_md("add-login", "proposed").replace("People sign in.", "TODO");
+    std::fs::write(dir.join("change.md"), marker).unwrap();
+    assert_eq!(
+        validation(&p, &mock).0,
+        1,
+        "the marker check still reads change.md"
+    );
+    std::fs::write(dir.join("change.md"), change_md("add-login", "proposed")).unwrap();
+
+    // Each path push refuses is an error naming it.
+    let long = format!("artifacts/{}/{}.png", "a".repeat(250), "b".repeat(250));
+    let refused: [&[&str]; 4] = [
+        &["artifacts/.DS_Store"],
+        &[&long],
+        &["artifacts/Login-Mockup.png"],
+        &["artifacts/Bug/a.png"],
+    ];
+    let named: [&[&str]; 4] = [
+        &["artifacts/.DS_Store"],
+        &[&long],
+        &["artifacts/Login-Mockup.png", "artifacts/login-mockup.png"],
+        &["artifacts/Bug/a.png", "artifacts/bug/error.png"],
+    ];
+    for (paths, names) in refused.iter().zip(named) {
+        for path in *paths {
+            write_artifact(&dir, path, b"x");
+        }
+        let (status, errors, _) = validation(&p, &mock);
+        assert_eq!(status, 1, "{paths:?}");
+        assert_eq!(errors.len(), names.len(), "{paths:?}: {errors:?}");
+        for name in names {
+            assert!(
+                errors.iter().any(|e| e.contains(&format!("{name}:"))),
+                "{name}: {errors:?}"
+            );
+        }
+        for path in *paths {
+            std::fs::remove_file(dir.join(path)).unwrap();
+        }
+    }
+    assert!(mock.requests().is_empty());
 }
 
 const THREAD: &str = "https://ampcode.com/threads/T-3bb6cad7-8c04-413a-b23c-5fca67cd4f7b";

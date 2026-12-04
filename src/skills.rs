@@ -28,6 +28,10 @@ const SKILLS: [(&str, &[(&str, &str)]); 8] = [
                 include_str!("../skills/gf-change-build/SKILL.md"),
             ),
             (
+                "artifacts-prompt.md",
+                include_str!("../skills/gf-change-build/artifacts-prompt.md"),
+            ),
+            (
                 "build-prompt.md",
                 include_str!("../skills/gf-change-build/build-prompt.md"),
             ),
@@ -598,6 +602,7 @@ mod tests {
                 [
                     ".claude/skills/create-ci-skill/SKILL.md",
                     ".claude/skills/gf-change-build/SKILL.md",
+                    ".claude/skills/gf-change-build/artifacts-prompt.md",
                     ".claude/skills/gf-change-build/build-prompt.md",
                     ".claude/skills/gf-change-build/close-prompt.md",
                     ".claude/skills/gf-change-build/fix-prompt.md",
