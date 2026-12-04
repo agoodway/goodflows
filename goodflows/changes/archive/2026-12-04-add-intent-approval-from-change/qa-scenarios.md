@@ -2,7 +2,7 @@
 format: qa-scenarios/2
 source: intent
 change: "add-intent-approval-from-change"
-specs: uncommitted
+specs: c245a80ace4b58e43549678afe420dd96589481a
 review: null
 scenarios:
   - id: 1
