@@ -2,7 +2,7 @@
 format: qa-scenarios/2
 source: intent
 change: "fix-gf-change-merge-follow-ups"
-specs: uncommitted
+specs: 32ac1892230cd95b2d28280858e9ebd781be883a
 review: null
 scenarios:
   - id: 1
