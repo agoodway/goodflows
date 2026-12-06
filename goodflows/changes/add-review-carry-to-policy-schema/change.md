@@ -1,7 +1,7 @@
 ---
 format: goodflows-change/1
 id: add-review-carry-to-policy-schema
-status: proposed
+status: approved
 size: small
 door: two_way
 capabilities: [file-schemas]
@@ -22,14 +22,14 @@ decisions:
   - id: D3
     question: The server also accepts coverage.ignore_paths, which the schema omits. Does this change add it?
     answer: "Yes. The template's [coverage] gains ignore_paths with version 0's list [\"**/*.md\", \"**/*.txt\", \"**/*.toml\", \"**/*.yaml\", \"**/*.yml\", \"**/*.ini\", \"**/*.cfg\", \"**/*.conf\", \"goodflows/changes/**\"], and the field rules say it holds up to 100 globs, under the same rules as evidence.ignore_paths, of files left out of the feature mapping only"
-    by: agent
-    why: "Found by the builder check: goodflows_web main's review-policy spec lists coverage.ignore_paths among the fixed keys with that version 0 value, and the schema's rule that an omitted key takes the template's value would otherwise tell agents coverage ignores nothing extra"
+    by: user
+    why: "Accepted recommendation: Found by the builder check: goodflows_web main's review-policy spec lists coverage.ignore_paths among the fixed keys with that version 0 value, and the schema's rule that an omitted key takes the template's value would otherwise tell agents coverage ignores nothing extra"
     rejected: [a separate change]
   - id: D2
     question: "The CLI has no local review-policy validator: policy set parses TOML and the server checks it. Does this change add one?"
-    answer: "Recommend: no. This change only fixes the schema; a local validator that matches every server rule (globs, TTLs, limits, unknown keys) is a separate change if wanted. Open for tbrewer"
-    by: agent
-    why: "The brief asked for the validator too, but none exists; building one is new public behavior well beyond the review section"
+    answer: "No. This change only fixes the schema; a local validator that matches every server rule (globs, TTLs, limits, unknown keys) is a separate change if wanted"
+    by: user
+    why: "Accepted recommendation: The brief asked for the validator too, but none exists; building one is new public behavior well beyond the review section"
     rejected: [add review.carry checking to a new local validator in this change]
 left_to_builder:
   - "Wording of the review.carry field rule, as long as it names both values, the default and the refusal"
