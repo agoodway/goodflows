@@ -63,6 +63,20 @@ scenarios:
       - capability: "change-merge"
         requirement: "The resolution reasons are handled before the push"
         implied: true
+  - id: 8
+    name: "A resolution of a blocked path stops before the commit"
+    priority: must
+    covers:
+      - capability: "change-merge"
+        requirement: "Only a resolution of review-gated paths or Must-covered code stops for a person"
+        implied: true
+  - id: 9
+    name: "A needs_review heartbeat during a merge stops the run instead of restarting it"
+    priority: should
+    covers:
+      - capability: "change-merge"
+        requirement: "The resolution reasons are handled before the push"
+        implied: true
 ---
 
 # QA: report-merge-conflict-resolution
@@ -76,7 +90,7 @@ Run these against an isolated GoodFlows Web server at or after goodflows_web b66
 1. Acquire a lease, merge the head onto the base in a scratch worktree, resolve the conflict in `notes/plan.txt`, commit it as M, and run `goodflows cr lease resolution <lease id> --commit M --json`.
    - Expect: exit 0, one `merge_resolution` event whose `commit` is M's full SHA and `paths` is `["notes/plan.txt"]`.
    - Expect: its `patch_id` equals the one this hand pipeline prints, with `P1` and `P2` the full SHAs of M's parents: `T=$(git -c merge.conflictStyle=merge merge-tree --write-tree P1 P2 | head -1); git -c diff.noprefix=false diff --no-color --no-ext-diff --no-textconv --no-renames --src-prefix=a/ --dst-prefix=b/ $T M -- notes/plan.txt | sed -E 's/^-(<<<<<<<|>>>>>>>) .*/-\1/' | git patch-id --stable`.
-2. Run the same command again with `GIT_CONFIG_GLOBAL` pointing at a file that sets `merge.conflictStyle=zdiff3`, `diff.noprefix=true` and `color.diff=always`.
+2. Run the same command again with `GIT_CONFIG_GLOBAL` pointing at a file that sets `merge.conflictStyle=zdiff3`, `diff.noprefix=true`, `color.diff=always`, `diff.algorithm=patience`, `diff.context=1` and `core.quotePath=true`.
    - Expect: the same `patch_id`.
 3. Run the same command on a commit with one parent.
    - Expect: exit 1 and no request to the resolution route in the server log.
@@ -106,11 +120,23 @@ Run these against an isolated GoodFlows Web server at or after goodflows_web b66
 ### 6. gf-change-merge reports before grading and stops on merge_conflict_resolved (Must)
 
 1. Add `[[paths]] glob = "scripts/**" outcome = "needs_review"`, answer the head's path item, make the conflict in `scripts/build.sh`, and ask the agent to merge.
-   - Expect: the agent does not ask in the conversation before committing; the server's events show `merge_resolution_reported` before any merge-result run upload; the agent keeps the resolution under `.goodflows/merge/<number>/`, stops and points to gf-change-land; `main` is unchanged, and the lease is released.
-2. Approve the `merge_conflict_resolved` item and ask the agent to merge again.
-   - Expect: the agent reapplies the kept resolution from `.goodflows/merge/<number>/`, the new report has the same `patch_id`, the item stays answered, and `main` gets the merge commit.
+   - Expect: the agent does not ask in the conversation before committing; the server's events show `merge_resolution_reported` before any merge-result run upload and before the check gate starts; the agent keeps the resolution under `.goodflows/merge/<number>/`, stops and points to gf-change-land; `main` is unchanged, and the lease is released.
+2. Without answering the item, ask the agent to merge again.
+   - Expect: the agent says the `merge_conflict_resolved` item is still open, and the server's events show no new lease.
+3. Approve the `merge_conflict_resolved` item and ask the agent to merge again.
+   - Expect: the agent reuses the kept resolution, the new report has the same `patch_id`, the item stays answered, and `main` gets the merge commit.
 
 ### 7. A missing required workflow on the merged commit is run, then the merge lands (Must)
 
 1. Set `evidence.required_workflows = ["default"]`, upload a passing run for the head, make the conflict in `notes/plan.txt`, and ask the agent to merge.
    - Expect: a workflow run whose `source.commit` is the merged commit is uploaded before the push, and `main` gets that commit.
+
+### 8. A resolution of a blocked path stops before the commit (Must)
+
+1. Add `[[paths]] glob = "scripts/**" outcome = "blocked"` in a way the head does not touch, make the conflict in `scripts/build.sh`, and ask the agent to merge.
+   - Expect: the agent stops without reporting a resolution (no `merge_resolution_reported` event), says the conflict must be resolved on the branch, `main` is unchanged, and the lease is released.
+
+### 9. A needs_review heartbeat during a merge stops the run instead of restarting it (Should)
+
+1. Start a merge whose conflict is in `notes/plan.txt`, and while the agent's heartbeat loop holds the lease, add a needs_review `[[paths]]` glob the head touches.
+   - Expect: `.goodflows/merge/<number>/heartbeat-failed` names `needs_review`, the agent stops and points to gf-change-land without acquiring again, and `main` is unchanged.
