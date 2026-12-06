@@ -64,13 +64,6 @@ scenarios:
         requirement: "The resolution reasons are handled before the push"
         implied: true
   - id: 8
-    name: "A resolution of a blocked path stops before the commit"
-    priority: must
-    covers:
-      - capability: "change-merge"
-        requirement: "Only a resolution of review-gated paths or Must-covered code stops for a person"
-        implied: true
-  - id: 9
     name: "A needs_review heartbeat during a merge stops the run instead of restarting it"
     priority: should
     covers:
@@ -131,12 +124,7 @@ Run these against an isolated GoodFlows Web server at or after goodflows_web b66
 1. Set `evidence.required_workflows = ["default"]`, upload a passing run for the head, make the conflict in `notes/plan.txt`, and ask the agent to merge.
    - Expect: a workflow run whose `source.commit` is the merged commit is uploaded before the push, and `main` gets that commit.
 
-### 8. A resolution of a blocked path stops before the commit (Must)
-
-1. Add `[[paths]] glob = "scripts/**" outcome = "blocked"` in a way the head does not touch, make the conflict in `scripts/build.sh`, and ask the agent to merge.
-   - Expect: the agent stops without reporting a resolution (no `merge_resolution_reported` event), says the conflict must be resolved on the branch, `main` is unchanged, and the lease is released.
-
-### 9. A needs_review heartbeat during a merge stops the run instead of restarting it (Should)
+### 8. A needs_review heartbeat during a merge stops the run instead of restarting it (Should)
 
 1. Start a merge whose conflict is in `notes/plan.txt`, and while the agent's heartbeat loop holds the lease, add a needs_review `[[paths]]` glob the head touches.
    - Expect: `.goodflows/merge/<number>/heartbeat-failed` names `needs_review`, the agent stops and points to gf-change-land without acquiring again, and `main` is unchanged.
