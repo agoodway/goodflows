@@ -10,14 +10,14 @@ scenarios:
     priority: must
     covers:
       - capability: "file-schemas"
-        requirement: "The review-policy schema lists review.carry"
+        requirement: "schema show prints what an agent needs to write the file"
         implied: true
   - id: 2
     name: "The value the schema refuses is the one the server refuses"
     priority: must
     covers:
       - capability: "file-schemas"
-        requirement: "The review-policy schema lists review.carry"
+        requirement: "schema show prints what an agent needs to write the file"
         implied: true
 ---
 

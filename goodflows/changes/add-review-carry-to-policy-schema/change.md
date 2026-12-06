@@ -15,7 +15,7 @@ anti_goals:
 decisions:
   - id: D1
     question: What does the schema say about review.carry?
-    answer: "The template gains a [review] section with carry = \"identical_diff\" (version 0). The field rules name review as a section, and say carry is identical_diff or unchanged_items, defaults to identical_diff, and that any other value or a null is refused on policy.review.carry with must be identical_diff or unchanged_items"
+    answer: "The template gains a [review] section with carry = \"identical_diff\" (version 0). The field rules name review as a section, and say carry is identical_diff or unchanged_items, defaults to identical_diff, and that any other value is refused on policy.review.carry with must be identical_diff or unchanged_items"
     by: agent
     why: "From the coordinator's brief for tbrewer, matched to goodflows_web main: Document @carry_modes, carry_errors/2, and review-policy spec \"review.carry chooses how review answers carry\""
     rejected: []
