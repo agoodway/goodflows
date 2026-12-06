@@ -1,7 +1,7 @@
 ---
 format: goodflows-change/1
 id: add-review-carry-to-policy-schema
-status: approved
+status: archived
 size: small
 door: two_way
 capabilities: [file-schemas]

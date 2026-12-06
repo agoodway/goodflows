@@ -681,10 +681,14 @@ max_changed_lines = 1500
 [coverage]
 unmapped_areas = "ignore"
 undriven_features = "ignore"
+ignore_paths = ["**/*.md", "**/*.txt", "**/*.toml", "**/*.yaml", "**/*.yml", "**/*.ini", "**/*.cfg", "**/*.conf", "goodflows/changes/**"]
 
 [merge]
 lease_ttl = "10m"
 regrade_merge_result = true
+
+[review]
+carry = "identical_diff"
 
 # One entry per sensitive path; version 0 has none.
 # [[paths]]
@@ -693,7 +697,7 @@ regrade_merge_result = true
 "#
     );
     let fields = lines(&[
-        "The document is TOML with format and only the sections scenarios, evidence, claims, paths, size, coverage and merge, each holding only the keys below. Any other section or key is refused. Every section and key other than format may be left out and then takes the value in the template, which is version 0, the policy of a project that never wrote one. policy set fills in format when it is missing.",
+        "The document is TOML with format and only the sections scenarios, evidence, claims, paths, size, coverage, merge and review, each holding only the keys below. Any other section or key is refused. Every section and key other than format may be left out and then takes the value in the template, which is version 0, the policy of a project that never wrote one. policy set fills in format when it is missing.",
         "scenarios.require_approved_intent: true or false. True holds a change request pending until it has an approved intent scenario set (which needs a linked goodflows change) or a diff scenario set.",
         "scenarios.should_failures: needs_review or ignore, for a failed Should scenario in any uploaded set. scenarios.spec_gaps: needs_review or ignore, for spec scenarios the intent set does not cover.",
         "scenarios.approver: any, other_member or admin, who may approve an intent set. scenarios.diff_only: needs_review, weakening or ignore, for a change request graded only by a diff set; it applies only under require_approved_intent.",
@@ -703,7 +707,9 @@ regrade_merge_result = true
         "paths: up to 100 [[paths]] entries of only glob and outcome (needs_review, blocked or ignore), with distinct globs. A changed file matching a glob adds that outcome.",
         "size.max_changed_files and size.max_changed_lines: positive integers; a head over either needs review. Lines are additions plus deletions.",
         "coverage.unmapped_areas and coverage.undriven_features: needs_review, blocked or ignore. Anything but ignore needs a feature index from goodflows features sync; without one every change request stays pending.",
+        "coverage.ignore_paths: up to 100 globs, under the same rules as evidence.ignore_paths, of files left out of the feature mapping only. They never change which runs count, which paths match, or what size counts.",
         "merge.lease_ttl: <n>s, <n>m or <n>h, from 1m to 1h. merge.regrade_merge_result: true or false, whether a merge whose lease base moved must grade the merge result first.",
+        "review.carry: identical_diff or unchanged_items, how review answers carry to a new head; it defaults to identical_diff. identical_diff carries answers only to a head with an identical diff, or one whose later commits touch only goodflows docs and evidence.ignore_paths files. unchanged_items also carries an answer to a new head where its item did not change. Any other value is refused on policy.review.carry with must be identical_diff or unchanged_items.",
         "A glob is 1 to 1,024 bytes, relative, without control characters, and matches the whole repository-relative path. ** stands alone as a path segment and matches any number of them, * matches within one segment, and ? one character other than /. [ ] { } and \\ are refused.",
     ]);
     let body = lines(&[
