@@ -1,7 +1,7 @@
 ---
 format: goodflows-change/1
 id: report-merge-conflict-resolution
-status: proposed
+status: approved
 size: small
 door: one_way
 capabilities: [merge-coordination, change-merge]
@@ -19,8 +19,8 @@ decisions:
   - id: D1
     question: What is the subcommand called and what does it take?
     answer: "goodflows cr lease resolution <LEASE_ID> --commit <REV>. It computes paths and patch_id itself from the merged commit and its two parents; nobody passes them by hand. On success it prints one event of type merge_resolution holding the server's response"
-    by: agent
-    why: "Lease commands already take the lease id as their argument, and the route is PUT merge-leases/<id>/resolution. Computing paths and patch_id inside the CLI keeps goodflows-web CR #34's patch_id definition in one place (A2). The event type follows merge_lease"
+    by: user
+    why: "Accepted recommendation: Lease commands already take the lease id as their argument, and the route is PUT merge-leases/<id>/resolution. Computing paths and patch_id inside the CLI keeps goodflows-web CR #34's patch_id definition in one place (A2). The event type follows merge_lease"
     rejected: [goodflows cr resolution, goodflows cr lease resolve, goodflows cr lease report-resolution, flags for --paths and --patch-id, the skill computing both and calling the API itself (every agent recomputes patch_id and may drift)]
   - id: D2
     question: How are paths and patch_id computed?
@@ -49,8 +49,8 @@ decisions:
   - id: D6
     question: When does gf-change-merge report, and what does each outcome do?
     answer: "Whenever the merged commit holds a resolution, including a kept merged commit a later run reuses, it commits the resolution in <tmp>, keeps it, and reports it after the acquire and before the check gate and the merge-result runs. A client error with no server answer (a timeout) is retried once, since an equal report changes nothing. lease_not_active: a restart. stale_head: cleanup and stop, since the head moved. Route missing: the run goes on under today's rules (CR #15), and the report says the server could not record the resolution. Any other refusal: cleanup and stop with the message; a resolution is never pushed unreported while the server has the route"
-    by: agent
-    why: "Reporting before the gate and the runs means they grade a commit the server knows is a resolution. A new acquire ends the earlier report, so a reused commit must be reported again (A1). On an older server, asking about every resolution would undo CR #15 for servers that cannot record one anyway"
+    by: user
+    why: "Accepted recommendation: Reporting before the gate and the runs means they grade a commit the server knows is a resolution. A new acquire ends the earlier report, so a reused commit must be reported again (A1). On an older server, asking about every resolution would undo CR #15 for servers that cannot record one anyway"
     rejected: [report after the merge-result runs, ask the person before merging any resolution on an older server]
   - id: D7
     question: How does gf-change-merge handle the new verdict reasons?
@@ -60,9 +60,9 @@ decisions:
     rejected: [run the gate and the merge-result drives before reading the verdict]
   - id: D8
     question: "While the server has the route, which ask gates a resolution that touches review-gated or covered paths: the skill's own stop, the server's merge_conflict_resolved item, or both?"
-    answer: "Recommend: the server's item replaces the skill's conversational stop for the paths the verdict's merge_conflict_resolved items name, and gf-change-land's answer to that item is the yes for the kept resolution. After the report, a path the skill's own rule matches that no such item names (a feature the server has not seen driven, or validate failed) gets the skill's own stop. A blocked glob needs no rule: a conflicted path is one the head changed, so such a glob already blocks the head before any lease. Local mode and an older server keep the skill's own stop"
-    by: agent
-    why: "Without this, the person says yes in the conversation and then again on the item; and the server raises items only for needs_review globs and driven features, so the skill's rule still catches the rest. Open for tbrewer"
+    answer: "the server's item replaces the skill's conversational stop for the paths the verdict's merge_conflict_resolved items name, and gf-change-land's answer to that item is the yes for the kept resolution. After the report, a path the skill's own rule matches that no such item names (a feature the server has not seen driven, or validate failed) gets the skill's own stop. A blocked glob needs no rule: a conflicted path is one the head changed, so such a glob already blocks the head before any lease. Local mode and an older server keep the skill's own stop"
+    by: user
+    why: "Accepted recommendation: Without this, the person says yes in the conversation and then again on the item; and the server raises items only for needs_review globs and driven features, so the skill's rule still catches the rest"
     rejected: [keep both asks, drop the skill's own rule in server mode]
 left_to_builder:
   - "The text of each message, with the bar that each names the lease, commit or head at fault and what to do next"
