@@ -2,7 +2,7 @@
 format: qa-scenarios/2
 source: intent
 change: "add-review-carry-to-policy-schema"
-specs: uncommitted
+specs: 901802402ec8465a5f323f9fc556ff051ddf6b88
 review: null
 scenarios:
   - id: 1
