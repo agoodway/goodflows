@@ -6,7 +6,7 @@ specs: uncommitted
 review: null
 scenarios:
   - id: 1
-    name: "The schema shows review.carry and its template is accepted by the server"
+    name: "The schema shows review.carry and coverage.ignore_paths and its template is accepted by the server"
     priority: must
     covers:
       - capability: "file-schemas"
@@ -27,12 +27,12 @@ Run these with this checkout's `goodflows` and an isolated GoodFlows Web server 
 
 ## Scenarios
 
-### 1. The schema shows review.carry and its template is accepted by the server (Must)
+### 1. The schema shows review.carry and coverage.ignore_paths and its template is accepted by the server (Must)
 
 1. Run `goodflows schema show review-policy/1 --json`.
-   - Expect: exit 0; the template has a `[review]` section with `carry = "identical_diff"`, and the field rules name `review.carry` with both values and the default.
+   - Expect: exit 0; the template has a `[review]` section with `carry = "identical_diff"` and a `coverage.ignore_paths` equal to the server's version 0 list, and the field rules name `review.carry` with both values, what each carries and the default, and `coverage.ignore_paths`.
 2. Save the template with `carry = "unchanged_items"` and run `goodflows policy set` with it.
-   - Expect: exit 0, and `goodflows policy get --effective --json` shows `review.carry` `unchanged_items`.
+   - Expect: exit 0, and `goodflows policy get --effective --json` shows `review.carry` `unchanged_items` and the template's `coverage.ignore_paths`.
 
 ### 2. The value the schema refuses is the one the server refuses (Must)
 

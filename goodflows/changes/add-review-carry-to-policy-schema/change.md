@@ -7,7 +7,7 @@ door: two_way
 capabilities: [file-schemas]
 depends_on: []
 goals:
-  - {id: G1, text: "goodflows schema show review-policy/1 lists every section and key the deployed server accepts, including review.carry"}
+  - {id: G1, text: "goodflows schema show review-policy/1 lists every section and key the deployed server accepts, including review.carry and coverage.ignore_paths"}
 non_goals:
   - {id: N1, text: "Changing how the server carries review answers"}
 anti_goals:
@@ -15,10 +15,16 @@ anti_goals:
 decisions:
   - id: D1
     question: What does the schema say about review.carry?
-    answer: "The template gains a [review] section with carry = \"identical_diff\" (version 0). The field rules name review as a section, and say carry is identical_diff or unchanged_items, defaults to identical_diff, and that any other value is refused on policy.review.carry with must be identical_diff or unchanged_items"
+    answer: "The template gains a [review] section with carry = \"identical_diff\" (version 0). The field rules name review as a section, and say carry is identical_diff or unchanged_items, what each carries (identical_diff: answers carry only to a head with an identical diff or one whose later commits touch only goodflows docs and ignored paths; unchanged_items: also to a new head where the item did not change), that it defaults to identical_diff, and that any other value is refused on policy.review.carry with must be identical_diff or unchanged_items"
     by: agent
     why: "From the coordinator's brief for tbrewer, matched to goodflows_web main: Document @carry_modes, carry_errors/2, and review-policy spec \"review.carry chooses how review answers carry\""
     rejected: []
+  - id: D3
+    question: The server also accepts coverage.ignore_paths, which the schema omits. Does this change add it?
+    answer: "Yes. The template's [coverage] gains ignore_paths with version 0's list [\"**/*.md\", \"**/*.txt\", \"**/*.toml\", \"**/*.yaml\", \"**/*.yml\", \"**/*.ini\", \"**/*.cfg\", \"**/*.conf\", \"goodflows/changes/**\"], and the field rules say it holds up to 100 globs, under the same rules as evidence.ignore_paths, of files left out of the feature mapping only"
+    by: agent
+    why: "Found by the builder check: goodflows_web main's review-policy spec lists coverage.ignore_paths among the fixed keys with that version 0 value, and the schema's rule that an omitted key takes the template's value would otherwise tell agents coverage ignores nothing extra"
+    rejected: [a separate change]
   - id: D2
     question: "The CLI has no local review-policy validator: policy set parses TOML and the server checks it. Does this change add one?"
     answer: "Recommend: no. This change only fixes the schema; a local validator that matches every server rule (globs, TTLs, limits, unknown keys) is a separate change if wanted. Open for tbrewer"
@@ -38,9 +44,4 @@ goodflows_web's policy v7 uses `[review] carry = "unchanged_items"` (server Fly 
 
 ## Context
 
-`src/schema.rs` builds the review-policy/1 template and field rules by hand. `goodflows policy set` sends the TOML to the server, which is the only validator. The server accepts `review.carry` as `identical_diff` or `unchanged_items`, default `identical_diff`, and refuses anything else, null included, with `must be identical_diff or unchanged_items` on `policy.review.carry`.
-
-## Approaches
-
-1. Update the schema text only (picked): matches the server today with no new command.
-2. Also add a local validator: larger, a separate decision (D2).
+`src/schema.rs` builds the review-policy/1 template and field rules by hand. `goodflows policy set` sends the TOML to the server, which is the only validator. TOML has no null, so the server's null refusal cannot be reached through `policy set`.
