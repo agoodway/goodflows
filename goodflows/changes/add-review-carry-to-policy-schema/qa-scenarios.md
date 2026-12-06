@@ -1,0 +1,40 @@
+---
+format: qa-scenarios/2
+source: intent
+change: "add-review-carry-to-policy-schema"
+specs: uncommitted
+review: null
+scenarios:
+  - id: 1
+    name: "The schema shows review.carry and its template is accepted by the server"
+    priority: must
+    covers:
+      - capability: "file-schemas"
+        requirement: "The review-policy schema lists review.carry"
+        implied: true
+  - id: 2
+    name: "The value the schema refuses is the one the server refuses"
+    priority: must
+    covers:
+      - capability: "file-schemas"
+        requirement: "The review-policy schema lists review.carry"
+        implied: true
+---
+
+# QA: add-review-carry-to-policy-schema
+
+Run these with this checkout's `goodflows` and an isolated GoodFlows Web server at goodflows_web main, launched by verify-goodflows-cli.
+
+## Scenarios
+
+### 1. The schema shows review.carry and its template is accepted by the server (Must)
+
+1. Run `goodflows schema show review-policy/1 --json`.
+   - Expect: exit 0; the template has a `[review]` section with `carry = "identical_diff"`, and the field rules name `review.carry` with both values and the default.
+2. Save the template with `carry = "unchanged_items"` and run `goodflows policy set` with it.
+   - Expect: exit 0, and `goodflows policy get --effective --json` shows `review.carry` `unchanged_items`.
+
+### 2. The value the schema refuses is the one the server refuses (Must)
+
+1. Set `carry = "always"` in the template and run `goodflows policy set`.
+   - Expect: exit 1, and the error names `policy.review.carry` with `must be identical_diff or unchanged_items`, the text the field rules print.
