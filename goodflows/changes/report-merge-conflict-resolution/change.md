@@ -60,7 +60,7 @@ decisions:
     rejected: [run the gate and the merge-result drives before reading the verdict]
   - id: D8
     question: "While the server has the route, which ask gates a resolution that touches review-gated or covered paths: the skill's own stop, the server's merge_conflict_resolved item, or both?"
-    answer: "the server's item replaces the skill's conversational stop for the paths the verdict's merge_conflict_resolved items name, and gf-change-land's answer to that item is the yes for the kept resolution. After the report, a path the skill's own rule matches that no such item names (a feature the server has not seen driven, or validate failed) gets the skill's own stop. A blocked glob needs no rule: a conflicted path is one the head changed, so such a glob already blocks the head before any lease. Local mode and an older server keep the skill's own stop"
+    answer: "The server's item replaces the skill's conversational stop for the paths the verdict's merge_conflict_resolved items name, and gf-change-land's answer to that item is the yes for the kept resolution. After the report, a path the skill's own rule matches that no such item names (a feature the server has not seen driven, or validate failed) gets the skill's own stop. A blocked glob needs no rule: a conflicted path is one the head changed, so such a glob already blocks the head before any lease. Local mode and an older server keep the skill's own stop"
     by: user
     why: "Accepted recommendation: Without this, the person says yes in the conversation and then again on the item; and the server raises items only for needs_review globs and driven features, so the skill's rule still catches the rest"
     rejected: [keep both asks, drop the skill's own rule in server mode]
