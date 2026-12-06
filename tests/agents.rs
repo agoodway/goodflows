@@ -1480,3 +1480,154 @@ fn agents_prints_the_guide_for_this_version() {
         assert_eq!(output.status.code(), Some(2), "{flag:?}");
     }
 }
+
+/// The heartbeat loop of the installed gf-change-merge, run against a fake
+/// `goodflows` whose heartbeat fails with `message`: returns how many
+/// heartbeats it sent and what it wrote to `heartbeat-failed`.
+fn heartbeat_loop_after(message: &str) -> (usize, String) {
+    let p = Project::new("");
+    success(&install(&p, &[], &[]));
+    let skill = p.read(".agents/skills/gf-change-merge/SKILL.md");
+    let start = skill
+        .find("```bash\nmkdir -p .goodflows/merge/<number>")
+        .unwrap()
+        + 8;
+    let script = &skill[start..start + skill[start..].find("```").unwrap()];
+    let script = script
+        .replace("<number>", "42")
+        .replace("<interval>", "0")
+        .replace("<lease id>", "7c0e")
+        .replace("setsid nohup ", "")
+        .replace(" >/dev/null 2>&1 &", "");
+    let bin = p.dir.join("bin");
+    std::fs::create_dir_all(&bin).unwrap();
+    std::fs::write(p.dir.join("message"), message).unwrap();
+    std::fs::write(
+        bin.join("goodflows"),
+        "#!/bin/sh\necho x >> calls\ncat message >&2\nexit 1\n",
+    )
+    .unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(
+            bin.join("goodflows"),
+            std::fs::Permissions::from_mode(0o755),
+        )
+        .unwrap();
+    }
+    let path = format!("{}:{}", bin.display(), std::env::var("PATH").unwrap());
+    let output = std::process::Command::new("bash")
+        .args(["-c", &script])
+        .current_dir(&p.dir)
+        .env("PATH", path)
+        .output()
+        .unwrap();
+    assert!(output.status.success(), "{}", stderr(&output));
+    // The loop ran in the foreground and exited after writing the file.
+    let calls = p.read("calls").lines().count();
+    (calls, p.read(".goodflows/merge/42/heartbeat-failed"))
+}
+
+/// Scenario 8 of report-merge-conflict-resolution: a heartbeat the server
+/// refused for review is written at once, without the retry that would
+/// only say lease_not_active; any other failure is still retried once.
+#[test]
+fn installed_gf_change_merge_heartbeat_loop_stops_on_needs_review_without_retrying() {
+    let review = "cr lease heartbeat failed: the verdict of lease 7c0e's change request needs review (needs_review), so the server released the lease";
+    let (calls, failed) = heartbeat_loop_after(review);
+    assert_eq!(calls, 1);
+    assert!(failed.contains("needs_review"), "{failed}");
+    let (calls, failed) =
+        heartbeat_loop_after("cr lease heartbeat failed: server error (HTTP 502)");
+    assert_eq!(calls, 2);
+    assert!(failed.contains("HTTP 502"), "{failed}");
+}
+
+/// Scenarios 6 and 7 of report-merge-conflict-resolution: the installed
+/// gf-change-merge reports a resolution before the gate and the
+/// merge-result runs, stops on merge_conflict_resolved for gf-change-land,
+/// reads the item before acquiring again, and runs a missing required
+/// workflow on the merged commit.
+#[test]
+fn installed_gf_change_merge_reports_a_resolution_before_grading_it() {
+    let p = Project::new("");
+    success(&install(&p, &[], &[]));
+    let skill = p.read(".agents/skills/gf-change-merge/SKILL.md");
+    let grade = section(&skill, "## 5. Grade the merge result");
+    let report = grade
+        .find("goodflows cr lease resolution <lease id> --commit <merged sha>")
+        .expect("step 5 reports the resolution");
+    let gate = grade.find("**Run the full check gate.**").unwrap();
+    let drive = grade
+        .find("**Grade the Must scenarios on this commit.**")
+        .unwrap();
+    assert!(
+        report < gate && gate < drive,
+        "the report comes before the gate and the drives"
+    );
+    assert_holds(
+        "SKILL.md, step 5",
+        grade,
+        &[
+            "`KEPT` included",
+            "A failure with no answer from the server, such as a timeout or a lost connection: run it once more",
+            "`is no longer active` (`lease_not_active`): restart.",
+            "`stale_head`: cleanup and stop.",
+            "`the server is older than this command`: the server cannot record the resolution, so the run goes on under the rules without a server record.",
+            "The report says the server could not record the resolution.",
+            "Any other failure, such as `413`, `422` or a git error: cleanup and stop with the message.",
+            "`holds no conflict resolution`: the commit equals git's automatic merge",
+            "find the item whose `kind` is `merge_conflict_resolved` and whose `subject` equals the reason's",
+            "An item with no answer yet: keep the resolution as step 4's d. says, with `item_key` the item key",
+            "An item answered anything but `approve`, or a reason with no item (its outcome is `blocked`): cleanup and stop",
+            "Every such item answered `approve`, as step 3 found before acquiring: the person cleared this resolution",
+            "when the merged commit is a merge commit (not the head SHA) and `RESOLVED` is empty, run item 0's `goodflows cr lease resolution` below first anyway",
+            "A `mergeable` state goes on to step 6, whatever cleared reasons it still lists.",
+            "route the person to the gf-change-land skill to answer the items",
+            "`merge_result_workflow_failed`: a conflict stop",
+            "a path of `NEEDS` that no `merge_conflict_resolved` subject names",
+            "runs each workflow those reasons name on the merged commit through the `run-ci-<app>` skill, which uploads the run",
+            "`merge_result_workflow_missing` still listed is a cleanup and a stop that says the workflow's run did not reach the server",
+        ],
+    );
+    assert_holds(
+        "SKILL.md, step 3",
+        section(&skill, "## 3. Take the lease"),
+        &[
+            "read `goodflows cr review --json -n <number>` and find each item whose `kind` is `merge_conflict_resolved` and whose `subject`'s second entry is that key",
+            "One has no answer yet: do not acquire.",
+            "Every one is answered `approve`: that is the yes for the kept resolution.",
+            "One has any other answer: do not acquire. Stop and say the conflict needs resolving by hand on the branch",
+        ],
+    );
+    assert_holds(
+        "SKILL.md, step 4",
+        section(&skill, "## 4. Merge locally"),
+        &[
+            "With the server, nothing stops here: commit as above",
+            "In local mode, stop here for the person's yes.",
+            "\"item_key\": \"<key>\"",
+            "With an `item_key`, the yes is step 3 finding every item with that key answered `approve`",
+            "With the server, keep every committed resolution right away, whether or not a path needs a yes",
+            "When it applies, its `needs` is empty and it has no `item_key`, d. kept it only so that a later run reuses it",
+        ],
+    );
+    assert_holds(
+        "SKILL.md, step 2",
+        section(&skill, "## 2. Check that it can merge"),
+        &[
+            "The one exception is a resolution an earlier run kept for this head",
+            "every item other than a `merge_conflict_resolved` one is answered `approve` or `choose`, go on: step 3 decides on that resolution's items",
+        ],
+    );
+    assert_holds(
+        "SKILL.md, rules",
+        section(&skill, "## Rules"),
+        &[
+            "Decide on `.verdict.state` and the review packet, never on a reason being listed",
+            "A `merge_conflict_resolved` reason whose item is unanswered or answered other than `approve`, `merge_result_workflow_missing` or `merge_result_workflow_failed` keeps the verdict from `mergeable`",
+            "**Report every resolution under its lease.**",
+        ],
+    );
+}

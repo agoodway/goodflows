@@ -64,6 +64,30 @@ decisions:
     by: user
     why: "Accepted recommendation: Without this, the person says yes in the conversation and then again on the item; and the server raises items only for needs_review globs and driven features, so the skill's rule still catches the rest"
     rejected: [keep both asks, drop the skill's own rule in server mode]
+  - id: D9
+    question: What happens to a resolution that needs a yes when the report finds the server lacks the route?
+    answer: "The skill only learns that the server lacks the route from cr lease resolution, which needs a merged commit. So with a server it commits in the temporary worktree, reports, and on an older server keeps the resolution, discards that commit with the worktree, and stops for the person's yes as it would have before the commit"
+    by: agent
+    why: "Found while building: the route check lives in the CLI (D3), so the skill cannot know before committing, and a commit in the temporary worktree is never pushed or kept, so the stop is the same one the rules without a server record give"
+    rejected: [check the route in the skill before committing (the skill has no route check of its own)]
+  - id: D10
+    question: Which merge_conflict_resolved reasons keep gf-change-merge from pushing?
+    answer: "Only a merge_conflict_resolved reason whose item is unanswered or answered other than approve. The skill finds the item in goodflows cr review by kind and subject and decides on the verdict's state and the review packet, never on the reason being listed"
+    by: agent
+    why: "Found while building: the server keeps listing a merge_conflict_resolved reason after its item is answered approve (verdict state mergeable, review 2 of 2 cleared, in QA scenario 6 step 3), so a rule on the listed reason alone would never merge an approved resolution, against D7"
+    rejected: [stop on any listed merge_conflict_resolved reason]
+  - id: D11
+    question: What does cr lease resolution do with a resolved path that is not UTF-8?
+    answer: "It exits 1 and sends nothing, like the other refusals, and says to merge the target into the branch by hand"
+    by: agent
+    why: "Found while building: the server takes paths as JSON strings, so a path git prints that is not UTF-8 cannot be reported as it is, and sending a lossy name would report a path the commit does not have"
+    rejected: [send the path with its invalid bytes replaced]
+  - id: D12
+    question: What does cr lease resolution do in a partial clone?
+    answer: "It fetches, in one batch from the promisor remote, the blobs the merge and the diff read: the paths both sides changed, the paths either side added or deleted, and the parents' and the commit's versions of the resolved paths (with several merge bases, every file either side changed). When the remote cannot supply them, it exits 1, sends nothing and says to check that the remote can be reached"
+    by: agent
+    why: "Found while building: the merge runs in a temporary repository without config (A2), which borrows the objects but cannot fetch a blob a partial clone lacks, so the CLI fetches them first, and only the ones the merge reads"
+    rejected: [carry the promisor remote config into the temporary repository (its URL may need the user's credential and proxy config), fetch both versions of every file either side changed (thousands of blobs for a one-file conflict)]
 left_to_builder:
   - "The text of each message, with the bar that each names the lease, commit or head at fault and what to do next"
   - "The fields of the success event beyond the server's response, as long as --json prints the response's lease_id, change_request, head, base, commit, paths, patch_id and reported_at"
