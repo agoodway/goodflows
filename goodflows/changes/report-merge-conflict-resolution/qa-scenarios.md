@@ -45,10 +45,16 @@ scenarios:
     priority: must
     covers:
       - capability: "change-merge"
-        requirement: "A committed resolution is reported before the merge result is graded"
+        requirement: "A resolution is reported before the merge result is graded"
         implied: true
       - capability: "change-merge"
         requirement: "The resolution reasons are handled before the push"
+        implied: true
+      - capability: "change-merge"
+        requirement: "Only a resolution of review-gated paths or Must-covered code stops for a person"
+        implied: true
+      - capability: "change-merge"
+        requirement: "A stopped resolution is kept and reapplied on a yes"
         implied: true
   - id: 7
     name: "A missing required workflow on the merged commit is run, then the merge lands"
@@ -69,36 +75,40 @@ Run these against an isolated GoodFlows Web server at or after goodflows_web b66
 
 1. Acquire a lease, merge the head onto the base in a scratch worktree, resolve the conflict in `notes/plan.txt`, commit it as M, and run `goodflows cr lease resolution <lease id> --commit M --json`.
    - Expect: exit 0, one `merge_resolution` event whose `commit` is M's full SHA and `paths` is `["notes/plan.txt"]`.
-   - Expect: its `patch_id` equals `git patch-id --stable` computed by hand on the diff from `git merge-tree --write-tree <M^1> <M^2>` to M, limited to `notes/plan.txt`.
-2. Run the same command on a commit with one parent.
+   - Expect: its `patch_id` equals the one this hand pipeline prints, with `P1` and `P2` the full SHAs of M's parents: `T=$(git -c merge.conflictStyle=merge merge-tree --write-tree P1 P2 | head -1); git -c diff.noprefix=false diff --no-color --no-ext-diff --no-textconv --no-renames --src-prefix=a/ --dst-prefix=b/ $T M -- notes/plan.txt | sed -E 's/^-(<<<<<<<|>>>>>>>) .*/-\1/' | git patch-id --stable`.
+2. Run the same command again with `GIT_CONFIG_GLOBAL` pointing at a file that sets `merge.conflictStyle=zdiff3`, `diff.noprefix=true` and `color.diff=always`.
+   - Expect: the same `patch_id`.
+3. Run the same command on a commit with one parent.
    - Expect: exit 1 and no request to the resolution route in the server log.
 
 ### 2. The same resolution reported twice gets the same patch_id (Must)
 
-1. Release the lease, acquire again on the same base, rebuild the same resolution as a new commit M2 with a different author date, and report it.
+1. Release the lease, acquire again on the same base, rebuild the same resolution as a new commit M2 with different `GIT_AUTHOR_DATE` and `GIT_COMMITTER_DATE`, and report it.
    - Expect: M2's `patch_id` equals M's, and its `commit` differs.
+2. Release, push a commit to `main` that touches only another file, acquire again on that newer base, rebuild the same resolution of `notes/plan.txt` as M3, and report it.
+   - Expect: M3's `patch_id` equals M's.
 
 ### 3. An older server leads to unsupported, not a 404 (Must)
 
 1. Run `goodflows cr lease resolution <id> --commit M --json` against the `old-server` stub.
-   - Expect: exit 1, error code `unsupported`, and the stub's log shows no `PUT` request.
+   - Expect: exit 1, a message that the server is older than this command, and the stub's log shows no `PUT` request.
 
 ### 4. Refusals are named (Must)
 
 1. Report under a released lease, then under a lease whose change request got a new head.
-   - Expect: exit 1 with code `lease_not_active`, then exit 1 with code `stale_head` and the current head in the message.
+   - Expect: exit 1 with a message naming the lease as not active, then exit 1 with a message naming the stale head and the current head.
 
 ### 5. A needs_review heartbeat refusal says so (Must)
 
 1. Hold a lease, make the verdict `needs_review` (add a needs_review `[[paths]]` glob the head touches), and run `goodflows cr lease heartbeat <id> --json`.
-   - Expect: exit 1 with code `needs_review`, and a second heartbeat reports `lease_not_active`.
+   - Expect: exit 1 with a message that the verdict needs review and the server released the lease, and a second heartbeat reports the lease as not active.
 
 ### 6. gf-change-merge reports before grading and stops on merge_conflict_resolved (Must)
 
 1. Add `[[paths]] glob = "scripts/**" outcome = "needs_review"`, answer the head's path item, make the conflict in `scripts/build.sh`, and ask the agent to merge.
-   - Expect: the server's events show `merge_resolution_reported` before any merge-result run upload, the agent stops and points to gf-change-land, `main` is unchanged, and the lease is released.
+   - Expect: the agent does not ask in the conversation before committing; the server's events show `merge_resolution_reported` before any merge-result run upload; the agent keeps the resolution under `.goodflows/merge/<number>/`, stops and points to gf-change-land; `main` is unchanged, and the lease is released.
 2. Approve the `merge_conflict_resolved` item and ask the agent to merge again.
-   - Expect: the new report has the same `patch_id`, the item stays answered, and `main` gets the merge commit.
+   - Expect: the agent reapplies the kept resolution from `.goodflows/merge/<number>/`, the new report has the same `patch_id`, the item stays answered, and `main` gets the merge commit.
 
 ### 7. A missing required workflow on the merged commit is run, then the merge lands (Must)
 
