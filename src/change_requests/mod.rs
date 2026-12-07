@@ -640,6 +640,24 @@ pub enum LeaseCommand {
         /// The lease id cr lease acquire printed
         lease_id: String,
     },
+    /// Report the conflict resolution a merge commit holds, under the lease it was merged under
+    #[command(
+        after_help = "Computes the resolved paths and their patch id from the merge commit and
+its two parents (git 2.38 or later), whatever the git config says. Needs a
+server whose /api/v1/openapi describes PUT .../merge-leases/{lease_id}/resolution.
+
+Examples:
+  goodflows cr lease resolution 7c0e --commit 3f2a9c1          # report merge commit 3f2a9c1
+  goodflows cr lease resolution 7c0e --commit 3f2a9c1 --json   # print the stored report as JSON
+  goodflows cr verdict -n 42                  # read the verdict the report changed"
+    )]
+    Resolution {
+        /// The lease id cr lease acquire printed
+        lease_id: String,
+        /// The merge commit that holds the resolution
+        #[arg(long, value_name = "REV")]
+        commit: String,
+    },
 }
 
 #[derive(Subcommand, Debug)]
@@ -1759,6 +1777,7 @@ fn command_name(command: &CrCommand) -> &'static str {
             LeaseCommand::Acquire { .. } => "lease acquire",
             LeaseCommand::Heartbeat { .. } => "lease heartbeat",
             LeaseCommand::Release { .. } => "lease release",
+            LeaseCommand::Resolution { .. } => "lease resolution",
         },
         CrCommand::Defect { .. } => "defect",
         CrCommand::Webhooks { command } => match command {
@@ -2723,7 +2742,17 @@ async fn lease(ctx: &Ctx<'_>, command: &LeaseCommand) -> Result<u8> {
                 .post(&["merge-leases", lease_id, "heartbeat"], Body::None)
                 .await
                 .map_err(|e| {
-                    explain_conflict(e, |errors| lease_not_active(ctx, lease_id, errors))
+                    explain_conflict(e, |errors| {
+                        lease_not_active(ctx, lease_id, errors).or_else(|| {
+                            (errors["error"] == "needs_review").then(|| {
+                                format!(
+                                    "{} failed: the verdict of lease {}'s change request needs review (needs_review), so the server released the lease; answer the review (goodflows cr review), then acquire again with goodflows cr lease acquire",
+                                    ctx.api.command(),
+                                    crate::output::visible(lease_id)
+                                )
+                            })
+                        })
+                    })
                 })?;
             ("heartbeat", body)
         }
@@ -2739,9 +2768,88 @@ async fn lease(ctx: &Ctx<'_>, command: &LeaseCommand) -> Result<u8> {
                 json!({"data": {"id": lease_id, "state": "released"}}),
             )
         }
+        LeaseCommand::Resolution { lease_id, commit } => {
+            return resolution(ctx, lease_id, commit).await;
+        }
     };
     let lease = data(response, "lease")?;
     ctx.emit(json!({"type": "merge_lease", "action": action, "lease": lease}))
+        .await?;
+    Ok(0)
+}
+
+/// `cr lease resolution`: compute the resolution, check the server has the
+/// route, and `PUT` it under the lease.
+async fn resolution(ctx: &Ctx<'_>, lease_id: &str, revision: &str) -> Result<u8> {
+    let command = ctx.api.command();
+    let resolution = ctx
+        .git
+        .resolution(revision)
+        .await
+        .map_err(|e| anyhow!("{command} failed: {e:#}"))?;
+    if !ctx
+        .api
+        .describes("put", "/merge-leases/{lease_id}/resolution")
+        .await?
+    {
+        bail!(
+            "{command} failed: the server is older than this command (its /api/v1/openapi does not describe PUT .../merge-leases/{{lease_id}}/resolution); nothing was sent, so the server has no record of the resolution in {}; merge under the rules for a resolution without a server record, or upgrade the server",
+            resolution.commit
+        );
+    }
+    let commit = &resolution.commit;
+    let lease = crate::output::visible(lease_id);
+    let response = ctx
+        .api
+        .send(
+            Method::PUT,
+            &["merge-leases", lease_id, "resolution"],
+            &[],
+            Body::Json(json!({"commit": commit, "paths": resolution.paths, "patch_id": resolution.patch_id})),
+        )
+        .await
+        .map_err(|e| {
+            let Some(http) = e.downcast_ref::<HttpError>() else {
+                return e;
+            };
+            let errors = &http.body["errors"];
+            let reason = match (http.status, errors["error"].as_str()) {
+                (409, Some("lease_not_active")) => format!(
+                    "lease {lease} is no longer active (unknown, released or expired); acquire a new one with goodflows cr lease acquire"
+                ),
+                (409, Some("stale_head")) => format!(
+                    "lease {lease} was taken for an earlier head of its change request, which is now {}; the resolution in {commit} was not recorded; acquire a lease at that head, merge again and report again",
+                    quoted(&errors["head"])
+                ),
+                (413, _) => format!(
+                    "the report of {commit} ({} paths) is larger than the server accepts; nothing was recorded; the resolution is too large to report, so merge the target into the branch by hand and push it with goodflows cr push",
+                    resolution.paths.len()
+                ),
+                (422, _) => {
+                    let fields: Vec<String> = errors
+                        .as_object()
+                        .into_iter()
+                        .flatten()
+                        .map(|(field, messages)| {
+                            let messages: Vec<String> = match messages.as_array() {
+                                Some(list) => list.iter().map(quoted).collect(),
+                                None => vec![quoted(messages)],
+                            };
+                            format!("{}: {}", crate::output::visible(field), messages.join(", "))
+                        })
+                        .collect();
+                    format!(
+                        "the server refused the report of {commit}: {}; nothing was recorded; when the field is paths, a resolved path breaks the server's rules, so merge the target into the branch by hand and push it with goodflows cr push; otherwise upgrade goodflows and report again",
+                        if fields.is_empty() { "no field named".to_owned() } else { fields.join("; ") }
+                    )
+                }
+                _ => return e,
+            };
+            anyhow!("{command} failed: {reason}")
+        })?
+        .1;
+    let stored = data(response, "lease resolution")?;
+    ctx.emit(json!({"type": "merge_resolution", "resolution": stored}))
         .await?;
     Ok(0)
 }

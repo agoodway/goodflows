@@ -6,6 +6,7 @@
 
 use anyhow::{anyhow, bail, Context, Result};
 use serde_json::{json, Value};
+use std::collections::{BTreeSet, HashMap};
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use tokio::process::Command;
@@ -315,6 +316,448 @@ impl Git {
             .then(|| Some(id.to_owned()))
     }
 
+    /// The conflict resolution `revision` holds: the paths where the merge
+    /// commit differs from the automatic merge of its first and second
+    /// parent, and the `git patch-id --stable` of that diff with the
+    /// conflict markers' labels removed. Every option that changes the
+    /// automatic merge or the patch text is pinned, so the id is the one
+    /// git's defaults give whatever the user's config says.
+    pub async fn resolution(&self, revision: &str) -> Result<Resolution> {
+        let commit = self.resolve(revision).await?;
+        let version = self.output(&["version"]).await?;
+        if !at_least_2_38(&version) {
+            bail!(
+                "{} is older than 2.38, which cr lease resolution needs for git merge-tree --write-tree; nothing was sent; upgrade git and report again",
+                crate::output::visible(version.trim())
+            );
+        }
+        let scratch = self.scratch_repository().await?;
+        let scratch = scratch.path();
+        let listed = self
+            .isolated(
+                scratch,
+                &["rev-list", "--no-walk", "--parents", &commit, "--"],
+            )
+            .output()
+            .await
+            .context("could not run git")?;
+        if !listed.status.success() {
+            bail!(
+                "git rev-list {commit} failed: {}; nothing was sent",
+                crate::output::visible(String::from_utf8_lossy(&listed.stderr).trim())
+            );
+        }
+        let listed = String::from_utf8_lossy(&listed.stdout);
+        let parents: Vec<&str> = listed.split_whitespace().skip(1).collect();
+        let [first, second] = parents[..] else {
+            bail!(
+                "commit {commit} has {} parent{}; cr lease resolution reports only a merge commit with two parents; nothing was sent; pass the full SHA of the merge commit that holds the resolution with --commit",
+                parents.len(),
+                if parents.len() == 1 { "" } else { "s" }
+            );
+        };
+        let promisor = self.promisor().await;
+        if let Some(remote) = &promisor {
+            self.prefetch_merge(remote, first, second).await?;
+        }
+        let merged = self
+            .isolated(
+                scratch,
+                &[
+                    "-c",
+                    "merge.conflictStyle=merge",
+                    "-c",
+                    "merge.renames=true",
+                    "-c",
+                    "merge.directoryRenames=conflict",
+                    "-c",
+                    "merge.renameLimit=7000",
+                    "-c",
+                    "merge.renormalize=false",
+                    "-c",
+                    "core.attributesFile=/dev/null",
+                    "-c",
+                    "core.bigFileThreshold=512m",
+                    "merge-tree",
+                    "--write-tree",
+                    first,
+                    second,
+                ],
+            )
+            .output()
+            .await
+            .context("could not run git")?;
+        // merge-tree exits 1 when the merge has conflicts.
+        if !matches!(merged.status.code(), Some(0 | 1)) {
+            bail!(
+                "git merge-tree --write-tree {first} {second} failed: {}; nothing was sent{}",
+                crate::output::visible(String::from_utf8_lossy(&merged.stderr).trim()),
+                match &promisor {
+                    Some(remote) => format!(
+                        "; this partial clone may lack trees the merge reads, so run git fetch --refetch --filter=blob:none {}, then report again",
+                        crate::output::visible(remote)
+                    ),
+                    None => String::new(),
+                }
+            );
+        }
+        let stdout = String::from_utf8_lossy(&merged.stdout);
+        let tree = stdout.lines().next().unwrap_or_default().to_owned();
+        let pinned = [
+            "-c",
+            "core.attributesFile=/dev/null",
+            "-c",
+            "core.bigFileThreshold=512m",
+            "-c",
+            "core.quotePath=true",
+            "-c",
+            "diff.suppressBlankEmpty=false",
+            "-c",
+            "diff.noprefix=false",
+            "-c",
+            "diff.mnemonicPrefix=false",
+            "diff",
+            "--no-color",
+            "--no-ext-diff",
+            "--no-textconv",
+            "--no-renames",
+            "--no-relative",
+            "--ignore-submodules=none",
+        ];
+        // In a partial clone, read the commit's changes against each parent
+        // in this repository first, which fetches the trees the scratch
+        // repository needs and gives the blobs to fetch once `paths` is known.
+        let mut sides = Vec::new();
+        if promisor.is_some() {
+            for parent in [first, second] {
+                sides.push(self.changes(parent, &commit).await?);
+            }
+        }
+        let names = self
+            .isolated(
+                scratch,
+                &[&pinned[..], &["--name-only", "-z", &tree, &commit, "--"]].concat(),
+            )
+            .output()
+            .await
+            .context("could not run git")?;
+        if !names.status.success() {
+            bail!(
+                "git diff {tree} {commit} failed: {}; nothing was sent",
+                crate::output::visible(String::from_utf8_lossy(&names.stderr).trim())
+            );
+        }
+        let names = String::from_utf8(names.stdout)
+            .map_err(|_| anyhow!("commit {commit} differs from the automatic merge of its parents in a path that is not UTF-8, which the server cannot take; nothing was sent; merge the target into the branch by hand and push it with goodflows cr push"))?;
+        let paths: Vec<String> = names
+            .split('\0')
+            .filter(|p| !p.is_empty())
+            .map(str::to_owned)
+            .collect();
+        if paths.is_empty() {
+            bail!(
+                "commit {commit} holds no conflict resolution: it equals the automatic merge of its parents; nothing was sent, and there is nothing to report, so go on without reporting"
+            );
+        }
+        if paths.len() > MAX_FILES {
+            bail!(
+                "commit {commit} differs from the automatic merge of its parents in {} paths; the server takes at most {MAX_FILES}; nothing was sent; the resolution is too large to report, so merge the target into the branch by hand and push it with goodflows cr push",
+                paths.len()
+            );
+        }
+        if let Some(remote) = &promisor {
+            let mut wanted = BTreeSet::new();
+            for side in &sides {
+                for path in &paths {
+                    if let Some((old, new)) = side.get(path.as_bytes()) {
+                        wanted.extend(old.iter().chain(new).cloned());
+                    }
+                }
+            }
+            self.fetch_missing(remote, wanted).await?;
+        }
+        // The diff of every differing path is the diff limited to `paths`.
+        let patch = self
+            .isolated(
+                scratch,
+                &[
+                    &pinned[..],
+                    &[
+                        "--diff-algorithm=myers",
+                        "--indent-heuristic",
+                        "--unified=3",
+                        "--inter-hunk-context=0",
+                        "--src-prefix=a/",
+                        "--dst-prefix=b/",
+                        "--submodule=short",
+                        &tree,
+                        &commit,
+                        "--",
+                    ],
+                ]
+                .concat(),
+            )
+            .output()
+            .await
+            .context("could not run git")?;
+        if !patch.status.success() {
+            bail!(
+                "git diff {tree} {commit} failed: {}; nothing was sent",
+                crate::output::visible(String::from_utf8_lossy(&patch.stderr).trim())
+            );
+        }
+        let patch_id = self
+            .stable_patch_id(scratch, &unlabeled(&patch.stdout))
+            .await?;
+        Ok(Resolution {
+            commit,
+            paths,
+            patch_id,
+        })
+    }
+
+    /// The promisor remote of a partial clone, or `None` for a full clone.
+    async fn promisor(&self) -> Option<String> {
+        let config = self
+            .try_output(&[
+                "config",
+                "--get-regexp",
+                r"^(extensions\.partialclone|remote\..*\.promisor)$",
+            ])
+            .await?;
+        let mut remote = None;
+        for line in config.lines() {
+            let (key, value) = line.split_once(' ').unwrap_or((line, ""));
+            if key == "extensions.partialclone" && !value.is_empty() {
+                return Some(value.to_owned());
+            }
+            if !matches!(
+                value.to_ascii_lowercase().as_str(),
+                "false" | "no" | "off" | "0"
+            ) {
+                remote = key
+                    .strip_prefix("remote.")
+                    .and_then(|k| k.strip_suffix(".promisor"))
+                    .map(str::to_owned)
+                    .or(remote);
+            }
+        }
+        remote
+    }
+
+    /// In a partial clone, fetch the blobs `git merge-tree` reads, so the
+    /// scratch repository, which has no promisor remote, finds them through
+    /// its alternates. With one merge base, merge-tree reads only the paths
+    /// both sides changed and, for rename detection, the paths either side
+    /// added or deleted. With several, it first merges the bases, so every
+    /// file either side changed since any base is fetched.
+    async fn prefetch_merge(&self, remote: &str, first: &str, second: &str) -> Result<()> {
+        let bases = self
+            .try_output(&["merge-base", "--all", first, second])
+            .await
+            .unwrap_or_default();
+        let bases: Vec<&str> = bases.split_whitespace().collect();
+        let mut wanted = BTreeSet::new();
+        if let [base] = bases[..] {
+            let ours = self.changes(base, first).await?;
+            let theirs = self.changes(base, second).await?;
+            for (side, other) in [(&ours, &theirs), (&theirs, &ours)] {
+                for (path, (old, new)) in side {
+                    if other.contains_key(path) || old.is_none() || new.is_none() {
+                        wanted.extend(old.iter().chain(new).cloned());
+                    }
+                }
+            }
+        } else {
+            for base in bases {
+                for side in [first, second] {
+                    for (old, new) in self.changes(base, side).await?.values() {
+                        wanted.extend(old.iter().chain(new).cloned());
+                    }
+                }
+            }
+        }
+        self.fetch_missing(remote, wanted).await
+    }
+
+    /// The paths that differ between two tree-ishes, each with its blob id
+    /// on either side (`None` when added, deleted, a submodule or a tree).
+    /// Reads no blob; in a partial clone git fetches the trees it lacks.
+    async fn changes(&self, from: &str, to: &str) -> Result<HashMap<Vec<u8>, Blobs>> {
+        let output = self
+            .command(&[
+                "diff-tree",
+                "-r",
+                "-z",
+                "--no-renames",
+                "--no-abbrev",
+                from,
+                to,
+                "--",
+            ])
+            .output()
+            .await
+            .context("could not run git")?;
+        if !output.status.success() {
+            bail!(
+                "this partial clone could not read the trees of {from} and {to}: {}; nothing was sent; check that its promisor remote can be reached and report again",
+                crate::output::visible(String::from_utf8_lossy(&output.stderr).trim())
+            );
+        }
+        let blob = |mode: &str, id: &str| {
+            matches!(mode, "100644" | "100755" | "120000").then(|| id.to_owned())
+        };
+        let mut changes = HashMap::new();
+        let mut fields = output.stdout.split(|&b| b == 0);
+        while let (Some(meta), Some(path)) = (fields.next(), fields.next()) {
+            let meta = String::from_utf8_lossy(meta);
+            let parts: Vec<&str> = meta.trim_start_matches(':').split(' ').collect();
+            if let [old_mode, new_mode, old, new, ..] = parts[..] {
+                changes.insert(path.to_vec(), (blob(old_mode, old), blob(new_mode, new)));
+            }
+        }
+        Ok(changes)
+    }
+
+    /// Fetch, in one batch from `remote`, each of `wanted` this repository
+    /// lacks, as git's own lazy fetch of a partial clone does.
+    async fn fetch_missing(&self, remote: &str, wanted: BTreeSet<String>) -> Result<()> {
+        if wanted.is_empty() {
+            return Ok(());
+        }
+        let ids: String = wanted.iter().map(|id| format!("{id}\n")).collect();
+        let mut check = self.command(&["cat-file", "--batch-check=%(objectname)"]);
+        check.env("GIT_NO_LAZY_FETCH", "1");
+        let checked = with_input(check, ids.into_bytes()).await?;
+        if !checked.status.success() {
+            bail!(
+                "git cat-file failed: {}; nothing was sent",
+                crate::output::visible(String::from_utf8_lossy(&checked.stderr).trim())
+            );
+        }
+        let missing: String = String::from_utf8_lossy(&checked.stdout)
+            .lines()
+            .filter_map(|line| line.strip_suffix(" missing"))
+            .map(|id| format!("{id}\n"))
+            .collect();
+        if missing.is_empty() {
+            return Ok(());
+        }
+        let fetch = self.command(&[
+            "-c",
+            "fetch.negotiationAlgorithm=noop",
+            "fetch",
+            remote,
+            "--no-tags",
+            "--no-write-fetch-head",
+            "--recurse-submodules=no",
+            "--filter=blob:none",
+            "--stdin",
+        ]);
+        let fetched = with_input(fetch, missing.into_bytes()).await?;
+        if !fetched.status.success() {
+            bail!(
+                "this partial clone could not fetch the files the merge reads from its promisor remote {}: {}; nothing was sent; check that the remote can be reached and report again",
+                crate::output::visible(remote),
+                crate::output::visible(String::from_utf8_lossy(&fetched.stderr).trim())
+            );
+        }
+        Ok(())
+    }
+
+    /// An empty bare repository in a temporary directory that borrows this
+    /// repository's objects through `objects/info/alternates`. Commands run
+    /// there read none of the repository's own config, `info/attributes`,
+    /// `.gitattributes`, replace refs or grafts.
+    async fn scratch_repository(&self) -> Result<tempfile::TempDir> {
+        let objects = self
+            .output(&[
+                "rev-parse",
+                "--path-format=absolute",
+                "--git-path",
+                "objects",
+            ])
+            .await?;
+        let format = self.output(&["rev-parse", "--show-object-format"]).await?;
+        let scratch = tempfile::tempdir().context("could not create a temporary directory")?;
+        let init = self
+            .isolated(
+                scratch.path(),
+                &[
+                    "init",
+                    "-q",
+                    "--bare",
+                    "--template=",
+                    &format!("--object-format={}", format.trim()),
+                    ".",
+                ],
+            )
+            .env_remove("GIT_DIR")
+            .output()
+            .await
+            .context("could not run git")?;
+        if !init.status.success() {
+            bail!(
+                "git init failed: {}; nothing was sent",
+                crate::output::visible(String::from_utf8_lossy(&init.stderr).trim())
+            );
+        }
+        let info = scratch.path().join("objects/info");
+        std::fs::create_dir_all(&info)
+            .and_then(|()| std::fs::write(info.join("alternates"), format!("{}\n", objects.trim())))
+            .context("could not write the temporary repository's alternates")?;
+        Ok(scratch)
+    }
+
+    /// A git command in the scratch repository `dir` that reads no config
+    /// but its own and no `GIT_*` variable of this process, such as
+    /// `GIT_CONFIG_PARAMETERS` or `GIT_DIFF_OPTS`, so a setting with no flag
+    /// to pin it, such as a merge or diff driver, comes from git's defaults.
+    fn isolated(&self, dir: &Path, args: &[&str]) -> Command {
+        let mut command = self.command(args);
+        for (name, _) in std::env::vars_os() {
+            if name.to_string_lossy().starts_with("GIT_") {
+                command.env_remove(name);
+            }
+        }
+        command
+            .current_dir(dir)
+            .env("GIT_DIR", dir)
+            .env("GIT_CONFIG_GLOBAL", "/dev/null")
+            .env("GIT_CONFIG_NOSYSTEM", "1")
+            .env("GIT_ATTR_NOSYSTEM", "1")
+            .env("GIT_OPTIONAL_LOCKS", "0");
+        command
+    }
+
+    /// `git patch-id --stable` of `patch`, or `None` when git prints no id.
+    async fn stable_patch_id(&self, scratch: &Path, patch: &[u8]) -> Result<Option<String>> {
+        let command = self.isolated(
+            scratch,
+            &["-c", "patchid.verbatim=false", "patch-id", "--stable"],
+        );
+        let output = with_input(command, patch.to_vec()).await?;
+        if !output.status.success() {
+            bail!(
+                "git patch-id failed: {}; nothing was sent",
+                crate::output::visible(String::from_utf8_lossy(&output.stderr).trim())
+            );
+        }
+        let printed = String::from_utf8_lossy(&output.stdout);
+        let Some(id) = printed.split_whitespace().next() else {
+            return Ok(None);
+        };
+        if !(matches!(id.len(), 40 | 64)
+            && id.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f')))
+        {
+            bail!(
+                "git patch-id printed {:?}, not a patch id; nothing was sent",
+                crate::output::visible(id)
+            );
+        }
+        Ok(Some(id.to_owned()))
+    }
+
     /// The files changed between two commits, with rename detection, each
     /// with its object id at `to` unless deleted or a submodule.
     async fn changed_files(&self, from: &str, to: &str) -> Result<Vec<Value>> {
@@ -349,6 +792,74 @@ impl Git {
         }
         Ok(files)
     }
+}
+
+/// A changed path's blob ids before and after.
+type Blobs = (Option<String>, Option<String>);
+
+/// Run `command` with `input` on its stdin and collect its output.
+async fn with_input(mut command: Command, input: Vec<u8>) -> Result<std::process::Output> {
+    use tokio::io::AsyncWriteExt;
+    let mut child = command
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .context("could not run git")?;
+    let mut stdin = child.stdin.take().context("could not run git")?;
+    let writer = tokio::spawn(async move {
+        let written = stdin.write_all(&input).await;
+        drop(stdin);
+        written
+    });
+    let output = child
+        .wait_with_output()
+        .await
+        .context("could not run git")?;
+    writer
+        .await
+        .context("could not run git")?
+        .context("could not write to git")?;
+    Ok(output)
+}
+
+/// What `cr lease resolution` reports.
+pub struct Resolution {
+    pub commit: String,
+    pub paths: Vec<String>,
+    pub patch_id: Option<String>,
+}
+
+/// Whether `git version` printed 2.38 or later.
+fn at_least_2_38(version: &str) -> bool {
+    let mut numbers = version
+        .trim()
+        .strip_prefix("git version ")
+        .unwrap_or_default()
+        .split(|c: char| !c.is_ascii_digit())
+        .map(|n| n.parse::<u64>().unwrap_or(0));
+    let major = numbers.next().unwrap_or(0);
+    let minor = numbers.next().unwrap_or(0);
+    (major, minor) >= (2, 38)
+}
+
+/// The patch with the label removed from every removed line that starts a
+/// conflict marker: `-<<<<<<< <label>` becomes `-<<<<<<<`, and the same for
+/// `>>>>>>>`. The labels name the parents, so the same resolution on a newer
+/// base keeps its id.
+fn unlabeled(patch: &[u8]) -> Vec<u8> {
+    let mut out = Vec::with_capacity(patch.len());
+    for line in patch.split_inclusive(|&b| b == b'\n') {
+        if line.starts_with(b"-<<<<<<< ") || line.starts_with(b"->>>>>>> ") {
+            out.extend_from_slice(&line[..8]);
+            if line.ends_with(b"\n") {
+                out.push(b'\n');
+            }
+        } else {
+            out.extend_from_slice(line);
+        }
+    }
+    out
 }
 
 pub struct ClaimsPath {

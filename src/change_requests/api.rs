@@ -128,10 +128,21 @@ impl Api {
     }
 
     /// Whether the server's `/api/v1/openapi` describes `method` on a path
-    /// ending in `suffix`, such as `post` on `/review/reapply`.
+    /// ending in `suffix`, such as `post` on `/review/reapply`. A `404` for
+    /// the document itself is a server that describes no route.
     pub async fn describes(&self, method: &str, suffix: &str) -> Result<bool> {
         let url = self.target.api("/api/v1/openapi");
-        let (_, spec) = self.json(self.exchange(Method::GET, url, Body::None).await?)?;
+        // A server that does not serve the document at all describes nothing.
+        let spec = match self.json(self.exchange(Method::GET, url, Body::None).await?) {
+            Ok((_, spec)) => spec,
+            Err(e)
+                if e.downcast_ref::<HttpError>()
+                    .is_some_and(|e| e.status == 404) =>
+            {
+                return Ok(false)
+            }
+            Err(e) => return Err(e),
+        };
         Ok(spec["paths"].as_object().is_some_and(|paths| {
             paths
                 .iter()

@@ -3076,3 +3076,556 @@ fn reapply_names_refused_items_and_the_new_head() {
         stderr(&output)
     );
 }
+
+/// A git that reports `version` as 2.37.1, older than `merge-tree
+/// --write-tree`, and runs the real git for everything else.
+fn git_older_than_2_38(p: &Project) -> String {
+    let dir = p.dir.join(".goodflows/old-git");
+    std::fs::create_dir_all(&dir).unwrap();
+    let real = std::process::Command::new("sh")
+        .args(["-c", "command -v git"])
+        .output()
+        .unwrap();
+    let real = String::from_utf8(real.stdout).unwrap();
+    std::fs::write(
+        dir.join("git"),
+        format!(
+            "#!/bin/sh\ncase \"$1\" in version|--version) echo 'git version 2.37.1'; exit 0;; esac\nexec {} \"$@\"\n",
+            real.trim()
+        ),
+    )
+    .unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(dir.join("git"), std::fs::Permissions::from_mode(0o755)).unwrap();
+    }
+    format!(
+        "{}:{}",
+        dir.display(),
+        std::env::var("PATH").unwrap_or_default()
+    )
+}
+
+/// The resolution of `notes/plan.txt` the merge commits below share.
+const RESOLVED_PLAN: &str = "one\ntwo (branch and main)\nthree\nfour\nfive\n";
+
+/// `main` and `feat/login` changed the same line of `notes/plan.txt`.
+/// `.gitattributes` names a merge driver only a user's config defines.
+fn conflicting_branches() -> Project {
+    let p = Project::new(CONFIG);
+    git(&p, &["init", "-q", "-b", "main"]);
+    std::fs::create_dir_all(p.dir.join("notes")).unwrap();
+    std::fs::write(
+        p.dir.join("notes/plan.txt"),
+        "one\ntwo\nthree\nfour\nfive\n",
+    )
+    .unwrap();
+    std::fs::write(p.dir.join("other.txt"), "a\n").unwrap();
+    std::fs::write(p.dir.join(".gitattributes"), "*.txt merge=keepours\n").unwrap();
+    std::fs::write(p.dir.join(".gitignore"), ".goodflows/\n").unwrap();
+    git(&p, &["add", "."]);
+    git(&p, &["commit", "-q", "-m", "base"]);
+    git(&p, &["checkout", "-q", "-b", "feat/login"]);
+    std::fs::write(
+        p.dir.join("notes/plan.txt"),
+        "one\ntwo (branch)\nthree\nfour\nfive\n",
+    )
+    .unwrap();
+    git(&p, &["commit", "-q", "-am", "branch"]);
+    git(&p, &["checkout", "-q", "main"]);
+    std::fs::write(
+        p.dir.join("notes/plan.txt"),
+        "one\ntwo (main)\nthree\nfour\nfive\n",
+    )
+    .unwrap();
+    git(&p, &["commit", "-q", "-am", "main"]);
+    p
+}
+
+/// Merges `feat/login` onto `base` on a detached HEAD, resolves the
+/// conflict as [`RESOLVED_PLAN`] and returns the merge commit.
+fn resolve_merge(p: &Project, base: &str, date: &str) -> String {
+    git(p, &["checkout", "-q", "--detach", base]);
+    let merged = std::process::Command::new("git")
+        .args(["-c", "user.name=T", "-c", "user.email=t@example.com"])
+        .args(["merge", "-q", "--no-ff", "-m", "merge", "feat/login"])
+        .current_dir(&p.dir)
+        .env("GIT_CONFIG_GLOBAL", "/dev/null")
+        .output()
+        .unwrap();
+    assert!(!merged.status.success(), "the merge conflicts");
+    std::fs::write(p.dir.join("notes/plan.txt"), RESOLVED_PLAN).unwrap();
+    git(p, &["add", "notes/plan.txt"]);
+    let committed = std::process::Command::new("git")
+        .args(["-c", "user.name=T", "-c", "user.email=t@example.com"])
+        .args(["commit", "-q", "--no-edit"])
+        .current_dir(&p.dir)
+        .env("GIT_AUTHOR_DATE", date)
+        .env("GIT_COMMITTER_DATE", date)
+        .output()
+        .unwrap();
+    assert!(committed.status.success(), "{}", stderr(&committed));
+    git(p, &["rev-parse", "HEAD"])
+}
+
+/// The patch_id of qa-scenarios' hand pipeline, under git's defaults.
+fn hand_patch_id(p: &Project, merged: &str) -> String {
+    let script = r#"set -e
+M=$1
+P1=$(git rev-parse "$M^1"); P2=$(git rev-parse "$M^2")
+T=$(git -c merge.conflictStyle=merge merge-tree --write-tree $P1 $P2 | head -1)
+git -c diff.noprefix=false diff --no-color --no-ext-diff --no-textconv --no-renames --src-prefix=a/ --dst-prefix=b/ $T $M -- notes/plan.txt | sed -E 's/^-(<<<<<<<|>>>>>>>) .*/-\1/' | git patch-id --stable"#;
+    let output = std::process::Command::new("sh")
+        .args(["-c", script, "sh", merged])
+        .current_dir(&p.dir)
+        .env("GIT_CONFIG_GLOBAL", "/dev/null")
+        .env("GIT_CONFIG_NOSYSTEM", "1")
+        .output()
+        .unwrap();
+    assert!(output.status.success(), "{}", stderr(&output));
+    let id = String::from_utf8(output.stdout).unwrap();
+    let id = id.split(' ').next().unwrap().to_owned();
+    assert_eq!(id.len(), 40, "{id}");
+    id
+}
+
+/// A server that describes the resolution route when `describes`, and
+/// answers each report with `reply`.
+fn resolution_server(
+    describes: bool,
+    reply: impl Fn(&Request) -> Reply + Send + Sync + 'static,
+) -> Mock {
+    Mock::start(
+        move |r: &Request, _| match (r.method.as_str(), r.path.as_str()) {
+            ("GET", "/api/v1/openapi") => {
+                let mut paths = json!({"/api/v1/projects/{project}/merge-leases/{lease_id}/heartbeat": {"post": {}}});
+                if describes {
+                    paths["/api/v1/projects/{project}/merge-leases/{lease_id}/resolution"] =
+                        json!({"put": {}});
+                }
+                ok(json!({"paths": paths}))
+            }
+            ("PUT", "/api/v1/projects/goodcases/merge-leases/7c0e/resolution") => reply(r),
+            (method, path) => panic!("unexpected {method} {path}"),
+        },
+    )
+}
+
+/// Stores the report as the server does and returns it.
+fn store_resolution(r: &Request) -> Reply {
+    let body = r.json();
+    ok(json!({"data": {
+        "lease_id": "7c0e", "change_request": 7, "head": "a".repeat(40), "base": "b".repeat(40),
+        "commit": body["commit"], "paths": body["paths"], "patch_id": body["patch_id"],
+        "reported_at": "2026-12-06T10:00:00Z"}}))
+}
+
+fn report_resolution(p: &Project, mock: &Mock, commit: &str, env: &[(&str, &str)]) -> Output {
+    let mut command = p.command();
+    for (name, value) in env {
+        command.env(name, value);
+    }
+    command
+        .env("GOODFLOWS_URL", &mock.url)
+        .env("GOODFLOWS_API_KEY", "sk_test")
+        .args([
+            "cr",
+            "lease",
+            "resolution",
+            "7c0e",
+            "--commit",
+            commit,
+            "--json",
+        ])
+        .output()
+        .unwrap()
+}
+
+#[test]
+fn lease_resolution_reports_the_paths_and_patch_id_of_the_hand_pipeline_whatever_the_config() {
+    let p = conflicting_branches();
+    let base = git(&p, &["rev-parse", "main"]);
+    let merged = resolve_merge(&p, &base, "2026-12-01T10:00:00Z");
+    let expected = hand_patch_id(&p, &merged);
+    let mock = resolution_server(true, store_resolution);
+
+    let output = report_resolution(&p, &mock, &merged[..12], &[]);
+    success(&output);
+    let event = last_event(&output);
+    assert_eq!(event["type"], "merge_resolution");
+    let resolution = &event["resolution"];
+    assert_eq!(resolution["commit"], merged);
+    assert_eq!(resolution["paths"], json!(["notes/plan.txt"]));
+    assert_eq!(resolution["patch_id"], expected);
+    for key in ["lease_id", "change_request", "head", "base", "reported_at"] {
+        assert!(!resolution[key].is_null(), "{key}: {event}");
+    }
+    let put = mock.requests().pop().unwrap();
+    assert_eq!(
+        put.json(),
+        json!({"commit": merged, "paths": ["notes/plan.txt"], "patch_id": expected})
+    );
+
+    // A user config that changes every part of the pipeline when not
+    // pinned, and a merge driver that would keep one side.
+    let hostile = p.dir.join(".goodflows/gitconfig");
+    std::fs::create_dir_all(hostile.parent().unwrap()).unwrap();
+    std::fs::write(
+        &hostile,
+        "[merge]\n\tconflictStyle = zdiff3\n[merge \"keepours\"]\n\tdriver = true\n\
+         [diff]\n\tnoprefix = true\n\talgorithm = patience\n\tcontext = 1\n\texternal = /bin/false\n\
+         \tmnemonicPrefix = true\n\tinterHunkContext = 5\n\
+         [color]\n\tdiff = always\n[core]\n\tquotePath = true\n[patchid]\n\tverbatim = true\n",
+    )
+    .unwrap();
+    let hostile = hostile.to_str().unwrap();
+    let output = report_resolution(&p, &mock, &merged, &[("GIT_CONFIG_GLOBAL", hostile)]);
+    success(&output);
+    assert_eq!(last_event(&output)["resolution"]["patch_id"], expected);
+    // The same settings in the repository's own config, which every git
+    // command reads, are pinned too.
+    let local = p.dir.join(".goodflows/local-gitconfig");
+    let attributes = p.dir.join(".goodflows/attributes");
+    std::fs::write(&attributes, "*.txt binary\n").unwrap();
+    std::fs::write(
+        &local,
+        format!(
+            "[merge]\n\tconflictStyle = diff3\n\trenormalize = true\n\
+             [diff]\n\tnoprefix = true\n\talgorithm = histogram\n\tcontext = 0\n\texternal = /bin/false\n\
+             \tmnemonicPrefix = true\n\tinterHunkContext = 5\n\tsuppressBlankEmpty = true\n\
+             [color]\n\tdiff = always\n[core]\n\tquotePath = false\n\tattributesFile = {}\n\
+             [patchid]\n\tverbatim = true\n",
+            attributes.display()
+        ),
+    )
+    .unwrap();
+    git(&p, &["config", "include.path", local.to_str().unwrap()]);
+    let output = report_resolution(&p, &mock, &merged, &[("GIT_CONFIG_GLOBAL", hostile)]);
+    git(&p, &["config", "--unset", "include.path"]);
+    success(&output);
+    assert_eq!(last_event(&output)["resolution"]["patch_id"], expected);
+
+    // Settings no flag pins: drivers in the repository's config, which the
+    // committed `*.txt merge=keepours` or info/attributes select, the big
+    // file threshold, info/attributes itself, and git's environment.
+    let info = p.dir.join(".git/info");
+    std::fs::create_dir_all(&info).unwrap();
+    type Pairs<'a> = &'a [(&'a str, &'a str)];
+    let cases: [(Pairs, &str, Pairs); 6] = [
+        (&[("merge.keepours.driver", "true")], "", &[]),
+        (&[("diff.foo.binary", "true")], "*.txt diff=foo\n", &[]),
+        (&[], "*.txt -diff\n", &[]),
+        (&[("core.bigFileThreshold", "1")], "", &[]),
+        (
+            &[],
+            "",
+            &[("GIT_CONFIG_PARAMETERS", "'merge.keepours.driver'='true'")],
+        ),
+        (&[], "", &[("GIT_DIFF_OPTS", "--unified=0")]),
+    ];
+    for (config, attributes, env) in cases {
+        for (key, value) in config {
+            git(&p, &["config", key, value]);
+        }
+        std::fs::write(info.join("attributes"), attributes).unwrap();
+        let output = report_resolution(&p, &mock, &merged, env);
+        for (key, _) in config {
+            git(&p, &["config", "--unset", key]);
+        }
+        success(&output);
+        assert_eq!(
+            last_event(&output)["resolution"]["patch_id"],
+            expected,
+            "{config:?} {attributes:?} {env:?}"
+        );
+    }
+    std::fs::remove_file(info.join("attributes")).unwrap();
+
+    // The same resolution rebuilt at another time, and on a newer base
+    // that leaves the resolved file alone, gets the same patch_id.
+    let again = resolve_merge(&p, &base, "2026-12-03T12:00:00Z");
+    assert_ne!(again, merged);
+    git(&p, &["checkout", "-q", "main"]);
+    std::fs::write(p.dir.join("other.txt"), "b\n").unwrap();
+    git(&p, &["commit", "-q", "-am", "other"]);
+    let newer = git(&p, &["rev-parse", "main"]);
+    let rebased = resolve_merge(&p, &newer, "2026-12-04T12:00:00Z");
+    for commit in [&again, &rebased] {
+        let output = report_resolution(&p, &mock, commit, &[]);
+        success(&output);
+        let resolution = &last_event(&output)["resolution"];
+        assert_eq!(resolution["commit"], **commit);
+        assert_eq!(resolution["patch_id"], expected);
+    }
+    assert_eq!(hand_patch_id(&p, &rebased), expected);
+}
+
+#[test]
+fn lease_resolution_fetches_the_blobs_a_partial_clone_lacks() {
+    let p = conflicting_branches();
+    // The target also changed a file the branch left alone, which the
+    // merge never reads.
+    let untouched = git(&p, &["rev-parse", "main:other.txt"]);
+    std::fs::write(p.dir.join("other.txt"), "b\n").unwrap();
+    git(&p, &["commit", "-q", "-am", "other"]);
+    let base = git(&p, &["rev-parse", "main"]);
+    let merged = resolve_merge(&p, &base, "2026-12-01T10:00:00Z");
+    let expected = hand_patch_id(&p, &merged);
+    git(&p, &["branch", "merged", &merged]);
+    git(&p, &["config", "uploadpack.allowFilter", "true"]);
+    git(&p, &["config", "uploadpack.allowAnySHA1InWant", "true"]);
+    let clone = Project::new(CONFIG);
+    let dir = clone.dir.join("clone");
+    let url = format!("file://{}", p.dir.display());
+    let cloned = std::process::Command::new("git")
+        .args(["clone", "-q", "--no-checkout", "--filter=blob:none", &url])
+        .arg(&dir)
+        .output()
+        .unwrap();
+    assert!(cloned.status.success(), "{}", stderr(&cloned));
+    let clone = Project { dir };
+    std::fs::write(clone.dir.join("goodflows.toml"), CONFIG).unwrap();
+    let missing = git(
+        &clone,
+        &["rev-list", "--objects", "--missing=print", "--all"],
+    );
+    assert!(missing.lines().any(|l| l.starts_with('?')), "{missing}");
+
+    let mock = resolution_server(true, store_resolution);
+    let output = report_resolution(&clone, &mock, &merged, &[]);
+    success(&output);
+    let resolution = &last_event(&output)["resolution"];
+    assert_eq!(resolution["paths"], json!(["notes/plan.txt"]));
+    assert_eq!(resolution["patch_id"], expected);
+    let missing = git(
+        &clone,
+        &["rev-list", "--objects", "--missing=print", "--all"],
+    );
+    assert!(
+        missing.lines().any(|l| l == format!("?{untouched}")),
+        "only the blobs the merge reads are fetched:\n{missing}"
+    );
+}
+
+#[test]
+fn lease_resolution_in_a_treeless_clone_of_a_criss_cross_merge_says_to_fetch_the_trees() {
+    let p = conflicting_branches();
+    let commit = |message: &str, path: &str, text: &str| {
+        std::fs::write(p.dir.join(path), text).unwrap();
+        git(&p, &["add", path]);
+        git(&p, &["commit", "-q", "-m", message]);
+    };
+    // Two branches that merge each other give the final merge two merge
+    // bases, so merge-tree first merges the bases against their own base.
+    git(&p, &["checkout", "-q", "-b", "cc1", "main"]);
+    git(&p, &["branch", "cc2"]);
+    commit("y1", "y.txt", "p\nq\nr\n");
+    git(&p, &["checkout", "-q", "cc2"]);
+    commit("z2", "z.txt", "p\nQ2\nr\n");
+    let first = git(&p, &["rev-parse", "cc1"]);
+    git(&p, &["checkout", "-q", "cc1"]);
+    git(&p, &["merge", "-q", "--no-edit", "cc2"]);
+    git(&p, &["checkout", "-q", "cc2"]);
+    git(&p, &["merge", "-q", "--no-edit", &first]);
+    git(&p, &["checkout", "-q", "cc1"]);
+    commit("one", "y.txt", "p\nONE\nr\n");
+    git(&p, &["checkout", "-q", "cc2"]);
+    commit("two", "y.txt", "p\nTWO\nr\n");
+    let conflicted = std::process::Command::new("git")
+        .args(["-c", "user.name=T", "-c", "user.email=t@example.com"])
+        .args(["merge", "-q", "cc1"])
+        .current_dir(&p.dir)
+        .env("GIT_CONFIG_GLOBAL", "/dev/null")
+        .output()
+        .unwrap();
+    assert!(!conflicted.status.success(), "the merge conflicts");
+    commit("merged", "y.txt", "p\nONETWO\nr\n");
+    let merged = git(&p, &["rev-parse", "HEAD"]);
+    let bases = git(&p, &["merge-base", "--all", "HEAD^1", "HEAD^2"]);
+    assert_eq!(bases.lines().count(), 2, "{bases}");
+    git(&p, &["config", "uploadpack.allowFilter", "true"]);
+    git(&p, &["config", "uploadpack.allowAnySHA1InWant", "true"]);
+
+    let clone = Project::new(CONFIG);
+    let dir = clone.dir.join("clone");
+    let url = format!("file://{}", p.dir.display());
+    let cloned = std::process::Command::new("git")
+        .args(["clone", "-q", "--no-checkout", "--filter=tree:0", &url])
+        .arg(&dir)
+        .output()
+        .unwrap();
+    assert!(cloned.status.success(), "{}", stderr(&cloned));
+    let clone = Project { dir };
+    std::fs::write(clone.dir.join("goodflows.toml"), CONFIG).unwrap();
+
+    let mock = resolution_server(true, |_| panic!("no report"));
+    let output = report_resolution(&clone, &mock, &merged, &[]);
+    assert_eq!(output.status.code(), Some(1), "{}", stdout(&output));
+    let event = last_event(&output);
+    assert_eq!(event["code"], "runtime");
+    let message = event["message"].as_str().unwrap();
+    assert!(
+        message.contains("merge-tree")
+            && message.contains("nothing was sent")
+            && message
+                .ends_with("run git fetch --refetch --filter=blob:none origin, then report again"),
+        "{message}"
+    );
+    assert!(mock.requests().is_empty());
+}
+
+#[test]
+fn lease_resolution_refuses_what_is_not_a_resolution_and_sends_nothing() {
+    let p = conflicting_branches();
+    let base = git(&p, &["rev-parse", "main"]);
+    let merged = resolve_merge(&p, &base, "2026-12-01T10:00:00Z");
+    let mock = resolution_server(true, |_| panic!("no report"));
+
+    let refused = |commit: &str, env: &[(&str, &str)]| {
+        let output = report_resolution(&p, &mock, commit, env);
+        assert_eq!(output.status.code(), Some(1), "{}", stdout(&output));
+        let event = last_event(&output);
+        assert_eq!(event["code"], "runtime");
+        event["message"].as_str().unwrap().to_owned()
+    };
+    let one_parent = refused(&base, &[]);
+    assert!(
+        one_parent.contains("has 1 parent")
+            && one_parent.contains("nothing was sent")
+            && one_parent.contains("pass the full SHA of the merge commit"),
+        "{one_parent}"
+    );
+    // A merge commit equal to the automatic merge holds no resolution.
+    git(&p, &["checkout", "-q", "--detach", &base]);
+    std::fs::write(p.dir.join(".gitattributes"), "").unwrap();
+    git(&p, &["commit", "-q", "-am", "no driver"]);
+    git(&p, &["checkout", "-q", "-b", "clean"]);
+    std::fs::write(p.dir.join("other.txt"), "c\n").unwrap();
+    git(&p, &["commit", "-q", "-am", "other"]);
+    git(&p, &["checkout", "-q", "--detach", "HEAD~1"]);
+    git(&p, &["merge", "-q", "--no-ff", "-m", "clean", "clean"]);
+    let clean = git(&p, &["rev-parse", "HEAD"]);
+    let message = refused(&clean, &[]);
+    assert!(
+        message.contains("holds no conflict resolution")
+            && message.contains("nothing was sent")
+            && message.contains("go on without reporting"),
+        "{message}"
+    );
+    let message = refused(&merged, &[("PATH", &git_older_than_2_38(&p))]);
+    assert!(
+        message.contains("2.38") && message.contains("nothing was sent"),
+        "{message}"
+    );
+    assert!(mock.requests().is_empty());
+}
+
+#[test]
+fn lease_resolution_says_an_older_server_lacks_the_route_and_sends_nothing() {
+    let p = conflicting_branches();
+    let base = git(&p, &["rev-parse", "main"]);
+    let merged = resolve_merge(&p, &base, "2026-12-01T10:00:00Z");
+    // One server's document lacks the route; the other serves no document.
+    let without_route = resolution_server(false, |_| panic!("no report"));
+    let without_document =
+        Mock::start(
+            |r: &Request, _| match (r.method.as_str(), r.path.as_str()) {
+                ("GET", "/api/v1/openapi") => Reply::Status(
+                    404,
+                    vec![],
+                    json!({"errors": {"detail": "Not Found"}}).to_string(),
+                ),
+                (method, path) => panic!("unexpected {method} {path}"),
+            },
+        );
+    for mock in [&without_route, &without_document] {
+        let output = report_resolution(&p, mock, &merged, &[]);
+        assert_eq!(output.status.code(), Some(1));
+        let event = last_event(&output);
+        assert_eq!(event["code"], "runtime");
+        let message = event["message"].as_str().unwrap();
+        assert!(
+            message
+                .starts_with("cr lease resolution failed: the server is older than this command")
+                && message.contains("nothing was sent")
+                && message.ends_with("or upgrade the server"),
+            "{message}"
+        );
+        let sent: Vec<_> = mock
+            .requests()
+            .iter()
+            .map(|r| format!("{} {}", r.method, r.path))
+            .collect();
+        assert_eq!(sent, ["GET /api/v1/openapi"]);
+    }
+}
+
+#[test]
+fn lease_resolution_names_each_refusal() {
+    let p = conflicting_branches();
+    let base = git(&p, &["rev-parse", "main"]);
+    let merged = resolve_merge(&p, &base, "2026-12-01T10:00:00Z");
+    let refusal = |status: u16, body: Value| {
+        let mock = resolution_server(true, move |_| {
+            Reply::Status(status, vec![], body.to_string())
+        });
+        let output = report_resolution(&p, &mock, &merged, &[]);
+        assert_eq!(output.status.code(), Some(1));
+        let event = last_event(&output);
+        assert_eq!(event["code"], "runtime");
+        event["message"].as_str().unwrap().to_owned()
+    };
+    assert_eq!(
+        refusal(409, json!({"errors": {"error": "lease_not_active", "detail": "x"}})),
+        "cr lease resolution failed: lease 7c0e is no longer active (unknown, released or expired); acquire a new one with goodflows cr lease acquire"
+    );
+    let head = "f".repeat(40);
+    let stale = refusal(
+        409,
+        json!({"errors": {"error": "stale_head", "head": head, "detail": "x"}}),
+    );
+    assert!(
+        stale.starts_with("cr lease resolution failed: lease 7c0e")
+            && stale.contains(&format!("which is now {head}")),
+        "{stale}"
+    );
+    let large = refusal(413, json!({"errors": {"detail": "Request body too large"}}));
+    assert!(
+        large.contains("larger than the server accepts")
+            && large.contains(&merged)
+            && large.contains("merge the target into the branch by hand"),
+        "{large}"
+    );
+    let invalid = refusal(
+        422,
+        json!({"errors": {"patch_id": ["is invalid"], "paths[0]": ["has a control character"]}}),
+    );
+    assert!(
+        invalid.contains("patch_id: is invalid")
+            && invalid.contains("paths[0]: has a control character")
+            && invalid.contains("merge the target into the branch by hand"),
+        "{invalid}"
+    );
+}
+
+#[test]
+fn lease_heartbeat_refused_for_review_says_the_server_released_the_lease() {
+    let p = checkout();
+    let mock = Mock::start(|_, _| {
+        Reply::Status(
+            409,
+            vec![],
+            json!({"errors": {"error": "needs_review", "detail": "The verdict needs review"}})
+                .to_string(),
+        )
+    });
+    let output = run(&p, &mock, &["cr", "lease", "heartbeat", "7c0e", "--json"]);
+    assert_eq!(output.status.code(), Some(1));
+    let event = last_event(&output);
+    assert_eq!(event["code"], "runtime");
+    assert_eq!(
+        event["message"],
+        "cr lease heartbeat failed: the verdict of lease 7c0e's change request needs review (needs_review), so the server released the lease; answer the review (goodflows cr review), then acquire again with goodflows cr lease acquire"
+    );
+}
