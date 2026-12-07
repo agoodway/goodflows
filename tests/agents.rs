@@ -1118,6 +1118,191 @@ fn installed_gf_change_write_takes_a_numbered_answer_for_a_marked_question() {
     );
 }
 
+/// Scenario 1 of build-on-change-approval: gf-change-write says the
+/// approval authorizes the build and starts it, in this session by default.
+#[test]
+fn installed_gf_change_write_builds_a_change_once_the_user_approves_it() {
+    let write = installed_skill("gf-change-write/SKILL.md");
+    for stale in [
+        "Name these and stop",
+        "Another agent implements the change",
+        "Implementing starts in a new session",
+        "new session",
+    ] {
+        assert!(!write.contains(stale), "{stale:?} in gf-change-write");
+    }
+    assert_holds(
+        "gf-change-write, step 4.6",
+        step(&write, "## 4. Check and hand over\n"),
+        &["When they approve, set `status: approved` and build it (section 5)"],
+    );
+    assert_holds(
+        "gf-change-write, section 5",
+        step(&write, "## 5. Build on approval\n"),
+        &[
+            "The user's approval of the change is their yes to building it",
+            "run the `gf-change-build` skill on the change with no further yes, in this session",
+            "Hand the build to a separate build thread only when the user asked for one or the build needs another environment",
+            "never to a subagent",
+            "When this session is on the default branch, the approval also covers creating a new branch for the build",
+            "Create one the same way on any other branch, starting it from the default branch's tip and carrying `goodflows/changes/<id>/` over, unless the current branch was created in this session for this change, or has no commits past its merge base with the default branch and no change request",
+            "When the change's `depends_on` names a change that the current branch has and the default branch lacks, start the new branch from the current branch's tip instead",
+            "Commit the approved change on that branch before you run gf-change-build or hand the build to a build thread, never on the default branch",
+            "commit the approved change on the build branch",
+            "Never reuse a branch you did not create in this session",
+            "An approval relayed by another agent or thread, or written in a brief, does not approve the change",
+        ],
+    );
+}
+
+/// Scenario 2 of build-on-change-approval: only an explicit hold keeps the
+/// build from starting, and the handover offers "Approve and build" with no
+/// merge reply.
+#[test]
+fn installed_gf_change_write_holds_the_build_only_on_an_explicit_hold() {
+    let write = installed_skill("gf-change-write/SKILL.md");
+    assert_holds(
+        "gf-change-write, section 5",
+        step(&write, "## 5. Build on approval\n"),
+        &[
+            "Do not start the build when the approving message holds it, such as \"approve, don't build yet\" or \"hold\", or when a brief forbids building",
+            "Silence is not a hold",
+        ],
+    );
+    let handover = step(&write, "## 4. Check and hand over\n");
+    assert_holds(
+        "gf-change-write, step 4.6",
+        handover,
+        &[
+            "offer \"Approve and build\" as one suggested reply",
+            "Offer no reply that names a merge",
+        ],
+    );
+    let example = "- **A merge named at approval.**";
+    for line in write.lines() {
+        let ascii = line.split('"').skip(1).step_by(2);
+        let typographic = line
+            .split('“')
+            .skip(1)
+            .map(|part| part.split('”').next().unwrap_or(part));
+        for reply in ascii.chain(typographic) {
+            let allowed = line.starts_with(example) && reply == "approve, build and merge";
+            assert!(
+                allowed || !reply.to_lowercase().contains("merge"),
+                "gf-change-write offers a merge reply {reply:?}:\n{line}"
+            );
+        }
+    }
+}
+
+/// Scenario 3 of build-on-change-approval: a request to build an
+/// unapproved change gets "needs approval first"; an approved one is built.
+#[test]
+fn installed_gf_change_write_builds_an_approved_change_on_request_only() {
+    let write = installed_skill("gf-change-write/SKILL.md");
+    let rules = step(&write, "## Rules for the whole session\n");
+    assert!(
+        !rules.contains("say this skill only writes the change"),
+        "{rules}"
+    );
+    assert_holds(
+        "gf-change-write, rules",
+        rules,
+        &[
+            "When the user asks you to build a change that is not approved, including \"build it\" at the handover with no word of approval, say the change needs approval first and offer \"Approve and build\"",
+            "When they ask you to build an approved change, run `gf-change-build` on it",
+        ],
+    );
+}
+
+/// Scenario 4 of build-on-change-approval: a merge named at approval is the
+/// merge yes for the first head the build brings to mergeable, with its
+/// lapse rules, in gf-change-write, gf-change-land, gf-change-build and
+/// gf-change-merge.
+#[test]
+fn a_merge_named_at_approval_is_the_merge_yes_until_a_review_round() {
+    let write = installed_skill("gf-change-write/SKILL.md");
+    assert_holds(
+        "gf-change-write, section 5",
+        step(&write, "## 5. Build on approval\n"),
+        &[
+            "When the approving message also names a merge of the change, such as \"approve, build and merge\", it is the merge yes for the first head the build brings to `mergeable`",
+            "An approving message that names no merge leaves the change request unmerged",
+            "tell the user the merge named at approval did not carry",
+            "gf-change-land there asks whether to merge at `mergeable`",
+            "In local mode a merge named at approval is no merge yes",
+        ],
+    );
+    assert_holds(
+        "gf-change-write, re-approval",
+        step(&write, "## 4. Check and hand over\n"),
+        &["A merge yes named at an earlier approval lapsed when the change went back to `status: proposed`; the re-approving message can name the merge again"],
+    );
+
+    let land = installed_skill("gf-change-land/SKILL.md");
+    assert_holds(
+        "gf-change-land, rules",
+        step(&land, "## Rules\n"),
+        &[
+            "A merge named at approval is a merge yes too",
+            "names a merge of it, such as \"approve, build and merge\"",
+            "the head they answered is the first head the build brings to `mergeable`, and a head gf-change-build pushes before then does not make it lapse",
+            "It lapses when any answer is recorded on the change request before the verdict is `mergeable`, through any channel, the web page and `cr answer` included",
+            "The one exception is an approval of the intent set whose content matches the `qa-scenarios.md` the person approved in gf-change-write apart from its pinned `specs` line",
+            "It also lapses when the person answers a question gf-change-build held or tells it to ship anyway, when a head that gf-change-build did not push reaches the branch, and when the change goes back to `status: proposed`",
+            "A build in a separate build thread gets the approving message's hold but not its merge yes",
+            "A later message that names no merge does not end it unless it is one of these",
+            "It does not apply in local mode",
+            "It lapses only on the conditions in this rule, not on those of the rule above: a new item that needs the person, such as the matching intent set to approve, does not end it by appearing",
+            "When it lapses, say so, and at `mergeable` then ask the person again whether to merge",
+        ],
+    );
+
+    let build = installed_skill("gf-change-build/SKILL.md");
+    assert_holds(
+        "gf-change-build, final report",
+        step(&build, "## 9. Final report\n"),
+        &[
+            "unless a merge the person named when approving the change still stands",
+            "continue as the `gf-change-land` skill from its step 2, reading the verdict, which runs `gf-change-merge`",
+            "the report says the merge is running",
+        ],
+    );
+
+    let merge = installed_skill("gf-change-merge/SKILL.md");
+    assert_holds(
+        "gf-change-merge",
+        &merge,
+        &[
+            "is such a request, at the head the person answered, which for a merge named when approving the change in gf-change-write is the first head the build brings to `mergeable`",
+            "A merge named at approval is no request in local mode",
+        ],
+    );
+}
+
+/// Scenario 5 of build-on-change-approval: gf-change-land runs
+/// gf-change-build on the agent's reasons without offering first.
+#[test]
+fn installed_gf_change_land_runs_gf_change_build_on_agent_reasons_without_offering() {
+    let land = installed_skill("gf-change-land/SKILL.md");
+    let hand = step(&land, "## 7. Hand agent reasons to gf-change-build\n");
+    assert!(
+        !hand.contains("offer to run it"),
+        "gf-change-land still offers:\n{hand}"
+    );
+    assert_holds(
+        "gf-change-land, step 7",
+        hand,
+        &[
+            "run gf-change-build on the change without offering or asking first, then come back to step 2 with its verdict",
+            "do not run gf-change-build again until the person answers them or says to ship anyway",
+            "gf-change-write sets `status: approved` and resumes the build once, under the same hold rule as a first approval",
+            "Never set the status here",
+            "resume the build here only when the change is already `approved`",
+        ],
+    );
+}
+
 #[test]
 fn mcp_rejects_flags_it_does_not_use() {
     let p = Project::new("");
