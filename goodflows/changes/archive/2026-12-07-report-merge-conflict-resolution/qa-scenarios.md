@@ -2,7 +2,7 @@
 format: qa-scenarios/2
 source: intent
 change: "report-merge-conflict-resolution"
-specs: bda2cf72cf765805f752b5d25c1abf6d8108e0ab
+specs: 14ff835346103d8942257e8ee77a706e5e9f0c51
 review: null
 scenarios:
   - id: 1
