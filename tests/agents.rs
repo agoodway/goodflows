@@ -1544,6 +1544,95 @@ fn installed_gf_change_merge_heartbeat_loop_stops_on_needs_review_without_retryi
     assert!(failed.contains("HTTP 502"), "{failed}");
 }
 
+/// Scenarios 1 to 5 of run-full-gate-on-every-merge-commit: the installed
+/// gf-change-merge runs the full check gate on every merge commit, resolved
+/// or not, before any merge-result drive, checks the lease right after it,
+/// runs none on a fast-forward, and records a passed gate in kept.json so a
+/// reused kept commit skips it. Local mode keeps its own gate.
+#[test]
+fn installed_gf_change_merge_gates_every_merge_commit_before_any_drive() {
+    let p = Project::new("");
+    success(&install(&p, &[], &[]));
+    let skill = p.read(".agents/skills/gf-change-merge/SKILL.md");
+    let grade = section(&skill, "## 5. Grade the merge result");
+    let unresolved = grade.find("**Without a resolution**").unwrap();
+    let resolved = grade.find("**After a resolution**").unwrap();
+    let unresolved = &grade[unresolved..resolved];
+    // Scenarios 1 and 2: a clean merge commit runs the gate before it is
+    // driven or pushed.
+    let gate = unresolved
+        .find("on a merge commit, run item 1's check gate and its lease check first")
+        .expect("a clean merge commit runs the gate first");
+    let drive = unresolved.find("drive each set whose").unwrap();
+    assert!(gate < drive, "the gate comes before the drive");
+    assert_holds(
+        "SKILL.md, step 5 without a resolution",
+        unresolved,
+        &["`mergeable` with no reasons: on a merge commit, run item 1's check gate and its lease check, then go to step 6; a fast-forward skips to step 6."],
+    );
+    let gate = grade.find("**Run the full check gate.**").unwrap();
+    let lease = grade
+        .find("**Then check the lease**")
+        .expect("step 5 checks the lease after the gate");
+    let drive = grade
+        .find("**Grade the Must scenarios on this commit.**")
+        .unwrap();
+    assert!(
+        gate < lease && lease < drive,
+        "the lease check sits between the gate and the drives"
+    );
+    assert_holds(
+        "SKILL.md, step 5",
+        grade,
+        &[
+            // Scenarios 1 to 3.
+            "Every merge commit gets the full check gate (item 1 below) before any merge-result drive and before the push, with or without a resolution; a fast-forward gets none",
+            "On every merge commit, resolved or not; a fast-forward runs none.",
+            "A missing `run-ci` skill, a failed check or `blocked` is a conflict stop (the end of step 4's \"Resolve a conflict\"), whether or not the merge resolved a conflict.",
+            "Never rerun, skip, weaken or reconfigure a check to get a pass.",
+            "add no upload of your own",
+            "into `<repo>/.goodflows/merge/<number>/gate/<merged sha>/`",
+            // Each merge commit's gate keeps its logs apart, and no earlier
+            // run that still needs uploading is removed.
+            "Each merge commit's gate gets its own folder, so a report names only this commit's logs; folders from earlier merge commits stay as they are, and a folder already there for this commit is renamed to `<merged sha>.<n>/` first, so no run that still needs uploading is lost.",
+            "The gate has no time limit beyond what `run-ci-<app>` and its checks set",
+            // Scenario 4.
+            "before any merge-result drive, whether the gate ran or was skipped: the loop is alive, and `goodflows cr lease heartbeat <lease id> --json` succeeds",
+            "send it once more after 5 s",
+            "is a lost lease: no merge-result run is driven or uploaded on it",
+            "except a failure that names `needs_review`, which stops as the heartbeat rule says",
+            // Scenario 5.
+            "When `KEPT` is set and `kept.json`'s `gate` is the merged commit, the gate already passed on this exact commit: skip the full check gate, but still run any workflow a `merge_result_workflow_missing` reason names",
+            "\"person\": {\"<source>\": \"<run folder>\", ...}, \"gate\": \"<full sha>\"}",
+            "`gate` is the merged commit when the full check gate passed on it",
+            "any rewrite for the same merged commit keeps an existing `gate`, and one for another merged commit drops it",
+            "A `kept.json` without `gate` is in this shape",
+        ],
+    );
+    assert_holds(
+        "SKILL.md, step 4",
+        section(&skill, "## 4. Merge locally"),
+        &[
+            "A `kept.json` without `gate` is in that shape, not an older one",
+            "a check gate failure on any merge commit, resolved or not",
+            "name the check and its log under `.goodflows/merge/<number>/gate/<merged sha>/` (or `gate.md`)",
+            "say to check whether the target's own CI already fails that check, so the fix goes to the target first",
+            "A missing `run-ci-<app>` or `verify-<app>` skill: a person adds it (the create-ci-skill and gs-create-verification-skill skills write them)",
+        ],
+    );
+    assert_holds(
+        "SKILL.md, rules",
+        section(&skill, "## Rules"),
+        &["sends one heartbeat of its own right after the check gate"],
+    );
+    // N3: local mode still runs its own gate on every merge.
+    assert_holds(
+        "SKILL.md, local mode",
+        section(&skill, "## Local mode"),
+        &["In `<tmp>`, in one fresh subagent, run the repository's full check gate through its `run-ci-<app>` skill, then drive the Must scenarios"],
+    );
+}
+
 /// Scenarios 6 and 7 of report-merge-conflict-resolution: the installed
 /// gf-change-merge reports a resolution before the gate and the
 /// merge-result runs, stops on merge_conflict_resolved for gf-change-land,

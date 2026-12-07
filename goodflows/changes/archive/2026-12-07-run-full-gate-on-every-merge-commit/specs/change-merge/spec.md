@@ -5,8 +5,8 @@ Refs: D1, D2, D3, D6, D9, D11, G1, A1
 Outside local mode, whenever the merged commit is a merge commit rather than the head SHA, gf-change-merge SHALL run the repository's full check gate on it through its `run-ci-<app>` skill, unless "A kept merged commit keeps its gate result" lets it skip the gate, before any merge-result drive and before the push, with or without a conflict resolution, and SHALL add no upload of the gate's runs beyond what `run-ci-<app>` does. A failed check, a blocked gate, or a missing `run-ci-<app>` skill SHALL release the lease and stop the merge with the target unchanged, and the report SHALL name the failed check or the missing skill; for a failed check it SHALL say to check whether the target's own CI already fails it. A failing check SHALL never be rerun or skipped to get a pass. A fast-forward SHALL run no gate.
 
 ### Requirement: The lease is checked right after the gate
-Refs: D4, D7, A2
-After the gate returns and before any merge-result drive, gf-change-merge SHALL check the heartbeat loop and heartbeat the lease once itself; a dead loop, a `heartbeat-failed` file or a heartbeat that fails again after one retry SHALL be handled as a lost lease, a failure naming `needs_review` as the needs_review stop, and no merge-result run SHALL be driven or uploaded on that lease.
+Refs: D4, D7, D12, D13, A2
+After the gate returns, or is skipped for a reused kept merged commit, and before any merge-result drive, gf-change-merge SHALL check the heartbeat loop and heartbeat the lease once itself, retrying once after 5 s only a heartbeat that failed with no answer from the server; a dead loop, a `heartbeat-failed` file, a heartbeat the server refused, or a second failure with no answer SHALL be handled as a lost lease, a failure naming `needs_review` as the needs_review stop, and no merge-result run SHALL be driven or uploaded on that lease.
 
 ### Requirement: A kept merged commit keeps its gate result
 Refs: D5, D8

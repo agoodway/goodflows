@@ -1,7 +1,7 @@
 ---
 format: goodflows-change/1
 id: run-full-gate-on-every-merge-commit
-status: approved
+status: archived
 size: small
 door: two_way
 capabilities: [change-merge]
@@ -69,6 +69,18 @@ decisions:
     by: agent
     why: "Found by the builder check: a fixed limit would stop slow suites the repository considers healthy; other change requests already wait on slot_taken up to the holder's expiry"
     rejected: [a fixed gate timeout, reusing a pass on a rebuilt merge commit with the same tree]
+  - id: D12
+    question: Which failures of the heartbeat right after the gate get the one retry?
+    answer: "Only a failure with no answer from the server, such as a timeout or a lost connection, is sent again after 5 s. A heartbeat the server refused is a lost lease at once, and one naming needs_review is the needs_review stop, with no retry"
+    by: agent
+    why: "Found while building: the requirement said a heartbeat that fails again after one retry, which read as retrying every failure; D7 retries only a failure with no answer, and retrying a needs_review refusal would only return lease_not_active and hide why the server released the lease"
+    rejected: [retry every failure once, as the loop does for failures other than needs_review]
+  - id: D13
+    question: Is the lease checked before the drives when a reused kept merged commit skips the gate?
+    answer: "Yes. The same check runs whether the gate ran or was skipped: the loop, one heartbeat, and the same handling of a lost lease or needs_review"
+    by: agent
+    why: "Found while building: the requirement said only after the gate returns, so it said nothing of a skipped gate, where a lease lost while waiting would still reach the drives and their uploads (A2)"
+    rejected: [check the lease only after a gate that ran]
   - id: D6
     question: Does the skill upload the gate's runs, or does the server learn of them some other way?
     answer: "run-ci-<app> uploads the gate's runs as the repository's [reporting] settings say; the skill adds no upload of its own"
