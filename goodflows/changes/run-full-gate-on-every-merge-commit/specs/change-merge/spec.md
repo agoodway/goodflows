@@ -1,8 +1,8 @@
 ## ADDED Requirements
 
 ### Requirement: Every merge commit passes the full check gate before the push
-Refs: D1, D2, D3, D6, D9, G1, A1
-Outside local mode, whenever the merged commit is a merge commit rather than the head SHA, gf-change-merge SHALL run the repository's full check gate on it through its `run-ci-<app>` skill, unless "A kept merged commit keeps its gate result" lets it skip the gate, before any merge-result drive and before the push, with or without a conflict resolution, and SHALL add no upload of the gate's runs beyond what `run-ci-<app>` does. A failed check, a blocked gate, or a missing `run-ci-<app>` skill SHALL release the lease and stop the merge with the target unchanged, and the report SHALL name the failed check or the missing skill. A fast-forward SHALL run no gate.
+Refs: D1, D2, D3, D6, D9, D11, G1, A1
+Outside local mode, whenever the merged commit is a merge commit rather than the head SHA, gf-change-merge SHALL run the repository's full check gate on it through its `run-ci-<app>` skill, unless "A kept merged commit keeps its gate result" lets it skip the gate, before any merge-result drive and before the push, with or without a conflict resolution, and SHALL add no upload of the gate's runs beyond what `run-ci-<app>` does. A failed check, a blocked gate, or a missing `run-ci-<app>` skill SHALL release the lease and stop the merge with the target unchanged, and the report SHALL name the failed check or the missing skill; for a failed check it SHALL say to check whether the target's own CI already fails it. A failing check SHALL never be rerun or skipped to get a pass. A fast-forward SHALL run no gate.
 
 ### Requirement: The lease is checked right after the gate
 Refs: D4, D7, A2

@@ -1,7 +1,7 @@
 ---
 format: goodflows-change/1
 id: run-full-gate-on-every-merge-commit
-status: proposed
+status: approved
 size: small
 door: two_way
 capabilities: [change-merge]
@@ -75,6 +75,12 @@ decisions:
     by: user
     why: "Accepted recommendation: the run-ci skill stays the single writer of workflow runs"
     rejected: []
+  - id: D11
+    question: When the target itself already fails the gate, what happens to merge commits?
+    answer: "Each one stops as D2 says: no failing check is rerun or skipped, and only fast-forwards still land. The stop's report says to check whether the target's own CI already fails that check, so the fix goes to the target first"
+    by: user
+    why: "Accepted recommendation: tbrewer, \"Red target: yes, keep it that way.\" A merge onto a red target is never known to be safe"
+    rejected: [rerun a failed check, skip checks that also fail on the target]
 left_to_builder:
   - "The text of each stop's report, with the bar that it names the failed check and its log, or the missing skill, and who acts next"
   - "Where the gate step sits in step 5's text and how the resolved and unresolved paths share it, as long as the gate runs before any merge-result drive and every merge commit gets it once"
