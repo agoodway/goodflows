@@ -2,7 +2,7 @@
 format: qa-scenarios/2
 source: intent
 change: "run-full-gate-on-every-merge-commit"
-specs: uncommitted
+specs: 8f6b2b6502f068504aa49ad23e7e65f1830bd3a1
 review: null
 scenarios:
   - id: 1
