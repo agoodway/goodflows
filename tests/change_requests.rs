@@ -3409,6 +3409,73 @@ fn lease_resolution_fetches_the_blobs_a_partial_clone_lacks() {
 }
 
 #[test]
+fn lease_resolution_in_a_treeless_clone_of_a_criss_cross_merge_says_to_fetch_the_trees() {
+    let p = conflicting_branches();
+    let commit = |message: &str, path: &str, text: &str| {
+        std::fs::write(p.dir.join(path), text).unwrap();
+        git(&p, &["add", path]);
+        git(&p, &["commit", "-q", "-m", message]);
+    };
+    // Two branches that merge each other give the final merge two merge
+    // bases, so merge-tree first merges the bases against their own base.
+    git(&p, &["checkout", "-q", "-b", "cc1", "main"]);
+    git(&p, &["branch", "cc2"]);
+    commit("y1", "y.txt", "p\nq\nr\n");
+    git(&p, &["checkout", "-q", "cc2"]);
+    commit("z2", "z.txt", "p\nQ2\nr\n");
+    let first = git(&p, &["rev-parse", "cc1"]);
+    git(&p, &["checkout", "-q", "cc1"]);
+    git(&p, &["merge", "-q", "--no-edit", "cc2"]);
+    git(&p, &["checkout", "-q", "cc2"]);
+    git(&p, &["merge", "-q", "--no-edit", &first]);
+    git(&p, &["checkout", "-q", "cc1"]);
+    commit("one", "y.txt", "p\nONE\nr\n");
+    git(&p, &["checkout", "-q", "cc2"]);
+    commit("two", "y.txt", "p\nTWO\nr\n");
+    let conflicted = std::process::Command::new("git")
+        .args(["-c", "user.name=T", "-c", "user.email=t@example.com"])
+        .args(["merge", "-q", "cc1"])
+        .current_dir(&p.dir)
+        .env("GIT_CONFIG_GLOBAL", "/dev/null")
+        .output()
+        .unwrap();
+    assert!(!conflicted.status.success(), "the merge conflicts");
+    commit("merged", "y.txt", "p\nONETWO\nr\n");
+    let merged = git(&p, &["rev-parse", "HEAD"]);
+    let bases = git(&p, &["merge-base", "--all", "HEAD^1", "HEAD^2"]);
+    assert_eq!(bases.lines().count(), 2, "{bases}");
+    git(&p, &["config", "uploadpack.allowFilter", "true"]);
+    git(&p, &["config", "uploadpack.allowAnySHA1InWant", "true"]);
+
+    let clone = Project::new(CONFIG);
+    let dir = clone.dir.join("clone");
+    let url = format!("file://{}", p.dir.display());
+    let cloned = std::process::Command::new("git")
+        .args(["clone", "-q", "--no-checkout", "--filter=tree:0", &url])
+        .arg(&dir)
+        .output()
+        .unwrap();
+    assert!(cloned.status.success(), "{}", stderr(&cloned));
+    let clone = Project { dir };
+    std::fs::write(clone.dir.join("goodflows.toml"), CONFIG).unwrap();
+
+    let mock = resolution_server(true, |_| panic!("no report"));
+    let output = report_resolution(&clone, &mock, &merged, &[]);
+    assert_eq!(output.status.code(), Some(1), "{}", stdout(&output));
+    let event = last_event(&output);
+    assert_eq!(event["code"], "runtime");
+    let message = event["message"].as_str().unwrap();
+    assert!(
+        message.contains("merge-tree")
+            && message.contains("nothing was sent")
+            && message
+                .ends_with("run git fetch --refetch --filter=blob:none origin, then report again"),
+        "{message}"
+    );
+    assert!(mock.requests().is_empty());
+}
+
+#[test]
 fn lease_resolution_refuses_what_is_not_a_resolution_and_sends_nothing() {
     let p = conflicting_branches();
     let base = git(&p, &["rev-parse", "main"]);

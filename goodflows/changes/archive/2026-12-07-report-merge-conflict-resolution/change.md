@@ -1,7 +1,7 @@
 ---
 format: goodflows-change/1
 id: report-merge-conflict-resolution
-status: approved
+status: archived
 size: small
 door: one_way
 capabilities: [merge-coordination, change-merge]

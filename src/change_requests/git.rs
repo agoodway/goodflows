@@ -390,8 +390,15 @@ impl Git {
         // merge-tree exits 1 when the merge has conflicts.
         if !matches!(merged.status.code(), Some(0 | 1)) {
             bail!(
-                "git merge-tree --write-tree {first} {second} failed: {}; nothing was sent",
-                crate::output::visible(String::from_utf8_lossy(&merged.stderr).trim())
+                "git merge-tree --write-tree {first} {second} failed: {}; nothing was sent{}",
+                crate::output::visible(String::from_utf8_lossy(&merged.stderr).trim()),
+                match &promisor {
+                    Some(remote) => format!(
+                        "; this partial clone may lack trees the merge reads, so run git fetch --refetch --filter=blob:none {}, then report again",
+                        crate::output::visible(remote)
+                    ),
+                    None => String::new(),
+                }
             );
         }
         let stdout = String::from_utf8_lossy(&merged.stdout);
