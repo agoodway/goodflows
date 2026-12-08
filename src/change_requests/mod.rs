@@ -16,7 +16,8 @@ pub(crate) mod verify_run;
 use crate::config::Reporting;
 use crate::output::Output;
 use anyhow::{anyhow, bail, Context, Result};
-use api::{data, explain_conflict, quoted, Api, Body, HttpError};
+pub(crate) use api::HttpError;
+use api::{data, explain_conflict, quoted, Api, Body};
 use changes::dependencies_at;
 pub use changes::{change, ChangeCommand};
 use clap::{Args, Subcommand, ValueEnum};
@@ -43,7 +44,7 @@ pub(crate) const POLICY_FORMAT: &str = "review-policy/1";
 const CLAIMS_CONFLICT: &str = "Different claims are stored for this head";
 
 /// Retries of `POST verify-runs/:run_id/commit` answered `503`.
-const COMMIT_RETRIES: u32 = 5;
+pub(super) const COMMIT_RETRIES: u32 = 5;
 
 pub const CR_EXAMPLES: &str = "A change request's description is its claims file (change-claims/2, written by gf-change-request):
   CREATE with cr open --claims <file> while the file's cr is null; it writes the new number into cr.
@@ -642,6 +643,24 @@ pub enum LeaseCommand {
         /// The lease id cr lease acquire printed
         lease_id: String,
     },
+    /// Report the conflict resolution a merge commit holds, under the lease it was merged under
+    #[command(
+        after_help = "Computes the resolved paths and their patch id from the merge commit and
+its two parents (git 2.38 or later), whatever the git config says. Needs a
+server whose /api/v1/openapi describes PUT .../merge-leases/{lease_id}/resolution.
+
+Examples:
+  goodflows cr lease resolution 7c0e --commit 3f2a9c1          # report merge commit 3f2a9c1
+  goodflows cr lease resolution 7c0e --commit 3f2a9c1 --json   # print the stored report as JSON
+  goodflows cr verdict -n 42                  # read the verdict the report changed"
+    )]
+    Resolution {
+        /// The lease id cr lease acquire printed
+        lease_id: String,
+        /// The merge commit that holds the resolution
+        #[arg(long, value_name = "REV")]
+        commit: String,
+    },
 }
 
 #[derive(Subcommand, Debug)]
@@ -984,8 +1003,28 @@ impl<'a> Ctx<'a> {
             .api
             .send(Method::POST, &segments, &[], Body::Json(facts.clone()))
             .await;
+        // A server older than blob refuses it as an unknown field of each
+        // file entry, and may refuse diff.patch_id in the same answer:
+        // report once more without what it named.
+        let has_patch_id = facts["diff"].get("patch_id").is_some();
+        let refused = sent.as_ref().err().and_then(|error| {
+            HttpError::of(error, 422).and_then(|e| refuses_blob(&e.body["errors"], has_patch_id))
+        });
+        if let Some(names_diff) = refused {
+            strip_blobs(&mut facts);
+            if names_diff {
+                if let Some(diff) = facts["diff"].as_object_mut() {
+                    diff.remove("patch_id");
+                }
+            }
+            sent = self
+                .api
+                .send(Method::POST, &segments, &[], Body::Json(facts.clone()))
+                .await;
+        }
         // A server older than diff.patch_id refuses it as an unknown field
-        // of diff; report without it, which carries no review answers.
+        // of diff; report without it, which carries no review answers on an
+        // identical diff.
         let unknown = |error: &anyhow::Error| {
             HttpError::of(error, 422).is_some_and(|e| {
                 e.body["errors"]["diff"]
@@ -1741,6 +1780,7 @@ fn command_name(command: &CrCommand) -> &'static str {
             LeaseCommand::Acquire { .. } => "lease acquire",
             LeaseCommand::Heartbeat { .. } => "lease heartbeat",
             LeaseCommand::Release { .. } => "lease release",
+            LeaseCommand::Resolution { .. } => "lease resolution",
         },
         CrCommand::Defect { .. } => "defect",
         CrCommand::Webhooks { command } => match command {
@@ -1881,6 +1921,61 @@ async fn reapply(
     )
     .await?;
     Ok(0)
+}
+
+/// `Some(names_diff)` when every key of a `422`'s `errors` is a file entry,
+/// `diff.files[<i>]` or `commits[<i>].changed_files[<j>]`, or `diff` while
+/// the facts have `diff.patch_id`, each with only `has an unknown field`,
+/// and at least one is a file entry: a server older than `blob`.
+fn refuses_blob(errors: &Value, has_patch_id: bool) -> Option<bool> {
+    let errors = errors.as_object().filter(|e| !e.is_empty())?;
+    let index = |s: &str| !s.is_empty() && s.bytes().all(|b| b.is_ascii_digit());
+    let file_entry = |key: &str| {
+        let indexed = |rest: &str, prefix: &str| {
+            rest.strip_prefix(prefix)
+                .and_then(|r| r.strip_suffix(']'))
+                .is_some_and(index)
+        };
+        if indexed(key, "diff.files[") {
+            return true;
+        }
+        key.strip_prefix("commits[")
+            .and_then(|r| r.split_once("].changed_files["))
+            .is_some_and(|(i, j)| index(i) && j.strip_suffix(']').is_some_and(index))
+    };
+    let mut names_diff = false;
+    let mut entries = false;
+    for (key, messages) in errors {
+        let unknown = messages
+            .as_array()
+            .is_some_and(|m| !m.is_empty() && m.iter().all(|m| m == "has an unknown field"));
+        if !unknown {
+            return None;
+        }
+        if file_entry(key) {
+            entries = true;
+        } else if key == "diff" && has_patch_id {
+            names_diff = true;
+        } else {
+            return None;
+        }
+    }
+    entries.then_some(names_diff)
+}
+
+/// Removes `blob` from every file entry of a `git-facts/1` document.
+fn strip_blobs(facts: &mut Value) {
+    let strip = |files: &mut Value| {
+        for file in files.as_array_mut().into_iter().flatten() {
+            if let Some(file) = file.as_object_mut() {
+                file.remove("blob");
+            }
+        }
+    };
+    strip(&mut facts["diff"]["files"]);
+    for commit in facts["commits"].as_array_mut().into_iter().flatten() {
+        strip(&mut commit["changed_files"]);
+    }
 }
 
 /// A `422` whose `errors` keys are all `item_ids[<i>]` for a sent index,
@@ -2724,7 +2819,17 @@ async fn lease(ctx: &Ctx<'_>, command: &LeaseCommand) -> Result<u8> {
                 .post(&["merge-leases", lease_id, "heartbeat"], Body::None)
                 .await
                 .map_err(|e| {
-                    explain_conflict(e, |errors| lease_not_active(ctx, lease_id, errors))
+                    explain_conflict(e, |errors| {
+                        lease_not_active(ctx, lease_id, errors).or_else(|| {
+                            (errors["error"] == "needs_review").then(|| {
+                                format!(
+                                    "{} failed: the verdict of lease {}'s change request needs review (needs_review), so the server released the lease; answer the review (goodflows cr review), then acquire again with goodflows cr lease acquire",
+                                    ctx.api.command(),
+                                    crate::output::visible(lease_id)
+                                )
+                            })
+                        })
+                    })
                 })?;
             ("heartbeat", body)
         }
@@ -2740,9 +2845,88 @@ async fn lease(ctx: &Ctx<'_>, command: &LeaseCommand) -> Result<u8> {
                 json!({"data": {"id": lease_id, "state": "released"}}),
             )
         }
+        LeaseCommand::Resolution { lease_id, commit } => {
+            return resolution(ctx, lease_id, commit).await;
+        }
     };
     let lease = data(response, "lease")?;
     ctx.emit(json!({"type": "merge_lease", "action": action, "lease": lease}))
+        .await?;
+    Ok(0)
+}
+
+/// `cr lease resolution`: compute the resolution, check the server has the
+/// route, and `PUT` it under the lease.
+async fn resolution(ctx: &Ctx<'_>, lease_id: &str, revision: &str) -> Result<u8> {
+    let command = ctx.api.command();
+    let resolution = ctx
+        .git
+        .resolution(revision)
+        .await
+        .map_err(|e| anyhow!("{command} failed: {e:#}"))?;
+    if !ctx
+        .api
+        .describes("put", "/merge-leases/{lease_id}/resolution")
+        .await?
+    {
+        bail!(
+            "{command} failed: the server is older than this command (its /api/v1/openapi does not describe PUT .../merge-leases/{{lease_id}}/resolution); nothing was sent, so the server has no record of the resolution in {}; merge under the rules for a resolution without a server record, or upgrade the server",
+            resolution.commit
+        );
+    }
+    let commit = &resolution.commit;
+    let lease = crate::output::visible(lease_id);
+    let response = ctx
+        .api
+        .send(
+            Method::PUT,
+            &["merge-leases", lease_id, "resolution"],
+            &[],
+            Body::Json(json!({"commit": commit, "paths": resolution.paths, "patch_id": resolution.patch_id})),
+        )
+        .await
+        .map_err(|e| {
+            let Some(http) = e.downcast_ref::<HttpError>() else {
+                return e;
+            };
+            let errors = &http.body["errors"];
+            let reason = match (http.status, errors["error"].as_str()) {
+                (409, Some("lease_not_active")) => format!(
+                    "lease {lease} is no longer active (unknown, released or expired); acquire a new one with goodflows cr lease acquire"
+                ),
+                (409, Some("stale_head")) => format!(
+                    "lease {lease} was taken for an earlier head of its change request, which is now {}; the resolution in {commit} was not recorded; acquire a lease at that head, merge again and report again",
+                    quoted(&errors["head"])
+                ),
+                (413, _) => format!(
+                    "the report of {commit} ({} paths) is larger than the server accepts; nothing was recorded; the resolution is too large to report, so merge the target into the branch by hand and push it with goodflows cr push",
+                    resolution.paths.len()
+                ),
+                (422, _) => {
+                    let fields: Vec<String> = errors
+                        .as_object()
+                        .into_iter()
+                        .flatten()
+                        .map(|(field, messages)| {
+                            let messages: Vec<String> = match messages.as_array() {
+                                Some(list) => list.iter().map(quoted).collect(),
+                                None => vec![quoted(messages)],
+                            };
+                            format!("{}: {}", crate::output::visible(field), messages.join(", "))
+                        })
+                        .collect();
+                    format!(
+                        "the server refused the report of {commit}: {}; nothing was recorded; when the field is paths, a resolved path breaks the server's rules, so merge the target into the branch by hand and push it with goodflows cr push; otherwise upgrade goodflows and report again",
+                        if fields.is_empty() { "no field named".to_owned() } else { fields.join("; ") }
+                    )
+                }
+                _ => return e,
+            };
+            anyhow!("{command} failed: {reason}")
+        })?
+        .1;
+    let stored = data(response, "lease resolution")?;
+    ctx.emit(json!({"type": "merge_resolution", "resolution": stored}))
         .await?;
     Ok(0)
 }
@@ -3170,6 +3354,64 @@ pub async fn events(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn blob_refusals_need_only_unknown_fields_on_file_entries() {
+        let unknown = json!(["has an unknown field"]);
+        let refused = |errors: Value, patch_id| refuses_blob(&errors, patch_id);
+        assert_eq!(
+            refused(json!({"diff.files[0]": unknown}), true),
+            Some(false)
+        );
+        assert_eq!(
+            refused(
+                json!({"commits[12].changed_files[3]": unknown, "diff.files[10]": unknown}),
+                false
+            ),
+            Some(false)
+        );
+        assert_eq!(
+            refused(json!({"diff.files[0]": unknown, "diff": unknown}), true),
+            Some(true)
+        );
+        // diff alone is the patch_id fallback's, and diff without patch_id is
+        // something else.
+        assert_eq!(refused(json!({"diff": unknown}), true), None);
+        assert_eq!(
+            refused(json!({"diff.files[0]": unknown, "diff": unknown}), false),
+            None
+        );
+        for key in [
+            "diff.files[]",
+            "diff.files[a]",
+            "diff.files[0].blob",
+            "diff.files[-1]",
+            "commits[0].changed_files[]",
+            "commits[].changed_files[0]",
+            "commits[0].changed_files[0]x",
+            "commits[0]",
+            "head",
+        ] {
+            assert_eq!(refused(json!({key: unknown}), true), None, "{key}");
+        }
+        assert_eq!(
+            refused(json!({"diff.files[0]": ["is invalid"]}), true),
+            None
+        );
+        assert_eq!(
+            refused(
+                json!({"diff.files[0]": ["has an unknown field", "is invalid"]}),
+                true
+            ),
+            None
+        );
+        assert_eq!(
+            refused(json!({"diff.files[0]": unknown, "head": unknown}), true),
+            None
+        );
+        assert_eq!(refused(json!({}), true), None);
+        assert_eq!(refused(json!("has an unknown field"), true), None);
+    }
 
     #[test]
     fn change_ids_follow_the_server_rule() {

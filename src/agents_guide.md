@@ -73,7 +73,11 @@ and exits `1`, so match the conflict in `message`, not `code`. Any other
 | `not_mergeable` | `cr lease acquire` | The verdict is not `mergeable`; read `goodflows cr verdict` |
 | `stale_head` | `cr lease acquire` | HEAD is not the change request's reported head; run `goodflows cr push` or `goodflows cr claims`, or check out the head the message names |
 | `not_open` | `cr lease acquire` | The change request is not open; run `goodflows cr ready` first |
-| `lease_not_active` | `cr lease heartbeat`, `cr lease release` | The lease is unknown, released or expired; acquire a new one with `goodflows cr lease acquire` |
+| `lease_not_active` | `cr lease heartbeat`, `cr lease release`, `cr lease resolution` | The lease is unknown, released or expired; acquire a new one with `goodflows cr lease acquire` |
+| `needs_review` | `cr lease heartbeat` | The verdict needs review, so the server released the lease; answer the review (`goodflows cr review`), then acquire again |
+| `stale_head` | `cr lease resolution` | The change request moved to the head the message names after the lease was taken; nothing was recorded; acquire a lease at that head, merge again and report again |
+| `413` | `cr lease resolution` | The report is larger than the server accepts; nothing was recorded; merge the target into the branch by hand and push it with `goodflows cr push` |
+| `422` | `cr lease resolution` | The server refused the fields the message names; nothing was recorded; when it names `paths`, merge the target into the branch by hand and push it with `goodflows cr push`, otherwise upgrade goodflows and report again |
 | Different Git facts for the head | `cr open`, `cr claims`, `cr push` | That HEAD was reported against the target with another merge base; make a new commit, or retarget, and report again |
 | Different claims for the head | `cr open`, `cr claims` | Claims are fixed per head; commit the change, set the file's `head` to the new HEAD, and upload again |
 | The change request moved to another head | `cr answer` | Read `goodflows cr review` again and answer at the new head |
@@ -93,6 +97,18 @@ re-apply yet. `cr reapply --untouched` re-applies only items whose
 under `skipped` with `reason` `item_paths_changed`, `item_paths_unknown`,
 `content_changed`, `content_unknown` or `history_rewritten`. Read those
 in `cr review` before re-applying them by id.
+
+`cr lease resolution <LEASE_ID> --commit <REV>` computes the resolved paths
+and their patch id from the merge commit and its two parents itself. It
+fails with exit `1` and sends nothing when git is older than 2.38, the
+commit does not have exactly two parents (pass the merge commit), it
+equals the automatic merge (there is nothing to report), or it differs in
+more than 10,000 paths or in a path that is not UTF-8 (merge the target
+into the branch by hand and push it with `goodflows cr push`). Against a
+server whose `/api/v1/openapi` does not describe the resolution route, or
+does not serve that document, it fails with exit `1` before sending and
+says the server is older than this command: merge without a server record
+of the resolution, or upgrade the server.
 
 `events` without `--follow` fails the same way when the server deleted the
 events after `--after` (`410` with `latest_cursor`): resync from the
@@ -167,7 +183,12 @@ MODIFIED, REMOVED or RENAMED target missing from
 `goodflows/specs/<capability>/spec.md`, an ADDED requirement it already
 has, a `depends_on` id that is neither an active change nor archived, a
 `depends_on` cycle among active changes (named as a path, `a → b → a`),
-or `TBD` or `TODO` anywhere. Targets are resolved with the deltas of the
+`TBD` or `TODO` anywhere outside `artifacts/`, an artifact path
+`change push` refuses, or a citation in the body of `qa-scenarios.md`
+(a token starting with `artifacts/` and containing `#sha256=`) that is
+not `artifacts/<path>#sha256=<64 lowercase hex>`, names a missing file,
+or does not match the file's SHA-256; that error prints the citation
+with the current SHA-256. An uncited artifact is fine. Targets are resolved with the deltas of the
 change's active dependencies applied first; a missing target that another
 active change adds names that change to add to `depends_on`. Warnings, which exit `0`, flag likely
 over-specification: more than 8 requirements in a `small` change or 20 in

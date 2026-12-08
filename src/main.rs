@@ -761,7 +761,11 @@ async fn main() -> ExitCode {
             if let Some(secret) = secret {
                 event["secret"] = json!(secret.secret);
             }
-            if let Some(hint) = config.and_then(|e| e.hint.as_ref()) {
+            let http = error.downcast_ref::<change_requests::HttpError>();
+            if let Some(hint) = config
+                .and_then(|e| e.hint.as_ref())
+                .or_else(|| http.and_then(|e| e.hint.as_ref()))
+            {
                 event["hint"] = json!(hint);
             }
             if let Some(config) = config.filter(|e| !e.problems.is_empty()) {

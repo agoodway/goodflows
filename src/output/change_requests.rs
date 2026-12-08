@@ -56,6 +56,7 @@ pub fn renders(kind: &str) -> bool {
             | "change_delete"
             | "project_events"
             | "merge_lease"
+            | "merge_resolution"
             | "defect"
             | "webhook"
             | "webhooks"
@@ -232,6 +233,15 @@ pub fn render(event: &Value, out: &mut impl Write) -> Result<()> {
             } else {
                 writeln!(out, "  from {}", provenance(&event["source"]))?;
             }
+            let artifacts = &event["artifacts"];
+            let count = artifacts["count"].as_u64().unwrap_or(0);
+            let uploaded = artifacts["uploaded"].as_u64().unwrap_or(0);
+            writeln!(
+                out,
+                "  artifacts: {uploaded} uploaded ({} bytes), {} already stored",
+                artifacts["bytes_uploaded"].as_u64().unwrap_or(0),
+                count.saturating_sub(uploaded)
+            )?;
         }
         "change_list" => {
             let changes = event["changes"].as_array().cloned().unwrap_or_default();
@@ -292,6 +302,20 @@ pub fn render(event: &Value, out: &mut impl Write) -> Result<()> {
             writeln!(out, "Files:")?;
             for file in v["files"].as_array().into_iter().flatten() {
                 writeln!(out, "  {}", s(&file["path"]))?;
+            }
+            let artifacts = v["artifacts"].as_array().cloned().unwrap_or_default();
+            if !artifacts.is_empty() {
+                writeln!(out, "Artifacts:")?;
+                for a in &artifacts {
+                    writeln!(
+                        out,
+                        "  {}  {} bytes  {}  sha256 {}",
+                        s(&a["path"]),
+                        s(&a["size"]),
+                        s(&a["content_type"]),
+                        s(&a["sha256"])
+                    )?;
+                }
             }
         }
         "change_pull" => {
@@ -399,11 +423,12 @@ pub fn render(event: &Value, out: &mut impl Write) -> Result<()> {
                 webhook(w, out)?;
             }
         }
-        "review_answer" | "change_request_task" | "merge_lease" | "defect" => {
+        "review_answer" | "change_request_task" | "merge_lease" | "merge_resolution" | "defect" => {
             let key = match event["type"].as_str() {
                 Some("review_answer") => "answer",
                 Some("change_request_task") => "task",
                 Some("merge_lease") => "lease",
+                Some("merge_resolution") => "resolution",
                 _ => "defect",
             };
             dump(&event[key], 0, out)?;

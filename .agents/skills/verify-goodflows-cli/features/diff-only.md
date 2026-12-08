@@ -1,3 +1,11 @@
+---
+paths:
+  - "src/change_requests/mod.rs"
+  - "src/change_requests/git.rs"
+  - "src/change_requests/markdown.rs"
+  - "src/output/change_requests.rs"
+---
+
 # Diff-only change requests
 
 A project that links no goodflows change grades each change request on its diff scenario set alone. The agent opens a change request with no linked change, writes the diff set to the branch's default path next to the claims file, uploads it and its verify runs, and pushes. With the policy's `scenarios.diff_only` set to `weakening`, a person is asked only when a diff version removes or demotes a Must of its baseline: the newest accepted diff version, or v1. Approving every `diff_set_weakened` item accepts that version, which becomes the new baseline.
@@ -24,7 +32,7 @@ Preconditions: the baseline. Do not drive another recipe first in the same run: 
 
 Let `D=$GF_CHECKOUT/.goodflows/change-requests/feat/verify` and `HEAD` be `$C git rev-parse HEAD`.
 
-- **Policy.** `$C cli policy-get policy get > /dev/null`, then `cp $GF_RUN_DIR/cli/policy-get.stdout $GF_CHECKOUT/policy.toml` and edit it: under `[scenarios]` set `require_approved_intent = true` and add `diff_only = "weakening"`; under `[claims]` set `min_proof_level = "stated"` so the claims add no review item. Keep the default `[evidence] ignore_paths`, which holds `docs/**`. Run `$C cli diff-policy policy set policy.toml --note Diff-only --json`. Exit `0`; `.policy.version` `1`, `.policy.policy.scenarios.diff_only` `weakening`, and `.policy.active_settings` contains `scenarios.diff_only`.
+- **Policy.** `$C cli policy-get policy get > /dev/null`, then `cp $GF_RUN_DIR/cli/policy-get.stdout $GF_CHECKOUT/policy.toml` and edit it: under `[scenarios]` set `require_approved_intent = true` and change `diff_only = "needs_review"` to `diff_only = "weakening"` (the default policy already has the key, and a second one is invalid TOML); under `[claims]` set `min_proof_level = "stated"` so the claims add no review item. Keep the default `[evidence] ignore_paths`, which holds `docs/**`. Run `$C cli diff-policy policy set policy.toml --note Diff-only --json`. Exit `0`; `.policy.version` `1`, `.policy.policy.scenarios.diff_only` `weakening`, and `.policy.active_settings` contains `scenarios.diff_only`.
 - **Open.** Write `$D/cr.md` as in [Change request lifecycle](./change-request-lifecycle.md) **Write claims** (substitute `$HEAD`) and run `$C cli diff-open cr open --json`. Exit `0`; `.created` true, `.change_request.number` `1`, `.change_request.change_id` null, `.claims.wrote_cr` true, and the verdict is `pending` with only `scenario_set_missing`. Push it: `$C cli diff-push cr push --json -- -u origin HEAD`.
 - **Default path.** `$C cli diff-path cr path --json`: `.scenarios_path` is `.goodflows/change-requests/feat/verify/qa-scenarios.md` and `.scenarios_exists` false. `$C cli diff-up-missing cr scenarios upload` exits `1` naming that path.
 - **Diff set v1.** Write `$D/qa-scenarios.md`, with `$SHORT` the first 7 characters of `$HEAD`:

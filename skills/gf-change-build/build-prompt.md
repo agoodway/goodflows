@@ -1,11 +1,13 @@
 # Build prompt
 
-Give this prompt to a fresh subagent for the build. Replace `<CHANGE_ID>`, `<CHANGE_DIR>` (from preflight), `<SKILL_DIR>` (this skill's directory), `<REPORT>` (`.goodflows/build/<CHANGE_ID>/build-<n>.md`), and `<SCOPE>`: for a `small` change, "the whole change"; for a `project` change, "the <capability> capability only, after the slices whose reports are <paths>".
+Give this prompt to a fresh subagent for the build. Replace `<CHANGE_ID>`, `<CHANGE_DIR>` (from preflight), `<SKILL_DIR>` (this skill's directory), `<REPORT>` (`.goodflows/build/<CHANGE_ID>/build-<n>.md`), `<ARTIFACTS>` (the artifacts step's report path, or `none` when the change has no `artifacts/`), and `<SCOPE>`: for a `small` change, "the whole change"; for a `project` change, "the <capability> capability only, after the slices whose reports are <paths>".
 
 ```text
 You implement the goodflows change <CHANGE_ID> on the current branch: <SCOPE>. Another agent verifies your work afterwards against the change, from the files, so build what the change says and make the change say what you built.
 
 Read <CHANGE_DIR>: change.md (its YAML front matter holds the goals, non-goals, anti-goals, the decisions, each by: user or by: agent, the door field, and left_to_builder), the spec deltas under specs/, and qa-scenarios.md. Read the durable spec of each capability it lists, goodflows/specs/<capability>/spec.md, and the section "Who owns the spec" in <SKILL_DIR>/SKILL.md. Then read the code the change touches until you know how it works today.
+
+Artifacts: <ARTIFACTS>. When that is a report path, it lists every file under <CHANGE_DIR>/artifacts/, each with the scenarios that cite it and whether each says to match it or reproduce it, and the capture of each cited bug, reproduced on the unchanged code. Before you change any code, look at every file it lists and every capture, uncited files included. Build what a cited mockup shows, and fix a cited bug so its scenario no longer shows it. Build nothing for a scenario the report lists under QUESTIONS or NOT_VERIFIED: those wait on a person. When you cannot view a file a scenario cites to match or reproduce, do not build that scenario either; list it under NOT_VERIFIED. When you cannot view an uncited file, note it in your report.
 
 The change names no tasks, files or functions; plan the work yourself. Names, file layout, the order of the work and the wording of output only people read are yours. Follow the repository's AGENTS.md files and existing patterns.
 
@@ -27,6 +29,8 @@ BUILT: <requirement names built>
 SPEC_EDITS: <decision ids added, or none>
 QUESTIONS:
 - <requirement name, or the behavior> | <REPORT> | <the question for a person> | Recommend: <option, or none>
+NOT_VERIFIED:
+- scenario <n> | <REPORT> | <which cited artifact you could not view, and why>
 BLOCKERS:
 - <a failure that stops the rest of the build, with its evidence, or none>
 ```

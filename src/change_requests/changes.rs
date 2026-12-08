@@ -12,7 +12,8 @@
 
 use super::git::Git;
 use super::markdown::{self, Invalid};
-use crate::output::Output;
+use super::stored::{artifact_path, case_clashes, hash_file};
+use crate::output::{visible, Output};
 use anyhow::{bail, Context, Result};
 use clap::Subcommand;
 use serde_json::{json, Value};
@@ -44,8 +45,11 @@ pub enum ChangeCommand {
         after_help = "Checks each goodflows/changes/<id>/ directory: the goodflows-change/1 front matter of
 change.md, every specs/<capability>/spec.md delta against goodflows/specs/, and qa-scenarios.md.
 Every requirement must cite a goal or decision on a Refs: line and be covered by a Must scenario;
-every decision the user made must be cited. Warnings flag likely over-specification. Exits 1 when
-any change has errors. Needs no API key or goodflows.toml. goodflows agents describes the format.
+every decision the user made must be cited. Each artifacts/<path>#sha256=<hex> citation in
+qa-scenarios.md must name a file under artifacts/ with that SHA-256, and artifact paths must be
+ones change push accepts; TBD and TODO are not looked for under artifacts/. Warnings flag likely
+over-specification. Exits 1 when any change has errors. Needs no API key or goodflows.toml.
+goodflows agents describes the format.
 
 Examples:
   goodflows change validate                   # every change except goodflows/changes/archive/
@@ -104,10 +108,14 @@ Examples:
     #[command(
         after_help = "Reads goodflows/changes/<id>/ as it is on disk, committed or not, or, when that does not
 exist, the one goodflows/changes/archive/<date>-<id>/ directory. The directory may hold only
-change.md, specs/<capability>/spec.md, qa-scenarios.md and verification.md, and no symlinks. An
-active change must pass goodflows change validate <id> without errors; an archived one is checked
-only for those files, UTF-8 text, and a change.md whose id is <id>. Files that match the latest
-stored version are reported unchanged. Uses the config's [reporting] project, URL and key.
+change.md, specs/<capability>/spec.md, qa-scenarios.md, verification.md and files under
+artifacts/, and no symlinks. Each artifact path segment must match [A-Za-z0-9][A-Za-z0-9._-]*, a
+path is at most 512 bytes, and no two paths or folders may be equal ignoring case. An active change
+must pass goodflows change validate <id> without errors; an archived one is checked only for those
+files and paths, UTF-8 text outside artifacts/, and a change.md whose id is <id>. Artifacts the
+server does not store yet are uploaded one at a time; running push again after a failed upload
+uploads only what is still missing. Files that match the latest stored version are reported
+unchanged. Uses the config's [reporting] project, URL and key.
 
 Examples:
   goodflows change validate add-login         # check it first; push refuses on errors
@@ -133,7 +141,8 @@ Examples:
     #[command(after_help = "Examples:
   goodflows change show add-login                       # the latest version
   goodflows change show add-login --version 1           # version 1
-  goodflows change show add-login --file change.md      # print one file of the latest version")]
+  goodflows change show add-login --file change.md      # print one file of the latest version
+  goodflows change show add-login --file artifacts/login.png   # one artifact's bytes; redirect them to a file")]
     Show {
         /// The stored change's id
         #[arg(value_name = "ID", value_parser = super::change_id)]
@@ -141,7 +150,7 @@ Examples:
         /// The version to show (default: the latest)
         #[arg(long, value_name = "N", value_parser = clap::value_parser!(u64).range(1..))]
         version: Option<u64>,
-        /// Print this file's text instead, such as qa-scenarios.md or specs/auth/spec.md
+        /// Print this file instead, such as qa-scenarios.md, or an artifact's bytes, such as artifacts/login.png (stdout must not be a terminal)
         #[arg(long, value_name = "PATH")]
         file: Option<String>,
     },
@@ -150,6 +159,8 @@ Examples:
         after_help = "Writes the version's files to goodflows/changes/<id>/ under the checkout's top level and
 stages nothing. Refuses, writing nothing, when the directory has a file that differs from the
 version or that the version does not have; --force writes the version and deletes those files.
+Downloads only the artifacts whose local file is missing or differs, and checks each against the
+version's size and SHA-256 before writing anything.
 Always refuses a stored change whose latest version is archived, and a checkout that has
 goodflows/changes/archive/<date>-<id>/. A pull writes the whole version or nothing.
 
@@ -693,6 +704,7 @@ pub(super) fn check(top: &Path, id: &str) -> (Report, Option<Checked>) {
         (top, &graph, &order),
         &mut report.errors,
     );
+    artifacts(&dir, &base, &mut report.errors);
     leftovers(&dir, &base, &mut report.errors);
     if let Err(problems) = read_stamp(&dir, &base) {
         report.errors.extend(problems);
@@ -1514,15 +1526,95 @@ fn scenarios(
     }
 }
 
-/// `TBD` and `TODO` left anywhere in the change.
+/// Checks the paths under `artifacts/` by push's rules, and every
+/// `artifacts/...#sha256=...` citation in the body of `qa-scenarios.md`
+/// against the file's bytes on disk. An uncited artifact is fine.
+fn artifacts(dir: &Path, base: &str, errors: &mut Vec<String>) {
+    let paths: Vec<String> = files(&dir.join("artifacts"))
+        .iter()
+        .filter_map(|path| path.strip_prefix(dir).ok())
+        .map(|path| path.to_string_lossy().replace('\\', "/"))
+        .collect();
+    for path in &paths {
+        if !artifact_path(path) {
+            errors.push(format!(
+                "{base}/{}: push refuses this artifact path; each segment must match [A-Za-z0-9][A-Za-z0-9._-]*, and a path must be at most 512 bytes with artifacts/. Rename or remove it",
+                visible(path)
+            ));
+        }
+    }
+    let clashes = case_clashes(paths.iter().map(String::as_str));
+    for path in &clashes {
+        let others: Vec<String> = clashes
+            .iter()
+            .filter(|other| {
+                *other != path && !case_clashes([path.as_str(), other.as_str()]).is_empty()
+            })
+            .map(|other| visible(other).into_owned())
+            .collect();
+        errors.push(format!(
+            "{base}/{}: equal ignoring ASCII case to {}, as a whole path or in a folder; a macOS or Windows checkout cannot hold both, so push refuses them. Rename them apart",
+            visible(path),
+            others.join(", ")
+        ));
+    }
+
+    let file = format!("{base}/qa-scenarios.md");
+    let Ok(text) = std::fs::read_to_string(dir.join("qa-scenarios.md")) else {
+        return;
+    };
+    let Some(front) = markdown::split(&text) else {
+        return;
+    };
+    let first = text[..front.body_start].matches('\n').count() + 1;
+    let mut hashes: BTreeMap<&str, Option<String>> = BTreeMap::new();
+    for (index, line) in front.body.lines().enumerate() {
+        let at = format!("{file}:{}", first + index);
+        let tokens = line.split(|c: char| {
+            c.is_whitespace() || matches!(c, '(' | ')' | '[' | ']' | '<' | '>' | '`' | '"' | '\'')
+        });
+        for token in tokens.filter(|t| t.starts_with("artifacts/") && t.contains("#sha256=")) {
+            let shown = visible(token);
+            let (path, cited) = token.split_once("#sha256=").unwrap_or_default();
+            if !artifact_path(path) || !sha256(cited, 64) {
+                errors.push(format!(
+                    "{at}: citation {shown} is not artifacts/<path>#sha256=<64 lowercase hex> with a path push accepts; put the citation alone in backticks and fix it"
+                ));
+                continue;
+            }
+            let actual = hashes.entry(path).or_insert_with(|| {
+                let local = dir.join(path);
+                local
+                    .is_file()
+                    .then(|| hash_file(&local).ok().map(|(_, sha256)| sha256))
+                    .flatten()
+            });
+            match actual {
+                None => errors.push(format!(
+                    "{at}: citation {shown} names {path}, which the change does not have; add the file under {base}/ or fix the citation"
+                )),
+                Some(actual) if actual != cited => errors.push(format!(
+                    "{at}: citation {shown} does not match the file's bytes; the file is now {path}#sha256={actual}. Cite that if the new file is the one to use, which needs the intent set approved again, or restore the cited file"
+                )),
+                Some(_) => {}
+            }
+        }
+    }
+}
+
+/// `TBD` and `TODO` left anywhere in the change outside `artifacts/`.
 fn leftovers(dir: &Path, base: &str, errors: &mut Vec<String>) {
     for path in files(dir) {
+        let Ok(relative) = path.strip_prefix(dir) else {
+            continue;
+        };
+        if relative.starts_with("artifacts") {
+            continue;
+        }
         let Ok(text) = std::fs::read_to_string(&path) else {
             continue;
         };
-        let shown = path
-            .strip_prefix(dir)
-            .map_or(String::new(), |p| p.to_string_lossy().into_owned());
+        let shown = relative.to_string_lossy();
         for (number, line) in text.lines().enumerate() {
             let words = line.split(|c: char| !c.is_ascii_alphanumeric());
             if words.into_iter().any(|w| w == "TBD" || w == "TODO") {

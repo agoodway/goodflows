@@ -198,20 +198,22 @@ fn open_creates_a_draft_reports_facts_and_uploads_claims_with_its_number() {
         facts["target"],
         json!({"branch": "main", "merge_base": base})
     );
+    let login = git(&p, &["rev-parse", "HEAD:lib/login.ex"]);
+    let moved = git(&p, &["rev-parse", "HEAD:docs/new.txt"]);
     assert_eq!(
         facts["commits"],
         json!([
             {"sha": first, "parents": [base], "changed_files": [
-                {"path": "lib/login.ex", "status": "added", "additions": 2, "deletions": 0}]},
+                {"path": "lib/login.ex", "status": "added", "additions": 2, "deletions": 0, "blob": login}]},
             {"sha": head, "parents": [first], "changed_files": [
-                {"path": "docs/new.txt", "status": "renamed", "additions": 0, "deletions": 0, "old_path": "old.txt"}]},
+                {"path": "docs/new.txt", "status": "renamed", "additions": 0, "deletions": 0, "old_path": "old.txt", "blob": moved}]},
         ])
     );
     assert_eq!(
         facts["diff"]["files"],
         json!([
-            {"path": "docs/new.txt", "status": "renamed", "additions": 0, "deletions": 0, "old_path": "old.txt"},
-            {"path": "lib/login.ex", "status": "added", "additions": 2, "deletions": 0},
+            {"path": "docs/new.txt", "status": "renamed", "additions": 0, "deletions": 0, "old_path": "old.txt", "blob": moved},
+            {"path": "lib/login.ex", "status": "added", "additions": 2, "deletions": 0, "blob": login},
         ])
     );
     // The number is written into the file before the upload, so the
@@ -377,9 +379,27 @@ fn facts_fingerprint_the_diff_whatever_the_git_config_and_go_without_it_on_old_g
             .filter(|r| r.path.ends_with("/git-facts"))
             .map(|r| r.json()["diff"]["patch_id"].clone())
             .collect();
-        let warnings = stderr(&output)
-            .matches("goodflows: warning: could not fingerprint the diff")
-            .count();
+        let warning = "goodflows: warning: could not fingerprint the diff";
+        let warnings: Vec<String> = stderr(&output)
+            .lines()
+            .filter(|l| l.starts_with(warning))
+            .map(str::to_owned)
+            .collect();
+        // Every live entry of the last body sent names its content.
+        let last = mock
+            .requests()
+            .iter()
+            .rfind(|r| r.path.ends_with("/git-facts"))
+            .unwrap()
+            .json();
+        assert!(
+            last["diff"]["files"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .all(|f| f["blob"].as_str().is_some_and(|b| b.len() == 40)),
+            "{last}"
+        );
         (
             sent,
             last_event(&output)["git_facts"]["patch_id"].clone(),
@@ -389,15 +409,373 @@ fn facts_fingerprint_the_diff_whatever_the_git_config_and_go_without_it_on_old_g
 
     assert_eq!(
         reported(true, false),
-        (vec![json!(expected)], json!(expected), 0)
+        (vec![json!(expected)], json!(expected), vec![])
     );
     // A server that refuses the field gets the report again without it.
     assert_eq!(
         reported(false, false),
-        (vec![json!(expected), Value::Null], Value::Null, 0)
+        (vec![json!(expected), Value::Null], Value::Null, vec![])
     );
-    // Old git: one warning, and the facts go without the field.
-    assert_eq!(reported(true, true), (vec![Value::Null], Value::Null, 1));
+    // Old git: one warning, and the facts go without the field but with
+    // blobs. The warning says only identical-diff carry is lost.
+    let (sent, patch_id, warnings) = reported(true, true);
+    assert_eq!((sent, patch_id), (vec![Value::Null], Value::Null));
+    assert_eq!(warnings.len(), 1, "{warnings:?}");
+    assert_eq!(
+        warnings[0],
+        "goodflows: warning: could not fingerprint the diff (git 2.41 or later computes it); \
+         reporting git facts without diff.patch_id, so this head's review answers do not carry on an identical diff"
+    );
+}
+
+/// A checkout of `main` holding `files`, on a new branch `feat/login`, with
+/// `cr.md` naming change request 7 at whatever HEAD will be.
+fn branch_off(init: &[&str], files: &[(&str, &[u8])]) -> Project {
+    let p = Project::new(CONFIG);
+    let mut args = vec!["init", "-q", "-b", "main"];
+    args.extend(init);
+    git(&p, &args);
+    std::fs::write(p.dir.join(".gitignore"), ".goodflows/\ncr.md\n").unwrap();
+    for (path, content) in files {
+        let path = p.dir.join(path);
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(path, content).unwrap();
+    }
+    git(&p, &["add", "."]);
+    git(&p, &["commit", "-q", "-m", "base"]);
+    git(&p, &["checkout", "-q", "-b", "feat/login"]);
+    p
+}
+
+/// Runs `cr claims cr.md --json` against `mock` at the current HEAD, with
+/// `env` added, and returns the output and every git-facts body sent.
+fn claims_facts(p: &Project, mock: &Mock, env: &[(&str, &str)]) -> (Output, Vec<Value>) {
+    let head = git(p, &["rev-parse", "HEAD"]);
+    std::fs::write(
+        p.dir.join("cr.md"),
+        claims_file(&head).replacen("cr: null", "cr: 7", 1),
+    )
+    .unwrap();
+    let mut command = p.command();
+    for (name, value) in env {
+        command.env(name, value);
+    }
+    let output = command
+        .env("GOODFLOWS_URL", &mock.url)
+        .env("GOODFLOWS_API_KEY", "sk_test")
+        .args(["cr", "claims", "cr.md", "--json"])
+        .output()
+        .unwrap();
+    let sent = mock
+        .requests()
+        .iter()
+        .filter(|r| r.path.ends_with("/git-facts"))
+        .map(Request::json)
+        .collect();
+    (output, sent)
+}
+
+fn entry<'a>(files: &'a Value, path: &str) -> &'a Value {
+    files
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|f| f["path"] == path)
+        .unwrap_or_else(|| panic!("no entry for {path} in {files}"))
+}
+
+fn is_hex(blob: &Value, len: usize) -> bool {
+    blob.as_str().is_some_and(|b| {
+        b.len() == len && b.bytes().all(|c| matches!(c, b'0'..=b'9' | b'a'..=b'f'))
+    })
+}
+
+#[test]
+fn facts_name_each_live_file_content_at_the_head_whatever_core_abbrev() {
+    let old = (1..=12).map(|n| format!("line {n}\n")).collect::<String>();
+    let p = branch_off(
+        &[],
+        &[("README.md", b"hello\n"), ("old.txt", old.as_bytes())],
+    );
+    std::fs::create_dir_all(p.dir.join("src")).unwrap();
+    std::fs::write(p.dir.join("src/a.rs"), "fn a() {}\n").unwrap();
+    std::fs::write(p.dir.join("README.md"), "hello\nworld\n").unwrap();
+    std::fs::write(p.dir.join("img.png"), b"\x89PNG\r\n\x1a\n\0\0\0\rIHDR").unwrap();
+    std::os::unix::fs::symlink("src/a.rs", p.dir.join("link")).unwrap();
+    git(&p, &["mv", "old.txt", "docs-new.txt"]);
+    std::fs::create_dir_all(p.dir.join("docs")).unwrap();
+    git(&p, &["mv", "docs-new.txt", "docs/new.txt"]);
+    std::fs::write(
+        p.dir.join("docs/new.txt"),
+        old.replace("line 12", "line twelve"),
+    )
+    .unwrap();
+    git(&p, &["add", "-A"]);
+    git(&p, &["commit", "-q", "-m", "change"]);
+
+    let config = p.dir.join(".goodflows/gitconfig");
+    std::fs::create_dir_all(config.parent().unwrap()).unwrap();
+    std::fs::write(&config, "[core]\n\tabbrev = 12\n").unwrap();
+    for env in [
+        vec![],
+        vec![("GIT_CONFIG_GLOBAL", config.to_str().unwrap())],
+    ] {
+        let mock = server(vec![cr(7, "draft", None)]);
+        let (output, sent) = claims_facts(&p, &mock, &env);
+        success(&output);
+        let files = &sent[0]["diff"]["files"];
+        assert_eq!(entry(files, "docs/new.txt")["status"], "renamed", "{files}");
+        assert_eq!(entry(files, "docs/new.txt")["old_path"], "old.txt");
+        assert_eq!(entry(files, "img.png")["additions"], 0);
+        for path in ["src/a.rs", "README.md", "img.png", "link", "docs/new.txt"] {
+            let blob = &entry(files, path)["blob"];
+            assert!(is_hex(blob, 40), "{path}: {blob}");
+            assert_eq!(
+                blob,
+                &json!(git(&p, &["rev-parse", &format!("HEAD:{path}")]))
+            );
+        }
+        assert_eq!(files.as_array().unwrap().len(), 5, "{files}");
+    }
+}
+
+#[test]
+fn facts_leave_blob_out_of_deleted_files_and_submodules() {
+    let p = branch_off(&[], &[("gone.txt", b"bye\n"), ("keep.txt", b"keep\n")]);
+    let base = git(&p, &["rev-parse", "HEAD"]);
+    git(&p, &["rm", "-q", "gone.txt"]);
+    std::fs::write(
+        p.dir.join(".gitmodules"),
+        "[submodule \"vendor/lib\"]\n\tpath = vendor/lib\n\turl = ../lib\n",
+    )
+    .unwrap();
+    git(&p, &["add", ".gitmodules"]);
+    git(
+        &p,
+        &[
+            "update-index",
+            "--add",
+            "--cacheinfo",
+            &format!("160000,{base},vendor/lib"),
+        ],
+    );
+    git(&p, &["commit", "-q", "-m", "vendor lib"]);
+
+    let mock = server(vec![cr(7, "draft", None)]);
+    let (output, sent) = claims_facts(&p, &mock, &[]);
+    success(&output);
+    let facts = &sent[0];
+    for files in [
+        &facts["diff"]["files"],
+        &facts["commits"][0]["changed_files"],
+    ] {
+        assert_eq!(files.as_array().unwrap().len(), 3, "{files}");
+        let gone = entry(files, "gone.txt");
+        assert_eq!(gone["status"], "deleted");
+        assert!(gone.get("blob").is_none(), "{gone}");
+        let lib = entry(files, "vendor/lib");
+        assert!(lib.get("blob").is_none(), "{lib}");
+        assert_eq!(
+            entry(files, ".gitmodules")["blob"],
+            json!(git(&p, &["rev-parse", "HEAD:.gitmodules"]))
+        );
+    }
+}
+
+#[test]
+fn facts_name_each_commit_file_content_at_that_commit() {
+    let p = branch_off(&[], &[("base.txt", b"base\n")]);
+    std::fs::write(p.dir.join("a.txt"), "one\n").unwrap();
+    git(&p, &["add", "a.txt"]);
+    git(&p, &["commit", "-q", "-m", "one"]);
+    std::fs::write(p.dir.join("a.txt"), "two\n").unwrap();
+    git(&p, &["commit", "-q", "-am", "two"]);
+    let one = git(&p, &["rev-parse", "HEAD~1:a.txt"]);
+    let two = git(&p, &["rev-parse", "HEAD:a.txt"]);
+    assert_ne!(one, two);
+
+    let mock = server(vec![cr(7, "draft", None)]);
+    let (output, sent) = claims_facts(&p, &mock, &[]);
+    success(&output);
+    let facts = &sent[0];
+    assert_eq!(
+        entry(&facts["commits"][0]["changed_files"], "a.txt")["blob"],
+        one
+    );
+    assert_eq!(
+        entry(&facts["commits"][1]["changed_files"], "a.txt")["blob"],
+        two
+    );
+    assert_eq!(entry(&facts["diff"]["files"], "a.txt")["blob"], two);
+}
+
+#[test]
+fn facts_in_a_sha256_repository_have_64_character_blobs() {
+    let p = branch_off(
+        &["--object-format=sha256"],
+        &[("a.txt", b"a\n"), ("b.txt", b"b\n")],
+    );
+    std::fs::write(p.dir.join("a.txt"), "aa\n").unwrap();
+    std::fs::write(p.dir.join("b.txt"), "bb\n").unwrap();
+    git(&p, &["commit", "-q", "-am", "edit"]);
+
+    let mock = server(vec![cr(7, "draft", None)]);
+    let (output, sent) = claims_facts(&p, &mock, &[]);
+    success(&output);
+    for path in ["a.txt", "b.txt"] {
+        let blob = &entry(&sent[0]["diff"]["files"], path)["blob"];
+        assert!(is_hex(blob, 64), "{path}: {blob}");
+        assert_eq!(
+            blob,
+            &json!(git(&p, &["rev-parse", &format!("HEAD:{path}")]))
+        );
+    }
+}
+
+/// A git-facts server older than `blob`: it answers 422 with `has an
+/// unknown field` on each file entry that has one, and on `diff` when it
+/// also refuses `patch_id`. `at_once` names both kinds in one answer;
+/// otherwise it names file entries first and `diff` only once they pass.
+fn old_server(refuses_patch_id: bool, at_once: bool) -> Mock {
+    Mock::start(move |r: &Request, _| {
+        let path = r.path.strip_prefix("/api/v1/projects/goodcases").unwrap();
+        match (r.method.as_str(), path) {
+            ("GET", "/change-requests/7") => ok(json!({"data": cr(7, "draft", None)})),
+            ("POST", "/change-requests/7/git-facts") => {
+                let facts = r.json();
+                let mut errors = serde_json::Map::new();
+                let unknown = json!(["has an unknown field"]);
+                for (i, file) in facts["diff"]["files"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .enumerate()
+                {
+                    if file.get("blob").is_some() {
+                        errors.insert(format!("diff.files[{i}]"), unknown.clone());
+                    }
+                }
+                for (i, commit) in facts["commits"].as_array().unwrap().iter().enumerate() {
+                    for (j, file) in commit["changed_files"]
+                        .as_array()
+                        .unwrap()
+                        .iter()
+                        .enumerate()
+                    {
+                        if file.get("blob").is_some() {
+                            errors.insert(
+                                format!("commits[{i}].changed_files[{j}]"),
+                                unknown.clone(),
+                            );
+                        }
+                    }
+                }
+                if refuses_patch_id
+                    && facts["diff"].get("patch_id").is_some()
+                    && (at_once || errors.is_empty())
+                {
+                    errors.insert("diff".into(), unknown.clone());
+                }
+                if errors.is_empty() {
+                    created(json!({"data": full(cr(7, "draft", None), facts["head"].clone())}))
+                } else {
+                    Reply::Status(422, vec![], json!({"errors": errors}).to_string())
+                }
+            }
+            ("POST", "/change-requests/7/claims") => {
+                created(json!({"data": full(cr(7, "draft", None), json!(git_head(&r.body)))}))
+            }
+            _ => Reply::Status(404, vec![], String::new()),
+        }
+    })
+}
+
+fn without_blobs(mut facts: Value) -> Value {
+    let strip = |files: &mut Value| {
+        for file in files.as_array_mut().unwrap() {
+            file.as_object_mut().unwrap().remove("blob");
+        }
+    };
+    strip(&mut facts["diff"]["files"]);
+    for commit in facts["commits"].as_array_mut().unwrap() {
+        strip(&mut commit["changed_files"]);
+    }
+    facts
+}
+
+#[test]
+fn facts_go_again_without_blob_to_a_server_that_refuses_it() {
+    let p = checkout();
+    let no_blob = |facts: &Value| !facts.to_string().contains("\"blob\"");
+
+    // Refuses blob, accepts patch_id: two requests, the second the same
+    // body without blob, and nothing said about blob.
+    let mock = old_server(false, true);
+    let (output, sent) = claims_facts(&p, &mock, &[]);
+    success(&output);
+    assert_eq!(sent.len(), 2);
+    assert!(!no_blob(&sent[0]));
+    assert!(sent[0]["diff"]["patch_id"].is_string());
+    assert_eq!(sent[1], without_blobs(sent[0].clone()));
+    assert!(!stderr(&output).contains("blob"), "{}", stderr(&output));
+    assert_eq!(last_event(&output)["git_facts"]["status"], "reported");
+
+    // Refuses both in one answer: one retry drops both.
+    let mock = old_server(true, true);
+    let (output, sent) = claims_facts(&p, &mock, &[]);
+    success(&output);
+    assert_eq!(sent.len(), 2);
+    let mut expected = without_blobs(sent[0].clone());
+    expected["diff"].as_object_mut().unwrap().remove("patch_id");
+    assert_eq!(sent[1], expected);
+    assert_eq!(last_event(&output)["git_facts"]["status"], "reported");
+    assert!(stderr(&output).is_empty(), "{}", stderr(&output));
+
+    // Refuses blob first and patch_id next: three requests at most.
+    let mock = old_server(true, false);
+    let (output, sent) = claims_facts(&p, &mock, &[]);
+    success(&output);
+    assert_eq!(sent.len(), 3);
+    assert_eq!(sent[1], without_blobs(sent[0].clone()));
+    assert!(no_blob(&sent[2]) && sent[2]["diff"].get("patch_id").is_none());
+    let mut expected = sent[1].clone();
+    expected["diff"].as_object_mut().unwrap().remove("patch_id");
+    assert_eq!(sent[2], expected);
+    assert_eq!(last_event(&output)["git_facts"]["status"], "reported");
+}
+
+#[test]
+fn facts_are_not_retried_on_other_refusals() {
+    let p = checkout();
+    let unknown = json!(["has an unknown field"]);
+    let refusals = [
+        (422, json!({"errors": {"head": unknown}})),
+        (
+            422,
+            json!({"errors": {"diff.files[0]": unknown, "head": ["is invalid"]}}),
+        ),
+        (422, json!({"errors": {"diff.files[0]": ["is invalid"]}})),
+        (422, json!({"errors": {"diff.files[0].blob": unknown}})),
+        (422, json!({"errors": {"diff.files[x]": unknown}})),
+        (
+            422,
+            json!({"errors": {"commits[0].changed_files[]": unknown}}),
+        ),
+        (
+            413,
+            json!({"errors": {"detail": "Request Entity Too Large"}}),
+        ),
+    ];
+    for (code, body) in refusals {
+        let reply = body.to_string();
+        let mock = Mock::start(move |r: &Request, _| match r.method.as_str() {
+            "POST" => Reply::Status(code, vec![], reply.clone()),
+            _ => ok(json!({"data": cr(7, "draft", None)})),
+        });
+        let (output, sent) = claims_facts(&p, &mock, &[]);
+        assert_eq!(output.status.code(), Some(1), "{body}");
+        assert_eq!(sent.len(), 1, "{body}");
+    }
 }
 
 #[test]
@@ -610,6 +988,124 @@ fn server_errors_name_the_command_and_status() {
         "{}",
         stderr(&missing)
     );
+}
+
+#[test]
+fn an_unauthorized_key_points_at_a_rotated_key_in_the_env_file() {
+    let p = checkout();
+    let home = p.dir.join("home");
+    std::fs::create_dir_all(&home).unwrap();
+    let mock = Mock::start(|r: &Request, _| {
+        let status = if r.path.ends_with("/ready") { 403 } else { 401 };
+        Reply::Status(
+            status,
+            vec![],
+            r#"{"errors":{"detail":"Unauthorized"}}"#.into(),
+        )
+    });
+    let cr_status = |args: &[&str]| {
+        p.command()
+            .env("GOODFLOWS_URL", &mock.url)
+            .env("GOODFLOWS_API_KEY", "sk_sent")
+            .env("HOME", &home)
+            .args(args)
+            .output()
+            .unwrap()
+    };
+    let env =
+        |line: &str| std::fs::write(home.join(".env"), format!("# Amp\nA=1\n{line}\n")).unwrap();
+
+    env("GOODFLOWS_API_KEY='new'\\''key'");
+    let output = cr_status(&["cr", "status", "-n", "4", "--json"]);
+    assert_eq!(output.status.code(), Some(1));
+    let event = last_event(&output);
+    assert_eq!(
+        event["message"],
+        r#"cr status failed: unauthorized (HTTP 401): {"errors":{"detail":"Unauthorized"}}"#
+    );
+    assert_eq!(event["code"], "runtime");
+    let hint = event["hint"].as_str().unwrap();
+    for part in [
+        "different GOODFLOWS_API_KEY",
+        "amp orb restart-processes",
+        "source ~/.env",
+    ] {
+        assert!(hint.contains(part), "{part}: {hint}");
+    }
+    let text = cr_status(&["cr", "status", "-n", "4"]);
+    assert_eq!(text.status.code(), Some(1));
+    assert_eq!(
+        stderr(&text),
+        format!(
+            "Error: {}\nHint: {hint}\n",
+            event["message"].as_str().unwrap()
+        )
+    );
+    for out in [&output, &text] {
+        let all = format!("{}{}", stdout(out), stderr(out));
+        assert!(
+            !all.contains("sk_sent") && !all.contains("new'key") && !all.contains("newkey"),
+            "{all}"
+        );
+    }
+
+    // The same key, a 403, and no assignment in the file give no hint.
+    for (line, args) in [
+        (
+            "export GOODFLOWS_API_KEY=\"sk_sent\"",
+            ["cr", "status", "-n", "4", "--json"],
+        ),
+        (
+            "GOODFLOWS_API_KEY=other",
+            ["cr", "ready", "-n", "4", "--json"],
+        ),
+        (
+            "OTHER_GOODFLOWS_API_KEY=other",
+            ["cr", "status", "-n", "4", "--json"],
+        ),
+    ] {
+        env(line);
+        let event = last_event(&cr_status(&args));
+        assert!(
+            event["message"].as_str().unwrap().contains("(HTTP 40"),
+            "{event}"
+        );
+        assert_eq!(event.get("hint"), None, "{line}: {event}");
+    }
+
+    // A file over 1 MiB, one that is not UTF-8, an empty HOME, and a
+    // ~/.env that is not a regular file are not read.
+    let rotated = "GOODFLOWS_API_KEY=other\n";
+    let no_hint = |output: Output| {
+        let event = last_event(&output);
+        assert_eq!(output.status.code(), Some(1));
+        assert_eq!(event.get("hint"), None, "{event}");
+    };
+    std::fs::write(
+        home.join(".env"),
+        format!("{}{rotated}", "#\n".repeat(600_000)),
+    )
+    .unwrap();
+    no_hint(cr_status(&["cr", "status", "-n", "4", "--json"]));
+    std::fs::write(
+        home.join(".env"),
+        [b"# \xff\n".as_slice(), rotated.as_bytes()].concat(),
+    )
+    .unwrap();
+    no_hint(cr_status(&["cr", "status", "-n", "4", "--json"]));
+    std::fs::write(home.join(".env"), rotated).unwrap();
+    no_hint(
+        p.command()
+            .env("GOODFLOWS_URL", &mock.url)
+            .env("GOODFLOWS_API_KEY", "sk_sent")
+            .env("HOME", "")
+            .args(["cr", "status", "-n", "4", "--json"])
+            .output()
+            .unwrap(),
+    );
+    std::fs::remove_file(home.join(".env")).unwrap();
+    std::fs::create_dir(home.join(".env")).unwrap();
+    no_hint(cr_status(&["cr", "status", "-n", "4", "--json"]));
 }
 
 const SET: &str = "---\r\nformat: qa-scenarios/2\r\nsource: intent\r\nchange: add-login\r\nspecs: uncommitted\r\nreview: null\r\nscenarios:\r\n  - {id: 1, name: Sign in, priority: must}\r\n  - {id: 2, name: Wrong password, priority: should}\r\n---\r\n# QA: add-login  \r\n\r\n## Scenarios\r\n\r\n### 1. Sign in (Must)\r\n\r\n1. Click **Sign in**.\r\n\r\n### 2. Wrong password (Should)\r\n\r\n1. Enter `x`.\r\n";
@@ -1693,6 +2189,15 @@ fn claims_fetch_the_target_first_and_explain_a_moved_merge_base() {
     });
     let output = run(&p, &conflict, &["cr", "claims", "cr.md", "--no-fetch"]);
     assert_eq!(output.status.code(), Some(1));
+    // A conflict is not retried.
+    assert_eq!(
+        conflict
+            .requests()
+            .iter()
+            .filter(|r| r.path.ends_with("/git-facts"))
+            .count(),
+        1
+    );
     assert!(
         stderr(&output).contains(&format!(
             "cr claims failed: Git facts for HEAD {} against main were already reported with a different merge base; make a new commit (or retarget) and report again",
@@ -2748,5 +3253,558 @@ fn reapply_names_refused_items_and_the_new_head() {
             .contains(r#"cr reapply failed: conflict (HTTP 409): {"errors":{"detail":"merged"}}"#),
         "{}",
         stderr(&output)
+    );
+}
+
+/// A git that reports `version` as 2.37.1, older than `merge-tree
+/// --write-tree`, and runs the real git for everything else.
+fn git_older_than_2_38(p: &Project) -> String {
+    let dir = p.dir.join(".goodflows/old-git");
+    std::fs::create_dir_all(&dir).unwrap();
+    let real = std::process::Command::new("sh")
+        .args(["-c", "command -v git"])
+        .output()
+        .unwrap();
+    let real = String::from_utf8(real.stdout).unwrap();
+    std::fs::write(
+        dir.join("git"),
+        format!(
+            "#!/bin/sh\ncase \"$1\" in version|--version) echo 'git version 2.37.1'; exit 0;; esac\nexec {} \"$@\"\n",
+            real.trim()
+        ),
+    )
+    .unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(dir.join("git"), std::fs::Permissions::from_mode(0o755)).unwrap();
+    }
+    format!(
+        "{}:{}",
+        dir.display(),
+        std::env::var("PATH").unwrap_or_default()
+    )
+}
+
+/// The resolution of `notes/plan.txt` the merge commits below share.
+const RESOLVED_PLAN: &str = "one\ntwo (branch and main)\nthree\nfour\nfive\n";
+
+/// `main` and `feat/login` changed the same line of `notes/plan.txt`.
+/// `.gitattributes` names a merge driver only a user's config defines.
+fn conflicting_branches() -> Project {
+    let p = Project::new(CONFIG);
+    git(&p, &["init", "-q", "-b", "main"]);
+    std::fs::create_dir_all(p.dir.join("notes")).unwrap();
+    std::fs::write(
+        p.dir.join("notes/plan.txt"),
+        "one\ntwo\nthree\nfour\nfive\n",
+    )
+    .unwrap();
+    std::fs::write(p.dir.join("other.txt"), "a\n").unwrap();
+    std::fs::write(p.dir.join(".gitattributes"), "*.txt merge=keepours\n").unwrap();
+    std::fs::write(p.dir.join(".gitignore"), ".goodflows/\n").unwrap();
+    git(&p, &["add", "."]);
+    git(&p, &["commit", "-q", "-m", "base"]);
+    git(&p, &["checkout", "-q", "-b", "feat/login"]);
+    std::fs::write(
+        p.dir.join("notes/plan.txt"),
+        "one\ntwo (branch)\nthree\nfour\nfive\n",
+    )
+    .unwrap();
+    git(&p, &["commit", "-q", "-am", "branch"]);
+    git(&p, &["checkout", "-q", "main"]);
+    std::fs::write(
+        p.dir.join("notes/plan.txt"),
+        "one\ntwo (main)\nthree\nfour\nfive\n",
+    )
+    .unwrap();
+    git(&p, &["commit", "-q", "-am", "main"]);
+    p
+}
+
+/// Merges `feat/login` onto `base` on a detached HEAD, resolves the
+/// conflict as [`RESOLVED_PLAN`] and returns the merge commit.
+fn resolve_merge(p: &Project, base: &str, date: &str) -> String {
+    git(p, &["checkout", "-q", "--detach", base]);
+    let merged = std::process::Command::new("git")
+        .args(["-c", "user.name=T", "-c", "user.email=t@example.com"])
+        .args(["merge", "-q", "--no-ff", "-m", "merge", "feat/login"])
+        .current_dir(&p.dir)
+        .env("GIT_CONFIG_GLOBAL", "/dev/null")
+        .output()
+        .unwrap();
+    assert!(!merged.status.success(), "the merge conflicts");
+    std::fs::write(p.dir.join("notes/plan.txt"), RESOLVED_PLAN).unwrap();
+    git(p, &["add", "notes/plan.txt"]);
+    let committed = std::process::Command::new("git")
+        .args(["-c", "user.name=T", "-c", "user.email=t@example.com"])
+        .args(["commit", "-q", "--no-edit"])
+        .current_dir(&p.dir)
+        .env("GIT_AUTHOR_DATE", date)
+        .env("GIT_COMMITTER_DATE", date)
+        .output()
+        .unwrap();
+    assert!(committed.status.success(), "{}", stderr(&committed));
+    git(p, &["rev-parse", "HEAD"])
+}
+
+/// The patch_id of qa-scenarios' hand pipeline, under git's defaults.
+fn hand_patch_id(p: &Project, merged: &str) -> String {
+    let script = r#"set -e
+M=$1
+P1=$(git rev-parse "$M^1"); P2=$(git rev-parse "$M^2")
+T=$(git -c merge.conflictStyle=merge merge-tree --write-tree $P1 $P2 | head -1)
+git -c diff.noprefix=false diff --no-color --no-ext-diff --no-textconv --no-renames --src-prefix=a/ --dst-prefix=b/ $T $M -- notes/plan.txt | sed -E 's/^-(<<<<<<<|>>>>>>>) .*/-\1/' | git patch-id --stable"#;
+    let output = std::process::Command::new("sh")
+        .args(["-c", script, "sh", merged])
+        .current_dir(&p.dir)
+        .env("GIT_CONFIG_GLOBAL", "/dev/null")
+        .env("GIT_CONFIG_NOSYSTEM", "1")
+        .output()
+        .unwrap();
+    assert!(output.status.success(), "{}", stderr(&output));
+    let id = String::from_utf8(output.stdout).unwrap();
+    let id = id.split(' ').next().unwrap().to_owned();
+    assert_eq!(id.len(), 40, "{id}");
+    id
+}
+
+/// A server that describes the resolution route when `describes`, and
+/// answers each report with `reply`.
+fn resolution_server(
+    describes: bool,
+    reply: impl Fn(&Request) -> Reply + Send + Sync + 'static,
+) -> Mock {
+    Mock::start(
+        move |r: &Request, _| match (r.method.as_str(), r.path.as_str()) {
+            ("GET", "/api/v1/openapi") => {
+                let mut paths = json!({"/api/v1/projects/{project}/merge-leases/{lease_id}/heartbeat": {"post": {}}});
+                if describes {
+                    paths["/api/v1/projects/{project}/merge-leases/{lease_id}/resolution"] =
+                        json!({"put": {}});
+                }
+                ok(json!({"paths": paths}))
+            }
+            ("PUT", "/api/v1/projects/goodcases/merge-leases/7c0e/resolution") => reply(r),
+            (method, path) => panic!("unexpected {method} {path}"),
+        },
+    )
+}
+
+/// Stores the report as the server does and returns it.
+fn store_resolution(r: &Request) -> Reply {
+    let body = r.json();
+    ok(json!({"data": {
+        "lease_id": "7c0e", "change_request": 7, "head": "a".repeat(40), "base": "b".repeat(40),
+        "commit": body["commit"], "paths": body["paths"], "patch_id": body["patch_id"],
+        "reported_at": "2026-12-06T10:00:00Z"}}))
+}
+
+fn report_resolution(p: &Project, mock: &Mock, commit: &str, env: &[(&str, &str)]) -> Output {
+    let mut command = p.command();
+    for (name, value) in env {
+        command.env(name, value);
+    }
+    command
+        .env("GOODFLOWS_URL", &mock.url)
+        .env("GOODFLOWS_API_KEY", "sk_test")
+        .args([
+            "cr",
+            "lease",
+            "resolution",
+            "7c0e",
+            "--commit",
+            commit,
+            "--json",
+        ])
+        .output()
+        .unwrap()
+}
+
+#[test]
+fn lease_resolution_reports_the_paths_and_patch_id_of_the_hand_pipeline_whatever_the_config() {
+    let p = conflicting_branches();
+    let base = git(&p, &["rev-parse", "main"]);
+    let merged = resolve_merge(&p, &base, "2026-12-01T10:00:00Z");
+    let expected = hand_patch_id(&p, &merged);
+    let mock = resolution_server(true, store_resolution);
+
+    let output = report_resolution(&p, &mock, &merged[..12], &[]);
+    success(&output);
+    let event = last_event(&output);
+    assert_eq!(event["type"], "merge_resolution");
+    let resolution = &event["resolution"];
+    assert_eq!(resolution["commit"], merged);
+    assert_eq!(resolution["paths"], json!(["notes/plan.txt"]));
+    assert_eq!(resolution["patch_id"], expected);
+    for key in ["lease_id", "change_request", "head", "base", "reported_at"] {
+        assert!(!resolution[key].is_null(), "{key}: {event}");
+    }
+    let put = mock.requests().pop().unwrap();
+    assert_eq!(
+        put.json(),
+        json!({"commit": merged, "paths": ["notes/plan.txt"], "patch_id": expected})
+    );
+
+    // A user config that changes every part of the pipeline when not
+    // pinned, and a merge driver that would keep one side.
+    let hostile = p.dir.join(".goodflows/gitconfig");
+    std::fs::create_dir_all(hostile.parent().unwrap()).unwrap();
+    std::fs::write(
+        &hostile,
+        "[merge]\n\tconflictStyle = zdiff3\n[merge \"keepours\"]\n\tdriver = true\n\
+         [diff]\n\tnoprefix = true\n\talgorithm = patience\n\tcontext = 1\n\texternal = /bin/false\n\
+         \tmnemonicPrefix = true\n\tinterHunkContext = 5\n\
+         [color]\n\tdiff = always\n[core]\n\tquotePath = true\n[patchid]\n\tverbatim = true\n",
+    )
+    .unwrap();
+    let hostile = hostile.to_str().unwrap();
+    let output = report_resolution(&p, &mock, &merged, &[("GIT_CONFIG_GLOBAL", hostile)]);
+    success(&output);
+    assert_eq!(last_event(&output)["resolution"]["patch_id"], expected);
+    // The same settings in the repository's own config, which every git
+    // command reads, are pinned too.
+    let local = p.dir.join(".goodflows/local-gitconfig");
+    let attributes = p.dir.join(".goodflows/attributes");
+    std::fs::write(&attributes, "*.txt binary\n").unwrap();
+    std::fs::write(
+        &local,
+        format!(
+            "[merge]\n\tconflictStyle = diff3\n\trenormalize = true\n\
+             [diff]\n\tnoprefix = true\n\talgorithm = histogram\n\tcontext = 0\n\texternal = /bin/false\n\
+             \tmnemonicPrefix = true\n\tinterHunkContext = 5\n\tsuppressBlankEmpty = true\n\
+             [color]\n\tdiff = always\n[core]\n\tquotePath = false\n\tattributesFile = {}\n\
+             [patchid]\n\tverbatim = true\n",
+            attributes.display()
+        ),
+    )
+    .unwrap();
+    git(&p, &["config", "include.path", local.to_str().unwrap()]);
+    let output = report_resolution(&p, &mock, &merged, &[("GIT_CONFIG_GLOBAL", hostile)]);
+    git(&p, &["config", "--unset", "include.path"]);
+    success(&output);
+    assert_eq!(last_event(&output)["resolution"]["patch_id"], expected);
+
+    // Settings no flag pins: drivers in the repository's config, which the
+    // committed `*.txt merge=keepours` or info/attributes select, the big
+    // file threshold, info/attributes itself, and git's environment.
+    let info = p.dir.join(".git/info");
+    std::fs::create_dir_all(&info).unwrap();
+    type Pairs<'a> = &'a [(&'a str, &'a str)];
+    let cases: [(Pairs, &str, Pairs); 6] = [
+        (&[("merge.keepours.driver", "true")], "", &[]),
+        (&[("diff.foo.binary", "true")], "*.txt diff=foo\n", &[]),
+        (&[], "*.txt -diff\n", &[]),
+        (&[("core.bigFileThreshold", "1")], "", &[]),
+        (
+            &[],
+            "",
+            &[("GIT_CONFIG_PARAMETERS", "'merge.keepours.driver'='true'")],
+        ),
+        (&[], "", &[("GIT_DIFF_OPTS", "--unified=0")]),
+    ];
+    for (config, attributes, env) in cases {
+        for (key, value) in config {
+            git(&p, &["config", key, value]);
+        }
+        std::fs::write(info.join("attributes"), attributes).unwrap();
+        let output = report_resolution(&p, &mock, &merged, env);
+        for (key, _) in config {
+            git(&p, &["config", "--unset", key]);
+        }
+        success(&output);
+        assert_eq!(
+            last_event(&output)["resolution"]["patch_id"],
+            expected,
+            "{config:?} {attributes:?} {env:?}"
+        );
+    }
+    std::fs::remove_file(info.join("attributes")).unwrap();
+
+    // The same resolution rebuilt at another time, and on a newer base
+    // that leaves the resolved file alone, gets the same patch_id.
+    let again = resolve_merge(&p, &base, "2026-12-03T12:00:00Z");
+    assert_ne!(again, merged);
+    git(&p, &["checkout", "-q", "main"]);
+    std::fs::write(p.dir.join("other.txt"), "b\n").unwrap();
+    git(&p, &["commit", "-q", "-am", "other"]);
+    let newer = git(&p, &["rev-parse", "main"]);
+    let rebased = resolve_merge(&p, &newer, "2026-12-04T12:00:00Z");
+    for commit in [&again, &rebased] {
+        let output = report_resolution(&p, &mock, commit, &[]);
+        success(&output);
+        let resolution = &last_event(&output)["resolution"];
+        assert_eq!(resolution["commit"], **commit);
+        assert_eq!(resolution["patch_id"], expected);
+    }
+    assert_eq!(hand_patch_id(&p, &rebased), expected);
+}
+
+#[test]
+fn lease_resolution_fetches_the_blobs_a_partial_clone_lacks() {
+    let p = conflicting_branches();
+    // The target also changed a file the branch left alone, which the
+    // merge never reads.
+    let untouched = git(&p, &["rev-parse", "main:other.txt"]);
+    std::fs::write(p.dir.join("other.txt"), "b\n").unwrap();
+    git(&p, &["commit", "-q", "-am", "other"]);
+    let base = git(&p, &["rev-parse", "main"]);
+    let merged = resolve_merge(&p, &base, "2026-12-01T10:00:00Z");
+    let expected = hand_patch_id(&p, &merged);
+    git(&p, &["branch", "merged", &merged]);
+    git(&p, &["config", "uploadpack.allowFilter", "true"]);
+    git(&p, &["config", "uploadpack.allowAnySHA1InWant", "true"]);
+    let clone = Project::new(CONFIG);
+    let dir = clone.dir.join("clone");
+    let url = format!("file://{}", p.dir.display());
+    let cloned = std::process::Command::new("git")
+        .args(["clone", "-q", "--no-checkout", "--filter=blob:none", &url])
+        .arg(&dir)
+        .output()
+        .unwrap();
+    assert!(cloned.status.success(), "{}", stderr(&cloned));
+    let clone = Project { dir };
+    std::fs::write(clone.dir.join("goodflows.toml"), CONFIG).unwrap();
+    let missing = git(
+        &clone,
+        &["rev-list", "--objects", "--missing=print", "--all"],
+    );
+    assert!(missing.lines().any(|l| l.starts_with('?')), "{missing}");
+
+    let mock = resolution_server(true, store_resolution);
+    let output = report_resolution(&clone, &mock, &merged, &[]);
+    success(&output);
+    let resolution = &last_event(&output)["resolution"];
+    assert_eq!(resolution["paths"], json!(["notes/plan.txt"]));
+    assert_eq!(resolution["patch_id"], expected);
+    let missing = git(
+        &clone,
+        &["rev-list", "--objects", "--missing=print", "--all"],
+    );
+    assert!(
+        missing.lines().any(|l| l == format!("?{untouched}")),
+        "only the blobs the merge reads are fetched:\n{missing}"
+    );
+}
+
+#[test]
+fn lease_resolution_in_a_treeless_clone_of_a_criss_cross_merge_says_to_fetch_the_trees() {
+    let p = conflicting_branches();
+    let commit = |message: &str, path: &str, text: &str| {
+        std::fs::write(p.dir.join(path), text).unwrap();
+        git(&p, &["add", path]);
+        git(&p, &["commit", "-q", "-m", message]);
+    };
+    // Two branches that merge each other give the final merge two merge
+    // bases, so merge-tree first merges the bases against their own base.
+    git(&p, &["checkout", "-q", "-b", "cc1", "main"]);
+    git(&p, &["branch", "cc2"]);
+    commit("y1", "y.txt", "p\nq\nr\n");
+    git(&p, &["checkout", "-q", "cc2"]);
+    commit("z2", "z.txt", "p\nQ2\nr\n");
+    let first = git(&p, &["rev-parse", "cc1"]);
+    git(&p, &["checkout", "-q", "cc1"]);
+    git(&p, &["merge", "-q", "--no-edit", "cc2"]);
+    git(&p, &["checkout", "-q", "cc2"]);
+    git(&p, &["merge", "-q", "--no-edit", &first]);
+    git(&p, &["checkout", "-q", "cc1"]);
+    commit("one", "y.txt", "p\nONE\nr\n");
+    git(&p, &["checkout", "-q", "cc2"]);
+    commit("two", "y.txt", "p\nTWO\nr\n");
+    let conflicted = std::process::Command::new("git")
+        .args(["-c", "user.name=T", "-c", "user.email=t@example.com"])
+        .args(["merge", "-q", "cc1"])
+        .current_dir(&p.dir)
+        .env("GIT_CONFIG_GLOBAL", "/dev/null")
+        .output()
+        .unwrap();
+    assert!(!conflicted.status.success(), "the merge conflicts");
+    commit("merged", "y.txt", "p\nONETWO\nr\n");
+    let merged = git(&p, &["rev-parse", "HEAD"]);
+    let bases = git(&p, &["merge-base", "--all", "HEAD^1", "HEAD^2"]);
+    assert_eq!(bases.lines().count(), 2, "{bases}");
+    git(&p, &["config", "uploadpack.allowFilter", "true"]);
+    git(&p, &["config", "uploadpack.allowAnySHA1InWant", "true"]);
+
+    let clone = Project::new(CONFIG);
+    let dir = clone.dir.join("clone");
+    let url = format!("file://{}", p.dir.display());
+    let cloned = std::process::Command::new("git")
+        .args(["clone", "-q", "--no-checkout", "--filter=tree:0", &url])
+        .arg(&dir)
+        .output()
+        .unwrap();
+    assert!(cloned.status.success(), "{}", stderr(&cloned));
+    let clone = Project { dir };
+    std::fs::write(clone.dir.join("goodflows.toml"), CONFIG).unwrap();
+
+    let mock = resolution_server(true, |_| panic!("no report"));
+    let output = report_resolution(&clone, &mock, &merged, &[]);
+    assert_eq!(output.status.code(), Some(1), "{}", stdout(&output));
+    let event = last_event(&output);
+    assert_eq!(event["code"], "runtime");
+    let message = event["message"].as_str().unwrap();
+    assert!(
+        message.contains("merge-tree")
+            && message.contains("nothing was sent")
+            && message
+                .ends_with("run git fetch --refetch --filter=blob:none origin, then report again"),
+        "{message}"
+    );
+    assert!(mock.requests().is_empty());
+}
+
+#[test]
+fn lease_resolution_refuses_what_is_not_a_resolution_and_sends_nothing() {
+    let p = conflicting_branches();
+    let base = git(&p, &["rev-parse", "main"]);
+    let merged = resolve_merge(&p, &base, "2026-12-01T10:00:00Z");
+    let mock = resolution_server(true, |_| panic!("no report"));
+
+    let refused = |commit: &str, env: &[(&str, &str)]| {
+        let output = report_resolution(&p, &mock, commit, env);
+        assert_eq!(output.status.code(), Some(1), "{}", stdout(&output));
+        let event = last_event(&output);
+        assert_eq!(event["code"], "runtime");
+        event["message"].as_str().unwrap().to_owned()
+    };
+    let one_parent = refused(&base, &[]);
+    assert!(
+        one_parent.contains("has 1 parent")
+            && one_parent.contains("nothing was sent")
+            && one_parent.contains("pass the full SHA of the merge commit"),
+        "{one_parent}"
+    );
+    // A merge commit equal to the automatic merge holds no resolution.
+    git(&p, &["checkout", "-q", "--detach", &base]);
+    std::fs::write(p.dir.join(".gitattributes"), "").unwrap();
+    git(&p, &["commit", "-q", "-am", "no driver"]);
+    git(&p, &["checkout", "-q", "-b", "clean"]);
+    std::fs::write(p.dir.join("other.txt"), "c\n").unwrap();
+    git(&p, &["commit", "-q", "-am", "other"]);
+    git(&p, &["checkout", "-q", "--detach", "HEAD~1"]);
+    git(&p, &["merge", "-q", "--no-ff", "-m", "clean", "clean"]);
+    let clean = git(&p, &["rev-parse", "HEAD"]);
+    let message = refused(&clean, &[]);
+    assert!(
+        message.contains("holds no conflict resolution")
+            && message.contains("nothing was sent")
+            && message.contains("go on without reporting"),
+        "{message}"
+    );
+    let message = refused(&merged, &[("PATH", &git_older_than_2_38(&p))]);
+    assert!(
+        message.contains("2.38") && message.contains("nothing was sent"),
+        "{message}"
+    );
+    assert!(mock.requests().is_empty());
+}
+
+#[test]
+fn lease_resolution_says_an_older_server_lacks_the_route_and_sends_nothing() {
+    let p = conflicting_branches();
+    let base = git(&p, &["rev-parse", "main"]);
+    let merged = resolve_merge(&p, &base, "2026-12-01T10:00:00Z");
+    // One server's document lacks the route; the other serves no document.
+    let without_route = resolution_server(false, |_| panic!("no report"));
+    let without_document =
+        Mock::start(
+            |r: &Request, _| match (r.method.as_str(), r.path.as_str()) {
+                ("GET", "/api/v1/openapi") => Reply::Status(
+                    404,
+                    vec![],
+                    json!({"errors": {"detail": "Not Found"}}).to_string(),
+                ),
+                (method, path) => panic!("unexpected {method} {path}"),
+            },
+        );
+    for mock in [&without_route, &without_document] {
+        let output = report_resolution(&p, mock, &merged, &[]);
+        assert_eq!(output.status.code(), Some(1));
+        let event = last_event(&output);
+        assert_eq!(event["code"], "runtime");
+        let message = event["message"].as_str().unwrap();
+        assert!(
+            message
+                .starts_with("cr lease resolution failed: the server is older than this command")
+                && message.contains("nothing was sent")
+                && message.ends_with("or upgrade the server"),
+            "{message}"
+        );
+        let sent: Vec<_> = mock
+            .requests()
+            .iter()
+            .map(|r| format!("{} {}", r.method, r.path))
+            .collect();
+        assert_eq!(sent, ["GET /api/v1/openapi"]);
+    }
+}
+
+#[test]
+fn lease_resolution_names_each_refusal() {
+    let p = conflicting_branches();
+    let base = git(&p, &["rev-parse", "main"]);
+    let merged = resolve_merge(&p, &base, "2026-12-01T10:00:00Z");
+    let refusal = |status: u16, body: Value| {
+        let mock = resolution_server(true, move |_| {
+            Reply::Status(status, vec![], body.to_string())
+        });
+        let output = report_resolution(&p, &mock, &merged, &[]);
+        assert_eq!(output.status.code(), Some(1));
+        let event = last_event(&output);
+        assert_eq!(event["code"], "runtime");
+        event["message"].as_str().unwrap().to_owned()
+    };
+    assert_eq!(
+        refusal(409, json!({"errors": {"error": "lease_not_active", "detail": "x"}})),
+        "cr lease resolution failed: lease 7c0e is no longer active (unknown, released or expired); acquire a new one with goodflows cr lease acquire"
+    );
+    let head = "f".repeat(40);
+    let stale = refusal(
+        409,
+        json!({"errors": {"error": "stale_head", "head": head, "detail": "x"}}),
+    );
+    assert!(
+        stale.starts_with("cr lease resolution failed: lease 7c0e")
+            && stale.contains(&format!("which is now {head}")),
+        "{stale}"
+    );
+    let large = refusal(413, json!({"errors": {"detail": "Request body too large"}}));
+    assert!(
+        large.contains("larger than the server accepts")
+            && large.contains(&merged)
+            && large.contains("merge the target into the branch by hand"),
+        "{large}"
+    );
+    let invalid = refusal(
+        422,
+        json!({"errors": {"patch_id": ["is invalid"], "paths[0]": ["has a control character"]}}),
+    );
+    assert!(
+        invalid.contains("patch_id: is invalid")
+            && invalid.contains("paths[0]: has a control character")
+            && invalid.contains("merge the target into the branch by hand"),
+        "{invalid}"
+    );
+}
+
+#[test]
+fn lease_heartbeat_refused_for_review_says_the_server_released_the_lease() {
+    let p = checkout();
+    let mock = Mock::start(|_, _| {
+        Reply::Status(
+            409,
+            vec![],
+            json!({"errors": {"error": "needs_review", "detail": "The verdict needs review"}})
+                .to_string(),
+        )
+    });
+    let output = run(&p, &mock, &["cr", "lease", "heartbeat", "7c0e", "--json"]);
+    assert_eq!(output.status.code(), Some(1));
+    let event = last_event(&output);
+    assert_eq!(event["code"], "runtime");
+    assert_eq!(
+        event["message"],
+        "cr lease heartbeat failed: the verdict of lease 7c0e's change request needs review (needs_review), so the server released the lease; answer the review (goodflows cr review), then acquire again with goodflows cr lease acquire"
     );
 }

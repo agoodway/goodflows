@@ -9,11 +9,12 @@ This directory is the maintained source for verifying the goodflows CLI's server
 - `$C doctor` prints only `ok` lines.
 - The project is new: no change requests, no review policy (version 0), no feature index, no verify runs.
 - The scratch checkout is on `feat/verify`, one commit (`add login`, adding `lib/login.ex`) ahead of `main`, and `main` is pushed to `origin`.
-- Never drive a server this run did not launch.
+- Never drive a server this run did not launch, and never with the production key. Rotate or revoke only the run's disposable key, with `$C key` (see SKILL.md).
 
 ## Driving conventions
 
 - Start each recipe from the baseline unless it says it builds on another. Recipes that build on [Change request lifecycle](./change-request-lifecycle.md) say so; drive that one first in the same run.
+- To drive the whole map, use three launches. In the first, drive in this order: Change request lifecycle through **Status and verdict**, Scenario sets, Verify runs, Review policy except **Calibration**, Review and events through **Lease**, Change request webhooks, Review policy's **Calibration**, Review and events' **Merged**, then lifecycle's **Parent and retarget**. Calibration and Merged both merge change request 1, and Calibration needs `cr ready` first, so it goes before Merged. Drive Diff-only change requests and Stored changes in their own launches.
 - Run the CLI only through `$C cli <name> …`, git only through `$C git …`, and server reads only through `$C api …`.
 - Treat every command and file body as literal. File bodies are written into `$GF_CHECKOUT` with `cat >… <<'EOF'`; substitute `$HEAD` (the output of `$C git rev-parse HEAD`) where a recipe names it.
 - Assert on `--json` output with `jq` on `$GF_RUN_DIR/cli/<name>.stdout`; capture the same command's text output once.
@@ -28,15 +29,15 @@ This directory is the maintained source for verifying the goodflows CLI's server
 
 ## Feature entry contract
 
-Each feature file starts with an H1 title and one paragraph describing the behavior a user (usually a coding agent) sees. It then has exactly four H2 sections in this order: `Sub-features`, `How to get to it (user POV)`, `Driving it with control-goodflows-cli`, and `Gotchas`.
+Each feature file starts with `paths` front matter (the source globs `features sync` maps to it, per `feature-file/1`), then an H1 title and one paragraph describing the behavior a user (usually a coding agent) sees. It then has exactly four H2 sections in this order: `Sub-features`, `How to get to it (user POV)`, `Driving it with control-goodflows-cli`, and `Gotchas`.
 
 ## Features
 
-- [Change request lifecycle](./change-request-lifecycle.md) covers `cr path`, `cr open` before code and from a claims file, `cr claims`, `cr push`, `cr ready|draft|close|reopen`, `cr status` and `cr verdict`.
-- [Scenario sets](./scenario-sets.md) covers `cr scenarios upload|approve|reject|diff` for an intent set approved before code.
+- [Change request lifecycle](./change-request-lifecycle.md) covers `cr path`, `cr validate` of a claims file, `cr open` before code and from a claims file, `cr claims`, `cr push`, `cr ready|draft|close|reopen`, `cr status`, `cr verdict`, `cr parent` and `cr retarget`.
+- [Scenario sets](./scenario-sets.md) covers `cr validate` of a set and `cr scenarios upload|approve|reject|diff` for an intent set approved before code.
 - [Diff-only change requests](./diff-only.md) covers a change request with no linked change under `scenarios.diff_only = "weakening"`: the default diff set path, `cr scenarios list`, `cr scenarios diff --source diff` against the baseline, accepting a weakened diff set through `cr answer`, and a docs-only push. Drive it in its own run.
-- [Verify runs](./verify-runs.md) covers `cr runs upload` of a `.verify` run folder, with and without evidence files.
-- [Review policy](./review-policy.md) covers `policy get|set|history`, `features sync`, how a policy version changes the verdict, and `cr defect` with `policy calibration`.
-- [Stored changes](./stored-changes.md) covers `change push|list|show|versions|pull|delete` on a server with the stored-changes routes, and `change push|list` against `$C old-server`, a stub of a server without them. Drive it in its own run: it links change request 1 to `add-login`.
-- [Review and events](./review-and-events.md) covers `cr review`, `cr answer`, `cr tasks`, `cr wait`, `events` with and without `-n`, `cr lease` and `cr merged`.
-- [Change request webhooks](./webhooks.md) covers `cr webhooks add|list|delete` with the URL on stdin, on a server with the webhook routes.
+- [Verify runs](./verify-runs.md) covers `cr validate` and `cr runs upload` of a `.verify` run folder, with and without evidence files.
+- [Review policy](./review-policy.md) covers `policy get|set|history`, `features validate|sync`, how a policy version changes the verdict, and `cr defect` with `policy calibration`.
+- [Stored changes](./stored-changes.md) covers `change push|list|show|versions|pull|delete` on a server with the stored-changes routes, a change's `links` of tickets and threads, and `change push|list` against `$C old-server`, a stub of a server without them. Drive it in its own run: it links change request 1 to `add-login`.
+- [Review and events](./review-and-events.md) covers `cr review`, `cr answer`, `cr reapply`, `cr tasks`, `cr wait`, `events` with and without `-n`, `cr lease` and `cr merged`.
+- [Change request webhooks](./webhooks.md) covers `cr webhooks add|list|delete` with the URL on stdin, and the one-time signing secret, on a server with the webhook routes.

@@ -26,6 +26,7 @@ fn skills_install_in_a_claude_code_session_writes_every_skill_under_claude() {
         "create-ci-skill/SKILL.md",
         "maintain-ci-skill/SKILL.md",
         "gf-change-build/SKILL.md",
+        "gf-change-build/artifacts-prompt.md",
         "gf-change-build/build-prompt.md",
         "gf-change-build/close-prompt.md",
         "gf-change-build/fix-prompt.md",
@@ -60,6 +61,339 @@ fn skills_install_in_a_claude_code_session_writes_every_skill_under_claude() {
     assert!(p
         .read(".claude/skills/create-ci-skill/SKILL.md")
         .starts_with("---\nname: create-ci-skill\n"));
+}
+
+/// Scenario 12 of add-change-artifacts: the installed gf-change-write tells
+/// the planner where artifacts go and how to cite them.
+#[test]
+fn installed_gf_change_write_explains_adding_and_citing_artifacts() {
+    let p = Project::new("");
+    success(&install(&p, &[], &[]));
+    let skill = p.read(".agents/skills/gf-change-write/SKILL.md");
+    let start = skill
+        .find("### Artifacts\n")
+        .expect("gf-change-write has an Artifacts section");
+    let rest = &skill[start + 1..];
+    let section = &rest[..rest.find("\n#").unwrap_or(rest.len())];
+    for expected in [
+        "goodflows/changes/<id>/artifacts/",
+        "`artifacts/<path>#sha256=<64 lowercase hex>`",
+        "backticks",
+        "match",
+        "reproduce",
+        "Crop screenshots",
+        "keep clips short",
+        "approved again",
+    ] {
+        assert!(section.contains(expected), "{expected:?} in:\n{section}");
+    }
+}
+
+/// Asserts each of `expected` is in `text`, naming `file` when one is not.
+fn assert_holds(file: &str, text: &str, expected: &[&str]) {
+    for expected in expected {
+        assert!(text.contains(expected), "{expected:?} in {file}:\n{text}");
+    }
+}
+
+/// Scenario 13 of add-change-artifacts: the installed gf-change-build gives
+/// the builder every artifact and reproduces a cited bug before any code
+/// changes, holding what it cannot view or reproduce.
+#[test]
+fn installed_gf_change_build_shows_the_builder_every_artifact_and_reproduces_bugs_first() {
+    let p = Project::new("");
+    success(&install(&p, &[], &[]));
+    let read = |file: &str| p.read(&format!(".agents/skills/gf-change-build/{file}"));
+    let skill = read("SKILL.md");
+    let start = skill
+        .find("## 2. Build\n")
+        .expect("SKILL.md has a Build step");
+    let rest = &skill[start + 1..];
+    let build = &rest[..rest.find("\n## ").unwrap_or(rest.len())];
+    assert_holds(
+        "SKILL.md, step 2",
+        build,
+        &[
+            "run `artifacts-prompt.md` first, once per change",
+            "before any build subagent changes code",
+            "not again for later slices or on a resume once `log.md` has its line with STATUS `done`",
+            "After a `blocked` line, run it again before any build subagent changes code",
+            "with the artifacts report as `ARTIFACTS`",
+            "its `NOT_VERIFIED` as `not_verified` lines",
+            "A scenario held for its artifact is not built",
+        ],
+    );
+    assert_holds(
+        "artifacts-prompt.md",
+        &read("artifacts-prompt.md"),
+        &[
+            "before the first build subagent",
+            "List every file under <CHANGE_DIR>/artifacts/, nested folders included",
+            "find every scenario in <CHANGE_DIR>/qa-scenarios.md whose steps cite it",
+            "Look at every file",
+            "reproduce the bug once, now, before any code changes",
+            "Use the verify skill at <VERIFY_SKILL>",
+            "Capture what you see",
+            "When you cannot reproduce the bug, that scenario goes under QUESTIONS",
+            "When you cannot view a file a scenario cites to match or reproduce, that scenario goes under NOT_VERIFIED",
+        ],
+    );
+    assert_holds(
+        "build-prompt.md",
+        &read("build-prompt.md"),
+        &[
+            "Artifacts: <ARTIFACTS>",
+            "Before you change any code, look at every file it lists and every capture, uncited files included",
+            "Build nothing for a scenario the report lists under QUESTIONS or NOT_VERIFIED",
+            "When you cannot view a file a scenario cites to match or reproduce, do not build that scenario either; list it under NOT_VERIFIED",
+        ],
+    );
+}
+
+/// Scenario 14 of add-change-artifacts: the installed gf-change-build's QA
+/// check compares its capture with each cited mockup.
+#[test]
+fn installed_gf_change_build_verify_compares_captures_with_cited_artifacts() {
+    let p = Project::new("");
+    success(&install(&p, &[], &[]));
+    let verify = p.read(".agents/skills/gf-change-build/verify-prompt.md");
+    let start = verify
+        .find("Check `qa`")
+        .expect("verify-prompt.md has the qa check");
+    let rest = &verify[start..];
+    let qa = &rest[..rest.find("\nCheck `").unwrap_or(rest.len())];
+    assert_holds(
+        "verify-prompt.md, qa check",
+        qa,
+        &[
+            "cite a file under <CHANGE_DIR>/artifacts/ as something to match",
+            "look at the run's capture beside that file",
+            "The scenario fails when they differ in layout, text, controls or state the artifact shows, even when the run marks it passed",
+            "Differences an image cannot settle, such as exact pixels or font rendering, do not fail it",
+            "When you cannot view the artifact or the capture, the scenario is a not_verified row",
+            "never a pass",
+            "Record each such scenario's result in <ARTIFACT_CHECKS>",
+        ],
+    );
+}
+
+/// Scenario 16 of add-change-artifacts: the installed gf-change-build's ship
+/// step uploads no run that passes a scenario the local check failed, or
+/// could not check, against its artifact.
+#[test]
+fn installed_gf_change_build_ship_refuses_a_pass_the_artifact_check_did_not_give() {
+    let p = Project::new("");
+    success(&install(&p, &[], &[]));
+    let ship = p.read(".agents/skills/gf-change-build/ship-prompt.md");
+    let start = ship.find("\n4. ").expect("ship-prompt.md has step 4");
+    let rest = &ship[start + 1..];
+    let step = &rest[..rest.find("\n5. ").unwrap_or(rest.len())];
+    let guard = step
+        .find("read <ARTIFACT_CHECKS>")
+        .expect("step 4 reads <ARTIFACT_CHECKS>");
+    let upload = step
+        .find("goodflows cr runs upload")
+        .expect("step 4 uploads the run");
+    assert!(
+        guard < upload,
+        "step 4 must read <ARTIFACT_CHECKS> before it uploads:\n{step}"
+    );
+    assert_holds(
+        "ship-prompt.md, step 4",
+        step,
+        &[
+            "When the run marks passed a scenario that file lists as failed or not_verified, upload nothing",
+            "return STATUS blocked, with that scenario under QUESTIONS",
+        ],
+    );
+}
+
+/// Scenario 17 of add-change-artifacts: the installed gf-change-land shows
+/// each artifact the intent set cites in the item the person approves, and
+/// recommends nothing when one does not match, was replaced, or cannot be
+/// viewed.
+#[test]
+fn installed_gf_change_land_shows_cited_artifacts_before_the_intent_set_is_approved() {
+    let p = Project::new("");
+    success(&install(&p, &[], &[]));
+    let land = p.read(".agents/skills/gf-change-land/SKILL.md");
+    let start = land
+        .find("## 4. Present one round\n")
+        .expect("gf-change-land has step 4");
+    let rest = &land[start + 1..];
+    let step = &rest[..rest.find("\n## ").unwrap_or(rest.len())];
+    let section = &step[step
+        .find("**Artifacts the intent set cites.**")
+        .expect("step 4 covers the artifacts the intent set cites")..];
+    assert_holds(
+        "gf-change-land, step 4",
+        section,
+        &[
+            "approving the set approves every mockup and bug screenshot it cites",
+            "`git cat-file --filters <packet head>:<change dir>/artifacts/<path>`",
+            "Compute its SHA-256 and say \"matches its citation\" or show both digests",
+            "A mismatch means the set cites bytes the change does not hold: recommend nothing",
+            "Show each image as a Markdown image of that file's absolute path, and print the path beside it",
+            "under the scenario numbers that cite it",
+            "the artifact was replaced after the person approved it",
+            "`git cat-file --filters <that commit>:goodflows/changes/<id>/artifacts/<old path>`",
+            "`.goodflows/land/<number>/current/artifacts/<path>`",
+            "`.goodflows/land/<number>/approved/artifacts/<old path>`",
+            "so it never overwrites the current file",
+            "Show both, labelled approved and current, and recommend nothing",
+            "When you cannot view a cited artifact, say which one and recommend nothing for the set",
+        ],
+    );
+}
+
+/// The text of `skill` from the line `heading` to the next `## ` heading.
+fn section<'a>(skill: &'a str, heading: &str) -> &'a str {
+    let start = skill
+        .find(heading)
+        .unwrap_or_else(|| panic!("{heading:?} is in the skill"));
+    let rest = &skill[start + 1..];
+    &rest[..rest.find("\n## ").unwrap_or(rest.len())]
+}
+
+/// Scenarios 1, 2 and 5 of hold-push-for-held-questions: the installed
+/// gf-change-build runs no ship, first or in the verdict loop, while a
+/// question is held, except for not_verified lines and a server-only
+/// scenario failure, and its final report asks instead of offering
+/// gf-change-land.
+#[test]
+fn installed_gf_change_build_holds_every_ship_while_a_question_is_open() {
+    let p = Project::new("");
+    success(&install(&p, &[], &[]));
+    let skill = p.read(".agents/skills/gf-change-build/SKILL.md");
+    let close = section(&skill, "## 6. Close\n");
+    assert_holds(
+        "SKILL.md, step 6",
+        close,
+        &[
+            "the run still ships the unarchived change, so the verdict and the review packet exist, unless a `question` line holds the push",
+            "Before every ship, the first and each one the verdict loop starts, read `held.md`",
+            "While it has a `question` line, do not run ship: push nothing, upload nothing and write no claims",
+            "append `held | .goodflows/build/<id>/held.md | held` to `log.md` and go to the final report",
+            "Two kinds of line do not hold: `not_verified` lines, because a check that could not run makes no new head",
+            "a `must_failed` or `should_failed` scenario that fails on the server but passes locally, because only another push can check it again",
+            "Every other `question` line holds, including a test the review would delete",
+        ],
+    );
+    assert_holds(
+        "SKILL.md, step 8",
+        section(&skill, "## 8. The verdict loop\n"),
+        &["Every ship this loop starts goes through the hold in step 6 first"],
+    );
+    assert_holds(
+        "SKILL.md, step 9",
+        section(&skill, "## 9. Final report\n"),
+        &[
+            "nothing was pushed because the questions in item 2 are open",
+            "Ask each held question in item 2",
+            "Do not offer to record review answers through `gf-change-land` while `held.md` has a `question` line",
+            "name close's commit as a short SHA and the branch, and say that the commit and `.goodflows/build/<id>/` exist only in this checkout until the answers ship, so the checkout must be kept",
+            "After a held run, the last two paragraphs of this step do not apply while `held.md` has a `question` line: offer no `gf-change-land`, and leave the answers to `question` lines for the next run's step 1",
+        ],
+    );
+}
+
+/// Scenario 3 of hold-push-for-held-questions: the run after a held run
+/// applies every answer through the fix step, verifies and closes again, and
+/// ships the answers in one head; a re-approval replaces the saved approved
+/// text.
+#[test]
+fn installed_gf_change_build_applies_held_answers_in_one_push() {
+    let p = Project::new("");
+    success(&install(&p, &[], &[]));
+    let read = |file: &str| p.read(&format!(".agents/skills/gf-change-build/{file}"));
+    let skill = read("SKILL.md");
+    assert_holds(
+        "SKILL.md, step 1",
+        section(&skill, "## 1. Pick the change and preflight\n"),
+        &[
+            "When `log.md`'s last line is `held`, the earlier run held its push",
+            "Collect every answer the person has given to a `question` line in `held.md`",
+            "with route `answer`",
+            "remove the `question` line of each row it fixed",
+            "Before archiving, an answer that changes a `by: user` decision, a requirement or `qa-scenarios.md` is not a fix row: it sends the change back to `status: proposed` before any push",
+            "For such an answer, first write the edit it names into `change.md`, the delta or `qa-scenarios.md`, so the person's approval reviews it",
+            "a changed decision stays `by: user`, with the person's answer as its `why`",
+            "Then set `status: proposed` in `change.md`, delete `.goodflows/build/<id>/change-approved.md`, and remove that answer's `question` line from `held.md`: the person's re-approval settles it, so the run after re-approval does not collect it again",
+            "end the run at the final report, without verify, close or ship",
+            "Whether or not other answers were given, append `proposed | .goodflows/build/<id>/findings-<n>.md | waiting on approval` to `log.md` as that run's last line",
+            "A run whose `log.md` ends with that line starts at build (step 2), scoped to the requirements, decisions and scenarios the answer edited, then runs verify scoped to everything changed since close's last commit, the person's edit included",
+            "close (step 6), which archives when nothing is held",
+            "All the answers land in one pushed head",
+            "a question with no answer yet holds the push again",
+        ],
+    );
+    assert_holds(
+        "SKILL.md, step 9",
+        section(&skill, "## 9. Final report\n"),
+        &[
+            "also deletes `.goodflows/build/<id>/change-approved.md`",
+            "edits `goodflows/specs/` directly, with the person's answer as the approval",
+            "the next run writes it into the change and sends the change back for approval, so the person approves after that run, not before",
+        ],
+    );
+    assert_holds(
+        "fix-prompt.md",
+        &read("fix-prompt.md"),
+        &[
+            "A row with route answer carries a person's answer to a question <HELD> lists",
+            "edits goodflows/specs/<capability>/spec.md directly, and the archived change.md is not reopened",
+            "Before archiving, an answer that changes a by: user decision, a requirement or qa-scenarios.md is not yours: list it unfixed",
+        ],
+    );
+    assert_holds(
+        "preflight-prompt.md",
+        &read("preflight-prompt.md"),
+        &["When .goodflows/build/<CHANGE_ID>/change-approved.md does not exist, copy change.md there"],
+    );
+}
+
+/// Scenario 4 of hold-push-for-held-questions: a person's ship-anyway
+/// instruction ships with the questions kept open, for that run and those
+/// questions only.
+#[test]
+fn installed_gf_change_build_ships_anyway_only_when_told() {
+    let p = Project::new("");
+    success(&install(&p, &[], &[]));
+    let skill = p.read(".agents/skills/gf-change-build/SKILL.md");
+    assert_holds(
+        "SKILL.md, step 6",
+        section(&skill, "## 6. Close\n"),
+        &[
+            "Read from the request's prose, as `--local` is, whether the person says to ship with questions open",
+            "the subjects of the `question` lines open at that moment",
+            "its verdict loop included",
+            "The lines stay in `held.md` and in `verification.md`'s `open` list",
+            "A question added after the instruction holds, and so does every question in a later run that does not repeat it",
+        ],
+    );
+    assert_holds(
+        "SKILL.md, step 9",
+        section(&skill, "## 9. Final report\n"),
+        &["or tell it to ship with the questions open"],
+    );
+}
+
+/// Scenario 6 of hold-push-for-held-questions: the installed gf-change-land
+/// shows a held build's questions instead of running the build again.
+#[test]
+fn installed_gf_change_land_shows_a_held_builds_questions() {
+    let p = Project::new("");
+    success(&install(&p, &[], &[]));
+    let land = p.read(".agents/skills/gf-change-land/SKILL.md");
+    assert_holds(
+        "gf-change-land, step 7",
+        section(&land, "## 7. Hand agent reasons to gf-change-build\n"),
+        &[
+            "When gf-change-build returns held",
+            "show the person the held questions",
+            "do not run gf-change-build again until the person answers them or says to ship anyway",
+        ],
+    );
 }
 
 #[test]
@@ -170,6 +504,803 @@ fn skills_update_refreshes_every_installed_directory_and_needs_an_install() {
 
     let output = update(&["--harness", "amp"]);
     assert_eq!(output.status.code(), Some(2));
+}
+
+const PLUGIN: &str = ".amp/plugins/goodflows.ts";
+
+/// The plugin this checkout ships, which the binary embeds.
+fn bundled_plugin() -> Vec<u8> {
+    std::fs::read(PLUGIN).unwrap()
+}
+
+fn event_files(output: &std::process::Output) -> Vec<String> {
+    let event: Value = serde_json::from_str(stdout(output).trim()).unwrap();
+    event["files"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|file| file.as_str().unwrap().to_owned())
+        .collect()
+}
+
+/// `skills update --json` in `p` with only `vars` in the environment.
+fn update(p: &Project, vars: &[(&str, &str)]) -> std::process::Output {
+    let mut command = p.command();
+    command.env_clear().envs(vars.iter().copied());
+    command
+        .args(["skills", "update", "--json"])
+        .output()
+        .unwrap()
+}
+
+/// Scenario 10 of drop-routine-change-request-asks: an install for Amp
+/// writes the bundled plugin, and a rerun detected from AGENT=amp replaces a
+/// local edit.
+#[test]
+fn skills_install_for_amp_writes_the_plugin_byte_for_byte() {
+    let p = Project::new("");
+    let output = install(&p, &[], &["--harness", "amp", "--json"]);
+    success(&output);
+    assert_eq!(std::fs::read(p.dir.join(PLUGIN)).unwrap(), bundled_plugin());
+    assert!(event_files(&output).contains(&PLUGIN.to_owned()));
+
+    std::fs::write(p.dir.join(PLUGIN), "local edit").unwrap();
+    let output = install(&p, &[("AGENT", "amp")], &["--json"]);
+    success(&output);
+    assert_eq!(std::fs::read(p.dir.join(PLUGIN)).unwrap(), bundled_plugin());
+    assert!(event_files(&output).contains(&PLUGIN.to_owned()));
+}
+
+/// Scenario 11: an install for no harness, or for one that is not Amp,
+/// writes no plugin.
+#[test]
+fn skills_install_without_amp_writes_no_plugin() {
+    let p = Project::new("");
+    let output = install(&p, &[], &["--json"]);
+    success(&output);
+    assert!(p
+        .dir
+        .join(".agents/skills/gf-change-build/SKILL.md")
+        .exists());
+    assert!(!p.dir.join(".amp").exists());
+    assert!(!event_files(&output).contains(&PLUGIN.to_owned()));
+
+    let p = Project::new("");
+    for harness in ["codex", "claude"] {
+        let output = install(&p, &[], &["--harness", harness, "--json"]);
+        success(&output);
+        assert!(!p.dir.join(".amp").exists(), "{harness}");
+        assert!(!event_files(&output).contains(&PLUGIN.to_owned()));
+    }
+}
+
+/// Scenario 12: update rewrites the plugin a repository has, creates none,
+/// never touches the user's plugin directory, and replaces a symbolic link
+/// instead of writing through it.
+#[test]
+fn skills_update_rewrites_an_existing_plugin_and_creates_none() {
+    let home = Project::new("");
+    let user_plugin = home.dir.join(".config/amp/plugins/goodflows.ts");
+    std::fs::create_dir_all(user_plugin.parent().unwrap()).unwrap();
+    std::fs::write(&user_plugin, "old").unwrap();
+    let home_var = home.dir.to_str().unwrap();
+
+    let with_plugin = Project::new("");
+    success(&install(&with_plugin, &[], &[]));
+    std::fs::create_dir_all(with_plugin.dir.join(".amp/plugins")).unwrap();
+    std::fs::write(with_plugin.dir.join(PLUGIN), "old").unwrap();
+    let output = update(&with_plugin, &[("HOME", home_var)]);
+    success(&output);
+    assert_eq!(
+        std::fs::read(with_plugin.dir.join(PLUGIN)).unwrap(),
+        bundled_plugin()
+    );
+    let event: Value = serde_json::from_str(stdout(&output).trim()).unwrap();
+    assert_eq!(event["type"], "skills_updated");
+    assert!(event_files(&output).contains(&PLUGIN.to_owned()));
+
+    let without = Project::new("");
+    success(&install(&without, &[], &[]));
+    let output = update(&without, &[("HOME", home_var)]);
+    success(&output);
+    assert!(!without.dir.join(".amp").exists());
+    assert!(!event_files(&output).contains(&PLUGIN.to_owned()));
+    assert_eq!(std::fs::read_to_string(&user_plugin).unwrap(), "old");
+
+    #[cfg(unix)]
+    {
+        let link = with_plugin.dir.join(PLUGIN);
+        std::fs::remove_file(&link).unwrap();
+        std::os::unix::fs::symlink(&user_plugin, &link).unwrap();
+        let output = update(&with_plugin, &[("HOME", home_var)]);
+        success(&output);
+        assert!(std::fs::symlink_metadata(&link).unwrap().is_file());
+        assert_eq!(std::fs::read(&link).unwrap(), bundled_plugin());
+        assert!(event_files(&output).contains(&PLUGIN.to_owned()));
+        assert_eq!(std::fs::read_to_string(&user_plugin).unwrap(), "old");
+
+        // Install replaces a link the same way.
+        std::fs::remove_file(&link).unwrap();
+        std::os::unix::fs::symlink(&user_plugin, &link).unwrap();
+        success(&install(&with_plugin, &[], &["--harness", "amp"]));
+        assert!(std::fs::symlink_metadata(&link).unwrap().is_file());
+        assert_eq!(std::fs::read(&link).unwrap(), bundled_plugin());
+        assert_eq!(std::fs::read_to_string(&user_plugin).unwrap(), "old");
+
+        // A linked .amp/plugins directory is refused, not written through.
+        let plugins = with_plugin.dir.join(".amp/plugins");
+        std::fs::remove_dir_all(&plugins).unwrap();
+        std::os::unix::fs::symlink(user_plugin.parent().unwrap(), &plugins).unwrap();
+        for output in [
+            update(&with_plugin, &[("HOME", home_var)]),
+            install(&with_plugin, &[], &["--harness", "amp"]),
+        ] {
+            assert_eq!(output.status.code(), Some(1));
+            let text = format!("{}{}", stdout(&output), stderr(&output));
+            assert!(text.contains(PLUGIN), "{text}");
+            assert!(
+                text.contains(": .amp/plugins is a symbolic link out of this directory"),
+                "{text}"
+            );
+            assert_eq!(std::fs::read_to_string(&user_plugin).unwrap(), "old");
+        }
+
+        // A linked .amp that leads out gets nothing created in its target.
+        let outside = Project::new("");
+        let amp = Project::new("");
+        std::os::unix::fs::symlink(&outside.dir, amp.dir.join(".amp")).unwrap();
+        let output = install(&amp, &[], &["--harness", "amp"]);
+        assert_eq!(output.status.code(), Some(1));
+        let text = format!("{}{}", stdout(&output), stderr(&output));
+        assert!(text.contains(PLUGIN), "{text}");
+        assert!(
+            text.contains(": .amp is a symbolic link out of this directory"),
+            "{text}"
+        );
+        assert!(!outside.dir.join("plugins").exists());
+
+        // Update has no plugin to rewrite there, so it writes nothing and exits 0.
+        success(&update(&amp, &[]));
+        assert!(!outside.dir.join("plugins").exists());
+    }
+}
+
+/// A linked .amp or .amp/plugins that stays inside the directory is
+/// written through, by install and by update.
+#[cfg(unix)]
+#[test]
+fn a_plugin_link_inside_the_directory_is_written() {
+    let p = Project::new("");
+    std::fs::create_dir_all(p.dir.join("sub/amp")).unwrap();
+    std::os::unix::fs::symlink("sub/amp", p.dir.join(".amp")).unwrap();
+    let output = install(&p, &[], &["--harness", "amp", "--json"]);
+    success(&output);
+    assert_eq!(
+        std::fs::read(p.dir.join("sub/amp/plugins/goodflows.ts")).unwrap(),
+        bundled_plugin()
+    );
+    assert!(event_files(&output).contains(&PLUGIN.to_owned()));
+
+    let q = Project::new("");
+    success(&install(&q, &[], &[]));
+    std::fs::create_dir_all(q.dir.join(".amp")).unwrap();
+    std::fs::create_dir_all(q.dir.join("cfg/plugins")).unwrap();
+    std::fs::write(q.dir.join("cfg/plugins/goodflows.ts"), "old").unwrap();
+    std::os::unix::fs::symlink("../cfg/plugins", q.dir.join(".amp/plugins")).unwrap();
+    let output = update(&q, &[]);
+    success(&output);
+    assert_eq!(
+        std::fs::read(q.dir.join("cfg/plugins/goodflows.ts")).unwrap(),
+        bundled_plugin()
+    );
+}
+
+/// Scenario 13: with no goodflows skills installed, update exits 2 and
+/// leaves the plugin alone.
+#[test]
+fn skills_update_with_no_skills_installed_leaves_the_plugin_alone() {
+    let p = Project::new("");
+    std::fs::create_dir_all(p.dir.join(".amp/plugins")).unwrap();
+    std::fs::write(p.dir.join(PLUGIN), "old").unwrap();
+    let output = update(&p, &[]);
+    assert_eq!(output.status.code(), Some(2));
+    let event: Value = serde_json::from_str(stdout(&output).trim()).unwrap();
+    assert_eq!(event["code"], "no_skills_installed");
+    assert_eq!(p.read(PLUGIN), "old");
+}
+
+/// Scenario 14: a plugin path that cannot be written fails install with the
+/// file named, and the skills it wrote stay; update fails the same way.
+#[test]
+fn an_unwritable_plugin_path_fails_with_the_file_named() {
+    let p = Project::new("");
+    std::fs::create_dir_all(p.dir.join(PLUGIN)).unwrap();
+    let output = install(&p, &[], &["--harness", "amp"]);
+    assert_eq!(output.status.code(), Some(1));
+    let text = format!("{}{}", stdout(&output), stderr(&output));
+    assert!(text.contains(PLUGIN), "{text}");
+    assert!(p
+        .dir
+        .join(".agents/skills/gf-change-build/SKILL.md")
+        .exists());
+    assert!(p.read("AGENTS.md").contains("<!-- goodflows:formats -->"));
+
+    let output = update(&p, &[]);
+    assert_eq!(output.status.code(), Some(1));
+    let text = format!("{}{}", stdout(&output), stderr(&output));
+    assert!(text.contains(PLUGIN), "{text}");
+}
+
+/// Scenario 14: a `.amp` that is a regular file or a dangling link fails
+/// install with `.amp` named and told to be a directory.
+#[test]
+fn a_non_directory_amp_fails_with_amp_named() {
+    let file = Project::new("");
+    std::fs::write(file.dir.join(".amp"), "").unwrap();
+    let dangling = Project::new("");
+    std::os::unix::fs::symlink("missing", dangling.dir.join(".amp")).unwrap();
+    for p in [&file, &dangling] {
+        let output = install(p, &[], &["--harness", "amp"]);
+        assert_eq!(output.status.code(), Some(1));
+        let text = format!("{}{}", stdout(&output), stderr(&output));
+        assert!(text.contains(PLUGIN), "{text}");
+        assert!(text.contains(": .amp is "), "{text}");
+        assert!(text.contains("replace it with a directory"), "{text}");
+    }
+}
+
+/// The installed skill file `file`, from an install with no harness.
+fn installed_skill(file: &str) -> String {
+    let p = Project::new("");
+    success(&install(&p, &[], &[]));
+    p.read(&format!(".agents/skills/{file}"))
+}
+
+/// The part of `text` from `heading` up to the next `## ` heading.
+fn step<'a>(text: &'a str, heading: &str) -> &'a str {
+    let start = text
+        .find(heading)
+        .unwrap_or_else(|| panic!("{heading:?} in:\n{text}"));
+    let rest = &text[start + 1..];
+    &rest[..rest.find("\n## ").unwrap_or(rest.len())]
+}
+
+/// Scenario 1 of drop-routine-change-request-asks: gf-change-build says
+/// what an approved change authorizes and how to read a don't-merge brief.
+#[test]
+fn installed_gf_change_build_says_an_approved_change_authorizes_the_steps_up_to_the_verdict() {
+    let skill = installed_skill("gf-change-build/SKILL.md");
+    assert_holds(
+        "gf-change-build, rules",
+        step(&skill, "## Rules for the whole run\n"),
+        &[
+            "An approved change authorizes the steps up to the verdict",
+            "commits, pushes with `goodflows cr push` without force, opens the change request, uploads scenario sets, runs and claims, and runs `goodflows cr ready`, with no further yes from a person",
+            "A brief that says not to merge, or to stop and report, means stopping at the verdict, not before the push",
+            "A brief that explicitly forbids one of these steps, such as \"don't push\", is obeyed",
+            "Merging, force-pushing, secrets, deploys and the first answer on one-way doors, migrations and auth code stay a person's call",
+        ],
+    );
+}
+
+/// Whether `line` asks a person before commit, push, open, create, ready or
+/// mark: some sentence in it holds both an ask and one of those steps, in
+/// either order. An ask is ask, confirm, approval, go-ahead, permission,
+/// says yes, until ... yes, or check with or wait for followed closely by a
+/// person or their yes. An ask directly negated ("never ask", "do not ask",
+/// "don't ask", "without asking", "no further yes"), one the person or the
+/// server makes ("when the person asks"), and "confirm the verdict" do not
+/// count. Steps count only as verbs: commit after a determiner is a noun, and
+/// open, create or mark count only before it, the, a or this, or after cr.
+/// A one-word code span, such as the `commit` field of a run.md, names a
+/// field or value, not a step, and is skipped; a quoted command such as
+/// `goodflows cr push` still counts.
+fn asks_before_a_routine_step(line: &str) -> bool {
+    let prose: String = line
+        .split('`')
+        .enumerate()
+        .map(|(i, part)| {
+            if i % 2 == 1 && !part.contains(char::is_whitespace) {
+                " "
+            } else {
+                part
+            }
+        })
+        .collect::<Vec<_>>()
+        .join(" ");
+    let lower = prose.to_lowercase();
+    lower.split(['.', ';', '!', '?']).any(|sentence| {
+        let words: Vec<_> = sentence
+            .split_whitespace()
+            .map(|word| word.trim_matches(|c: char| !c.is_alphanumeric() && c != '-'))
+            .filter(|word| !word.is_empty())
+            .collect();
+        let before = |i: usize, set: &[&str]| i > 0 && set.contains(&words[i - 1]);
+        let soon = |i: usize, set: &[&str]| {
+            words[i + 1..words.len().min(i + 5)]
+                .iter()
+                .any(|word| set.contains(word))
+        };
+        let someone = [
+            "person",
+            "person's",
+            "user",
+            "user's",
+            "them",
+            "their",
+            "yes",
+            "approval",
+            "go-ahead",
+            "permission",
+        ];
+        let asks = (0..words.len()).any(|i| {
+            let ask = match words[i] {
+                "ask" | "asks" | "asked" | "asking" => {
+                    !before(i, &["person", "user", "they", "people", "server"])
+                }
+                "confirm" | "confirms" | "confirming" => {
+                    !words
+                        .get(i + 1)
+                        .is_some_and(|next| ["the", "that", "a", "its", "this"].contains(next))
+                        || soon(i, &someone)
+                }
+                "approval" | "go-ahead" | "permission" => true,
+                "check" | "checks" | "checking" => {
+                    words.get(i + 1) == Some(&"with") && soon(i + 1, &someone)
+                }
+                "wait" | "waits" | "waiting" => {
+                    words.get(i + 1) == Some(&"for") && soon(i + 1, &someone)
+                }
+                "say" | "says" => words.get(i + 1) == Some(&"yes"),
+                "yes" => words[..i].contains(&"until"),
+                _ => false,
+            };
+            ask && !before(i, &["never", "not", "don't", "without", "no"])
+                && !(i > 1 && words[i - 1] == "further" && words[i - 2] == "no")
+        });
+        let step = (0..words.len()).any(|i| match words[i] {
+            "commit" => !before(
+                i,
+                &[
+                    "the", "a", "an", "its", "first", "last", "this", "that", "each", "merge",
+                    "close's",
+                ],
+            ),
+            "commits" | "committed" | "committing" | "push" | "pushes" | "pushed" | "pushing"
+            | "ready" => true,
+            "open" | "opens" | "opened" | "opening" | "create" | "creates" | "created"
+            | "creating" | "mark" | "marks" | "marked" | "marking" => {
+                before(i, &["cr"])
+                    || words
+                        .get(i + 1)
+                        .is_some_and(|next| ["it", "the", "a", "this"].contains(next))
+            }
+            _ => false,
+        });
+        asks && step
+    })
+}
+
+/// Scenario 2: no change request skill asks before commit, push, open or
+/// ready, and ship still marks a draft ready before it waits.
+#[test]
+fn no_change_request_skill_asks_before_commit_push_open_or_ready() {
+    let p = Project::new("");
+    success(&install(&p, &[], &[]));
+    let mut files = Vec::new();
+    for skill in ["gf-change-build", "gf-change-land", "gf-change-merge"] {
+        for entry in std::fs::read_dir(p.dir.join(".agents/skills").join(skill)).unwrap() {
+            files.push(entry.unwrap().path());
+        }
+    }
+    for asking in [
+        "Ask the person before `goodflows cr push`.",
+        "Confirm before opening the change request.",
+        "Ask whether to mark it ready.",
+        "Wait for a yes before you commit.",
+        "Ask the person before pushing; never ask about secrets.",
+        "Do not ask about tests; ask the person before pushing.",
+        "Ask before you run goodflows cr ready.",
+        "Get approval before it pushes.",
+        "Ask the person before it commits.",
+        "Wait for the person's approval before you push.",
+        "Get the person's go-ahead before opening the change request.",
+        "Ask for permission to mark it ready.",
+        "Do not forget to ask the person before pushing.",
+        "Before pushing, ask the person.",
+        "Do not push until the person says yes.",
+        "Confirm with the person that they want to push.",
+        "Check with the person before pushing.",
+        "Stop and wait for the person before you push.",
+        "Ask the person whether they want you to open the change request.",
+        "Ask the person before you create the change request.",
+        "Confirm the person wants you to push.",
+        "Leave `commit` as it is, then ask the person before you commit.",
+    ] {
+        assert!(asks_before_a_routine_step(asking), "{asking}");
+    }
+    for not_asking in [
+        "Never ask whether to commit, push, open the change request or mark it ready.",
+        "Do not ask whether to commit, push, open the change request or mark it ready.",
+        "- **Never ask in the middle.** Subagents never ask the user anything.",
+        "The person said yes to the work when they approved the change, so the run commits, pushes with `goodflows cr push` without force, opens the change request, uploads scenario sets, runs and claims, and runs `goodflows cr ready`, with no further yes from a person: never ask whether to commit, push, open the change request or mark it ready.",
+        "- **Never ask before routine steps.** Do not ask whether to commit, push, open the change request or mark it ready: the approved change authorizes those, and gf-change-build does them when step 7 hands it agent reasons.",
+        "It pushes, opens the change request, moves the change request to open, and waits for a verdict.",
+        "Merge when a person asks: confirm the verdict is mergeable, grade the merge result when the server asks for it, push.",
+        "The server dropped its merge-result check with it, so never push on it.",
+        "Leave these open: ask them again, alone, and wait.",
+        "Compare it with the file in the first commit that has it, pinned to a commit after approval.",
+        "Leave `commit`, `dirty` and `merge_result` as they are, then ask to merge again.",
+    ] {
+        assert!(!asks_before_a_routine_step(not_asking), "{not_asking}");
+    }
+    for file in &files {
+        let text = std::fs::read_to_string(file).unwrap();
+        for line in text.lines() {
+            assert!(
+                !asks_before_a_routine_step(line),
+                "{} asks before a routine step:\n{line}",
+                file.display()
+            );
+        }
+    }
+    let never_ask = "ask whether to commit, push, open the change request or mark it ready";
+    for file in ["gf-change-build/SKILL.md", "gf-change-land/SKILL.md"] {
+        assert_holds(
+            file,
+            &p.read(&format!(".agents/skills/{file}")),
+            &[never_ask],
+        );
+    }
+    let ship = p.read(".agents/skills/gf-change-build/ship-prompt.md");
+    let ready = ship
+        .find("goodflows cr ready when the change request is a draft")
+        .expect("ship marks a draft ready");
+    let wait = ship.find("goodflows cr wait").expect("ship waits");
+    assert!(ready < wait, "ship must run cr ready before it waits");
+}
+
+/// Scenario 3: gf-change-land takes a merge named with the answers as the
+/// merge yes, only at mergeable, and gf-change-build's final report says so.
+#[test]
+fn installed_gf_change_land_takes_a_merge_named_with_the_answers_as_the_merge_yes() {
+    let land = installed_skill("gf-change-land/SKILL.md");
+    assert!(
+        !land.contains("Never merge without a separate yes"),
+        "{land}"
+    );
+    assert_holds(
+        "gf-change-land, rules",
+        step(&land, "## Rules\n"),
+        &[
+            "A merge named with the answers is the merge yes",
+            "names a merge of this change request, such as \"approve 1-3 and merge\", \"then merge\", \"merge #<number>\" or \"Approve all and merge\"",
+            "only once the verdict is `mergeable` at the head they answered",
+            "\"ship it\", \"land it\", \"looks good\", a merge naming another change request number, a message that names no merge",
+            "a plugin wake message, a quoted event note, and any answer recorded on the web page or with `cr answer`",
+            "The yes lapses when the head changes before the verdict is `mergeable`, when a new item needs the person, or when the message left an item marked `(answer individually)` open",
+            "holds across waits and plugin wakes until the change request merges",
+            "The yes never covers a force-push",
+        ],
+    );
+    assert_holds(
+        "gf-change-land, step 8",
+        step(&land, "## 8. "),
+        &[
+            "run gf-change-merge on it with no further question",
+            "Otherwise ask exactly: \"Merge #<number> into <target>?\"",
+        ],
+    );
+
+    let build = installed_skill("gf-change-build/SKILL.md");
+    let report = step(&build, "## 9. Final report\n");
+    assert!(
+        !report
+            .contains("asks the person whether to merge and runs `gf-change-merge` on their yes"),
+        "{report}"
+    );
+    assert_holds(
+        "gf-change-build, final report",
+        report,
+        &[
+            "say the person can name the merge in their answer, such as \"merge #<number>\"",
+            "Mark each item that needs its own answer `(answer individually)`",
+            "a numbered answer, such as \"1 approve, 3 approve\" or \"approve 1-4\", covers it",
+            "Without a merge yes, gf-change-land asks whether to merge at `mergeable`",
+            "holds across waits and plugin wakes until the change request merges or one of gf-change-land's lapse conditions fires",
+            "at the head this report names",
+        ],
+    );
+}
+
+/// Scenario 4: a round whose every item is recommended approve offers an
+/// approve-and-merge reply.
+#[test]
+fn installed_gf_change_land_offers_an_approve_and_merge_reply() {
+    let land = installed_skill("gf-change-land/SKILL.md");
+    assert_holds(
+        "gf-change-land, step 4",
+        step(&land, "## 4. Present one round\n"),
+        &[
+            "When every open item's recommendation is approve, offer \"Approve all and merge\" as one suggested reply",
+            "or \"Approve 1-<N> and merge\", naming the item numbers, when the round has items marked `(answer individually)`",
+            "A round with any item whose recommendation is not approve, or that has none, offers no merge reply",
+        ],
+    );
+}
+
+/// Scenario 5: a numbered answer settles a marked item; a blanket one does
+/// not.
+#[test]
+fn installed_gf_change_land_takes_a_numbered_answer_for_a_marked_item() {
+    let land = installed_skill("gf-change-land/SKILL.md");
+    assert_holds(
+        "gf-change-land, rules",
+        step(&land, "## Rules\n"),
+        &[
+            "An answer that names the item's number, such as \"1 approve, 2 approve\", \"1, 3 approve\", or \"approve 1-4\" with a range that includes it, is that item's own answer",
+            "\"Approve all\", \"yes to all\" and a bare \"yes\" record the other items and leave these open: ask them again, alone, and wait",
+            "In the first round that lists one, say that a numbered answer covers it",
+        ],
+    );
+    assert_holds(
+        "gf-change-land, step 5",
+        step(&land, "## 5. Record the answers\n"),
+        &["A numbered answer records that answer for each item it names, `(answer individually)` items included"],
+    );
+}
+
+/// Scenario 6: gf-change-build's orchestrator watches a change request it
+/// leaves short of mergeable.
+#[test]
+fn installed_gf_change_build_watches_a_change_request_it_leaves_short_of_mergeable() {
+    let build = installed_skill("gf-change-build/SKILL.md");
+    assert_holds(
+        "gf-change-build, final report",
+        step(&build, "## 9. Final report\n"),
+        &[
+            "other than `mergeable` (`needs_review`, `pending` after the wait timed out, or `blocked`)",
+            "call the goodflows Amp plugin's `goodflows_watch_change_request` tool yourself, the orchestrator, never a subagent, with ship's change request number, before you write the report",
+            "the report says this thread is watching the change request",
+            "When the harness has no such tool, the report says nothing watches the change request",
+            "when the call fails, it says the watch failed, quotes the tool's error, and says nothing watches",
+            "Never poll",
+            "In local mode, and at `mergeable`, call no watch tool",
+            "When a watch wakes this thread, continue as the `gf-change-land` skill from its step 2, reading the verdict",
+        ],
+    );
+}
+
+/// Scenario 7: gf-change-land watches after each round and whenever it
+/// stops short of mergeable.
+#[test]
+fn installed_gf_change_land_watches_whenever_it_stops_short_of_mergeable() {
+    let land = installed_skill("gf-change-land/SKILL.md");
+    assert_holds(
+        "gf-change-land, step 4",
+        step(&land, "## 4. Present one round\n"),
+        &[
+            "Call the goodflows Amp plugin's `goodflows_watch_change_request` tool with the change request number after sending each round, and whenever you end your turn on a change request that is open or draft and not `mergeable`",
+            "When the harness has no such tool, say nothing watches the change request",
+            "when the call fails, say the watch failed, quote the tool's error, and say nothing watches",
+            "Do not poll",
+        ],
+    );
+}
+
+/// Scenario 8: gf-change-merge accepts the merge yes gf-change-land took
+/// and still checks the verdict before pushing.
+#[test]
+fn installed_gf_change_merge_accepts_the_merge_yes_and_still_checks_the_verdict() {
+    let merge = installed_skill("gf-change-merge/SKILL.md");
+    assert_holds(
+        "gf-change-merge",
+        &merge,
+        &[
+            "A merge the person named in a message that gf-change-land took as the merge yes",
+            "is such a request, at the head the person answered",
+            "A verdict turning `mergeable` is not approval by itself; the approval is the person's message",
+            "read the verdict right before pushing, and when it is not `mergeable`, stop",
+            "or force-push",
+        ],
+    );
+}
+
+/// Scenario 9: gf-change-write takes a numbered answer for a marked
+/// question, and a bare yes to all still does not settle it.
+#[test]
+fn installed_gf_change_write_takes_a_numbered_answer_for_a_marked_question() {
+    let write = installed_skill("gf-change-write/SKILL.md");
+    assert_holds(
+        "gf-change-write",
+        &write,
+        &["An answer that names the question's number, such as \"1-9 yes\" or \"Q3 yes\", is that question's own answer and settles a question marked `(answer individually)`; a bare \"yes to all\" still does not"],
+    );
+}
+
+/// Scenario 1 of build-on-change-approval: gf-change-write says the
+/// approval authorizes the build and starts it, in this session by default.
+#[test]
+fn installed_gf_change_write_builds_a_change_once_the_user_approves_it() {
+    let write = installed_skill("gf-change-write/SKILL.md");
+    for stale in [
+        "Name these and stop",
+        "Another agent implements the change",
+        "Implementing starts in a new session",
+        "new session",
+    ] {
+        assert!(!write.contains(stale), "{stale:?} in gf-change-write");
+    }
+    assert_holds(
+        "gf-change-write, step 4.6",
+        step(&write, "## 4. Check and hand over\n"),
+        &["When they approve, set `status: approved` and build it (section 5)"],
+    );
+    assert_holds(
+        "gf-change-write, section 5",
+        step(&write, "## 5. Build on approval\n"),
+        &[
+            "The user's approval of the change is their yes to building it",
+            "run the `gf-change-build` skill on the change with no further yes, in this session",
+            "Hand the build to a separate build thread only when the user asked for one or the build needs another environment",
+            "never to a subagent",
+            "When this session is on the default branch, the approval also covers creating a new branch for the build",
+            "Create one the same way on any other branch, starting it from the default branch's tip and carrying `goodflows/changes/<id>/` over, unless the current branch was created in this session for this change, or has no commits past its merge base with the default branch and no change request",
+            "When the change's `depends_on` names a change that the current branch has and the default branch lacks, start the new branch from the current branch's tip instead",
+            "Commit the approved change on that branch before you run gf-change-build or hand the build to a build thread, never on the default branch",
+            "commit the approved change on the build branch",
+            "Never reuse a branch you did not create in this session",
+            "An approval relayed by another agent or thread, or written in a brief, does not approve the change",
+        ],
+    );
+}
+
+/// Scenario 2 of build-on-change-approval: only an explicit hold keeps the
+/// build from starting, and the handover offers "Approve and build" with no
+/// merge reply.
+#[test]
+fn installed_gf_change_write_holds_the_build_only_on_an_explicit_hold() {
+    let write = installed_skill("gf-change-write/SKILL.md");
+    assert_holds(
+        "gf-change-write, section 5",
+        step(&write, "## 5. Build on approval\n"),
+        &[
+            "Do not start the build when the approving message holds it, such as \"approve, don't build yet\" or \"hold\", or when a brief forbids building",
+            "Silence is not a hold",
+        ],
+    );
+    let handover = step(&write, "## 4. Check and hand over\n");
+    assert_holds(
+        "gf-change-write, step 4.6",
+        handover,
+        &[
+            "offer \"Approve and build\" as one suggested reply",
+            "Offer no reply that names a merge",
+        ],
+    );
+    let example = "- **A merge named at approval.**";
+    for line in write.lines() {
+        let ascii = line.split('"').skip(1).step_by(2);
+        let typographic = line
+            .split('“')
+            .skip(1)
+            .map(|part| part.split('”').next().unwrap_or(part));
+        for reply in ascii.chain(typographic) {
+            let allowed = line.starts_with(example) && reply == "approve, build and merge";
+            assert!(
+                allowed || !reply.to_lowercase().contains("merge"),
+                "gf-change-write offers a merge reply {reply:?}:\n{line}"
+            );
+        }
+    }
+}
+
+/// Scenario 3 of build-on-change-approval: a request to build an
+/// unapproved change gets "needs approval first"; an approved one is built.
+#[test]
+fn installed_gf_change_write_builds_an_approved_change_on_request_only() {
+    let write = installed_skill("gf-change-write/SKILL.md");
+    let rules = step(&write, "## Rules for the whole session\n");
+    assert!(
+        !rules.contains("say this skill only writes the change"),
+        "{rules}"
+    );
+    assert_holds(
+        "gf-change-write, rules",
+        rules,
+        &[
+            "When the user asks you to build a change that is not approved, including \"build it\" at the handover with no word of approval, say the change needs approval first and offer \"Approve and build\"",
+            "When they ask you to build an approved change, run `gf-change-build` on it",
+        ],
+    );
+}
+
+/// Scenario 4 of build-on-change-approval: a merge named at approval is the
+/// merge yes for the first head the build brings to mergeable, with its
+/// lapse rules, in gf-change-write, gf-change-land, gf-change-build and
+/// gf-change-merge.
+#[test]
+fn a_merge_named_at_approval_is_the_merge_yes_until_a_review_round() {
+    let write = installed_skill("gf-change-write/SKILL.md");
+    assert_holds(
+        "gf-change-write, section 5",
+        step(&write, "## 5. Build on approval\n"),
+        &[
+            "When the approving message also names a merge of the change, such as \"approve, build and merge\", it is the merge yes for the first head the build brings to `mergeable`",
+            "An approving message that names no merge leaves the change request unmerged",
+            "tell the user the merge named at approval did not carry",
+            "gf-change-land there asks whether to merge at `mergeable`",
+            "In local mode a merge named at approval is no merge yes",
+        ],
+    );
+    assert_holds(
+        "gf-change-write, re-approval",
+        step(&write, "## 4. Check and hand over\n"),
+        &["A merge yes named at an earlier approval lapsed when the change went back to `status: proposed`; the re-approving message can name the merge again"],
+    );
+
+    let land = installed_skill("gf-change-land/SKILL.md");
+    assert_holds(
+        "gf-change-land, rules",
+        step(&land, "## Rules\n"),
+        &[
+            "A merge named at approval is a merge yes too",
+            "names a merge of it, such as \"approve, build and merge\"",
+            "the head they answered is the first head the build brings to `mergeable`, and a head gf-change-build pushes before then does not make it lapse",
+            "It lapses when any answer is recorded on the change request before the verdict is `mergeable`, through any channel, the web page and `cr answer` included",
+            "The one exception is an approval of the intent set whose content matches the `qa-scenarios.md` the person approved in gf-change-write apart from its pinned `specs` line",
+            "It also lapses when the person answers a question gf-change-build held or tells it to ship anyway, when a head that gf-change-build did not push reaches the branch, and when the change goes back to `status: proposed`",
+            "A build in a separate build thread gets the approving message's hold but not its merge yes",
+            "A later message that names no merge does not end it unless it is one of these",
+            "It does not apply in local mode",
+            "It lapses only on the conditions in this rule, not on those of the rule above: a new item that needs the person, such as the matching intent set to approve, does not end it by appearing",
+            "When it lapses, say so, and at `mergeable` then ask the person again whether to merge",
+        ],
+    );
+
+    let build = installed_skill("gf-change-build/SKILL.md");
+    assert_holds(
+        "gf-change-build, final report",
+        step(&build, "## 9. Final report\n"),
+        &[
+            "unless a merge the person named when approving the change still stands",
+            "continue as the `gf-change-land` skill from its step 2, reading the verdict, which runs `gf-change-merge`",
+            "the report says the merge is running",
+        ],
+    );
+
+    let merge = installed_skill("gf-change-merge/SKILL.md");
+    assert_holds(
+        "gf-change-merge",
+        &merge,
+        &[
+            "is such a request, at the head the person answered, which for a merge named when approving the change in gf-change-write is the first head the build brings to `mergeable`",
+            "A merge named at approval is no request in local mode",
+        ],
+    );
+}
+
+/// Scenario 5 of build-on-change-approval: gf-change-land runs
+/// gf-change-build on the agent's reasons without offering first.
+#[test]
+fn installed_gf_change_land_runs_gf_change_build_on_agent_reasons_without_offering() {
+    let land = installed_skill("gf-change-land/SKILL.md");
+    let hand = step(&land, "## 7. Hand agent reasons to gf-change-build\n");
+    assert!(
+        !hand.contains("offer to run it"),
+        "gf-change-land still offers:\n{hand}"
+    );
+    assert_holds(
+        "gf-change-land, step 7",
+        hand,
+        &[
+            "run gf-change-build on the change without offering or asking first, then come back to step 2 with its verdict",
+            "do not run gf-change-build again until the person answers them or says to ship anyway",
+            "gf-change-write sets `status: approved` and resumes the build once, under the same hold rule as a first approval",
+            "Never set the status here",
+            "resume the build here only when the change is already `approved`",
+        ],
+    );
 }
 
 #[test]
@@ -533,4 +1664,244 @@ fn agents_prints_the_guide_for_this_version() {
         let output = p.run(&[&["agents"], flag].concat());
         assert_eq!(output.status.code(), Some(2), "{flag:?}");
     }
+}
+
+/// The heartbeat loop of the installed gf-change-merge, run against a fake
+/// `goodflows` whose heartbeat fails with `message`: returns how many
+/// heartbeats it sent and what it wrote to `heartbeat-failed`.
+fn heartbeat_loop_after(message: &str) -> (usize, String) {
+    let p = Project::new("");
+    success(&install(&p, &[], &[]));
+    let skill = p.read(".agents/skills/gf-change-merge/SKILL.md");
+    let start = skill
+        .find("```bash\nmkdir -p .goodflows/merge/<number>")
+        .unwrap()
+        + 8;
+    let script = &skill[start..start + skill[start..].find("```").unwrap()];
+    let script = script
+        .replace("<number>", "42")
+        .replace("<interval>", "0")
+        .replace("<lease id>", "7c0e")
+        .replace("setsid nohup ", "")
+        .replace(" >/dev/null 2>&1 &", "");
+    let bin = p.dir.join("bin");
+    std::fs::create_dir_all(&bin).unwrap();
+    std::fs::write(p.dir.join("message"), message).unwrap();
+    std::fs::write(
+        bin.join("goodflows"),
+        "#!/bin/sh\necho x >> calls\ncat message >&2\nexit 1\n",
+    )
+    .unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(
+            bin.join("goodflows"),
+            std::fs::Permissions::from_mode(0o755),
+        )
+        .unwrap();
+    }
+    let path = format!("{}:{}", bin.display(), std::env::var("PATH").unwrap());
+    let output = std::process::Command::new("bash")
+        .args(["-c", &script])
+        .current_dir(&p.dir)
+        .env("PATH", path)
+        .output()
+        .unwrap();
+    assert!(output.status.success(), "{}", stderr(&output));
+    // The loop ran in the foreground and exited after writing the file.
+    let calls = p.read("calls").lines().count();
+    (calls, p.read(".goodflows/merge/42/heartbeat-failed"))
+}
+
+/// Scenario 8 of report-merge-conflict-resolution: a heartbeat the server
+/// refused for review is written at once, without the retry that would
+/// only say lease_not_active; any other failure is still retried once.
+#[test]
+fn installed_gf_change_merge_heartbeat_loop_stops_on_needs_review_without_retrying() {
+    let review = "cr lease heartbeat failed: the verdict of lease 7c0e's change request needs review (needs_review), so the server released the lease";
+    let (calls, failed) = heartbeat_loop_after(review);
+    assert_eq!(calls, 1);
+    assert!(failed.contains("needs_review"), "{failed}");
+    let (calls, failed) =
+        heartbeat_loop_after("cr lease heartbeat failed: server error (HTTP 502)");
+    assert_eq!(calls, 2);
+    assert!(failed.contains("HTTP 502"), "{failed}");
+}
+
+/// Scenarios 1 to 5 of run-full-gate-on-every-merge-commit: the installed
+/// gf-change-merge runs the full check gate on every merge commit, resolved
+/// or not, before any merge-result drive, checks the lease right after it,
+/// runs none on a fast-forward, and records a passed gate in kept.json so a
+/// reused kept commit skips it. Local mode keeps its own gate.
+#[test]
+fn installed_gf_change_merge_gates_every_merge_commit_before_any_drive() {
+    let p = Project::new("");
+    success(&install(&p, &[], &[]));
+    let skill = p.read(".agents/skills/gf-change-merge/SKILL.md");
+    let grade = section(&skill, "## 5. Grade the merge result");
+    let unresolved = grade.find("**Without a resolution**").unwrap();
+    let resolved = grade.find("**After a resolution**").unwrap();
+    let unresolved = &grade[unresolved..resolved];
+    // Scenarios 1 and 2: a clean merge commit runs the gate before it is
+    // driven or pushed.
+    let gate = unresolved
+        .find("on a merge commit, run item 1's check gate and its lease check first")
+        .expect("a clean merge commit runs the gate first");
+    let drive = unresolved.find("drive each set whose").unwrap();
+    assert!(gate < drive, "the gate comes before the drive");
+    assert_holds(
+        "SKILL.md, step 5 without a resolution",
+        unresolved,
+        &["`mergeable` with no reasons: on a merge commit, run item 1's check gate and its lease check, then go to step 6; a fast-forward skips to step 6."],
+    );
+    let gate = grade.find("**Run the full check gate.**").unwrap();
+    let lease = grade
+        .find("**Then check the lease**")
+        .expect("step 5 checks the lease after the gate");
+    let drive = grade
+        .find("**Grade the Must scenarios on this commit.**")
+        .unwrap();
+    assert!(
+        gate < lease && lease < drive,
+        "the lease check sits between the gate and the drives"
+    );
+    assert_holds(
+        "SKILL.md, step 5",
+        grade,
+        &[
+            // Scenarios 1 to 3.
+            "Every merge commit gets the full check gate (item 1 below) before any merge-result drive and before the push, with or without a resolution; a fast-forward gets none",
+            "On every merge commit, resolved or not; a fast-forward runs none.",
+            "A missing `run-ci` skill, a failed check or `blocked` is a conflict stop (the end of step 4's \"Resolve a conflict\"), whether or not the merge resolved a conflict.",
+            "Never rerun, skip, weaken or reconfigure a check to get a pass.",
+            "add no upload of your own",
+            "into `<repo>/.goodflows/merge/<number>/gate/<merged sha>/`",
+            // Each merge commit's gate keeps its logs apart, and no earlier
+            // run that still needs uploading is removed.
+            "Each merge commit's gate gets its own folder, so a report names only this commit's logs; folders from earlier merge commits stay as they are, and a folder already there for this commit is renamed to `<merged sha>.<n>/` first, so no run that still needs uploading is lost.",
+            "The gate has no time limit beyond what `run-ci-<app>` and its checks set",
+            // Scenario 4.
+            "before any merge-result drive, whether the gate ran or was skipped: the loop is alive, and `goodflows cr lease heartbeat <lease id> --json` succeeds",
+            "send it once more after 5 s",
+            "is a lost lease: no merge-result run is driven or uploaded on it",
+            "except a failure that names `needs_review`, which stops as the heartbeat rule says",
+            // Scenario 5.
+            "When `KEPT` is set and `kept.json`'s `gate` is the merged commit, the gate already passed on this exact commit: skip the full check gate, but still run any workflow a `merge_result_workflow_missing` reason names",
+            "\"person\": {\"<source>\": \"<run folder>\", ...}, \"gate\": \"<full sha>\"}",
+            "`gate` is the merged commit when the full check gate passed on it",
+            "any rewrite for the same merged commit keeps an existing `gate`, and one for another merged commit drops it",
+            "A `kept.json` without `gate` is in this shape",
+        ],
+    );
+    assert_holds(
+        "SKILL.md, step 4",
+        section(&skill, "## 4. Merge locally"),
+        &[
+            "A `kept.json` without `gate` is in that shape, not an older one",
+            "a check gate failure on any merge commit, resolved or not",
+            "name the check and its log under `.goodflows/merge/<number>/gate/<merged sha>/` (or `gate.md`)",
+            "say to check whether the target's own CI already fails that check, so the fix goes to the target first",
+            "A missing `run-ci-<app>` or `verify-<app>` skill: a person adds it (the create-ci-skill and gs-create-verification-skill skills write them)",
+        ],
+    );
+    assert_holds(
+        "SKILL.md, rules",
+        section(&skill, "## Rules"),
+        &["sends one heartbeat of its own right after the check gate"],
+    );
+    // N3: local mode still runs its own gate on every merge.
+    assert_holds(
+        "SKILL.md, local mode",
+        section(&skill, "## Local mode"),
+        &["In `<tmp>`, in one fresh subagent, run the repository's full check gate through its `run-ci-<app>` skill, then drive the Must scenarios"],
+    );
+}
+
+/// Scenarios 6 and 7 of report-merge-conflict-resolution: the installed
+/// gf-change-merge reports a resolution before the gate and the
+/// merge-result runs, stops on merge_conflict_resolved for gf-change-land,
+/// reads the item before acquiring again, and runs a missing required
+/// workflow on the merged commit.
+#[test]
+fn installed_gf_change_merge_reports_a_resolution_before_grading_it() {
+    let p = Project::new("");
+    success(&install(&p, &[], &[]));
+    let skill = p.read(".agents/skills/gf-change-merge/SKILL.md");
+    let grade = section(&skill, "## 5. Grade the merge result");
+    let report = grade
+        .find("goodflows cr lease resolution <lease id> --commit <merged sha>")
+        .expect("step 5 reports the resolution");
+    let gate = grade.find("**Run the full check gate.**").unwrap();
+    let drive = grade
+        .find("**Grade the Must scenarios on this commit.**")
+        .unwrap();
+    assert!(
+        report < gate && gate < drive,
+        "the report comes before the gate and the drives"
+    );
+    assert_holds(
+        "SKILL.md, step 5",
+        grade,
+        &[
+            "`KEPT` included",
+            "A failure with no answer from the server, such as a timeout or a lost connection: run it once more",
+            "`is no longer active` (`lease_not_active`): restart.",
+            "`stale_head`: cleanup and stop.",
+            "`the server is older than this command`: the server cannot record the resolution, so the run goes on under the rules without a server record.",
+            "The report says the server could not record the resolution.",
+            "Any other failure, such as `413`, `422` or a git error: cleanup and stop with the message.",
+            "`holds no conflict resolution`: the commit equals git's automatic merge",
+            "find the item whose `kind` is `merge_conflict_resolved` and whose `subject` equals the reason's",
+            "An item with no answer yet: keep the resolution as step 4's d. says, with `item_key` the item key",
+            "An item answered anything but `approve`, or a reason with no item (its outcome is `blocked`): cleanup and stop",
+            "Every such item answered `approve`, as step 3 found before acquiring: the person cleared this resolution",
+            "when the merged commit is a merge commit (not the head SHA) and `RESOLVED` is empty, run item 0's `goodflows cr lease resolution` below first anyway",
+            "A `mergeable` state goes on to step 6, whatever cleared reasons it still lists.",
+            "route the person to the gf-change-land skill to answer the items",
+            "`merge_result_workflow_failed`: a conflict stop",
+            "a path of `NEEDS` that no `merge_conflict_resolved` subject names",
+            "runs each workflow those reasons name on the merged commit through the `run-ci-<app>` skill, which uploads the run",
+            "`merge_result_workflow_missing` still listed is a cleanup and a stop that says the workflow's run did not reach the server",
+        ],
+    );
+    assert_holds(
+        "SKILL.md, step 3",
+        section(&skill, "## 3. Take the lease"),
+        &[
+            "read `goodflows cr review --json -n <number>` and find each item whose `kind` is `merge_conflict_resolved` and whose `subject`'s second entry is that key",
+            "One has no answer yet: do not acquire.",
+            "Every one is answered `approve`: that is the yes for the kept resolution.",
+            "One has any other answer: do not acquire. Stop and say the conflict needs resolving by hand on the branch",
+        ],
+    );
+    assert_holds(
+        "SKILL.md, step 4",
+        section(&skill, "## 4. Merge locally"),
+        &[
+            "With the server, nothing stops here: commit as above",
+            "In local mode, stop here for the person's yes.",
+            "\"item_key\": \"<key>\"",
+            "With an `item_key`, the yes is step 3 finding every item with that key answered `approve`",
+            "With the server, keep every committed resolution right away, whether or not a path needs a yes",
+            "When it applies, its `needs` is empty and it has no `item_key`, d. kept it only so that a later run reuses it",
+        ],
+    );
+    assert_holds(
+        "SKILL.md, step 2",
+        section(&skill, "## 2. Check that it can merge"),
+        &[
+            "The one exception is a resolution an earlier run kept for this head",
+            "every item other than a `merge_conflict_resolved` one is answered `approve` or `choose`, go on: step 3 decides on that resolution's items",
+        ],
+    );
+    assert_holds(
+        "SKILL.md, rules",
+        section(&skill, "## Rules"),
+        &[
+            "Decide on `.verdict.state` and the review packet, never on a reason being listed",
+            "A `merge_conflict_resolved` reason whose item is unanswered or answered other than `approve`, `merge_result_workflow_missing` or `merge_result_workflow_failed` keeps the verdict from `mergeable`",
+            "**Report every resolution under its lease.**",
+        ],
+    );
 }

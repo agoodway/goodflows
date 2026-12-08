@@ -28,6 +28,10 @@ const SKILLS: [(&str, &[(&str, &str)]); 8] = [
                 include_str!("../skills/gf-change-build/SKILL.md"),
             ),
             (
+                "artifacts-prompt.md",
+                include_str!("../skills/gf-change-build/artifacts-prompt.md"),
+            ),
+            (
                 "build-prompt.md",
                 include_str!("../skills/gf-change-build/build-prompt.md"),
             ),
@@ -114,6 +118,12 @@ const SKILLS: [(&str, &[(&str, &str)]); 8] = [
 /// Skills earlier versions installed that this one no longer ships, such as
 /// gf-change-explore, renamed to gf-change-write. `skills update` deletes them.
 const RETIRED: [&str; 1] = ["gf-change-explore"];
+
+/// Where the Amp plugin goes, relative to the directory the command runs in.
+const AMP_PLUGIN_PATH: &str = ".amp/plugins/goodflows.ts";
+
+/// The Amp plugin, embedded as it is in this repository.
+const AMP_PLUGIN: &[u8] = include_bytes!("../.amp/plugins/goodflows.ts");
 
 /// The directory for an unknown harness.
 const DEFAULT_DIR: &str = ".agents/skills";
@@ -382,6 +392,53 @@ fn write_guidance(root: &Path, harnesses: &[Harness]) -> Result<Vec<String>> {
     Ok(written)
 }
 
+/// Writes the bundled Amp plugin to [`AMP_PLUGIN_PATH`] under `root`,
+/// replacing a file or a symbolic link there without writing through the
+/// link. `command` names the skills command to run again after a failure.
+fn write_amp_plugin(root: &Path, command: &str) -> Result<String> {
+    let path = root.join(AMP_PLUGIN_PATH);
+    let fail = || {
+        format!(
+            "could not write {}; make it a writable file or move what is there, then run goodflows skills {command} again",
+            path.display()
+        )
+    };
+    // A linked `.amp` or `.amp/plugins` that leads out of `root`, such as to
+    // ~/.config/amp/plugins/, is refused before anything is created in it.
+    let canonical_root = std::fs::canonicalize(root).with_context(fail)?;
+    for name in [".amp", ".amp/plugins"] {
+        let component = root.join(name);
+        if std::fs::symlink_metadata(&component).is_err() {
+            break;
+        }
+        let Ok(target) = std::fs::canonicalize(&component) else {
+            anyhow::bail!(
+                "could not write {}: {name} is a symbolic link that does not resolve; replace it with a directory, then run goodflows skills {command} again",
+                path.display()
+            );
+        };
+        if !target.starts_with(&canonical_root) {
+            anyhow::bail!(
+                "could not write {}: {name} is a symbolic link out of this directory; replace it with a directory, then run goodflows skills {command} again",
+                path.display()
+            );
+        }
+        if !target.is_dir() {
+            anyhow::bail!(
+                "could not write {}: {name} is not a directory; replace it with a directory, then run goodflows skills {command} again",
+                path.display()
+            );
+        }
+    }
+    let dir = root.join(".amp/plugins");
+    std::fs::create_dir_all(&dir).with_context(fail)?;
+    if std::fs::symlink_metadata(&path).is_ok_and(|meta| meta.file_type().is_symlink()) {
+        std::fs::remove_file(&path).with_context(fail)?;
+    }
+    std::fs::write(&path, AMP_PLUGIN).with_context(fail)?;
+    Ok(AMP_PLUGIN_PATH.to_owned())
+}
+
 /// The skills directories under `root` that hold at least one bundled or
 /// retired skill, one per distinct harness directory.
 fn installed_dirs(root: &Path) -> Vec<&'static str> {
@@ -434,6 +491,10 @@ pub async fn update(output: &Output) -> Result<u8> {
         &[]
     };
     files.extend(write_guidance(&root, claude)?);
+    // Only a plugin the repository already has; a symbolic link counts.
+    if std::fs::symlink_metadata(root.join(AMP_PLUGIN_PATH)).is_ok() {
+        files.push(write_amp_plugin(&root, "update")?);
+    }
     output
         .emit(
             json!({"type":"skills_updated", "directories":dirs, "files":files, "removed":removed}),
@@ -448,6 +509,9 @@ pub async fn install(harness: Option<Harness>, output: &Output) -> Result<u8> {
     let root = std::env::current_dir()?;
     let mut files = write(&root, target.dir)?;
     files.extend(write_guidance(&root, &target.harnesses)?);
+    if target.harnesses.contains(&Harness::Amp) {
+        files.push(write_amp_plugin(&root, "install")?);
+    }
     let harnesses: Vec<_> = target.harnesses.iter().map(|h| h.name()).collect();
     output
         .emit(json!({"type":"skills_installed", "directory":target.dir, "harnesses":harnesses, "source":target.source, "files":files}))
@@ -598,6 +662,7 @@ mod tests {
                 [
                     ".claude/skills/create-ci-skill/SKILL.md",
                     ".claude/skills/gf-change-build/SKILL.md",
+                    ".claude/skills/gf-change-build/artifacts-prompt.md",
                     ".claude/skills/gf-change-build/build-prompt.md",
                     ".claude/skills/gf-change-build/close-prompt.md",
                     ".claude/skills/gf-change-build/fix-prompt.md",

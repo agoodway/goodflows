@@ -281,9 +281,12 @@ max_changed_lines = 1500
 [coverage]
 unmapped_areas = "ignore"
 undriven_features = "ignore"
+ignore_paths = ["**/*.md", "**/*.txt", "**/*.toml", "**/*.yaml", "**/*.yml", "**/*.ini", "**/*.cfg", "**/*.conf", "goodflows/changes/**"]
 [merge]
 lease_ttl = "10m"
 regrade_merge_result = true
+[review]
+carry = "identical_diff"
 "#,
     )
     .unwrap();
@@ -311,6 +314,45 @@ regrade_merge_result = true
         }
     }
     assert!(rules.contains("[[paths]] entries of only glob and outcome"));
+    assert!(
+        rules.contains("scenarios, evidence, claims, paths, size, coverage, merge and review"),
+        "{rules}"
+    );
+    let coverage_ignore = fields
+        .iter()
+        .filter_map(Value::as_str)
+        .find(|f| f.starts_with("coverage.ignore_paths:"))
+        .expect("a coverage.ignore_paths field rule");
+    assert!(
+        coverage_ignore.contains("feature mapping only"),
+        "{coverage_ignore}"
+    );
+}
+
+#[test]
+fn the_policy_field_rules_refuse_review_carry_as_the_server_does() {
+    // goodflows_web's Document.carry_errors/2 refuses any value but these
+    // two on policy.review.carry with exactly this message.
+    let p = Project::new("");
+    let event = show(&p, &["review-policy"]);
+    let carry = event["fields"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(Value::as_str)
+        .find(|f| f.starts_with("review.carry:"))
+        .expect("a review.carry field rule");
+    for text in [
+        "identical_diff",
+        "unchanged_items",
+        "identical diff",
+        "did not change",
+        "defaults to identical_diff",
+        "policy.review.carry",
+        "must be identical_diff or unchanged_items",
+    ] {
+        assert!(carry.contains(text), "{text}: {carry}");
+    }
 }
 
 /// `skills install --json` in `p` with only `vars` in the environment.
