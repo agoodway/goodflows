@@ -1,7 +1,7 @@
 ---
 format: goodflows-change/1
 id: sync-changes-with-server
-status: proposed
+status: approved
 size: project
 door: one_way
 capabilities: [stored-changes, change-validation, goodflows-changes, change-requests]
