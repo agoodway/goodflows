@@ -2,7 +2,7 @@
 format: qa-scenarios/2
 source: intent
 change: "archive-changes-to-summary"
-specs: uncommitted
+specs: 4483c51
 review: null
 scenarios:
   - id: 1
