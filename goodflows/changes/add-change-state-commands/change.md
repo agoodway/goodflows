@@ -1,7 +1,7 @@
 ---
 format: goodflows-change/1
 id: add-change-state-commands
-status: proposed
+status: approved
 size: project
 door: one_way
 capabilities: [stored-changes, change-validation, change-requests, qa-scenario-sets, goodflows-changes]
