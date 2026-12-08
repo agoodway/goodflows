@@ -35,8 +35,11 @@ max_changed_files = 25
 max_changed_lines = 2500
 
 [scenarios]
-# The repo plans its work as goodflows changes (goodflows/changes/).
-require_approved_intent = true
+# Off since 2026-12-04: a person approves qa-scenarios.md when they approve
+# the change in gf-change-write, and cr scenarios upload asks the server to
+# record that approval for the matching intent set. Requiring a second
+# approval cost goodflows_web CR #2 a 24 h wait and held CLI CRs #5 and #9.
+require_approved_intent = false
 spec_gaps = "needs_review"
 
 [coverage]
