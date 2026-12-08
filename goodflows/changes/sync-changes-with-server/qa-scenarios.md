@@ -2,7 +2,7 @@
 format: qa-scenarios/2
 source: intent
 change: "sync-changes-with-server"
-specs: uncommitted
+specs: 316c258
 review: null
 scenarios:
   - id: 1
