@@ -2,7 +2,7 @@
 format: qa-scenarios/2
 source: intent
 change: "add-change-state-commands"
-specs: uncommitted
+specs: fca9720
 review: null
 scenarios:
   - id: 1
