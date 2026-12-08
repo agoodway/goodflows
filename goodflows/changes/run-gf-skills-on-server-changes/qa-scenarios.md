@@ -2,7 +2,7 @@
 format: qa-scenarios/2
 source: intent
 change: "run-gf-skills-on-server-changes"
-specs: uncommitted
+specs: 36727eb
 review: null
 scenarios:
   - id: 1
