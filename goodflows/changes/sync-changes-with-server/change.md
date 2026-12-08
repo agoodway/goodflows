@@ -78,7 +78,7 @@ decisions:
     question: What does change archive check until archive-changes-to-summary replaces it?
     answer: "It refuses unless the server says the change is in_progress or in_review, or done with no archived version. It does not check the sync state. It needs the config and key. It writes no status line and otherwise merges the deltas and moves the directory as today"
     by: user
-    why: "Accepted recommendation (Q18): tbrewer's Q10 answer also required a synced copy, but the server refuses ordinary pushes while a change is in_progress or in_review, so every build edit made after cr open would block archive forever; the archive push that add-change-state-commands adds is allowed through the lock and syncs it. done with no archived version covers a change request merged before archiving"
+    why: "Accepted recommendation (Q18): tbrewer's Q10 answer also required a synced copy, but the server refuses ordinary pushes while a change is in_progress or in_review, so every build edit made after cr open would block archive forever; the archive push that archive-changes-to-summary adds is allowed through the lock and syncs it. done with no archived version covers a change request merged before archiving"
     rejected: ["also require the local copy to be synced"]
   - id: D11
     question: What does change delete do with the sync record?
