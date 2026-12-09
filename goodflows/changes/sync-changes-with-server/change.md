@@ -141,9 +141,9 @@ decisions:
     rejected: []
   - id: D22
     question: What do skills parse from the new and changed --json events?
-    answer: "A merged or conflicted push and a conflicted pull print their result event, not an error event, and exit 1, as change validate does; a pull that merged cleanly exits 0. error events stay at schema_version 1. change_pull carries status written, merged or conflicted. A merged or conflicted change_push has version null and latest_version naming the version merged in. assignee is the server's value as sent. change_status has changes[] with id, sync, state, title, assignee, valid, approved_version, local_version and latest_version. change_new has id, title, state and dir. change_push and change_pull carry conflicted, the list of conflicted paths"
+    answer: "A merged or conflicted push and a conflicted pull print their result event, not an error event, and exit 1, as change validate does; a pull that merged cleanly exits 0. error events stay at schema_version 1. change_pull carries status written, merged or conflicted. A merged or conflicted change_push has version null and latest_version naming the version merged in. assignee is the server's value as sent. change_status has changes[] with id, sync, state, title, assignee, valid, approved_version, local_version and latest_version. change_new has id, title, state and dir. change_push and change_pull carry conflicted, the list of conflicted paths. A merged or conflicted change_push also has change null and replaced_version null. A created or unchanged change_push has latest_version equal to its own version and conflicted []. A not_on_server change_status entry has state, title, assignee, valid, approved_version and latest_version null, and an entry for a change with no version has latest_version 0. pull --force on a change with no version prints change_pull with version null, status written and written false"
     by: user
-    why: "Accepted recommendation (Q22): run-gf-skills-on-server-changes builds the skills on these fields"
+    why: "Accepted recommendation (Q22): run-gf-skills-on-server-changes builds the skills on these fields. tbrewer answered held question 6: the values the delta left unsaid stay as built and are written here"
     rejected: ["an error event with the merge result inside it"]
   - id: D23
     question: Can pull bring back a change that is done or archived?
@@ -171,9 +171,9 @@ decisions:
     rejected: []
   - id: D28
     question: What stops a branch switch from pushing an older copy over newer work?
-    answer: "The sync record keeps the branch it was written on. On another branch, push and pull ignore the record and find their base as D1 does without one, so an older copy merges against the version it came from"
+    answer: "The sync record keeps the branch and HEAD's commit it was written at. On another branch, push, pull and status use the record when that commit is an ancestor of HEAD. Otherwise push and pull find their base by matching as D1 does without a record, so an older copy merges against the version it came from, and status counts the change as untracked (D36)"
     by: user
-    why: "Accepted recommendation (Q19): With D16's one record per checkout, a branch holding an older copy looks ahead of the latest version and base_version would let it replace the newer work"
+    why: "Accepted recommendation (Q19): With D16's one record per checkout, a branch holding an older copy looks ahead of the latest version and base_version would let it replace the newer work. tbrewer answered held question 4: a branch made after a pull, as the gf-* skills do, must keep its record"
     rejected: ["one record per branch, which Q16 rejected"]
   - id: D29
     question: What does a version-0 record hold?
@@ -217,6 +217,30 @@ decisions:
     by: agent
     why: "Found while building: guessing the base from a broken record could push over newer work, and the commands that write a record never need to read one"
     rejected: ["treat it as no record"]
+  - id: D36
+    question: Which sync record does change status read?
+    answer: "The one push and pull would use. A record they would ignore under D28 counts as no record, so status reports the change as untracked"
+    by: user
+    why: "tbrewer answered held question 5: status must not say synced or ahead for a copy that push refuses"
+    rejected: ["read the record whatever branch wrote it"]
+  - id: D37
+    question: What filter field does the change_list event carry?
+    answer: "state, the --state value as given, or null without it. It carries no status"
+    by: user
+    why: "tbrewer answered held question 7: accepted as built"
+    rejected: []
+  - id: D38
+    question: Does change show --json say whether the shown version is the latest?
+    answer: "Yes. change_show carries latest, true when the shown version is the change's latest"
+    by: user
+    why: "tbrewer answered held question 8: accepted as built"
+    rejected: []
+  - id: D39
+    question: On another branch, which commit does a sync record without one, or with one the repository lacks, count as?
+    answer: "One that is not an ancestor of HEAD, so push and pull find their base by matching and status says untracked. On the branch that wrote it the record is used as before, so a record written before the first commit, which holds no commit, keeps working there"
+    by: agent
+    why: "Found while building: records written before D28 kept a commit have none, and a commit from a deleted branch or another clone cannot be checked, so trusting either could push an older copy over newer work"
+    rejected: ["use such a record on any branch"]
 links:
   threads: ["https://ampcode.com/threads/T-01a247d3-57a7-72de-aed3-6517c67221e3"]
 left_to_builder:

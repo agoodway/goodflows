@@ -1233,11 +1233,16 @@ fn identical_push_is_unchanged_and_a_later_push_names_the_version_it_replaced() 
     assert_eq!(first["id"], "add-login");
     assert_eq!(first["status"], "created");
     assert_eq!(first["replaced_version"], Value::Null);
+    assert_eq!(first["version"], 1);
+    assert_eq!(first["latest_version"], first["version"]);
+    assert_eq!(first["conflicted"], json!([]));
     let second = run(&p, &mock, &["--json", "change", "push", "add-login"]);
     success(&second);
     let second = event(&second);
     assert_eq!(second["status"], "unchanged");
     assert_eq!(second["version"], first["version"]);
+    assert_eq!(second["latest_version"], second["version"]);
+    assert_eq!(second["conflicted"], json!([]));
     assert_eq!(second["replaced_version"], first["version"]);
     assert_eq!(second["change"]["state"], "backlog");
     assert_eq!(second["change"]["approved_version"], Value::Null);
@@ -1336,6 +1341,9 @@ fn list_follows_every_page_and_filters_by_state() {
     success(&output);
     let listed = event(&output);
     assert_eq!(listed["type"], "change_list");
+    // Without --state the filter is null, and there is no status (D37).
+    assert_eq!(listed["state"], Value::Null);
+    assert!(listed.get("status").is_none());
     let changes = listed["changes"].as_array().unwrap();
     let ids: Vec<&str> = changes
         .iter()
@@ -1394,6 +1402,8 @@ fn list_follows_every_page_and_filters_by_state() {
         ],
     );
     success(&ready);
+    assert_eq!(event(&ready)["state"], "ready_for_agent,in_progress");
+    assert!(event(&ready).get("status").is_none());
     let changes = event(&ready)["changes"].clone();
     assert_eq!(changes.as_array().unwrap().len(), 1);
     assert_eq!(changes[0]["change_id"], "add-e");
@@ -1466,6 +1476,8 @@ fn show_prints_metadata_an_older_version_or_one_file() {
     assert_eq!(shown["title"], "Sign in");
     assert_eq!(shown["approved_version"], 2);
     assert_eq!(shown["approved"], false);
+    // Version 1 is not the change's latest (D38).
+    assert_eq!(shown["latest"], false);
     assert!(shown.get("status").is_none());
     // The version read has no linked change requests, so they come from the change (D52).
     assert_eq!(
@@ -1510,6 +1522,15 @@ fn show_prints_metadata_an_older_version_or_one_file() {
         "specs/auth/spec.md",
     ] {
         assert!(latest.contains(part), "{part}: {latest}");
+    }
+    for args in [
+        &["--json", "change", "show", "add-login"][..],
+        &["--json", "change", "show", "add-login", "--version", "2"][..],
+    ] {
+        let output = run(&p, &mock, args);
+        success(&output);
+        assert_eq!(event(&output)["version"], 2, "{args:?}");
+        assert_eq!(event(&output)["latest"], true, "{args:?}");
     }
 
     let file = run(
@@ -4316,6 +4337,8 @@ fn a_concurrent_edit_merges_cleanly_and_is_pushed_after_review() {
     assert_eq!(merged["conflicted"], json!([]));
     assert_eq!(merged["version"], Value::Null);
     assert_eq!(merged["latest_version"], 2);
+    assert_eq!(merged["change"], Value::Null);
+    assert_eq!(merged["replaced_version"], Value::Null);
     let text = std::fs::read_to_string(dir.join("change.md")).unwrap();
     assert_eq!(text, with_goal("add-login", "local answer", "Sign in fast"));
     assert_eq!(read_record(&p, "add-login").unwrap()["version"], 2);
@@ -4355,6 +4378,10 @@ fn conflicting_edits_leave_markers_that_push_refuses() {
     assert_eq!(conflicted["schema_version"], 2);
     assert_eq!(conflicted["status"], "conflicted");
     assert_eq!(conflicted["conflicted"], json!(["change.md"]));
+    assert_eq!(conflicted["version"], Value::Null);
+    assert_eq!(conflicted["latest_version"], 2);
+    assert_eq!(conflicted["change"], Value::Null);
+    assert_eq!(conflicted["replaced_version"], Value::Null);
     let text = std::fs::read_to_string(dir.join("change.md")).unwrap();
     for marker in ["\n<<<<<<< ", "\n=======\n", "\n>>>>>>> "] {
         assert!(text.contains(marker), "{marker:?}: {text}");
@@ -4497,10 +4524,12 @@ fn pull_merges_local_edits_and_force_takes_the_servers_copy() {
     success(&run(&p, &mock, &["change", "pull", "add-login", "--force"]));
 
     // A branch holding an older copy merges against the version it came
-    // from, not the record's (D28).
+    // from, not the record's, when the record's commit is not in its
+    // history (D28).
     git(&p, &["add", "."]);
     git(&p, &["commit", "-q", "-m", "version 3"]);
     git(&p, &["branch", "old"]);
+    git(&p, &["commit", "-q", "--allow-empty", "-m", "after old"]);
     let mut newer = theirs.clone();
     newer.insert(
         "change.md".into(),
@@ -4527,8 +4556,17 @@ fn pull_merges_local_edits_and_force_takes_the_servers_copy() {
     write_record(&p, "add-empty", 2);
     let output = run(&p, &mock, &["change", "pull", "add-empty"]);
     assert_eq!(code(&output), 1);
-    let output = run(&p, &mock, &["change", "pull", "add-empty", "--force"]);
+    let output = run(
+        &p,
+        &mock,
+        &["--json", "change", "pull", "add-empty", "--force"],
+    );
     success(&output);
+    let pulled = event(&output);
+    assert_eq!(pulled["type"], "change_pull");
+    assert_eq!(pulled["version"], Value::Null);
+    assert_eq!(pulled["status"], "written");
+    assert_eq!(pulled["written"], false);
     assert!(read_record(&p, "add-empty").is_none());
     assert_eq!(read_dir(&empty), change_files("add-empty", "proposed"));
     // A push whose record names a version the server lost merges against
@@ -4666,6 +4704,8 @@ fn status_reports_each_changes_sync_state_from_the_list() {
     assert_eq!(entry("behind")["latest_version"], 2);
     assert_eq!(entry("untracked")["local_version"], Value::Null);
     assert_eq!(entry("local-only")["latest_version"], Value::Null);
+    // A change with no version has latest_version 0 (D22).
+    assert_eq!(entry("zero")["latest_version"], 0);
     assert_eq!(entry("late")["valid"], true);
     // --json keeps every key, null when the server did not report it.
     for id in ["synced", "local-only"] {
@@ -5331,6 +5371,8 @@ fn pull_on_another_branch_finds_its_base_by_matching() {
     git(&p, &["add", "."]);
     git(&p, &["commit", "-q", "-m", "version 1"]);
     git(&p, &["branch", "old"]);
+    // The pull below runs at a commit `old` does not descend from.
+    git(&p, &["commit", "-q", "--allow-empty", "-m", "after old"]);
     let newer = change_files("add-login", "two");
     other_push(&state, "add-login", &newer);
     success(&run(&p, &mock, &["change", "pull", "add-login"]));
@@ -5371,4 +5413,139 @@ fn sync_commands_leave_no_lock_file() {
         assert!(!lock.exists(), "{args:?} left {}", lock.display());
     }
     assert!(read_record(&p, "add-login").is_none());
+}
+
+/// Rewrites the sync record of `id` with `commit` in place of its own;
+/// `None` drops the field, as a record written before it was added.
+fn set_record_commit(p: &Project, id: &str, commit: Option<&str>) {
+    let mut record = read_record(p, id).unwrap();
+    match commit {
+        Some(commit) => record["commit"] = json!(commit),
+        None => {
+            record.as_object_mut().unwrap().remove("commit");
+        }
+    }
+    let path = p.dir.join(".goodflows/changes").join(format!("{id}.json"));
+    std::fs::write(path, record.to_string()).unwrap();
+}
+
+fn status_entry(p: &Project, mock: &Mock, id: &str) -> Value {
+    let output = run(p, mock, &["--json", "change", "status", id]);
+    success(&output);
+    event(&output)["changes"][0].clone()
+}
+
+// A branch made after a pull keeps the record: its commit is in the new
+// branch's history, so status and push use it (D28, D36).
+#[test]
+fn a_branch_made_after_a_sync_keeps_its_record() {
+    let p = checkout();
+    let dir = write_change(&p, "add-login");
+    let state = fresh();
+    let mock = store(state.clone(), 50);
+    success(&run(&p, &mock, &["change", "push", "add-login"]));
+    let head = git(&p, &["rev-parse", "HEAD"]);
+    let record = read_record(&p, "add-login").unwrap();
+    assert_eq!(
+        (record["branch"].clone(), record["commit"].clone()),
+        (json!("plan"), json!(head))
+    );
+    git(&p, &["switch", "-q", "-c", "build"]);
+    std::fs::write(dir.join("change.md"), change_md("add-login", "edited")).unwrap();
+
+    let entry = status_entry(&p, &mock, "add-login");
+    assert_eq!(
+        (entry["sync"].clone(), entry["local_version"].clone()),
+        (json!("ahead"), json!(1))
+    );
+    // Matching would find no version for the edited copy and refuse.
+    let output = run(&p, &mock, &["change", "push", "add-login"]);
+    success(&output);
+    assert!(
+        !stderr(&output).contains("change pull"),
+        "{}",
+        stderr(&output)
+    );
+    assert_eq!(pushes(&mock).last().unwrap().json()["base_version"], 1);
+    let record = read_record(&p, "add-login").unwrap();
+    assert_eq!(
+        (record["version"].clone(), record["branch"].clone()),
+        (json!(2), json!("build"))
+    );
+}
+
+// A record from another branch whose commit HEAD does not descend from,
+// that has no commit, or whose commit the repository does not know counts
+// as no record: status says untracked and push matches (D28, D36).
+#[test]
+fn a_record_head_does_not_descend_from_counts_as_none() {
+    let p = checkout();
+    let dir = write_change(&p, "add-login");
+    let state = fresh();
+    let mock = store(state.clone(), 50);
+    git(&p, &["branch", "other"]);
+    git(&p, &["add", "."]);
+    git(&p, &["commit", "-q", "-m", "version 1"]);
+    success(&run(&p, &mock, &["change", "push", "add-login"]));
+    let plan_head = git(&p, &["rev-parse", "HEAD"]);
+    assert_eq!(read_record(&p, "add-login").unwrap()["commit"], plan_head);
+    let edited = change_md("add-login", "edited");
+    std::fs::write(dir.join("change.md"), &edited).unwrap();
+    assert_eq!(status_entry(&p, &mock, "add-login")["sync"], "ahead");
+    git(&p, &["stash", "-q"]);
+    git(&p, &["switch", "-q", "other"]);
+    write_change(&p, "add-login");
+    std::fs::write(dir.join("change.md"), &edited).unwrap();
+
+    let missing = "0123456789abcdef0123456789abcdef01234567";
+    for commit in [Some(plan_head.as_str()), None, Some(missing), Some("--all")] {
+        set_record_commit(&p, "add-login", commit);
+        let entry = status_entry(&p, &mock, "add-login");
+        assert_eq!(
+            (entry["sync"].clone(), entry["local_version"].clone()),
+            (json!("untracked"), Value::Null),
+            "{commit:?}"
+        );
+        // With the record, base 1 would let this copy replace version 1.
+        let output = run(&p, &mock, &["change", "push", "add-login"]);
+        assert_eq!(code(&output), 1, "{commit:?}: {}", stderr(&output));
+        assert!(
+            stderr(&output).contains("run goodflows change pull add-login"),
+            "{}",
+            stderr(&output)
+        );
+    }
+    assert_eq!(pushes(&mock).len(), 1);
+    // On the branch that wrote it, a record without a commit still counts.
+    set_record_commit(&p, "add-login", None);
+    git(&p, &["checkout", "-q", "--", "."]);
+    std::fs::remove_dir_all(&dir).unwrap();
+    git(&p, &["switch", "-q", "plan"]);
+    assert_eq!(status_entry(&p, &mock, "add-login")["sync"], "synced");
+}
+
+// Before the first commit the record has no commit and still serves the
+// branch that wrote it.
+#[test]
+fn a_record_written_before_the_first_commit_serves_its_branch() {
+    let p = Project::new(CONFIG);
+    git(&p, &["init", "-q", "-b", "plan"]);
+    let state = Shared::default();
+    let mock = store(state.clone(), 50);
+    success(&run(
+        &p,
+        &mock,
+        &["change", "new", "add-login", "--title", "Sign in"],
+    ));
+    let dir = write_change(&p, "add-login");
+    success(&run(&p, &mock, &["change", "push", "add-login"]));
+    let record = read_record(&p, "add-login").unwrap();
+    assert_eq!(
+        (record["branch"].clone(), record["commit"].clone()),
+        (json!("plan"), Value::Null)
+    );
+    std::fs::write(dir.join("change.md"), change_md("add-login", "edited")).unwrap();
+    assert_eq!(status_entry(&p, &mock, "add-login")["sync"], "ahead");
+    success(&run(&p, &mock, &["change", "push", "add-login"]));
+    assert_eq!(pushes(&mock).last().unwrap().json()["base_version"], 1);
 }

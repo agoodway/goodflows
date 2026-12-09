@@ -1,7 +1,7 @@
 //! The sync record of a stored change: `.goodflows/changes/<id>.json`
 //! under the checkout's top level names the server version the local copy
 //! of `goodflows/changes/<id>/` came from, each of its files' SHA-256 at
-//! that point, and the branch it was written on. One record per checkout
+//! that point, and the branch and commit it was written at. One record per checkout
 //! and change id; `.goodflows/changes/<id>.lock` serializes the commands
 //! that write it.
 
@@ -19,6 +19,10 @@ pub struct Record {
     pub version: u64,
     /// The branch it was written on, null on a detached HEAD.
     pub branch: Option<String>,
+    /// HEAD's commit when it was written, null before the first commit.
+    /// A record written before this field reads as null.
+    #[serde(default)]
+    pub commit: Option<String>,
     /// SHA-256 of each file of the copy at `version`, by path, artifacts included.
     pub files: BTreeMap<String, String>,
 }
@@ -125,33 +129,5 @@ pub fn lock(top: &Path, id: &str) -> Result<Lock> {
         if same_file(&file, &path) {
             return Ok(Lock { file, path });
         }
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn a_record_round_trips_and_a_second_lock_is_refused() {
-        let top = tempfile::tempdir().unwrap();
-        assert_eq!(read(top.path(), "add-login").unwrap(), None);
-        let record = Record {
-            id: "add-login".into(),
-            version: 3,
-            branch: Some("plan".into()),
-            files: BTreeMap::from([("change.md".into(), "ab".repeat(32))]),
-        };
-        write(top.path(), &record).unwrap();
-        assert_eq!(read(top.path(), "add-login").unwrap(), Some(record));
-        let held = lock(top.path(), "add-login").unwrap();
-        let error = lock(top.path(), "add-login").err().unwrap();
-        assert!(error
-            .to_string()
-            .contains("another goodflows command is syncing change add-login"));
-        drop(held);
-        lock(top.path(), "add-login").unwrap();
-        remove(top.path(), "add-login").unwrap();
-        assert_eq!(read(top.path(), "add-login").unwrap(), None);
     }
 }

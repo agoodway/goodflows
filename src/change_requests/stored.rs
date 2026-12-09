@@ -491,10 +491,7 @@ fn read_change(top: &Path, dir: &str, id: &str) -> Result<ChangeDir> {
 /// when detached), and whether the files at `paths` differ from what HEAD
 /// tracks under `dir` in any way.
 async fn source(git: &Git, top: &Path, dir: &str, paths: &[String]) -> Result<Value> {
-    let commit = git
-        .try_output(&["rev-parse", "--verify", "-q", "HEAD^{commit}"])
-        .await
-        .map(|sha| sha.trim().to_owned());
+    let commit = head_commit(git).await;
     let branch = git.branch().await;
     if branch.as_deref().is_some_and(|b| !super::valid_text(b)) {
         bail!("the branch name must be 1-256 bytes without control characters; push from another branch or a detached HEAD");
@@ -911,20 +908,51 @@ async fn write_plan(
     Ok(true)
 }
 
-/// A record of `version` with these hashes on the current branch.
+/// HEAD's commit, or `None` before the first commit.
+async fn head_commit(git: &Git) -> Option<String> {
+    git.try_output(&["rev-parse", "--verify", "-q", "HEAD^{commit}"])
+        .await
+        .map(|sha| sha.trim().to_owned())
+}
+
+/// A record of `version` with these hashes at the current branch and HEAD.
 async fn record(git: &Git, id: &str, version: u64, files: BTreeMap<String, String>) -> Record {
     Record {
         id: id.to_owned(),
         version,
         branch: git.branch().await,
+        commit: head_commit(git).await,
         files,
     }
 }
 
-/// The sync record of `id` when it was written on the current branch.
-async fn branch_record(git: &Git, top: &Path, id: &str) -> Result<Option<Record>> {
+/// Whether push, pull and status use `record` on `branch` (D28): one
+/// written on this branch, or on another branch at a commit HEAD descends
+/// from. A record with no commit, or one this repository does not know,
+/// counts as written on another branch with no usable commit.
+async fn usable(git: &Git, branch: &Option<String>, record: &Record) -> bool {
+    if record.branch == *branch {
+        return true;
+    }
+    let Some(commit) = record
+        .commit
+        .as_deref()
+        .filter(|c| !c.is_empty() && c.bytes().all(|b| b.is_ascii_hexdigit()))
+    else {
+        return false;
+    };
+    git.try_output(&["merge-base", "--is-ancestor", commit, "HEAD"])
+        .await
+        .is_some()
+}
+
+/// The sync record of `id` that push and pull use, under [`usable`].
+async fn usable_record(git: &Git, top: &Path, id: &str) -> Result<Option<Record>> {
+    let Some(record) = sync::read(top, id)? else {
+        return Ok(None);
+    };
     let branch = git.branch().await;
-    Ok(sync::read(top, id)?.filter(|r| r.branch == branch))
+    Ok(usable(git, &branch, &record).await.then_some(record))
 }
 
 async fn push(api: &Api, git: &Git, id: &str) -> Result<(Option<Value>, u8)> {
@@ -934,7 +962,7 @@ async fn push(api: &Api, git: &Git, id: &str) -> Result<(Option<Value>, u8)> {
     let read = read_change(&top, &dir, id)?;
     let local = read.local();
     let source = source(git, &top, &dir, &read.paths()).await?;
-    let base = match branch_record(git, &top, id).await? {
+    let base = match usable_record(git, &top, id).await? {
         Some(record) => Base {
             version: record.version,
             hashes: record.files,
@@ -1783,7 +1811,7 @@ async fn pull(
     let plan = if force || local.is_empty() {
         take(&local, &wanted)
     } else {
-        let base = match branch_record(git, &top, id).await? {
+        let base = match usable_record(git, &top, id).await? {
             Some(record) => {
                 if record.version != 0 && !numbers.contains(&record.version) {
                     return Err(needs_force(api.command(), id, record.version, latest));
@@ -1935,6 +1963,7 @@ async fn status(api: &Api, git: &Git, id: Option<&str>) -> Result<Value> {
             }
         }
     }
+    let branch = git.branch().await;
     let mut changes = Vec::new();
     for id in &ids {
         let dir = format!("{CHANGES}/{id}");
@@ -1943,7 +1972,11 @@ async fn status(api: &Api, git: &Git, id: Option<&str>) -> Result<Value> {
             true => hashes(&read_tree(&top.join(&dir), &dir)?),
             false => BTreeMap::new(),
         };
-        let record = sync::read(&top, id)?;
+        // A record push and pull would ignore counts as none (D36).
+        let record = match sync::read(&top, id)? {
+            Some(record) if usable(git, &branch, &record).await => Some(record),
+            _ => None,
+        };
         let row = match rows.remove(id) {
             Some(row) => Some(row),
             // The list is sorted by last update, so a change pushed while
