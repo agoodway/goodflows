@@ -6,12 +6,12 @@ deltas:
   "change-requests": eaacca857719e75a9170bc8cf0171227c93347eed8ef4c7a3d8d52abe909e200
   "change-validation": b55ac4dde6ef2d0382879018a327f5f0b18e141d40569925861233741867601b
   "goodflows-changes": cdf168c2492a13862e64d2ce6bcee3e5b99b5b4ba7be1e7a63f396debb8954e9
-  "stored-changes": 350c222477deb9bda7aa69217e995ccf99db68fc376ce45f3ea05d5d3f6e30e6
+  "stored-changes": 82b7149afbe2e10314fa0602b7f6ddca7d47b8ff360458f417bc7b0802e271ee
 files:
   "README.md": b4018f9c119b69a900a834b327b10fdfe4299313b3e3b66520f61bd44b3be750
   "src/agents_guide.md": 82514a26680f9a527f8fcde6434d2ad0d21fd70ee4acf6953e062e77eda9c598
   "src/change_requests/changes.rs": 87cff0515d593b1cc2dbe127ad25cca29af498196f1931a8d43468668e1cb813
-  "src/change_requests/merge.rs": a6c85e6ef35b7380b47c055579d038ecaed6e7809f08fbd89b2bcac4bdbf791c
+  "src/change_requests/merge.rs": 90eaaa886559a64560e30d8c882b819a4ea6ccdc0185a90fc6a60d500aa0514d
   "src/change_requests/mod.rs": 57c25059cd2e268b9bbb33f6e286948428d2d43db39b06f99391ac458846c118
   "src/change_requests/stored.rs": 6f722f39c9033a72a433ff7a87ef5bbb11f4c1c4a2a688c5b33e71c3e13c1fc8
   "src/change_requests/sync.rs": e06726b69f52e5a1512cecf55aa9891de79c77d0de7946252030d04d154cf172
@@ -24,7 +24,6 @@ files:
   "tests/stored_changes.rs": 35c79601cca29b1ec8367a0253b178bb0809aca0167b75923f2851d0799b6e05
 open:
   - "scenario 6.5 | not_verified | .goodflows/build/sync-changes-with-server/verify-qa-4.md | The verify helper always sets the API key and archive --local takes no --config, so the skill cannot drive 6.5 with the key unset; run by hand it exited 0, sent no request and archived"
-  - "A sync record names the version a local copy came from | question | .goodflows/build/sync-changes-with-server/gs-review-7.md | After three fix rounds the D41 check still has a false keep: when the sync's new lines repeat lines the file already has (blank lines, a repeated task or YAML value), a stale branch that deletes nearby lines can pass holds_changes, keep the record, and push the older copy with the latest base_version (A1). A brute-force search found 1,560 such cases in files up to 5 lines. Also open: D41's closing sentence understates when an edit next to a synced line falls back, and no test pins the 3 lines of context. Which way? | Recommend: (a) also require more copies of the sync's new lines in the local text than in the commit's (1,560 cases down to 160, all in files made almost entirely of one repeated line), add the smallest case as a test, fix D41's wording and pin the context width, then ship; or (b) drop holds_changes so any edit next to a synced line falls back to matching, which never overwrites but makes the normal flow refuse more often"
 ---
 
 # Verification of sync-changes-with-server
@@ -60,6 +59,13 @@ This file records what each verifier checked on branch `sync-changes-with-server
 - verify-qa-4 drove every scenario against goodflows_web c1f60c3 running locally, not production. All nine passed, including 4.7 and 4.8.
 - gs-review-4 to gs-review-7 and verify-repair-5 to verify-repair-7 then found more ways a branch without the synced copy could still push an older copy: a branch made from main after a sync, a branch reset below its start, runs from a subdirectory, CRLF and LFS checkouts, and edits to the synced file. fix-5, fix-6 and fix-7 closed them with D41, which compares the branch's files with the creation commit's copy and checks line by line that the local text holds the sync's changes.
 - One narrow false keep remains after those three fix rounds. When the sync's new lines repeat lines the file already has, a stale branch that deletes nearby lines can pass the line check and push the older copy. This is held for tbrewer in the open list.
+- Scenario 6.5 is still not verified through the skill.
+
+## Round 5
+
+- tbrewer chose option (a) for the remaining false keep. fix-8 added the copy-count condition to `holds_changes`: the local text must hold more copies of a change's new lines than the creation commit's text does. fix-8 also reworded D41's closing summary and added a unit case that pins the three lines of context. verify-repair-8 confirmed all three fixes and found no new row.
+- gs-review-8 found that the copy-count condition made a branch that edits next to a moved line drop its record, because a sync that moves a line adds no copy of it. fix-9 added an alternative: the hunk also passes when the local text holds at least as many copies of the new lines as the record's text. A unit case for a moved task plus an appended one now asserts true.
+- The measured remaining false keeps are 600 for single-edit syncs and 0 for move syncs, over every file of up to five lines. All 600 are in five-line files made of one or two distinct lines. tbrewer accepted this limit. The figure of 160 recorded in Round 4 did not reproduce when gs-review-8 reran gs-review-7's own driver.
 - Scenario 6.5 is still not verified through the skill.
 
 ## Close

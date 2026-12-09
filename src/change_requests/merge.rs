@@ -77,8 +77,9 @@ const CONTEXT: usize = 3;
 /// `latest`, whatever else it changed. A change holds when its new lines,
 /// with the lines of `latest` before them or after them, appear in
 /// `local` and nowhere in `base` (for a deletion, the lines around it
-/// joined), and its old lines with one line around them appear in `local`
-/// fewer times than in `base`.
+/// joined), its new lines appear in `local` more times than in `base` or
+/// at least as many times as in `latest`, and its old lines with one line
+/// around them appear in `local` fewer times than in `base`.
 pub fn holds_changes(base: &str, local: &str, latest: &str) -> bool {
     // The start and end of the text, so a change there has context.
     let bounded = |text| {
@@ -109,7 +110,11 @@ pub fn holds_changes(base: &str, local: &str, latest: &str) -> bool {
         } else {
             fresh(&[before, new].concat()) || fresh(&[new, after].concat())
         };
-        found && count(&a, &o[oi..=oj]) < count(&o, &o[oi..=oj])
+        found
+            && (new.is_empty()
+                || count(&a, new) > count(&o, new)
+                || count(&a, new) >= count(&b, new))
+            && count(&a, &o[oi..=oj]) < count(&o, &o[oi..=oj])
     })
 }
 
@@ -336,6 +341,31 @@ mod tests {
         let deleted = "a\nb\nc\nd\nf\ng\n";
         assert!(holds_changes(BASE, "A\nb\nc\nd\nf\ng\n", deleted));
         assert!(!holds_changes(BASE, "A\nb\nc\nd\ne\nf\ng\n", deleted));
+        // Three lines of context: with two, `c d E` alone would hold.
+        let nine = "a\nb\nc\nd\ne\nf\ng\nh\ni\n";
+        let e = "a\nb\nc\nd\nE\nf\ng\nh\ni\n";
+        assert!(!holds_changes(nine, "a\nB\nc\nd\nE\nF\ng\nh\ni\n", e));
+        // New lines the base already has, brought next to the context by
+        // a stale deletion, are not more copies of them.
+        assert!(!holds_changes(
+            "a\nb\nb\nb\n",
+            "a\nb\nb\n",
+            "a\nb\na\nb\nb\n"
+        ));
+        let tasks = "## 1. Build\n\n- [ ] Run the tests\n## 2. Docs\n\n- [ ] Write the guide\n";
+        let synced = "## 1. Build\n\n- [ ] Run the tests\n## 2. Docs\n\n- [ ] Run the tests\n- [ ] Write the guide\n";
+        let stale = "## 1. Build\n\n- [ ] Run the tests\n- [ ] Write the guide\n";
+        assert!(!holds_changes(tasks, stale, synced));
+        let added = "## 1. Build\n\n- [ ] Run the tests\n## 2. Docs\n\n- [ ] Run the tests\n- [ ] Lint\n- [ ] Write the guide\n";
+        assert!(holds_changes(tasks, added, synced));
+        // A sync that moves a line adds no copy of it; a branch with as
+        // many copies as the sync, and a line after the moved one, holds.
+        let moved = "## 1\n- [ ] B\n## 2\n- [ ] C\n- [ ] A\n";
+        assert!(holds_changes(
+            "## 1\n- [ ] A\n- [ ] B\n## 2\n- [ ] C\n",
+            "## 1\n- [ ] B\n## 2\n- [ ] C\n- [ ] A\n- [ ] D\n",
+            moved
+        ));
     }
 
     #[test]
