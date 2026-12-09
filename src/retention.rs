@@ -157,7 +157,7 @@ fn open_lock(path: &Path, create: bool) -> std::io::Result<std::fs::File> {
 
 /// Take an exclusive `flock`. With `nonblocking`, `Ok(false)` means another
 /// process holds it.
-fn flock(file: &std::fs::File, nonblocking: bool) -> std::io::Result<bool> {
+pub(crate) fn flock(file: &std::fs::File, nonblocking: bool) -> std::io::Result<bool> {
     use std::os::fd::AsRawFd;
     let operation = libc::LOCK_EX | if nonblocking { libc::LOCK_NB } else { 0 };
     loop {

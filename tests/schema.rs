@@ -481,11 +481,28 @@ fn the_agent_guide_documents_change_links() {
     success(&output);
     let guide = stdout(&output);
     let start = guide
-        .find("## Goodflows changes: `goodflows-change/1`")
+        .find("## Goodflows changes: `goodflows-change/2`")
         .unwrap();
     let section = &guide[start..];
     let section = &section[..section[3..].find("\n## ").map_or(section.len(), |i| i + 3)];
     let section = section.split_whitespace().collect::<Vec<_>>().join(" ");
+    // sync-changes-with-server QA scenario 5 step 4 (D8): the section
+    // describes /2, which has no status, and names the server's state as
+    // the change's status.
+    for part in [
+        "`format: goodflows-change/2`",
+        "There is no `status` key",
+        "the server's state is the change's status",
+    ] {
+        assert!(section.contains(part), "{part}: {section}");
+    }
+    for stale in [
+        "`status` (`proposed`",
+        "status: approved",
+        "status: archived",
+    ] {
+        assert!(!section.contains(stale), "{stale}: {section}");
+    }
     for part in [
         "`links`",
         "the one optional key",

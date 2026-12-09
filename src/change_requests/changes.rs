@@ -1,7 +1,7 @@
 //! Goodflows changes: `goodflows change validate` and `change archive`.
 //!
 //! A change is a `goodflows/changes/<id>/` directory holding `change.md`,
-//! whose `goodflows-change/1` front matter has the goals, the decisions and
+//! whose `goodflows-change/2` front matter has the goals, the decisions and
 //! what is left to the builder; requirement deltas in
 //! `specs/<capability>/spec.md`; and `qa-scenarios.md`, the intent scenario
 //! set. `change verified` records in `verification.md` which delta and file
@@ -20,13 +20,12 @@ use serde_json::{json, Value};
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 
-const FORMAT: &str = "goodflows-change/1";
+const FORMAT: &str = "goodflows-change/2";
 pub(super) const CHANGES: &str = "goodflows/changes";
 const SPECS: &str = "goodflows/specs";
-const KEYS: [&str; 12] = [
+const KEYS: [&str; 11] = [
     "format",
     "id",
-    "status",
     "size",
     "door",
     "capabilities",
@@ -42,7 +41,7 @@ const KEYS: [&str; 12] = [
 pub enum ChangeCommand {
     /// Check goodflows changes: change.md, the spec deltas, the intent scenario set, and how they cite each other
     #[command(
-        after_help = "Checks each goodflows/changes/<id>/ directory: the goodflows-change/1 front matter of
+        after_help = "Checks each goodflows/changes/<id>/ directory: the goodflows-change/2 front matter of
 change.md, every specs/<capability>/spec.md delta against goodflows/specs/, and qa-scenarios.md.
 Every requirement must cite a goal or decision on a Refs: line and be covered by a Must scenario;
 every decision the user made must be cited. Each artifacts/<path>#sha256=<hex> citation in
@@ -83,39 +82,49 @@ Examples:
         #[arg(long, value_name = "REV", default_value = "origin/HEAD")]
         base: String,
     },
-    /// Merge an approved, verified change's spec deltas into goodflows/specs/ and move it to goodflows/changes/archive/
+    /// Merge a verified change's spec deltas into goodflows/specs/ and move it to goodflows/changes/archive/
     #[command(
-        after_help = "Refuses, changing nothing, unless the change validates, its status is approved, and its
+        after_help = "Refuses, changing nothing, unless the GoodFlows server says the stored change is
+in_progress or in_review, or done with no archived version, and the change validates and its
 verification.md (written by change verified) lists nothing open and still matches the checkout: the
-same delta contents, and the same changed files with the same contents since its merge base. Applies
-RENAMED, REMOVED, MODIFIED and then ADDED requirements to goodflows/specs/<capability>/spec.md,
-creating a capability spec that does not exist, and drops the Refs: lines, whose ids mean
-something only inside the change. Then sets status: archived and moves the change to
-goodflows/changes/archive/<UTC date>-<id>/. Archive in the change's branch, before it merges.
+same delta contents, and the same changed files with the same contents since its merge base. It
+does not check whether the local copy is synced with the server. Applies RENAMED, REMOVED, MODIFIED
+and then ADDED requirements to goodflows/specs/<capability>/spec.md, creating a capability spec that
+does not exist, and drops the Refs: lines, whose ids mean something only inside the change. Then
+moves the change to goodflows/changes/archive/<UTC date>-<id>/. Archive in the change's branch,
+before it merges. Uses the config's [reporting] project, URL and key; --local skips the server's
+state and needs neither.
 
 Examples:
-  goodflows change validate add-login         # check it first; archive refuses on errors
   goodflows change verified add-login         # after verifying the build
-  goodflows change archive add-login          # merge and move add-login
+  goodflows change archive add-login          # merge and move add-login once the server has started it
+  goodflows change archive add-login --local  # without the server, as gf-change-build --local does
   goodflows change archive add-login --json   # print the merged specs as JSON"
     )]
     Archive {
         /// The change id under goodflows/changes/
         #[arg(value_name = "ID", value_parser = super::change_id)]
         id: String,
+        /// Skip the server's state; sends no request and needs no config or key
+        #[arg(long)]
+        local: bool,
     },
-    /// Store the change's files on the GoodFlows server as a new version, with the commit, branch and dirty flag they came from
+    /// Store the change's files on the GoodFlows server as a new version, merging in a newer version someone else pushed
     #[command(
-        after_help = "Reads goodflows/changes/<id>/ as it is on disk, committed or not, or, when that does not
-exist, the one goodflows/changes/archive/<date>-<id>/ directory. The directory may hold only
-change.md, specs/<capability>/spec.md, qa-scenarios.md, verification.md and files under
+        after_help = "Reads goodflows/changes/<id>/ as it is on disk, committed or not. The directory may hold
+only change.md, specs/<capability>/spec.md, qa-scenarios.md, verification.md and files under
 artifacts/, and no symlinks. Each artifact path segment must match [A-Za-z0-9][A-Za-z0-9._-]*, a
-path is at most 512 bytes, and no two paths or folders may be equal ignoring case. An active change
-must pass goodflows change validate <id> without errors; an archived one is checked only for those
-files and paths, UTF-8 text outside artifacts/, and a change.md whose id is <id>. Artifacts the
-server does not store yet are uploaded one at a time; running push again after a failed upload
-uploads only what is still missing. Files that match the latest stored version are reported
-unchanged. Uses the config's [reporting] project, URL and key.
+path is at most 512 bytes, and no two paths or folders may be equal ignoring case. The change must
+pass goodflows change validate <id> without errors, and no text file may hold conflict markers.
+The push names the version the local copy came from (base_version), read from the sync record
+.goodflows/changes/<id>.json, or, without a record on this branch, the newest of the 20 newest
+versions equal to the local copy. When someone else pushed a newer version, push merges it into
+the local files three ways, moves the sync record to it and exits 1 without pushing: status merged,
+or conflicted with conflict markers in the files it names. Review the merge and push again.
+Artifacts the server does not store yet are uploaded one at a time; running push again after a
+failed upload uploads only what is still missing. Files that match the latest stored version are
+reported unchanged. Create the change first with goodflows change new. Uses the config's
+[reporting] project, URL and key.
 
 Examples:
   goodflows change validate add-login         # check it first; push refuses on errors
@@ -123,21 +132,61 @@ Examples:
   goodflows change push add-login --json      # print the version, its status and the version it replaced"
     )]
     Push {
-        /// The change id under goodflows/changes/ or goodflows/changes/archive/<date>-<id>/
+        /// The change id under goodflows/changes/
         #[arg(value_name = "ID", value_parser = super::change_id)]
         id: String,
     },
-    /// List the project's stored changes with their status, latest version and linked change requests
-    #[command(after_help = "Examples:
-  goodflows change list                       # every stored change, one line each
-  goodflows change list --status approved     # only approved changes
-  goodflows change list --json                # every stored change as JSON")]
-    List {
-        /// Show only changes with this status (default: all)
-        #[arg(long, value_enum)]
-        status: Option<StoredStatus>,
+    /// Create a change on the GoodFlows server in Backlog and write its draft into goodflows/changes/<id>/
+    #[command(
+        after_help = "Creates the change on the server, then writes a goodflows-change/2 template change.md and a
+template qa-scenarios.md into goodflows/changes/<id>/ and a sync record at version 0. Pushes
+nothing. When the directory already exists, its files stay as they are. Fails, writing nothing,
+when the server already has the id (change_exists).
+
+Examples:
+  goodflows change new add-login --title Login        # create add-login and its draft
+  goodflows change new add-login --title Login --json # print the id, title, state and directory
+  goodflows change push add-login                      # once its files validate, store version 1"
+    )]
+    New {
+        /// The new change's id
+        #[arg(value_name = "ID", value_parser = super::change_id)]
+        id: String,
+        /// The change's title on the server
+        #[arg(long)]
+        title: String,
     },
-    /// Show a stored change's version, where it was pushed from, its linked change requests and its files
+    /// Show whether each local change is in step with the server, and the server's state for it
+    #[command(
+        after_help = "Reports, for one change or every directory under goodflows/changes/ except archive/, its
+sync state and the server's state, title, assignee, validity and approved version. The sync state
+is synced, ahead (local edits), behind (a newer version on the server), diverged (both), untracked
+(no sync record), unknown (the record names a version the server does not have) or not_on_server.
+Reads the project's change list, one request per 200 changes, and makes no request per change
+except one for each local id the list lacks. Exits 0 whatever the states are.
+
+Examples:
+  goodflows change status                     # every local change
+  goodflows change status add-login           # one change
+  goodflows change status --json              # every local change as JSON"
+    )]
+    Status {
+        /// The change id (default: every change under goodflows/changes/ except archive/)
+        #[arg(value_name = "ID", value_parser = super::change_id)]
+        id: Option<String>,
+    },
+    /// List the project's stored changes with their state, title, latest version and linked change requests
+    #[command(after_help = "Examples:
+  goodflows change list                              # every stored change, one line each
+  goodflows change list --state ready_for_agent      # only changes ready for an agent
+  goodflows change list --state backlog,in_progress  # changes in either state
+  goodflows change list --json                       # every stored change as JSON")]
+    List {
+        /// Show only changes in these comma-separated states, such as backlog,ready_for_agent (default: all)
+        #[arg(long, value_name = "STATES")]
+        state: Option<String>,
+    },
+    /// Show a stored change's state, approval, version, where it was pushed from, its linked change requests and its files
     #[command(after_help = "Examples:
   goodflows change show add-login                       # the latest version
   goodflows change show add-login --version 1           # version 1
@@ -154,15 +203,20 @@ Examples:
         #[arg(long, value_name = "PATH")]
         file: Option<String>,
     },
-    /// Write a stored version into goodflows/changes/<id>/, refusing to overwrite local edits without --force
+    /// Write a stored version into goodflows/changes/<id>/, merging local edits into it
     #[command(
         after_help = "Writes the version's files to goodflows/changes/<id>/ under the checkout's top level and
-stages nothing. Refuses, writing nothing, when the directory has a file that differs from the
-version or that the version does not have; --force writes the version and deletes those files.
-Downloads only the artifacts whose local file is missing or differs, and checks each against the
-version's size and SHA-256 before writing anything.
-Always refuses a stored change whose latest version is archived, and a checkout that has
-goodflows/changes/archive/<date>-<id>/. A pull writes the whole version or nothing.
+stages nothing. Files unchanged since the sync record (.goodflows/changes/<id>.json) are overwritten.
+With local edits and a newer version, pull merges the two three ways: status merged, or conflicted
+(exit 1) with conflict markers in the files it names. With local edits and a version that is not
+newer, it refuses and lists the edited files. Without a sync record on this branch, the local copy
+must equal one of the 20 newest versions, or pull refuses and lists the files that differ.
+--force writes the version as it is and deletes local files it does not have; on a change with no
+version it deletes the sync record and writes nothing. Downloads only the artifacts whose local file
+is missing or differs, and checks each against the version's size and SHA-256 before writing
+anything. Refuses a change that is done or has an archived version, unless --version is given and
+the directory does not exist, and always refuses a checkout that has
+goodflows/changes/archive/<date>-<id>/. A pull writes its whole result or nothing.
 
 Examples:
   goodflows change pull add-login                       # the latest version
@@ -176,11 +230,11 @@ Examples:
         /// The version to write (default: the latest)
         #[arg(long, value_name = "N", value_parser = clap::value_parser!(u64).range(1..))]
         version: Option<u64>,
-        /// Overwrite local files that differ and delete local files the version does not have
+        /// Write the version as it is, deleting local files it does not have
         #[arg(long)]
         force: bool,
     },
-    /// List every stored version of a change, newest first, with where each was pushed from
+    /// List every stored version of a change, newest first, with its approval, validity and where it was pushed from
     #[command(after_help = "Examples:
   goodflows change versions add-login         # newest first; the latest is marked
   goodflows change versions add-login --json  # every version as JSON
@@ -193,7 +247,7 @@ Examples:
     /// Delete a stored change and all its versions from the server; refused while a change request links it
     #[command(after_help = "Examples:
   goodflows change list                       # find the stored change ids
-  goodflows change delete drop-me --yes       # delete every version of drop-me
+  goodflows change delete drop-me --yes       # delete every version of drop-me and its sync record
   goodflows change delete drop-me --yes --json # print the deleted id as JSON")]
     Delete {
         /// The stored change's id
@@ -205,20 +259,12 @@ Examples:
     },
 }
 
-/// A stored change's status, for `change list --status`.
-#[derive(clap::ValueEnum, Clone, Copy, Debug)]
-pub enum StoredStatus {
-    Proposed,
-    Approved,
-    Archived,
-}
-
 impl ChangeCommand {
     /// Whether the command talks to the server and so reads the config.
     pub fn stored(&self) -> bool {
         !matches!(
             self,
-            Self::Validate { .. } | Self::Verified { .. } | Self::Archive { .. }
+            Self::Validate { .. } | Self::Verified { .. } | Self::Archive { local: true, .. }
         )
     }
 }
@@ -252,7 +298,7 @@ pub async fn change(command: &ChangeCommand, output: &Output) -> Result<u8> {
                 .await?;
             Ok(if ok { 0 } else { 1 })
         }
-        ChangeCommand::Archive { id } => {
+        ChangeCommand::Archive { id, .. } => {
             let secs = std::time::SystemTime::now()
                 .duration_since(std::time::UNIX_EPOCH)?
                 .as_secs();
@@ -521,8 +567,6 @@ pub(super) struct Report {
 
 /// What archiving needs from a change that validated.
 pub(super) struct Checked {
-    status: String,
-    text: String,
     merged: Vec<Merged>,
 }
 
@@ -710,16 +754,11 @@ pub(super) fn check(top: &Path, id: &str) -> (Report, Option<Checked>) {
         report.errors.extend(problems);
     }
 
-    let checked = (report.errors.is_empty()).then(|| Checked {
-        status: meta.map(|m| m.status).unwrap_or_default(),
-        text,
-        merged,
-    });
+    let checked = report.errors.is_empty().then_some(Checked { merged });
     (report, checked)
 }
 
 struct Meta {
-    status: String,
     depends_on: Vec<String>,
     size: String,
     capabilities: Vec<String>,
@@ -753,7 +792,7 @@ fn meta(fields: &Value, dir_id: &str, file: &str, report: &mut Report) -> Meta {
     let errors = &mut report.errors;
     errors.extend(links(fields, file));
     for key in fields.as_object().into_iter().flat_map(|o| o.keys()) {
-        if !KEYS.contains(&key.as_str()) && key != "links" {
+        if !KEYS.contains(&key.as_str()) && key != "links" && key != "status" {
             errors.push(format!("{file}: unknown field {key}"));
         }
     }
@@ -762,8 +801,14 @@ fn meta(fields: &Value, dir_id: &str, file: &str, report: &mut Report) -> Meta {
             errors.push(format!("{file}: {key} is required"));
         }
     }
-    if fields["format"] != FORMAT {
-        errors.push(format!("{file}: format must be {FORMAT}"));
+    let advice = format!("drop status and set format: {FORMAT}");
+    if fields.get("format").is_some() && fields["format"] != FORMAT {
+        errors.push(format!("{file}: format must be {FORMAT}; {advice}"));
+    }
+    if fields.get("status").is_some() {
+        errors.push(format!(
+            "{file}: status is not a {FORMAT} field, since the server holds the change's state; {advice}"
+        ));
     }
     if fields["id"] != dir_id {
         errors.push(format!(
@@ -781,7 +826,6 @@ fn meta(fields: &Value, dir_id: &str, file: &str, report: &mut Report) -> Meta {
             }
         }
     };
-    let status = pick("status", &["proposed", "approved", "archived"]);
     let size = pick("size", &["small", "project"]);
     pick("door", &["one_way", "two_way"]);
 
@@ -862,7 +906,6 @@ fn meta(fields: &Value, dir_id: &str, file: &str, report: &mut Report) -> Meta {
         ));
     }
     Meta {
-        status,
         depends_on,
         size,
         capabilities,
@@ -1897,12 +1940,6 @@ fn archive(top: &Path, id: &str, date: &str, changed: &[String]) -> Result<Value
         problems.extend(report.errors);
         return Err(Invalid(problems).into());
     };
-    if checked.status != "approved" {
-        bail!(
-            "change {id} is {}; only an approved change is archived",
-            checked.status
-        );
-    }
     let graph = Graph::read(top);
     let active: Vec<&str> = graph
         .dependencies(id)
@@ -1934,8 +1971,6 @@ fn archive(top: &Path, id: &str, date: &str, changed: &[String]) -> Result<Value
     if top.join(&destination).exists() {
         bail!("{destination} already exists");
     }
-    let file = format!("{CHANGES}/{id}/change.md");
-    let text = markdown::set_line(&checked.text, "status", "archived", &file)?;
     let mut specs = Vec::new();
     for merged in &checked.merged {
         let path = format!("{SPECS}/{}/spec.md", merged.capability);
@@ -1955,7 +1990,6 @@ fn archive(top: &Path, id: &str, date: &str, changed: &[String]) -> Result<Value
             "renamed": renamed,
         }));
     }
-    std::fs::write(dir.join("change.md"), text)?;
     std::fs::create_dir_all(top.join(CHANGES).join("archive"))?;
     std::fs::rename(&dir, top.join(&destination))?;
     Ok(json!({
@@ -1971,9 +2005,8 @@ mod tests {
     use super::*;
 
     const CHANGE: &str = "---
-format: goodflows-change/1
+format: goodflows-change/2
 id: add-login
-status: approved
 size: small
 door: two_way
 capabilities: [auth]
@@ -2468,12 +2501,12 @@ steps
     fn front_matter_problems_are_all_listed() {
         let r = report(with(
             "change.md",
-            "id: add-login\nstatus: approved\nsize: small",
+            "id: add-login\nsize: small",
             "id: add-logout\nstatus: done\nsize: small\nowner: me",
         ));
         for problem in [
             "id must be add-login",
-            "status must be proposed or approved or archived",
+            "status is not a goodflows-change/2 field",
             "unknown field owner",
         ] {
             assert!(has(&r.errors, problem), "{problem}: {:?}", r.errors);
@@ -2489,7 +2522,7 @@ steps
             "Sign in.",
             "Sign in. TODO pick a provider",
         ));
-        assert!(has(&r.errors, "change.md:20: TBD or TODO"));
+        assert!(has(&r.errors, "change.md:19: TBD or TODO"));
     }
 
     #[test]
@@ -2517,19 +2550,19 @@ steps
         let moved = top
             .path()
             .join("goodflows/changes/archive/2026-11-25-add-login");
-        assert!(std::fs::read_to_string(moved.join("change.md"))
+        assert!(!std::fs::read_to_string(moved.join("change.md"))
             .unwrap()
-            .contains("\nstatus: archived\n"));
+            .contains("\nstatus:"));
         assert!(!top.path().join("goodflows/changes/add-login").exists());
     }
 
     #[test]
     fn archive_refuses_changing_nothing() {
-        let files = with("change.md", "status: approved", "status: proposed");
+        let files = with("change.md", "size: small", "status: approved\nsize: small");
         let files: Vec<(&str, &str)> = files.iter().map(|(p, t)| (*p, t.as_str())).collect();
         let top = project(&files);
         let error = archive(top.path(), "add-login", "2026-11-25", &[]).unwrap_err();
-        assert!(error.to_string().contains("is proposed"), "{error}");
+        assert!(error.to_string().contains("has errors"), "{error}");
         let files = with(
             "goodflows/specs/auth/spec.md",
             "### Requirement: Login",
@@ -2692,9 +2725,8 @@ steps
     }
 
     const PASSKEYS: &str = "---
-format: goodflows-change/1
+format: goodflows-change/2
 id: add-passkeys
-status: proposed
 size: small
 door: two_way
 capabilities: [auth]

@@ -1,22 +1,26 @@
-//! Stored changes: `goodflows change push`, `list`, `show`, `pull`,
-//! `versions` and `delete`, which mirror a `goodflows/changes/<id>/`
-//! directory on the GoodFlows server and bring a stored version back.
+//! Stored changes: `goodflows change push`, `pull`, `status`, `new`,
+//! `list`, `show`, `versions` and `delete`, which sync a local working
+//! copy of `goodflows/changes/<id>/` with the GoodFlows server, and the
+//! server check of `change archive`.
 //!
-//! The repository owns a change; the server keeps every pushed version.
-//! Push sends the directory's text files as they are on disk with the
-//! commit, branch and dirty flag they came from, and declares the files
-//! under `artifacts/`, uploading the bytes the server does not have yet.
-//! Pull writes a whole version or nothing, checks every downloaded
-//! artifact against the version's listing, and never writes outside the
-//! change directory or through a symlink. Presigned links are bearer
-//! credentials, so no message or event ever holds one.
+//! The server holds the authoritative copy and every version. The sync
+//! record (`.goodflows/changes/<id>.json`, see [`super::sync`]) names the
+//! version the local copy came from; push sends it as `base_version`, and
+//! a newer version someone else pushed is merged into the local files
+//! three ways, never pushed over. Push sends the directory's text files as
+//! they are on disk with the commit, branch and dirty flag they came from,
+//! and declares the files under `artifacts/`, uploading the bytes the
+//! server does not have yet. Pull and a merge write their whole result or
+//! nothing, check every downloaded artifact against the version's listing,
+//! and never write outside the change directory or through a symlink.
+//! Presigned links are bearer credentials, so no message or event ever
+//! holds one.
 
 use super::api::{data, explain_conflict, presigned, quoted, Api, Body, HttpError};
-use super::changes::{
-    archived_id, capability_name, check, front_matter, links, ChangeCommand, StoredStatus, CHANGES,
-};
+use super::changes::{archived_id, capability_name, check, ChangeCommand, CHANGES};
 use super::git::Git;
-use super::{markdown, verify_run, COMMIT_RETRIES};
+use super::sync::{self, Record};
+use super::{markdown, merge, verify_run, COMMIT_RETRIES};
 use crate::config::Reporting;
 use crate::output::{visible, Output};
 use anyhow::{anyhow, bail, Context, Result};
@@ -37,6 +41,9 @@ const MAX_ARTIFACT_PATH: usize = 512;
 /// Each artifact upload or download, as for verify run uploads.
 const TRANSFER_TIMEOUT: Duration = Duration::from_secs(600);
 const TRANSFER_CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
+/// How many of the newest versions push and pull compare a local copy
+/// with when there is no sync record to name its version.
+const MATCHED_VERSIONS: usize = 20;
 
 pub async fn command(
     reporting: Option<&Reporting>,
@@ -51,6 +58,9 @@ pub async fn command(
         ChangeCommand::Pull { .. } => "change pull",
         ChangeCommand::Versions { .. } => "change versions",
         ChangeCommand::Delete { .. } => "change delete",
+        ChangeCommand::Status { .. } => "change status",
+        ChangeCommand::New { .. } => "change new",
+        ChangeCommand::Archive { .. } => "change archive",
         _ => unreachable!("offline change commands run in changes::change"),
     };
     if let ChangeCommand::Show {
@@ -76,23 +86,39 @@ pub async fn command(
     }
     let api = Api::new(reporting, name, cancel)?;
     let git = Git::new(api.token_env());
-    let event = match command {
-        ChangeCommand::Push { id } => Some(push(&api, &git, id).await?),
-        ChangeCommand::List { status } => Some(list(&api, *status).await?),
+    let (event, code) = match command {
+        ChangeCommand::Push { id } => push(&api, &git, id).await?,
+        ChangeCommand::List { state } => (Some(list(&api, state.as_deref()).await?), 0),
         ChangeCommand::Show { id, version, file } => {
-            show(&api, id, *version, file.as_deref()).await?
+            (show(&api, id, *version, file.as_deref()).await?, 0)
         }
         ChangeCommand::Pull { id, version, force } => {
-            Some(pull(&api, &git, id, *version, *force).await?)
+            pull(&api, &git, id, *version, *force).await?
         }
-        ChangeCommand::Versions { id } => Some(versions(&api, id).await?),
-        ChangeCommand::Delete { id, .. } => Some(delete(&api, id).await?),
+        ChangeCommand::Versions { id } => (Some(versions(&api, id).await?), 0),
+        ChangeCommand::Delete { id, .. } => (Some(delete(&api, &git, id).await?), 0),
+        ChangeCommand::Status { id } => {
+            let mut event = status(&api, &git, id.as_deref()).await?;
+            if output.json {
+                for entry in event["changes"].as_array_mut().into_iter().flatten() {
+                    for name in STATUS_FIELDS {
+                        entry[name] = entry.get(name).cloned().unwrap_or(Value::Null);
+                    }
+                }
+            }
+            (Some(event), 0)
+        }
+        ChangeCommand::New { id, title } => (Some(new(&api, &git, id, title).await?), 0),
+        ChangeCommand::Archive { id, .. } => {
+            archivable(&api, id).await?;
+            return super::changes::change(command, output).await;
+        }
         _ => unreachable!(),
     };
     if let Some(event) = event {
         output.emit(event).await?;
     }
-    Ok(0)
+    Ok(code)
 }
 
 /// Whether `path`, relative to a change directory, is a text file a change
@@ -232,31 +258,17 @@ fn archived_dirs(top: &Path, id: &str) -> Result<Vec<String>> {
     Ok(found)
 }
 
-/// The directory push reads for `id`, relative to the top level, and
-/// whether it is archived.
-fn locate(top: &Path, id: &str) -> Result<(String, bool)> {
-    let archived = archived_dirs(top, id)?;
+/// The directory push reads for `id`, relative to the top level.
+fn locate(top: &Path, id: &str) -> Result<String> {
+    for relative in ["goodflows", CHANGES] {
+        no_symlink(top, relative)?;
+    }
     let active = format!("{CHANGES}/{id}");
     no_symlink(top, &active)?;
-    if top.join(&active).symlink_metadata().is_ok() {
-        if !archived.is_empty() {
-            bail!(
-                "{active} is a new change, but {} already archived change {id}; each stored id is one change, so pick a new id for the new change",
-                listed(&archived)
-            );
-        }
-        if !top.join(&active).is_dir() {
-            bail!("{active} is not a directory, so nothing was sent; move the file away and put change {id} in a directory there");
-        }
-        return Ok((active, false));
-    }
-    match archived.as_slice() {
-        [] => bail!("there is no change {id}: neither {active}/ nor {ARCHIVE}/<date>-{id}/ exists; check the id, or run goodflows change pull {id} to fetch a stored change"),
-        [one] => Ok((one.clone(), true)),
-        several => bail!(
-            "several archived directories are change {id}: {}; keep only one to push it",
-            listed(several)
-        ),
+    match top.join(&active).symlink_metadata() {
+        Err(_) => bail!("{active}/ does not exist, so nothing was sent; push reads only goodflows/changes/<id>/, never goodflows/changes/archive/. Check the id, or run goodflows change pull {id} to fetch a stored change"),
+        Ok(meta) if !meta.is_dir() => bail!("{active} is not a directory, so nothing was sent; move the file away and put change {id} in a directory there"),
+        Ok(_) => Ok(active),
     }
 }
 
@@ -267,6 +279,22 @@ enum Local {
     Text(Vec<u8>),
     /// A file under `artifacts/`, hashed without keeping its bytes.
     Artifact { size: u64, sha256: String },
+}
+
+impl Local {
+    fn sha256(&self) -> String {
+        match self {
+            Local::Text(bytes) => markdown::sha256_hex(bytes),
+            Local::Artifact { sha256, .. } => sha256.clone(),
+        }
+    }
+}
+
+/// The SHA-256 of every file of a local copy, by path.
+fn hashes(tree: &BTreeMap<String, Local>) -> BTreeMap<String, String> {
+    tree.iter()
+        .map(|(path, local)| (path.clone(), local.sha256()))
+        .collect()
 }
 
 /// Every file under `dir`, by path relative to it. Fails naming every
@@ -340,6 +368,30 @@ impl ChangeDir {
         all.collect::<BTreeSet<_>>().into_iter().collect()
     }
 
+    /// The SHA-256 of every file, by path, as a sync record holds them.
+    fn hashes(&self) -> BTreeMap<String, String> {
+        self.local()
+            .iter()
+            .map(|(path, local)| (path.clone(), local.sha256()))
+            .collect()
+    }
+
+    /// The files as read from disk.
+    fn local(&self) -> BTreeMap<String, Local> {
+        let texts = self
+            .files
+            .iter()
+            .map(|(path, text)| (path.clone(), Local::Text(text.clone().into_bytes())));
+        let artifacts = self.artifacts.iter().map(|a| {
+            let local = Local::Artifact {
+                size: a.size,
+                sha256: a.sha256.clone(),
+            };
+            (a.path.clone(), local)
+        });
+        texts.chain(artifacts).collect()
+    }
+
     /// The local artifacts whose bytes have this SHA-256.
     fn holding(&self, sha256: &str) -> Vec<&Declared> {
         self.artifacts
@@ -351,7 +403,7 @@ impl ChangeDir {
 
 /// The change files of `dir`, refusing any other file and any artifact
 /// path push refuses.
-fn read_change(top: &Path, dir: &str, id: &str, archived: bool) -> Result<ChangeDir> {
+fn read_change(top: &Path, dir: &str, id: &str) -> Result<ChangeDir> {
     let tree = read_tree(&top.join(dir), dir)?;
     let others: Vec<&String> = tree
         .keys()
@@ -382,7 +434,20 @@ fn read_change(top: &Path, dir: &str, id: &str, archived: bool) -> Result<Change
             listed(&clashes)
         );
     }
-    if !archived {
+    let marked: Vec<&String> = tree
+        .iter()
+        .filter(|(_, local)| {
+            matches!(local, Local::Text(bytes) if merge::has_markers(&String::from_utf8_lossy(bytes)))
+        })
+        .map(|(path, _)| path)
+        .collect();
+    if !marked.is_empty() {
+        bail!(
+            "{dir} has files with conflict markers: {}; a line starting <<<<<<< or >>>>>>> and a space, or a line that is exactly =======, is left from a merge, so nothing was sent. Resolve each conflict, delete the marker lines and push again",
+            listed(marked)
+        );
+    }
+    {
         let (report, _) = check(top, id);
         if !report.errors.is_empty() {
             bail!(
@@ -419,26 +484,6 @@ fn read_change(top: &Path, dir: &str, id: &str, archived: bool) -> Result<Change
             }
         }
     }
-    if archived {
-        let shown = format!("{dir}/change.md");
-        let text = files
-            .get("change.md")
-            .ok_or_else(|| {
-                anyhow!("{dir} has no change.md; every change needs one, so nothing was sent. Restore it from git and push again")
-            })?;
-        let fields = front_matter(text, &shown, &mut Vec::new()).ok_or_else(|| {
-            anyhow!("{shown} has no readable front matter; fix it and push again")
-        })?;
-        if fields["id"] != id {
-            bail!(
-                "{shown} is change {}, not {id}; fix its id and push again",
-                quoted(&fields["id"])
-            );
-        }
-        if let Some(problem) = links(&fields, &shown) {
-            bail!("change {id} has errors, so nothing was sent; fix them and push again:\n  {problem}");
-        }
-    }
     Ok(ChangeDir { files, artifacts })
 }
 
@@ -446,10 +491,7 @@ fn read_change(top: &Path, dir: &str, id: &str, archived: bool) -> Result<Change
 /// when detached), and whether the files at `paths` differ from what HEAD
 /// tracks under `dir` in any way.
 async fn source(git: &Git, top: &Path, dir: &str, paths: &[String]) -> Result<Value> {
-    let commit = git
-        .try_output(&["rev-parse", "--verify", "-q", "HEAD^{commit}"])
-        .await
-        .map(|sha| sha.trim().to_owned());
+    let commit = head_commit(git).await;
     let branch = git.branch().await;
     if branch.as_deref().is_some_and(|b| !super::valid_text(b)) {
         bail!("the branch name must be 1-256 bytes without control characters; push from another branch or a detached HEAD");
@@ -586,12 +628,531 @@ fn transfer_client() -> Result<reqwest::Client> {
         .map_err(|_| anyhow!("could not create an HTTP client"))
 }
 
-async fn push(api: &Api, git: &Git, id: &str) -> Result<Value> {
+/// Explains a `404` from push's first request: the server has the change
+/// (the original error stands), has the change list but not the change
+/// (run `change new`), or has no stored changes routes at all.
+async fn missing_change(api: &Api, id: &str, error: anyhow::Error) -> anyhow::Error {
+    if HttpError::of(&error, 404).is_none() {
+        return error;
+    }
+    match api.get(&["changes", id], &[]).await {
+        Ok(_) => return error,
+        Err(read) if HttpError::of(&read, 404).is_none() => return error,
+        Err(_) => {}
+    }
+    match api.get(&["changes"], &[("limit", "1".to_owned())]).await {
+        Ok(_) => anyhow!(
+            "change push failed: the GoodFlows server has no change {id}, so nothing was sent; create it with goodflows change new {id} --title <title>, which keeps the local files, then push again"
+        ),
+        Err(list) if HttpError::of(&list, 404).is_some() => without_routes(api, error).await,
+        Err(_) => error,
+    }
+}
+
+/// A version's text files and artifacts, from a version read or a
+/// `version_conflict` answer.
+struct Contents {
+    number: u64,
+    files: BTreeMap<String, String>,
+    artifacts: BTreeMap<String, Listed>,
+}
+
+impl Contents {
+    fn new(number: u64, files: &Value, artifacts: &Value, command: &str, id: &str) -> Result<Self> {
+        let shown = json!(number);
+        let files = match files {
+            Value::Null if number == 0 => BTreeMap::new(),
+            files => version_files(files, id, &shown)?,
+        };
+        let artifacts = version_artifacts(artifacts, command, id, &shown)?;
+        Ok(Self {
+            number,
+            files,
+            artifacts,
+        })
+    }
+
+    /// The SHA-256 of every file, by path, as a sync record holds them.
+    fn hashes(&self) -> BTreeMap<String, String> {
+        let texts = self
+            .files
+            .iter()
+            .map(|(path, text)| (path.clone(), markdown::sha256_hex(text.as_bytes())));
+        let artifacts = self
+            .artifacts
+            .iter()
+            .map(|(path, a)| (path.clone(), a.sha256.clone()));
+        texts.chain(artifacts).collect()
+    }
+}
+
+/// Version `n` of `id` with its files.
+async fn fetch(api: &Api, id: &str, n: u64) -> Result<Contents> {
+    let v = version(api, id, Some(n)).await?;
+    Contents::new(n, &v["files"], &v["artifacts"], api.command(), id)
+}
+
+/// The version a local copy came from, with each of its files' SHA-256.
+struct Base {
+    version: u64,
+    hashes: BTreeMap<String, String>,
+}
+
+/// The base without a sync record on this branch: the newest of the 20
+/// newest versions whose files and artifacts equal `local` exactly, or
+/// version 0 when the change has no version. `numbers` are the version
+/// numbers, newest first; `known` is a version already read.
+async fn matched_base(
+    api: &Api,
+    id: &str,
+    numbers: &[u64],
+    local: &BTreeMap<String, Local>,
+    known: Option<&Contents>,
+) -> Result<Option<Base>> {
+    if numbers.is_empty() {
+        return Ok(Some(Base {
+            version: 0,
+            hashes: BTreeMap::new(),
+        }));
+    }
+    let wanted = hashes(local);
+    for &n in numbers.iter().take(MATCHED_VERSIONS) {
+        let hashes = match known.filter(|k| k.number == n) {
+            Some(known) => known.hashes(),
+            None => fetch(api, id, n).await?.hashes(),
+        };
+        if hashes == wanted {
+            return Ok(Some(Base { version: n, hashes }));
+        }
+    }
+    Ok(None)
+}
+
+/// The version numbers of `id`, newest first, from the first `limit`
+/// rows of its versions list or every page.
+async fn version_numbers(api: &Api, id: &str, every: bool) -> Result<Vec<Value>> {
+    if every {
+        return every_page(api, &["changes", id, "versions"], Vec::new()).await;
+    }
+    let page = api
+        .get(
+            &["changes", id, "versions"],
+            &[("limit", MATCHED_VERSIONS.to_string())],
+        )
+        .await?;
+    Ok(page["data"].as_array().cloned().unwrap_or_default())
+}
+
+fn numbers(rows: &[Value]) -> Vec<u64> {
+    let mut numbers: Vec<u64> = rows.iter().filter_map(|v| v["version"].as_u64()).collect();
+    numbers.sort_by(|a, b| b.cmp(a));
+    numbers
+}
+
+fn needs_force(command: &str, id: &str, version: u64, latest: u64) -> anyhow::Error {
+    anyhow!(
+        "{command} failed: the sync record of change {id} names version {version}, which the server does not have (its latest is version {latest}), so there is no base to merge against and nothing was written; run goodflows change pull {id} --force to take the server's latest version"
+    )
+}
+
+/// The text files of `base`, for a merge with version `latest`: none for
+/// version 0, or when the server has no version (D25). Fails saying to
+/// run `pull --force` when the server does not have the base.
+async fn base_texts(
+    api: &Api,
+    id: &str,
+    base: &Base,
+    latest: u64,
+) -> Result<BTreeMap<String, String>> {
+    if base.version == 0 || latest == 0 {
+        return Ok(BTreeMap::new());
+    }
+    if base.version > latest {
+        return Err(needs_force(api.command(), id, base.version, latest));
+    }
+    match fetch(api, id, base.version).await {
+        Ok(contents) => Ok(contents.files),
+        Err(error) if HttpError::of(&error, 404).is_some() => {
+            Err(needs_force(api.command(), id, base.version, latest))
+        }
+        Err(error) => Err(error),
+    }
+}
+
+/// What a merge or a pull writes at one path.
+enum Planned {
+    /// This text.
+    Text(String),
+    /// The local file as it is.
+    Keep,
+    /// The latest version's artifact, downloaded.
+    Remote(Listed),
+}
+
+/// Merges the local copy with `latest`, both from `base`: a file only one
+/// side changed takes that side; a text file both changed is merged three
+/// ways (against an empty base when the base did not have it); a file
+/// deleted on one side and changed on the other, and an artifact both
+/// changed differently, keep the local or changed file. Returns what to
+/// write at each path and the conflicted paths.
+fn plan_merge(
+    base: &Base,
+    base_texts: &BTreeMap<String, String>,
+    local: &BTreeMap<String, Local>,
+    latest: &Contents,
+) -> (BTreeMap<String, Planned>, Vec<String>) {
+    let label = format!("version {}", latest.number);
+    let latest_hashes = latest.hashes();
+    let paths: BTreeSet<&String> = local.keys().chain(latest_hashes.keys()).collect();
+    let mut plan = BTreeMap::new();
+    let mut conflicted = Vec::new();
+    for path in paths {
+        let lh = local.get(path).map(Local::sha256);
+        let th = latest_hashes.get(path).cloned();
+        let bh = base.hashes.get(path).cloned();
+        let take_latest = || -> Option<Planned> {
+            if let Some(text) = latest.files.get(path) {
+                return Some(Planned::Text(text.clone()));
+            }
+            let artifact = latest.artifacts.get(path)?;
+            Some(if lh.as_deref() == Some(artifact.sha256.as_str()) {
+                Planned::Keep
+            } else {
+                Planned::Remote(artifact.clone())
+            })
+        };
+        let planned = if lh == th {
+            lh.as_ref().map(|_| Planned::Keep)
+        } else if lh == bh {
+            take_latest()
+        } else if th == bh {
+            lh.as_ref().map(|_| Planned::Keep)
+        } else {
+            conflicted.push(path.clone());
+            match (local.get(path), latest.files.get(path)) {
+                (Some(Local::Text(bytes)), Some(theirs)) => {
+                    let base = base_texts.get(path).map_or("", String::as_str);
+                    let ours = String::from_utf8_lossy(bytes);
+                    let merged = merge::merge(base, &ours, theirs, &label);
+                    if !merged.conflicted {
+                        conflicted.pop();
+                    }
+                    Some(Planned::Text(merged.text))
+                }
+                (Some(_), _) => Some(Planned::Keep),
+                (None, _) => take_latest(),
+            }
+        };
+        if let Some(planned) = planned {
+            plan.insert(path.clone(), planned);
+        }
+    }
+    (plan, conflicted)
+}
+
+/// Writes `plan` as the whole of `goodflows/changes/<id>/` and `record` as
+/// its sync record, both or neither. Downloads each planned artifact of
+/// version `number` first. Returns whether the directory changed.
+async fn write_plan(
+    api: &Api,
+    top: &Path,
+    id: &str,
+    local: &BTreeMap<String, Local>,
+    plan: &BTreeMap<String, Planned>,
+    number: u64,
+    record: &Record,
+) -> Result<bool> {
+    let unchanged = plan.values().all(|p| matches!(p, Planned::Keep)) && plan.len() == local.len();
+    if unchanged {
+        sync::write(top, record)?;
+        return Ok(false);
+    }
+    let target = top.join(CHANGES).join(id);
+    std::fs::create_dir_all(top.join(CHANGES))
+        .with_context(|| format!("could not create {CHANGES}"))?;
+    let pid = std::process::id();
+    // Outside goodflows/changes/, so nothing reads it as a change.
+    let scratch = Scratch(top.join(format!("goodflows/.pull-{id}-{pid}-artifacts")));
+    let _ = std::fs::remove_dir_all(&scratch.0);
+    std::fs::create_dir(&scratch.0)
+        .with_context(|| format!("could not create {}", scratch.0.display()))?;
+    let client = transfer_client()?;
+    let mut entries = BTreeMap::new();
+    for (i, (path, planned)) in plan.iter().enumerate() {
+        let entry = match planned {
+            Planned::Text(text) => Entry::Text(text.clone()),
+            Planned::Keep => Entry::Link(target.join(path)),
+            Planned::Remote(artifact) => {
+                let file = scratch.0.join(i.to_string());
+                let mut sink = std::fs::File::create(&file)
+                    .with_context(|| format!("could not create {}", file.display()))?;
+                download(api, &client, id, number, artifact, &mut sink).await?;
+                Entry::Copy(file)
+            }
+        };
+        entries.insert(path.clone(), entry);
+    }
+    let staged = Scratch(sync::stage(top, record)?);
+    let staging = top.join(format!("goodflows/.pull-{id}-{pid}"));
+    let cancel = api.cancel();
+    let interrupted = || cancel.borrow().is_some();
+    install(
+        &target,
+        &staging,
+        &entries,
+        &interrupted,
+        &put,
+        &|| sync::commit(top, id, &staged.0),
+        api.command(),
+    )?;
+    Ok(true)
+}
+
+/// HEAD's commit, or `None` before the first commit.
+async fn head_commit(git: &Git) -> Option<String> {
+    git.try_output(&["rev-parse", "--verify", "-q", "HEAD^{commit}"])
+        .await
+        .map(|sha| sha.trim().to_owned())
+}
+
+/// A record of `version` with these hashes and text files at the current
+/// branch and HEAD.
+async fn record(
+    git: &Git,
+    id: &str,
+    version: u64,
+    files: BTreeMap<String, String>,
+    texts: BTreeMap<String, String>,
+) -> Record {
+    Record {
+        id: id.to_owned(),
+        version,
+        branch: git.branch().await,
+        commit: head_commit(git).await,
+        written_at: std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .ok()
+            .map(|d| d.as_secs()),
+        files,
+        texts: Some(texts),
+    }
+}
+
+fn is_sha(text: &str) -> bool {
+    !text.is_empty() && text.bytes().all(|b| b.is_ascii_hexdigit())
+}
+
+/// Whether the copy on disk, `local` by path, lacks the synced copy of
+/// `record` and holds the commit `from`'s instead (D41). Looking only at
+/// paths where the copy differs from the record, it does when a file is
+/// missing both locally and at `from`, when a file, artifacts included,
+/// equals `from`'s file once git's filters for its path have run, or when
+/// a text file lacks some of the sync's changes: merging the record's text
+/// into the local text from `from`'s file does not cleanly give the local
+/// text back, and the local text does not hold each change from `from`'s
+/// text to the record's (`merge::holds_changes`). Texts are compared with
+/// LF line endings. A text file `from` lacks is the synced copy carried
+/// over.
+/// `None` when git cannot tell or the record holds no text. Every git call
+/// runs at the top level, so the answer is the same from a subdirectory.
+async fn holds_commit_copy(
+    git: &Git,
+    top: &Path,
+    from: &str,
+    record: &Record,
+    local: &BTreeMap<String, Local>,
+) -> Option<bool> {
+    let texts = record.texts.as_ref()?;
+    let top = top.to_string_lossy();
+    let dir = format!("{CHANGES}/{}", record.id);
+    // A commit without the directory lists nothing.
+    let tree = format!("{from}:{dir}");
+    let listed = git
+        .try_output(&["-C", &top, "ls-tree", "-r", "-z", "--end-of-options", &tree])
+        .await
+        .unwrap_or_default();
+    let mut old = BTreeMap::new();
+    for entry in listed.split('\0').filter(|e| !e.is_empty()) {
+        let (meta, path) = entry.split_once('\t')?;
+        let mut meta = meta.split(' ');
+        if let (Some(_), Some("blob"), Some(oid)) = (meta.next(), meta.next(), meta.next()) {
+            old.insert(path.to_owned(), oid.to_owned());
+        }
+    }
+    let paths: BTreeSet<&String> = local.keys().chain(record.files.keys()).collect();
+    let mut asked = Vec::new();
+    for path in paths {
+        if local.get(path).map(Local::sha256).as_ref() == record.files.get(path) {
+            continue;
+        }
+        match (local.get(path), old.get(path)) {
+            (None, None) => return Some(true),
+            (Some(file), Some(oid)) => asked.push((path, file, oid)),
+            _ => {}
+        }
+    }
+    if asked.is_empty() {
+        return Some(false);
+    }
+    let files: Vec<String> = asked
+        .iter()
+        .map(|(path, ..)| format!("{dir}/{path}"))
+        .collect();
+    let mut args = vec!["-C", &top, "hash-object", "--"];
+    args.extend(files.iter().map(String::as_str));
+    let oids = git.try_output(&args).await?;
+    let oids: Vec<&str> = oids.lines().collect();
+    if oids.len() != asked.len() {
+        return None;
+    }
+    if asked.iter().zip(oids).any(|((.., old), new)| *old == new) {
+        return Some(true);
+    }
+    for (path, file, oid) in asked {
+        let Local::Text(bytes) = file else {
+            continue;
+        };
+        let base = git
+            .try_output(&["-C", &top, "cat-file", "blob", oid])
+            .await?;
+        // Line endings differ by checkout (autocrlf, eol), not by version.
+        let lf = |text: &str| text.replace("\r\n", "\n");
+        let base = lf(&base);
+        let ours = lf(&String::from_utf8_lossy(bytes));
+        let synced = lf(texts.get(path).map_or("", String::as_str));
+        let merged = merge::merge(&base, &ours, &synced, "");
+        let clean = !merged.conflicted && merged.text == ours;
+        if !clean && !merge::holds_changes(&base, &ours, &synced) {
+            return Some(true);
+        }
+    }
+    Some(false)
+}
+
+/// Whether push, pull and status use `record` on `branch` (D28): one
+/// written on this branch, or one from another branch when this branch's
+/// reflog shows it was created after the record was written, from the
+/// record's commit or a descendant of it. A detached HEAD uses no record.
+/// Anything the rule cannot check counts as no record (D39, D40), and so
+/// does a branch that no longer holds its creation commit or whose copy,
+/// `local` by path, is the creation commit's rather than the synced one
+/// (D41).
+async fn usable(
+    git: &Git,
+    top: &Path,
+    branch: &Option<String>,
+    record: &Record,
+    local: &BTreeMap<String, Local>,
+) -> bool {
+    let Some(branch) = branch else {
+        return false;
+    };
+    if record.branch.as_ref() == Some(branch) {
+        return true;
+    }
+    let (Some(commit), Some(written_at)) = (
+        record.commit.as_deref().filter(|c| is_sha(c)),
+        record.written_at,
+    ) else {
+        return false;
+    };
+    let reference = format!("refs/heads/{branch}");
+    if git
+        .try_output(&["check-ref-format", &reference])
+        .await
+        .is_none()
+    {
+        return false;
+    }
+    let Some(log) = git
+        .try_output(&[
+            "log",
+            "-g",
+            "--date=unix",
+            "--format=%H%x09%gD%x09%gs",
+            "--end-of-options",
+            &reference,
+            "--",
+        ])
+        .await
+    else {
+        return false;
+    };
+    // The oldest entry; once expired, it is no longer the creation.
+    let Some(created) = log.lines().last() else {
+        return false;
+    };
+    let mut fields = created.splitn(3, '\t');
+    let (Some(from), Some(selector), Some(subject)) = (fields.next(), fields.next(), fields.next())
+    else {
+        return false;
+    };
+    let time = selector
+        .rsplit_once("@{")
+        .and_then(|(_, rest)| rest.strip_suffix('}'))
+        .and_then(|t| t.parse::<u64>().ok());
+    if !subject.starts_with("branch: Created from")
+        || !is_sha(from)
+        || time.is_none_or(|t| t <= written_at)
+    {
+        return false;
+    }
+    for (older, newer) in [(commit, from), (from, "HEAD")] {
+        if git
+            .try_output(&["merge-base", "--is-ancestor", older, newer])
+            .await
+            .is_none()
+        {
+            return false;
+        }
+    }
+    holds_commit_copy(git, top, from, record, local).await == Some(false)
+}
+
+/// The sync record of `id` that push and pull use, under [`usable`], for
+/// the copy `local`.
+async fn usable_record(
+    git: &Git,
+    top: &Path,
+    id: &str,
+    local: &BTreeMap<String, Local>,
+) -> Result<Option<Record>> {
+    let Some(record) = sync::read(top, id)? else {
+        return Ok(None);
+    };
+    let branch = git.branch().await;
+    Ok(usable(git, top, &branch, &record, local)
+        .await
+        .then_some(record))
+}
+
+async fn push(api: &Api, git: &Git, id: &str) -> Result<(Option<Value>, u8)> {
     let top = git.toplevel().await?;
-    let (dir, archived) = locate(&top, id)?;
-    let read = read_change(&top, &dir, id, archived)?;
+    let _lock = sync::lock(&top, id)?;
+    let dir = locate(&top, id)?;
+    let read = read_change(&top, &dir, id)?;
+    let local = read.local();
     let source = source(git, &top, &dir, &read.paths()).await?;
-    let mut body = json!({"files": read.files, "source": source});
+    let base = match usable_record(git, &top, id, &local).await? {
+        Some(record) => Base {
+            version: record.version,
+            hashes: record.files,
+        },
+        None => {
+            let rows = match version_numbers(api, id, false).await {
+                Ok(rows) => rows,
+                Err(error) => return Err(missing_change(api, id, error).await),
+            };
+            matched_base(api, id, &numbers(&rows), &local, None)
+                .await?
+                .ok_or_else(|| {
+                    anyhow!(
+                        "change push failed: {dir} has no sync record on this branch and matches none of the {MATCHED_VERSIONS} newest stored versions of {id}, so push cannot tell which version it was written against and sent nothing; run goodflows change pull {id}, which lists the files that differ"
+                    )
+                })?
+        }
+    };
+    let mut body = json!({"files": read.files, "source": source, "base_version": base.version});
     if !read.artifacts.is_empty() {
         let artifacts: Vec<Value> = read
             .artifacts
@@ -600,29 +1161,66 @@ async fn push(api: &Api, git: &Git, id: &str) -> Result<Value> {
             .collect();
         body["artifacts"] = json!(artifacts);
     }
-    let sent = api
-        .send(Method::POST, &["changes"], &[], Body::Json(body.clone()))
-        .await
-        .map_err(|error| refusal(error, id, &read));
-    let (status, response) = match sent {
-        Ok(sent) => sent,
-        Err(error) => return Err(without_routes(api, error).await),
+    let mut uploads = Uploads::default();
+    let sent = async {
+        let (status, response) = api
+            .send(
+                Method::POST,
+                &["changes", id, "versions"],
+                &[],
+                Body::Json(body.clone()),
+            )
+            .await
+            .map_err(|error| refusal(error, id, &read))?;
+        if status == 202 {
+            upload(
+                api,
+                &top.join(&dir),
+                id,
+                &body,
+                &read,
+                response,
+                &mut uploads,
+            )
+            .await
+        } else {
+            Ok((status, response))
+        }
     };
-    let (status, response, uploads) = if status == 202 {
-        upload(api, &top.join(&dir), id, &body, &read, response).await?
-    } else {
-        (status, response, Uploads::default())
+    let (status, response) = match sent.await {
+        Ok(sent) => sent,
+        Err(error) => {
+            let errors = error
+                .downcast_ref::<HttpError>()
+                .filter(|e| e.status == 409)
+                .map(|e| e.body["errors"].clone());
+            return match errors {
+                Some(errors) if errors["error"] == "version_conflict" => {
+                    let event =
+                        merge_push(api, git, &top, id, &dir, &read, &base, &errors, &uploads)
+                            .await?;
+                    Ok((Some(event), 1))
+                }
+                Some(errors) if errors["error"] == "change_locked" => bail!(
+                    "change push failed: stored change {id} is {} and takes no ordinary push (change_locked), so nothing was stored; the server stores the build's final version when the change is archived",
+                    quoted(&errors["state"])
+                ),
+                _ => Err(missing_change(api, id, error).await),
+            };
+        }
     };
     let mut stored = data(response, api.command())?;
     let version = stored["version"].as_u64().ok_or_else(|| {
         anyhow!("change push failed: the server's response has no version number; run goodflows change versions {id} to see what the server stored")
     })?;
+    let synced = record(git, id, version, read.hashes(), read.files.clone()).await;
+    sync::write(&top, &synced)?;
     let replaced = stored["replaced_version"].take();
     if let Some(fields) = stored.as_object_mut() {
         fields.remove("duplicate");
         fields.remove("replaced_version");
     }
-    Ok(json!({
+    let event = json!({
         "type": "change_push",
         "id": id,
         "dir": dir,
@@ -630,8 +1228,66 @@ async fn push(api: &Api, git: &Git, id: &str) -> Result<Value> {
         "version": version,
         "status": if status == 201 { "created" } else { "unchanged" },
         "replaced_version": replaced,
+        "latest_version": version,
+        "conflicted": [],
         "change": stored,
         "source": source,
+        "artifacts": {
+            "count": read.artifacts.len(),
+            "uploaded": uploads.paths,
+            "bytes_uploaded": uploads.bytes,
+        },
+    });
+    Ok((Some(event), 0))
+}
+
+/// Merges the latest version a `version_conflict` answer carries into the
+/// local copy, moves the sync record to it, and reports `merged` or
+/// `conflicted`. Pushes nothing.
+#[allow(clippy::too_many_arguments)]
+async fn merge_push(
+    api: &Api,
+    git: &Git,
+    top: &Path,
+    id: &str,
+    dir: &str,
+    read: &ChangeDir,
+    base: &Base,
+    errors: &Value,
+    uploads: &Uploads,
+) -> Result<Value> {
+    let number = errors["latest_version"].as_u64().ok_or_else(|| {
+        anyhow!("change push failed: the server answered version_conflict without the latest version's number, so nothing was merged; run goodflows change pull {id}")
+    })?;
+    let latest = Contents::new(
+        number,
+        &errors["files"],
+        &errors["artifacts"],
+        api.command(),
+        id,
+    )?;
+    let texts = base_texts(api, id, base, number).await?;
+    // A server that lost every version the record knew: an empty base (D25).
+    let lost = Base {
+        version: 0,
+        hashes: BTreeMap::new(),
+    };
+    let base = if number == 0 { &lost } else { base };
+    let local = read.local();
+    let (plan, conflicted) = plan_merge(base, &texts, &local, &latest);
+    let record = record(git, id, number, latest.hashes(), latest.files.clone()).await;
+    write_plan(api, top, id, &local, &plan, number, &record).await?;
+    Ok(json!({
+        "type": "change_push",
+        "id": id,
+        "dir": dir,
+        "files": plan.keys().collect::<Vec<_>>(),
+        "version": null,
+        "status": if conflicted.is_empty() { "merged" } else { "conflicted" },
+        "replaced_version": null,
+        "latest_version": number,
+        "conflicted": conflicted,
+        "change": null,
         "artifacts": {
             "count": read.artifacts.len(),
             "uploaded": uploads.paths,
@@ -734,7 +1390,8 @@ async fn upload(
     body: &Value,
     read: &ChangeDir,
     response: Value,
-) -> Result<(u16, Value, Uploads)> {
+    sent: &mut Uploads,
+) -> Result<(u16, Value)> {
     const INVALID: &str = "change push failed: the server's pending push is not valid, so nothing was stored; check that GOODFLOWS_URL points at a GoodFlows server with artifact support and try again";
     let client = transfer_client()?;
     let mut cancel = api.cancel();
@@ -746,7 +1403,6 @@ async fn upload(
         .into();
     let mut tried = BTreeSet::new();
     let mut failed: Vec<String> = Vec::new();
-    let mut sent = Uploads::default();
     let mut fetched = std::time::Instant::now();
     // Set when a fresh answer already looks expired: the local clock runs
     // ahead of the server's, so from then on only the links' age counts.
@@ -756,11 +1412,16 @@ async fn upload(
             // Sending the same body again while the push is pending gives
             // fresh links for the digests still missing.
             let (status, response) = api
-                .send(Method::POST, &["changes"], &[], Body::Json(body.clone()))
+                .send(
+                    Method::POST,
+                    &["changes", id, "versions"],
+                    &[],
+                    Body::Json(body.clone()),
+                )
                 .await
                 .map_err(|error| refusal(error, id, read))?;
             if status != 202 {
-                return Ok((status, response, sent));
+                return Ok((status, response));
             }
             pending = data(response, api.command())?;
             fetched = std::time::Instant::now();
@@ -842,8 +1503,7 @@ async fn upload(
     let push_id = pending["push_id"]
         .as_str()
         .ok_or_else(|| anyhow!(INVALID))?;
-    let (status, response) = commit(api, id, push_id).await?;
-    Ok((status, response, sent))
+    commit(api, id, push_id).await
 }
 
 /// `POST changes/pushes/:push_id/commit`, retried up to [`COMMIT_RETRIES`]
@@ -921,16 +1581,6 @@ async fn every_page(
     }
 }
 
-async fn list(api: &Api, status: Option<StoredStatus>) -> Result<Value> {
-    let status = status.map(super::name);
-    let query = status.iter().map(|s| ("status", s.clone())).collect();
-    let changes = match every_page(api, &["changes"], query).await {
-        Ok(changes) => changes,
-        Err(error) => return Err(without_routes(api, error).await),
-    };
-    Ok(json!({"type": "change_list", "status": status, "changes": changes}))
-}
-
 /// The latest version of `id`, or version `n`, with its files.
 async fn version(api: &Api, id: &str, n: Option<u64>) -> Result<Value> {
     let body = match n {
@@ -944,6 +1594,7 @@ async fn version(api: &Api, id: &str, n: Option<u64>) -> Result<Value> {
 }
 
 /// An artifact as a version lists it.
+#[derive(Clone)]
 struct Listed {
     path: String,
     size: u64,
@@ -1095,8 +1746,17 @@ async fn show(api: &Api, id: &str, n: Option<u64>, file: Option<&str>) -> Result
     let Some(path) = file else {
         if n.is_some() {
             // A version read carries no links; the change read does.
+            // A version read carries none of the change's own fields either.
             let latest = version(api, id, None).await?;
-            stored["change_requests"] = latest["change_requests"].clone();
+            for field in ["change_requests", "title", "approved_version", "assignee"] {
+                if let Some(value) = latest.get(field) {
+                    stored[field] = value.clone();
+                }
+            }
+            stored["latest"] = json!(latest["version"] == stored["version"]);
+        }
+        if n.is_none() && !stored["version"].is_null() {
+            stored["latest"] = json!(true);
         }
         stored["type"] = json!("change_show");
         stored["id"] = json!(id);
@@ -1148,7 +1808,10 @@ async fn versions(api: &Api, id: &str) -> Result<Value> {
     Ok(json!({"type": "change_versions", "id": id, "versions": versions}))
 }
 
-async fn delete(api: &Api, id: &str) -> Result<Value> {
+async fn delete(api: &Api, git: &Git, id: &str) -> Result<Value> {
+    // Outside a checkout there is no sync record to keep in step.
+    let top = git.toplevel().await.ok();
+    let _lock = top.as_deref().map(|top| sync::lock(top, id)).transpose()?;
     api.send(Method::DELETE, &["changes", id], &[], Body::None)
         .await
         .map_err(|error| {
@@ -1164,6 +1827,9 @@ async fn delete(api: &Api, id: &str) -> Result<Value> {
                 ))
             })
         })?;
+    if let Some(top) = &top {
+        sync::remove(top, id)?;
+    }
     Ok(json!({"type": "change_delete", "id": id, "deleted": true}))
 }
 
@@ -1171,7 +1837,7 @@ async fn delete(api: &Api, id: &str) -> Result<Value> {
 /// any path is not a change file or appears twice, or any file has no text.
 fn version_files(files: &Value, id: &str, number: &Value) -> Result<BTreeMap<String, String>> {
     let files = files.as_array().ok_or_else(|| {
-        anyhow!("change pull failed: the server's version of stored change {id} has no files, so nothing was written; check it with goodflows change show {id}")
+        anyhow!("version {} of stored change {id} has no files list, so nothing was written; check it with goodflows change show {id}", quoted(number))
     })?;
     let mut bad = Vec::new();
     let mut in_artifacts = Vec::new();
@@ -1236,8 +1902,21 @@ impl Drop for Scratch {
     }
 }
 
-async fn pull(api: &Api, git: &Git, id: &str, n: Option<u64>, force: bool) -> Result<Value> {
+/// Whether the stored change is finished: `done`, or with an archived
+/// version, from its state and its versions list.
+fn finished(state: &Value, rows: &[Value]) -> bool {
+    state == "done" || rows.iter().any(|v| v["archived"] == true)
+}
+
+async fn pull(
+    api: &Api,
+    git: &Git,
+    id: &str,
+    n: Option<u64>,
+    force: bool,
+) -> Result<(Option<Value>, u8)> {
     let top = git.toplevel().await?;
+    let _lock = sync::lock(&top, id)?;
     let archived = archived_dirs(&top, id)?;
     if !archived.is_empty() {
         bail!(
@@ -1248,6 +1927,7 @@ async fn pull(api: &Api, git: &Git, id: &str, n: Option<u64>, force: bool) -> Re
     let dir = format!("{CHANGES}/{id}");
     no_symlink(&top, &dir)?;
     let target = top.join(&dir);
+    let exists = target.symlink_metadata().is_ok();
     let local = match target.symlink_metadata() {
         Err(_) => BTreeMap::new(),
         Ok(meta) if meta.is_dir() => read_tree(&target, &dir)?,
@@ -1255,103 +1935,398 @@ async fn pull(api: &Api, git: &Git, id: &str, n: Option<u64>, force: bool) -> Re
             "{dir} is not a directory; nothing was written. Move the file away and pull again"
         ),
     };
-    let stored = version(api, id, n).await?;
-    let latest_status = if n.is_some() {
-        &stored["latest_status"]
-    } else {
-        &stored["status"]
-    };
-    match latest_status.as_str() {
-        Some("archived") => bail!(
-            "stored change {id} is archived; pull refuses every version of an archived change, so nothing was written. Read it with goodflows change show {id}, or pick a new id for new work"
-        ),
-        Some(_) => {}
-        None => bail!(
-            "change pull failed: the server's response does not say whether stored change {id} is archived, so nothing was written; update the GoodFlows server, or read the change with goodflows change show {id}"
-        ),
-    }
-    let number = &stored["version"];
-    let files = version_files(&stored["files"], id, number)?;
-    let artifacts = version_artifacts(&stored["artifacts"], api.command(), id, number)?;
-    let matches = |path: &str, local: &Local| match local {
-        Local::Text(bytes) => files.get(path).map(String::as_bytes) == Some(bytes.as_slice()),
-        Local::Artifact { size, sha256 } => artifacts
-            .get(path)
-            .is_some_and(|a| a.size == *size && a.sha256 == *sha256),
-    };
-    let differ: Vec<&String> = local
-        .iter()
-        .filter(|(path, l)| !matches(path, l))
-        .map(|(path, _)| path)
-        .collect();
-    if !differ.is_empty() && !force {
+    let change = version(api, id, None).await?;
+    let rows = version_numbers(api, id, true).await?;
+    if (exists || n.is_none()) && finished(&change["state"], &rows) {
         bail!(
-            "{dir} has files that differ from version {} or that it does not have: {}; nothing was written. Commit or move them, or pass --force to replace them",
-            quoted(number),
-            listed(differ)
+            "stored change {id} is {} or has an archived version, so pull will not bring it back as an active change and nothing was written; read it with goodflows change show {id}, or pass --version to write one version into a checkout without {dir}/",
+            quoted(&change["state"])
         );
     }
-    let deleted: Vec<&String> = local
-        .keys()
-        .filter(|p| !files.contains_key(*p) && !artifacts.contains_key(*p))
-        .collect();
-    let same = differ.is_empty() && local.len() == files.len() + artifacts.len();
-    if !same {
-        std::fs::create_dir_all(top.join(CHANGES))
-            .with_context(|| format!("could not create {CHANGES}"))?;
-        let pid = std::process::id();
-        // Outside goodflows/changes/, so nothing reads it as a change.
-        let scratch = Scratch(top.join(format!("goodflows/.pull-{id}-{pid}-artifacts")));
-        let _ = std::fs::remove_dir_all(&scratch.0);
-        std::fs::create_dir(&scratch.0)
-            .with_context(|| format!("could not create {}", scratch.0.display()))?;
-        let mut entries: BTreeMap<String, Entry> = files
+    let numbers = numbers(&rows);
+    // The number of the files the change read carries, not the newest in
+    // the list read after it: a push between the two reads must not be
+    // recorded over the older files.
+    let latest = change["version"].as_u64().unwrap_or(0);
+    if latest == 0 {
+        if !force {
+            bail!("stored change {id} has no version yet, so nothing was written; push the local copy with goodflows change push {id}, or pass --force to drop the sync record");
+        }
+        sync::remove(&top, id)?;
+        let event = json!({
+            "type": "change_pull", "id": id, "version": null, "dir": dir, "files": [],
+            "deleted": [], "written": false, "status": "written", "conflicted": [],
+        });
+        return Ok((Some(event), 0));
+    }
+    let wanted = match n {
+        Some(n) => fetch(api, id, n).await?,
+        None => Contents::new(
+            latest,
+            &change["files"],
+            &change["artifacts"],
+            api.command(),
+            id,
+        )?,
+    };
+    let differ = |hashes: &BTreeMap<String, String>| -> Vec<String> {
+        let mine = self::hashes(&local);
+        let paths: BTreeSet<&String> = mine.keys().chain(hashes.keys()).collect();
+        paths
+            .into_iter()
+            .filter(|p| mine.get(*p) != hashes.get(*p))
+            .cloned()
+            .collect()
+    };
+    let mut status = "written";
+    let mut conflicted = Vec::new();
+    let plan = if force || local.is_empty() {
+        take(&local, &wanted)
+    } else {
+        let base = match usable_record(git, &top, id, &local).await? {
+            Some(record) => {
+                if record.version != 0 && !numbers.contains(&record.version) {
+                    return Err(needs_force(api.command(), id, record.version, latest));
+                }
+                Base {
+                    version: record.version,
+                    hashes: record.files,
+                }
+            }
+            None => match matched_base(api, id, &numbers, &local, Some(&wanted)).await? {
+                Some(base) => base,
+                None => bail!(
+                    "{dir} has no sync record on this branch and matches none of the {MATCHED_VERSIONS} newest stored versions of {id}, so nothing was written; these files differ from version {}: {}. Push or move your edits, or pass --force to take the server's version",
+                    wanted.number,
+                    listed(&differ(&wanted.hashes()))
+                ),
+            },
+        };
+        let edited = differ(&base.hashes);
+        if edited.is_empty() {
+            take(&local, &wanted)
+        } else if wanted.number > base.version {
+            let texts = base_texts(api, id, &base, wanted.number).await?;
+            let (plan, found) = plan_merge(&base, &texts, &local, &wanted);
+            status = if found.is_empty() {
+                "merged"
+            } else {
+                "conflicted"
+            };
+            conflicted = found;
+            plan
+        } else {
+            bail!(
+                "{dir} has local edits since version {}: {}; version {} is not newer, so merging it would undo newer work and nothing was written. Push the edits, or pass --force to replace them with version {}",
+                base.version,
+                listed(&edited),
+                wanted.number,
+                wanted.number
+            );
+        }
+    };
+    let record = record(
+        git,
+        id,
+        wanted.number,
+        wanted.hashes(),
+        wanted.files.clone(),
+    )
+    .await;
+    let written = write_plan(api, &top, id, &local, &plan, wanted.number, &record).await?;
+    let deleted: Vec<&String> = local.keys().filter(|p| !plan.contains_key(*p)).collect();
+    let code = if conflicted.is_empty() { 0 } else { 1 };
+    let event = json!({
+        "type": "change_pull",
+        "id": id,
+        "version": wanted.number,
+        "dir": dir,
+        "files": plan.keys().collect::<Vec<_>>(),
+        "deleted": deleted,
+        "written": written,
+        "status": status,
+        "conflicted": conflicted,
+    });
+    Ok((Some(event), code))
+}
+
+/// A plan that writes `wanted` as it is, keeping each local text file
+/// that already equals it and each local artifact that already matches
+/// its listing.
+fn take(local: &BTreeMap<String, Local>, wanted: &Contents) -> BTreeMap<String, Planned> {
+    let texts = wanted.files.iter().map(|(path, text)| {
+        let same = matches!(local.get(path), Some(Local::Text(bytes)) if bytes == text.as_bytes());
+        let planned = if same {
+            Planned::Keep
+        } else {
+            Planned::Text(text.clone())
+        };
+        (path.clone(), planned)
+    });
+    let artifacts = wanted.artifacts.iter().map(|(path, a)| {
+        let same = matches!(local.get(path), Some(Local::Artifact { size, sha256 }) if *size == a.size && *sha256 == a.sha256);
+        let planned = if same {
+            Planned::Keep
+        } else {
+            Planned::Remote(a.clone())
+        };
+        (path.clone(), planned)
+    });
+    texts.chain(artifacts).collect()
+}
+
+async fn list(api: &Api, state: Option<&str>) -> Result<Value> {
+    let query = state.iter().map(|s| ("state", (*s).to_owned())).collect();
+    let changes = match every_page(api, &["changes"], query).await {
+        Ok(changes) => changes,
+        Err(error) => return Err(without_routes(api, error).await),
+    };
+    Ok(json!({"type": "change_list", "state": state, "changes": changes}))
+}
+
+/// Every change directory under `goodflows/changes/` except `archive/`.
+fn local_ids(top: &Path) -> Result<Vec<String>> {
+    no_symlink(top, "goodflows")?;
+    no_symlink(top, CHANGES)?;
+    let mut ids = Vec::new();
+    for entry in std::fs::read_dir(top.join(CHANGES)).into_iter().flatten() {
+        let entry = entry.with_context(|| format!("could not read {CHANGES}"))?;
+        let name = entry.file_name().to_string_lossy().into_owned();
+        if name != "archive" && entry.file_type().is_ok_and(|t| t.is_dir()) {
+            ids.push(name);
+        }
+    }
+    ids.sort();
+    Ok(ids)
+}
+
+/// The sync state of a local copy against the server's latest version.
+fn sync_state(
+    record: Option<&Record>,
+    local: &BTreeMap<String, String>,
+    latest: u64,
+) -> &'static str {
+    let Some(record) = record else {
+        return "untracked";
+    };
+    if record.version > latest {
+        return "unknown";
+    }
+    let edited = *local != record.files || (record.version == 0 && !local.is_empty());
+    match (edited, record.version < latest) {
+        (false, false) => "synced",
+        (true, false) => "ahead",
+        (false, true) => "behind",
+        (true, true) => "diverged",
+    }
+}
+
+/// The server's fields a `change_status` entry carries.
+const STATUS_FIELDS: [&str; 5] = ["state", "title", "assignee", "valid", "approved_version"];
+
+async fn status(api: &Api, git: &Git, id: Option<&str>) -> Result<Value> {
+    let top = git.toplevel().await?;
+    let ids = match id {
+        Some(id) => vec![id.to_owned()],
+        None => local_ids(&top)?,
+    };
+    let mut rows: BTreeMap<String, Value> = BTreeMap::new();
+    if !ids.is_empty() {
+        let listed = match every_page(api, &["changes"], Vec::new()).await {
+            Ok(listed) => listed,
+            Err(error) => return Err(without_routes(api, error).await),
+        };
+        for row in listed {
+            if let Some(change) = row["change_id"].as_str() {
+                rows.insert(change.to_owned(), row);
+            }
+        }
+    }
+    let branch = git.branch().await;
+    let mut changes = Vec::new();
+    for id in &ids {
+        let dir = format!("{CHANGES}/{id}");
+        no_symlink(&top, &dir)?;
+        let tree = match top.join(&dir).is_dir() {
+            true => read_tree(&top.join(&dir), &dir)?,
+            false => BTreeMap::new(),
+        };
+        let local = hashes(&tree);
+        // A record push and pull would ignore counts as none (D36).
+        let record = match sync::read(&top, id)? {
+            Some(record) if usable(git, &top, &branch, &record, &tree).await => Some(record),
+            _ => None,
+        };
+        let row = match rows.remove(id) {
+            Some(row) => Some(row),
+            // The list is sorted by last update, so a change pushed while
+            // it was read can be missing from it; one read settles it.
+            None => match api.get(&["changes", id], &[]).await {
+                Ok(read) => {
+                    let mut row = data(read, api.command())?;
+                    if let Some(validation) = row.get("validation") {
+                        row["valid"] = validation["valid"].clone();
+                    }
+                    Some(row)
+                }
+                Err(error) if HttpError::of(&error, 404).is_some() => None,
+                Err(error) => return Err(error),
+            },
+        };
+        let latest = row
+            .as_ref()
+            .map_or(0, |r| r["version"].as_u64().unwrap_or(0));
+        let sync = match &row {
+            None => "not_on_server",
+            Some(_) => sync_state(record.as_ref(), &local, latest),
+        };
+        let mut entry = json!({
+            "id": id,
+            "sync": sync,
+            "local_version": record.as_ref().map(|r| r.version),
+            "latest_version": row.as_ref().map(|_| latest),
+        });
+        // A field the server did not send stays out here, so the text
+        // output can say it was not reported; --json shows it as null.
+        for name in STATUS_FIELDS {
+            if let Some(value) = row.as_ref().and_then(|r| r.get(name)) {
+                entry[name] = value.clone();
+            }
+        }
+        changes.push(entry);
+    }
+    Ok(json!({"type": "change_status", "changes": changes}))
+}
+
+fn change_template(id: &str, title: &str) -> String {
+    format!(
+        "---\nformat: goodflows-change/2\nid: {id}\nsize: small\ndoor: two_way\ncapabilities: []\ndepends_on: []\ngoals:\n  - {{id: G1, text: \"TODO: what this change achieves\"}}\nnon_goals: []\nanti_goals: []\ndecisions: []\nleft_to_builder: []\n---\n\n## Why\n\nTODO: why {} is needed.\n",
+        title.trim()
+    )
+}
+
+fn qa_template(id: &str) -> String {
+    format!(
+        "---\nformat: qa-scenarios/2\nsource: intent\nchange: \"{id}\"\nspecs: uncommitted\nreview: null\nscenarios: []\n---\n\n# QA: {id}\n\n## Scenarios\n\nTODO: one scenario per behavior a person can check.\n"
+    )
+}
+
+async fn new(api: &Api, git: &Git, id: &str, title: &str) -> Result<Value> {
+    let top = git.toplevel().await?;
+    let _lock = sync::lock(&top, id)?;
+    for relative in ["goodflows", CHANGES] {
+        no_symlink(&top, relative)?;
+    }
+    let dir = format!("{CHANGES}/{id}");
+    no_symlink(&top, &dir)?;
+    let target = top.join(&dir);
+    let exists = match target.symlink_metadata() {
+        Err(_) => false,
+        Ok(meta) if meta.is_dir() => true,
+        Ok(_) => bail!("{dir} is not a directory, so nothing was created; move the file away and run change new again"),
+    };
+    let created = api
+        .post(&["changes"], Body::Json(json!({"id": id, "title": title})))
+        .await
+        .map_err(|error| {
+            explain_conflict(error, |errors| {
+                (errors["error"] == "change_exists").then(|| {
+                    format!(
+                        "change new failed: the GoodFlows server already has change {id} ({}, titled {}) (change_exists), so nothing was written; pull it with goodflows change pull {id}, or pick another id",
+                        quoted(&errors["state"]),
+                        quoted(&errors["title"])
+                    )
+                })
+            })
+        })?;
+    let created = data(created, api.command())?;
+    if exists {
+        let empty = record(git, id, 0, BTreeMap::new(), BTreeMap::new()).await;
+        sync::write(&top, &empty)?;
+    } else {
+        let files = BTreeMap::from([
+            ("change.md".to_owned(), change_template(id, title)),
+            ("qa-scenarios.md".to_owned(), qa_template(id)),
+        ]);
+        let hashes = files
+            .iter()
+            .map(|(path, text)| (path.clone(), markdown::sha256_hex(text.as_bytes())))
+            .collect();
+        let entries = files
             .iter()
             .map(|(path, text)| (path.clone(), Entry::Text(text.clone())))
             .collect();
-        let client = transfer_client()?;
-        let version_number = number.as_u64().ok_or_else(|| {
-            anyhow!("change pull failed: the server's version of stored change {id} has no version number, so nothing was written; check it with goodflows change versions {id}")
-        })?;
-        for (i, artifact) in artifacts.values().enumerate() {
-            let path = &artifact.path;
-            if local.get(path).is_some_and(|l| matches(path, l)) {
-                entries.insert(path.clone(), Entry::Copy(target.join(path)));
-                continue;
-            }
-            let file = scratch.0.join(i.to_string());
-            let mut sink = std::fs::File::create(&file)
-                .with_context(|| format!("could not create {}", file.display()))?;
-            download(api, &client, id, version_number, artifact, &mut sink).await?;
-            entries.insert(path.clone(), Entry::Copy(file));
-        }
-        let staging = top.join(format!("goodflows/.pull-{id}-{pid}"));
+        let staged = Scratch(sync::stage(&top, &record(git, id, 0, hashes, files).await)?);
+        std::fs::create_dir_all(top.join(CHANGES))
+            .with_context(|| format!("could not create {CHANGES}"))?;
+        let staging = top.join(format!("goodflows/.new-{id}-{}", std::process::id()));
         let cancel = api.cancel();
         let interrupted = || cancel.borrow().is_some();
-        install(&target, &staging, &entries, &interrupted, &put)?;
+        install(
+            &target,
+            &staging,
+            &entries,
+            &interrupted,
+            &put,
+            &|| sync::commit(&top, id, &staged.0),
+            api.command(),
+        )?;
     }
     Ok(json!({
-        "type": "change_pull",
+        "type": "change_new",
         "id": id,
-        "version": number,
+        "title": created["title"].clone(),
+        "state": created["state"].clone(),
         "dir": dir,
-        "files": files.keys().chain(artifacts.keys()).collect::<BTreeSet<_>>(),
-        "deleted": deleted,
-        "written": !same,
     }))
 }
 
-/// A file pull writes: text from the version, or the bytes of a checked
-/// download or of a local artifact that already matches.
+/// Refuses unless the server says the change is `in_progress` or
+/// `in_review`, or `done` with no archived version.
+async fn archivable(api: &Api, id: &str) -> Result<()> {
+    let change = match api.get(&["changes", id], &[]).await {
+        Ok(change) => data(change, api.command())?,
+        Err(error) if HttpError::of(&error, 404).is_some() => bail!(
+            "change archive failed: the GoodFlows server has no change {id}, so nothing was archived; create it with goodflows change new {id} --title <title>, or archive without the server with --local"
+        ),
+        Err(error) => return Err(error),
+    };
+    let state = &change["state"];
+    let allowed = match state.as_str() {
+        Some("in_progress" | "in_review") => true,
+        Some("done") => {
+            let rows = every_page(api, &["changes", id, "versions"], Vec::new()).await?;
+            !finished(&Value::Null, &rows)
+        }
+        _ => false,
+    };
+    if !allowed {
+        bail!(
+            "change archive failed: the GoodFlows server says change {id} is {}{}, so nothing was archived; a change is archived once it is in_progress or in_review, or done with no archived version. Start it on the server, or archive without the server with --local",
+            quoted(state),
+            if state == "done" { " with an archived version" } else { "" }
+        );
+    }
+    Ok(())
+}
+
+/// A file pull writes: text from the version, the bytes of a checked
+/// download, or a local file kept as it is.
 enum Entry {
     Text(String),
     Copy(PathBuf),
+    /// A hard link to the local file, so it keeps its inode and times;
+    /// a copy where the file system cannot link.
+    Link(PathBuf),
 }
 
 fn put(path: &Path, entry: &Entry) -> std::io::Result<()> {
     match entry {
         Entry::Text(text) => std::fs::write(path, text),
         Entry::Copy(source) => std::fs::copy(source, path).map(|_| ()),
+        Entry::Link(source) => {
+            std::fs::hard_link(source, path).or_else(|_| std::fs::copy(source, path).map(|_| ()))
+        }
     }
 }
 
@@ -1365,12 +2340,14 @@ fn install(
     files: &BTreeMap<String, Entry>,
     interrupted: &dyn Fn() -> bool,
     write: &dyn Fn(&Path, &Entry) -> std::io::Result<()>,
+    finish: &dyn Fn() -> Result<()>,
+    command: &str,
 ) -> Result<()> {
     let shown = staging.display();
     let new = staging.join("new");
     let old = staging.join("old");
     let had = target.symlink_metadata().is_ok();
-    let stop = || anyhow!("change pull interrupted; nothing was written");
+    let stop = || anyhow!("{command} interrupted; nothing was written");
     let written = (|| -> Result<()> {
         if staging.symlink_metadata().is_ok() {
             std::fs::remove_dir_all(staging)?;
@@ -1397,32 +2374,34 @@ fn install(
     })();
     if let Err(error) = written {
         let _ = std::fs::remove_dir_all(staging);
-        return Err(error.context("change pull failed; nothing was written"));
+        return Err(error.context(format!("{command} failed; nothing was written")));
     }
     let restore = |error: anyhow::Error| -> anyhow::Error {
         if had {
             if let Err(undo) = std::fs::rename(&old, target) {
                 return anyhow!(
-                    "change pull failed ({error:#}) and could not put the local files back ({undo}); they are in {}",
+                    "{command} failed ({error:#}) and could not put the local files back ({undo}); they are in {}",
                     old.display()
                 );
             }
         }
         let _ = std::fs::remove_dir_all(staging);
-        error.context("change pull failed; nothing was written")
+        error.context(format!("{command} failed; nothing was written"))
     };
     if let Err(error) = std::fs::rename(&new, target) {
         return Err(restore(anyhow!(
             "could not move the new files into place: {error}"
         )));
     }
-    if interrupted() {
+    // The sync record moves into place last, with one rename.
+    let finished = if interrupted() { Err(stop()) } else { finish() };
+    if let Err(cause) = finished {
         if let Err(error) = std::fs::rename(target, staging.join("undone")) {
             return Err(anyhow!(
-                "change pull was interrupted after writing and could not undo it ({error}); the local files are in {shown}/old"
+                "{command} stopped after writing ({cause:#}) and could not undo it ({error}); the local files are in {shown}/old"
             ));
         }
-        return Err(restore(stop()));
+        return Err(restore(cause));
     }
     let _ = std::fs::remove_dir_all(staging);
     Ok(())
@@ -1472,13 +2451,21 @@ mod tests {
         let before = tree(&target);
         for fail_at in 1..files.len() {
             let calls = Cell::new(0);
-            let error = install(&target, &staging, &files, &|| false, &|path, entry| {
-                calls.set(calls.get() + 1);
-                if calls.get() > fail_at {
-                    return Err(std::io::Error::other("disk full"));
-                }
-                put(path, entry)
-            })
+            let error = install(
+                &target,
+                &staging,
+                &files,
+                &|| false,
+                &|path, entry| {
+                    calls.set(calls.get() + 1);
+                    if calls.get() > fail_at {
+                        return Err(std::io::Error::other("disk full"));
+                    }
+                    put(path, entry)
+                },
+                &|| Ok(()),
+                "change pull",
+            )
             .unwrap_err();
             assert!(format!("{error:#}").contains("disk full"), "{error:#}");
             assert_eq!(tree(&target), before, "failing write {}", fail_at + 1);
@@ -1499,7 +2486,16 @@ mod tests {
                 checks.set(checks.get() + 1);
                 checks.get() > at
             };
-            let error = install(&target, &staging, &files, &interrupted, &put).unwrap_err();
+            let error = install(
+                &target,
+                &staging,
+                &files,
+                &interrupted,
+                &put,
+                &|| Ok(()),
+                "change pull",
+            )
+            .unwrap_err();
             assert!(format!("{error:#}").contains("interrupted"), "{error:#}");
             assert_eq!(tree(&target), before, "interrupted at check {at}");
             assert!(!staging.exists());
@@ -1507,22 +2503,64 @@ mod tests {
     }
 
     #[test]
+    fn a_sync_record_that_cannot_be_written_leaves_the_directory_as_it_was() {
+        let (top, files) = setup();
+        let target = top.path().join("goodflows/changes/add-login");
+        let staging = top.path().join("goodflows/.pull-add-login-1");
+        let before = tree(&target);
+        let error = install(
+            &target,
+            &staging,
+            &files,
+            &|| false,
+            &put,
+            &|| Err(anyhow!("record disk full")),
+            "change pull",
+        )
+        .unwrap_err();
+        assert!(
+            format!("{error:#}").contains("record disk full"),
+            "{error:#}"
+        );
+        assert_eq!(tree(&target), before);
+        assert!(!staging.exists());
+    }
+
+    #[test]
     fn install_writes_exactly_the_version() {
         let (top, files) = setup();
         let target = top.path().join("goodflows/changes/add-login");
         let staging = top.path().join("goodflows/.pull-add-login-1");
-        install(&target, &staging, &files, &|| false, &put).unwrap();
+        install(
+            &target,
+            &staging,
+            &files,
+            &|| false,
+            &put,
+            &|| Ok(()),
+            "change pull",
+        )
+        .unwrap();
         let expected: BTreeMap<String, Vec<u8>> = files
             .iter()
             .map(|(p, e)| match e {
                 Entry::Text(t) => (p.clone(), t.clone().into_bytes()),
-                Entry::Copy(_) => unreachable!(),
+                Entry::Copy(_) | Entry::Link(_) => unreachable!(),
             })
             .collect();
         assert_eq!(tree(&target), expected);
         assert!(!staging.exists());
         let fresh = top.path().join("goodflows/changes/add-new");
-        install(&fresh, &staging, &files, &|| false, &put).unwrap();
+        install(
+            &fresh,
+            &staging,
+            &files,
+            &|| false,
+            &put,
+            &|| Ok(()),
+            "change pull",
+        )
+        .unwrap();
         assert_eq!(tree(&fresh), expected);
     }
 
@@ -1642,5 +2680,207 @@ mod tests {
         // With the local clock ahead of the server's, expires_at no longer
         // counts, so push PUTs instead of asking again and again.
         assert!(!needs_fresh_links(Duration::ZERO, &past, true));
+    }
+
+    fn sha(bytes: &[u8]) -> String {
+        markdown::sha256_hex(bytes)
+    }
+
+    fn text(t: &str) -> Local {
+        Local::Text(t.as_bytes().to_vec())
+    }
+
+    fn artifact(bytes: &[u8]) -> Local {
+        Local::Artifact {
+            size: bytes.len() as u64,
+            sha256: sha(bytes),
+        }
+    }
+
+    fn base_of(version: u64, files: &[(&str, &[u8])]) -> Base {
+        Base {
+            version,
+            hashes: files.iter().map(|(p, b)| (p.to_string(), sha(b))).collect(),
+        }
+    }
+
+    fn contents(number: u64, files: &[(&str, &str)], artifacts: &[(&str, &[u8])]) -> Contents {
+        Contents {
+            number,
+            files: files
+                .iter()
+                .map(|(p, t)| (p.to_string(), t.to_string()))
+                .collect(),
+            artifacts: artifacts
+                .iter()
+                .map(|(p, b)| {
+                    let listed = Listed {
+                        path: p.to_string(),
+                        size: b.len() as u64,
+                        sha256: sha(b),
+                    };
+                    (p.to_string(), listed)
+                })
+                .collect(),
+        }
+    }
+
+    /// What `plan_merge` writes at each path, as `keep`, `text:<text>` or
+    /// `download:<sha256>`, and the conflicted paths.
+    fn merged(
+        base: &Base,
+        base_texts: &[(&str, &str)],
+        local: Vec<(&str, Local)>,
+        latest: &Contents,
+    ) -> (BTreeMap<String, String>, Vec<String>) {
+        let texts = base_texts
+            .iter()
+            .map(|(p, t)| (p.to_string(), t.to_string()))
+            .collect();
+        let local = local.into_iter().map(|(p, l)| (p.to_string(), l)).collect();
+        let (plan, conflicted) = plan_merge(base, &texts, &local, latest);
+        let plan = plan
+            .into_iter()
+            .map(|(path, planned)| {
+                let shown = match planned {
+                    Planned::Keep => "keep".to_owned(),
+                    Planned::Text(t) => format!("text:{t}"),
+                    Planned::Remote(a) => format!("download:{}", a.sha256),
+                };
+                (path, shown)
+            })
+            .collect();
+        (plan, conflicted)
+    }
+
+    fn plan(entries: &[(&str, &str)]) -> BTreeMap<String, String> {
+        entries
+            .iter()
+            .map(|(p, s)| (p.to_string(), s.to_string()))
+            .collect()
+    }
+
+    #[test]
+    fn a_text_file_deleted_locally_and_edited_on_the_server_is_kept_edited_and_conflicted() {
+        let base = base_of(1, &[("change.md", b"a\n"), ("verification.md", b"v\n")]);
+        let latest = contents(2, &[("change.md", "a\n"), ("verification.md", "v2\n")], &[]);
+        let (plan_, conflicted) = merged(
+            &base,
+            &[("change.md", "a\n"), ("verification.md", "v\n")],
+            vec![("change.md", text("a\n"))],
+            &latest,
+        );
+        assert_eq!(
+            plan_,
+            plan(&[("change.md", "keep"), ("verification.md", "text:v2\n")])
+        );
+        assert_eq!(conflicted, ["verification.md"]);
+    }
+
+    #[test]
+    fn a_file_deleted_on_both_sides_stays_deleted() {
+        let base = base_of(1, &[("change.md", b"a\n"), ("verification.md", b"v\n")]);
+        let latest = contents(2, &[("change.md", "a\n")], &[]);
+        let (plan_, conflicted) = merged(
+            &base,
+            &[("change.md", "a\n"), ("verification.md", "v\n")],
+            vec![("change.md", text("a\n"))],
+            &latest,
+        );
+        assert_eq!(plan_, plan(&[("change.md", "keep")]));
+        assert!(conflicted.is_empty());
+    }
+
+    #[test]
+    fn a_text_file_added_on_both_sides_merges_against_an_empty_base() {
+        let base = base_of(1, &[("change.md", b"a\n")]);
+        // The same text on both sides is clean.
+        let latest = contents(
+            2,
+            &[("change.md", "a\n"), ("verification.md", "same\n")],
+            &[],
+        );
+        let (plan_, conflicted) = merged(
+            &base,
+            &[("change.md", "a\n")],
+            vec![
+                ("change.md", text("a\n")),
+                ("verification.md", text("same\n")),
+            ],
+            &latest,
+        );
+        assert_eq!(
+            plan_,
+            plan(&[("change.md", "keep"), ("verification.md", "keep")])
+        );
+        assert!(conflicted.is_empty());
+
+        // Different text on both sides conflicts, with both sides kept.
+        let latest = contents(
+            2,
+            &[("change.md", "a\n"), ("verification.md", "theirs\n")],
+            &[],
+        );
+        let (plan_, conflicted) = merged(
+            &base,
+            &[("change.md", "a\n")],
+            vec![
+                ("change.md", text("a\n")),
+                ("verification.md", text("mine\n")),
+            ],
+            &latest,
+        );
+        assert_eq!(conflicted, ["verification.md"]);
+        let written = &plan_["verification.md"];
+        assert!(
+            written.contains("mine\n")
+                && written.contains("theirs\n")
+                && merge::has_markers(written),
+            "{written}"
+        );
+    }
+
+    #[test]
+    fn a_first_push_meeting_another_version_1_merges_against_an_empty_base() {
+        let base = base_of(0, &[]);
+        let latest = contents(
+            1,
+            &[("change.md", "theirs\n"), ("qa-scenarios.md", "qa\n")],
+            &[],
+        );
+        let (plan_, conflicted) = merged(
+            &base,
+            &[],
+            vec![
+                ("change.md", text("mine\n")),
+                ("qa-scenarios.md", text("qa\n")),
+            ],
+            &latest,
+        );
+        assert_eq!(conflicted, ["change.md"]);
+        assert!(plan_["change.md"].contains("mine\n") && plan_["change.md"].contains("theirs\n"));
+        assert_eq!(plan_["qa-scenarios.md"], "keep");
+    }
+
+    #[test]
+    fn an_artifact_deleted_on_one_side_and_changed_on_the_other_keeps_the_changed_file() {
+        let base = base_of(1, &[("artifacts/a.png", b"a"), ("artifacts/b.png", b"b")]);
+        // a.png: deleted locally, changed on the server. b.png: changed
+        // locally, deleted on the server.
+        let latest = contents(2, &[], &[("artifacts/a.png", b"a2")]);
+        let (plan_, conflicted) = merged(
+            &base,
+            &[],
+            vec![("artifacts/b.png", artifact(b"b2"))],
+            &latest,
+        );
+        assert_eq!(
+            plan_,
+            plan(&[
+                ("artifacts/a.png", &format!("download:{}", sha(b"a2"))),
+                ("artifacts/b.png", "keep"),
+            ])
+        );
+        assert_eq!(conflicted, ["artifacts/a.png", "artifacts/b.png"]);
     }
 }

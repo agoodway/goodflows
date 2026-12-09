@@ -1,7 +1,6 @@
 ---
-format: goodflows-change/1
+format: goodflows-change/2
 id: add-change-request-head-attribution
-status: proposed
 size: small
 door: two_way
 capabilities: [change-requests]
