@@ -22,8 +22,7 @@ files:
   "tests/change_requests.rs": 5774b79431dade9d9208f91cc8058288612de9882f8c6f9c0e4b672cd3100ea5
   "tests/schema.rs": a7eb3ed6761f2ddc14931b9927e71eacd53b735819221c5d4e25801d4c79ce29
   "tests/stored_changes.rs": 35c79601cca29b1ec8367a0253b178bb0809aca0167b75923f2851d0799b6e05
-open:
-  - "scenario 6.5 | not_verified | .goodflows/build/sync-changes-with-server/verify-qa-4.md | The verify helper always sets the API key and archive --local takes no --config, so the skill cannot drive 6.5 with the key unset; run by hand it exited 0, sent no request and archived"
+open: []
 ---
 
 # Verification of sync-changes-with-server
@@ -75,3 +74,5 @@ This file records what each verifier checked on branch `sync-changes-with-server
 ## Not verified
 
 - Scenario 6.5: the verify helper always sets the API key, and `change archive --local` takes no `--config`, so the skill cannot drive this step with the key unset. Run by hand with the key unset and an empty HOME, it exited 0, sent no request and archived the change.
+
+tbrewer settled this on change request #27: he approved review item 4, which accepts scenario 6.5 as verified only by the direct run, and said to let that approval settle it and archive the change.
