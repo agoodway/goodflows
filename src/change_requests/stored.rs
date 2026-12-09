@@ -915,44 +915,215 @@ async fn head_commit(git: &Git) -> Option<String> {
         .map(|sha| sha.trim().to_owned())
 }
 
-/// A record of `version` with these hashes at the current branch and HEAD.
-async fn record(git: &Git, id: &str, version: u64, files: BTreeMap<String, String>) -> Record {
+/// A record of `version` with these hashes and text files at the current
+/// branch and HEAD.
+async fn record(
+    git: &Git,
+    id: &str,
+    version: u64,
+    files: BTreeMap<String, String>,
+    texts: BTreeMap<String, String>,
+) -> Record {
     Record {
         id: id.to_owned(),
         version,
         branch: git.branch().await,
         commit: head_commit(git).await,
+        written_at: std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .ok()
+            .map(|d| d.as_secs()),
         files,
+        texts: Some(texts),
     }
+}
+
+fn is_sha(text: &str) -> bool {
+    !text.is_empty() && text.bytes().all(|b| b.is_ascii_hexdigit())
+}
+
+/// Whether the copy on disk, `local` by path, lacks the synced copy of
+/// `record` and holds the commit `from`'s instead (D41). Looking only at
+/// paths where the copy differs from the record, it does when a file is
+/// missing both locally and at `from`, when a file, artifacts included,
+/// equals `from`'s file once git's filters for its path have run, or when
+/// a text file lacks some of the sync's changes: merging the record's text
+/// into the local text from `from`'s file does not cleanly give the local
+/// text back, and the local text does not hold each change from `from`'s
+/// text to the record's (`merge::holds_changes`). Texts are compared with
+/// LF line endings. A text file `from` lacks is the synced copy carried
+/// over.
+/// `None` when git cannot tell or the record holds no text. Every git call
+/// runs at the top level, so the answer is the same from a subdirectory.
+async fn holds_commit_copy(
+    git: &Git,
+    top: &Path,
+    from: &str,
+    record: &Record,
+    local: &BTreeMap<String, Local>,
+) -> Option<bool> {
+    let texts = record.texts.as_ref()?;
+    let top = top.to_string_lossy();
+    let dir = format!("{CHANGES}/{}", record.id);
+    // A commit without the directory lists nothing.
+    let tree = format!("{from}:{dir}");
+    let listed = git
+        .try_output(&["-C", &top, "ls-tree", "-r", "-z", "--end-of-options", &tree])
+        .await
+        .unwrap_or_default();
+    let mut old = BTreeMap::new();
+    for entry in listed.split('\0').filter(|e| !e.is_empty()) {
+        let (meta, path) = entry.split_once('\t')?;
+        let mut meta = meta.split(' ');
+        if let (Some(_), Some("blob"), Some(oid)) = (meta.next(), meta.next(), meta.next()) {
+            old.insert(path.to_owned(), oid.to_owned());
+        }
+    }
+    let paths: BTreeSet<&String> = local.keys().chain(record.files.keys()).collect();
+    let mut asked = Vec::new();
+    for path in paths {
+        if local.get(path).map(Local::sha256).as_ref() == record.files.get(path) {
+            continue;
+        }
+        match (local.get(path), old.get(path)) {
+            (None, None) => return Some(true),
+            (Some(file), Some(oid)) => asked.push((path, file, oid)),
+            _ => {}
+        }
+    }
+    if asked.is_empty() {
+        return Some(false);
+    }
+    let files: Vec<String> = asked
+        .iter()
+        .map(|(path, ..)| format!("{dir}/{path}"))
+        .collect();
+    let mut args = vec!["-C", &top, "hash-object", "--"];
+    args.extend(files.iter().map(String::as_str));
+    let oids = git.try_output(&args).await?;
+    let oids: Vec<&str> = oids.lines().collect();
+    if oids.len() != asked.len() {
+        return None;
+    }
+    if asked.iter().zip(oids).any(|((.., old), new)| *old == new) {
+        return Some(true);
+    }
+    for (path, file, oid) in asked {
+        let Local::Text(bytes) = file else {
+            continue;
+        };
+        let base = git
+            .try_output(&["-C", &top, "cat-file", "blob", oid])
+            .await?;
+        // Line endings differ by checkout (autocrlf, eol), not by version.
+        let lf = |text: &str| text.replace("\r\n", "\n");
+        let base = lf(&base);
+        let ours = lf(&String::from_utf8_lossy(bytes));
+        let synced = lf(texts.get(path).map_or("", String::as_str));
+        let merged = merge::merge(&base, &ours, &synced, "");
+        let clean = !merged.conflicted && merged.text == ours;
+        if !clean && !merge::holds_changes(&base, &ours, &synced) {
+            return Some(true);
+        }
+    }
+    Some(false)
 }
 
 /// Whether push, pull and status use `record` on `branch` (D28): one
-/// written on this branch, or on another branch at a commit HEAD descends
-/// from. A record with no commit, or one this repository does not know,
-/// counts as written on another branch with no usable commit.
-async fn usable(git: &Git, branch: &Option<String>, record: &Record) -> bool {
-    if record.branch == *branch {
+/// written on this branch, or one from another branch when this branch's
+/// reflog shows it was created after the record was written, from the
+/// record's commit or a descendant of it. A detached HEAD uses no record.
+/// Anything the rule cannot check counts as no record (D39, D40), and so
+/// does a branch that no longer holds its creation commit or whose copy,
+/// `local` by path, is the creation commit's rather than the synced one
+/// (D41).
+async fn usable(
+    git: &Git,
+    top: &Path,
+    branch: &Option<String>,
+    record: &Record,
+    local: &BTreeMap<String, Local>,
+) -> bool {
+    let Some(branch) = branch else {
+        return false;
+    };
+    if record.branch.as_ref() == Some(branch) {
         return true;
     }
-    let Some(commit) = record
-        .commit
-        .as_deref()
-        .filter(|c| !c.is_empty() && c.bytes().all(|b| b.is_ascii_hexdigit()))
+    let (Some(commit), Some(written_at)) = (
+        record.commit.as_deref().filter(|c| is_sha(c)),
+        record.written_at,
+    ) else {
+        return false;
+    };
+    let reference = format!("refs/heads/{branch}");
+    if git
+        .try_output(&["check-ref-format", &reference])
+        .await
+        .is_none()
+    {
+        return false;
+    }
+    let Some(log) = git
+        .try_output(&[
+            "log",
+            "-g",
+            "--date=unix",
+            "--format=%H%x09%gD%x09%gs",
+            "--end-of-options",
+            &reference,
+            "--",
+        ])
+        .await
     else {
         return false;
     };
-    git.try_output(&["merge-base", "--is-ancestor", commit, "HEAD"])
-        .await
-        .is_some()
+    // The oldest entry; once expired, it is no longer the creation.
+    let Some(created) = log.lines().last() else {
+        return false;
+    };
+    let mut fields = created.splitn(3, '\t');
+    let (Some(from), Some(selector), Some(subject)) = (fields.next(), fields.next(), fields.next())
+    else {
+        return false;
+    };
+    let time = selector
+        .rsplit_once("@{")
+        .and_then(|(_, rest)| rest.strip_suffix('}'))
+        .and_then(|t| t.parse::<u64>().ok());
+    if !subject.starts_with("branch: Created from")
+        || !is_sha(from)
+        || time.is_none_or(|t| t <= written_at)
+    {
+        return false;
+    }
+    for (older, newer) in [(commit, from), (from, "HEAD")] {
+        if git
+            .try_output(&["merge-base", "--is-ancestor", older, newer])
+            .await
+            .is_none()
+        {
+            return false;
+        }
+    }
+    holds_commit_copy(git, top, from, record, local).await == Some(false)
 }
 
-/// The sync record of `id` that push and pull use, under [`usable`].
-async fn usable_record(git: &Git, top: &Path, id: &str) -> Result<Option<Record>> {
+/// The sync record of `id` that push and pull use, under [`usable`], for
+/// the copy `local`.
+async fn usable_record(
+    git: &Git,
+    top: &Path,
+    id: &str,
+    local: &BTreeMap<String, Local>,
+) -> Result<Option<Record>> {
     let Some(record) = sync::read(top, id)? else {
         return Ok(None);
     };
     let branch = git.branch().await;
-    Ok(usable(git, &branch, &record).await.then_some(record))
+    Ok(usable(git, top, &branch, &record, local)
+        .await
+        .then_some(record))
 }
 
 async fn push(api: &Api, git: &Git, id: &str) -> Result<(Option<Value>, u8)> {
@@ -962,7 +1133,7 @@ async fn push(api: &Api, git: &Git, id: &str) -> Result<(Option<Value>, u8)> {
     let read = read_change(&top, &dir, id)?;
     let local = read.local();
     let source = source(git, &top, &dir, &read.paths()).await?;
-    let base = match usable_record(git, &top, id).await? {
+    let base = match usable_record(git, &top, id, &local).await? {
         Some(record) => Base {
             version: record.version,
             hashes: record.files,
@@ -1042,7 +1213,8 @@ async fn push(api: &Api, git: &Git, id: &str) -> Result<(Option<Value>, u8)> {
     let version = stored["version"].as_u64().ok_or_else(|| {
         anyhow!("change push failed: the server's response has no version number; run goodflows change versions {id} to see what the server stored")
     })?;
-    sync::write(&top, &record(git, id, version, read.hashes()).await)?;
+    let synced = record(git, id, version, read.hashes(), read.files.clone()).await;
+    sync::write(&top, &synced)?;
     let replaced = stored["replaced_version"].take();
     if let Some(fields) = stored.as_object_mut() {
         fields.remove("duplicate");
@@ -1103,7 +1275,7 @@ async fn merge_push(
     let base = if number == 0 { &lost } else { base };
     let local = read.local();
     let (plan, conflicted) = plan_merge(base, &texts, &local, &latest);
-    let record = record(git, id, number, latest.hashes()).await;
+    let record = record(git, id, number, latest.hashes(), latest.files.clone()).await;
     write_plan(api, top, id, &local, &plan, number, &record).await?;
     Ok(json!({
         "type": "change_push",
@@ -1811,7 +1983,7 @@ async fn pull(
     let plan = if force || local.is_empty() {
         take(&local, &wanted)
     } else {
-        let base = match usable_record(git, &top, id).await? {
+        let base = match usable_record(git, &top, id, &local).await? {
             Some(record) => {
                 if record.version != 0 && !numbers.contains(&record.version) {
                     return Err(needs_force(api.command(), id, record.version, latest));
@@ -1853,7 +2025,14 @@ async fn pull(
             );
         }
     };
-    let record = record(git, id, wanted.number, wanted.hashes()).await;
+    let record = record(
+        git,
+        id,
+        wanted.number,
+        wanted.hashes(),
+        wanted.files.clone(),
+    )
+    .await;
     let written = write_plan(api, &top, id, &local, &plan, wanted.number, &record).await?;
     let deleted: Vec<&String> = local.keys().filter(|p| !plan.contains_key(*p)).collect();
     let code = if conflicted.is_empty() { 0 } else { 1 };
@@ -1968,13 +2147,14 @@ async fn status(api: &Api, git: &Git, id: Option<&str>) -> Result<Value> {
     for id in &ids {
         let dir = format!("{CHANGES}/{id}");
         no_symlink(&top, &dir)?;
-        let local = match top.join(&dir).is_dir() {
-            true => hashes(&read_tree(&top.join(&dir), &dir)?),
+        let tree = match top.join(&dir).is_dir() {
+            true => read_tree(&top.join(&dir), &dir)?,
             false => BTreeMap::new(),
         };
+        let local = hashes(&tree);
         // A record push and pull would ignore counts as none (D36).
         let record = match sync::read(&top, id)? {
-            Some(record) if usable(git, &branch, &record).await => Some(record),
+            Some(record) if usable(git, &top, &branch, &record, &tree).await => Some(record),
             _ => None,
         };
         let row = match rows.remove(id) {
@@ -2061,7 +2241,8 @@ async fn new(api: &Api, git: &Git, id: &str, title: &str) -> Result<Value> {
         })?;
     let created = data(created, api.command())?;
     if exists {
-        sync::write(&top, &record(git, id, 0, BTreeMap::new()).await)?;
+        let empty = record(git, id, 0, BTreeMap::new(), BTreeMap::new()).await;
+        sync::write(&top, &empty)?;
     } else {
         let files = BTreeMap::from([
             ("change.md".to_owned(), change_template(id, title)),
@@ -2072,10 +2253,10 @@ async fn new(api: &Api, git: &Git, id: &str, title: &str) -> Result<Value> {
             .map(|(path, text)| (path.clone(), markdown::sha256_hex(text.as_bytes())))
             .collect();
         let entries = files
-            .into_iter()
-            .map(|(path, text)| (path, Entry::Text(text)))
+            .iter()
+            .map(|(path, text)| (path.clone(), Entry::Text(text.clone())))
             .collect();
-        let staged = Scratch(sync::stage(&top, &record(git, id, 0, hashes).await)?);
+        let staged = Scratch(sync::stage(&top, &record(git, id, 0, hashes, files).await)?);
         std::fs::create_dir_all(top.join(CHANGES))
             .with_context(|| format!("could not create {CHANGES}"))?;
         let staging = top.join(format!("goodflows/.new-{id}-{}", std::process::id()));

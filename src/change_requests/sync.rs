@@ -1,7 +1,8 @@
 //! The sync record of a stored change: `.goodflows/changes/<id>.json`
 //! under the checkout's top level names the server version the local copy
 //! of `goodflows/changes/<id>/` came from, each of its files' SHA-256 at
-//! that point, and the branch and commit it was written at. One record per checkout
+//! that point, the text of its text files, and the branch, commit and time
+//! it was written at. One record per checkout
 //! and change id; `.goodflows/changes/<id>.lock` serializes the commands
 //! that write it.
 
@@ -23,8 +24,16 @@ pub struct Record {
     /// A record written before this field reads as null.
     #[serde(default)]
     pub commit: Option<String>,
+    /// When it was written, in Unix seconds. A record written before this
+    /// field reads as null.
+    #[serde(default)]
+    pub written_at: Option<u64>,
     /// SHA-256 of each file of the copy at `version`, by path, artifacts included.
     pub files: BTreeMap<String, String>,
+    /// The text of each file outside `artifacts/` at `version`, by path.
+    /// A record written before this field reads as null.
+    #[serde(default)]
+    pub texts: Option<BTreeMap<String, String>>,
 }
 
 fn path(top: &Path, id: &str) -> PathBuf {

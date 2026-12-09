@@ -6,25 +6,25 @@ deltas:
   "change-requests": eaacca857719e75a9170bc8cf0171227c93347eed8ef4c7a3d8d52abe909e200
   "change-validation": b55ac4dde6ef2d0382879018a327f5f0b18e141d40569925861233741867601b
   "goodflows-changes": cdf168c2492a13862e64d2ce6bcee3e5b99b5b4ba7be1e7a63f396debb8954e9
-  "stored-changes": 8b1fe12efed271dd1e3fd22650ca4f16af5b5941c49e8c17d6fac2282ee3ddd3
+  "stored-changes": 350c222477deb9bda7aa69217e995ccf99db68fc376ce45f3ea05d5d3f6e30e6
 files:
   "README.md": b4018f9c119b69a900a834b327b10fdfe4299313b3e3b66520f61bd44b3be750
   "src/agents_guide.md": 82514a26680f9a527f8fcde6434d2ad0d21fd70ee4acf6953e062e77eda9c598
   "src/change_requests/changes.rs": 87cff0515d593b1cc2dbe127ad25cca29af498196f1931a8d43468668e1cb813
-  "src/change_requests/merge.rs": 1de14b898a877832ff8ef7c220cb0bd472b753295a3b87af7285f1dc770f4a80
+  "src/change_requests/merge.rs": a6c85e6ef35b7380b47c055579d038ecaed6e7809f08fbd89b2bcac4bdbf791c
   "src/change_requests/mod.rs": 57c25059cd2e268b9bbb33f6e286948428d2d43db39b06f99391ac458846c118
-  "src/change_requests/stored.rs": f4e3dd2e92ff93fd6c4a05957f91e9aa57e2a7a95e6b66a39331d2580abda220
-  "src/change_requests/sync.rs": e7fa55f2b165c7047dc41664cedbe99c29f89b12d5c96bf80e1397e8cac80526
+  "src/change_requests/stored.rs": 6f722f39c9033a72a433ff7a87ef5bbb11f4c1c4a2a688c5b33e71c3e13c1fc8
+  "src/change_requests/sync.rs": e06726b69f52e5a1512cecf55aa9891de79c77d0de7946252030d04d154cf172
   "src/main.rs": 885cf84788b5b81ad9fb7100fa62c17fa85faaca38829a6ca74341bb19faac58
   "src/output.rs": 8c9af403705024f12cebbfacf88dfecf6903e4678e4c9ce4421aceea622c09e9
   "src/output/change_requests.rs": 258a5cd2cc39264913e38e2ca44fd5a030973970e4689d81e4ea3da39ff1ea02
   "src/retention.rs": 3728e660abd3c85f2aaa077b85b8a5d171e424064ac2693477a9bd799cb16967
   "tests/change_requests.rs": 5774b79431dade9d9208f91cc8058288612de9882f8c6f9c0e4b672cd3100ea5
   "tests/schema.rs": a7eb3ed6761f2ddc14931b9927e71eacd53b735819221c5d4e25801d4c79ce29
-  "tests/stored_changes.rs": 16adf5e4fb7b47220fd275f21963151cc17a4615e2e51ee06660d6d898d5e783
+  "tests/stored_changes.rs": 35c79601cca29b1ec8367a0253b178bb0809aca0167b75923f2851d0799b6e05
 open:
-  - "scenario 6.5 | not_verified | .goodflows/build/sync-changes-with-server/verify-qa-3.md | The verify helper always sets the API key and archive --local takes no --config, so the skill cannot drive 6.5 with the key unset; run by hand it exited 0, sent no request and archived"
-  - "A sync record names the version a local copy came from | question | .goodflows/build/sync-changes-with-server/verify-qa-3.md | D28 as edited uses another branch's record when its commit is an ancestor of HEAD, but that commit is HEAD before the synced files are committed, so a branch made earlier at that commit holding an older copy passes the check; push then sends the old files with the latest base_version and the server stores them over newer work (A1). QA 4.7 reproduced it (version 10 replaced by version 9's text) and 4.8 then fails; build-4's tests dodge it with an empty commit. Detached HEADs also all count as the same branch. Which rule? | Recommend: the record keeps the time it was written; on another branch it counts only when HEAD is a named branch whose reflog shows it was created after the record was written, from a commit the record's commit is an ancestor of (or equal to); otherwise push and pull match as D1 does. A detached HEAD never counts as the record's branch. Drop the empty commits so the tests follow 4.7 as written"
+  - "scenario 6.5 | not_verified | .goodflows/build/sync-changes-with-server/verify-qa-4.md | The verify helper always sets the API key and archive --local takes no --config, so the skill cannot drive 6.5 with the key unset; run by hand it exited 0, sent no request and archived"
+  - "A sync record names the version a local copy came from | question | .goodflows/build/sync-changes-with-server/gs-review-7.md | After three fix rounds the D41 check still has a false keep: when the sync's new lines repeat lines the file already has (blank lines, a repeated task or YAML value), a stale branch that deletes nearby lines can pass holds_changes, keep the record, and push the older copy with the latest base_version (A1). A brute-force search found 1,560 such cases in files up to 5 lines. Also open: D41's closing sentence understates when an edit next to a synced line falls back, and no test pins the 3 lines of context. Which way? | Recommend: (a) also require more copies of the sync's new lines in the local text than in the commit's (1,560 cases down to 160, all in files made almost entirely of one repeated line), add the smallest case as a test, fix D41's wording and pin the context width, then ship; or (b) drop holds_changes so any edit next to a synced line falls back to matching, which never overwrites but makes the normal flow refuse more often"
 ---
 
 # Verification of sync-changes-with-server
@@ -53,6 +53,14 @@ This file records what each verifier checked on branch `sync-changes-with-server
 - build-4 built D28 as edited and D36. A sync record now stores HEAD's commit, and push and pull use another branch's record when that commit is an ancestor of HEAD. D39 says how a missing or unknown commit counts. Status ignores any record push and pull would ignore. The D22, D37 and D38 values already matched the code, and fix-4 added assertions for them to existing tests.
 - verify-repair-3, gs-review-3 and verify-qa-3 each found the same problem with D28 as edited. A pull leaves its files uncommitted, so the record's commit holds the older copy. A branch at or after that commit then uses the record and can push the older copy over newer work, which breaks anti-goal A1. verify-qa-3 drove goodflows_web c1f60c3 locally, not production, and QA 4.7 and 4.8 failed there: version 11 replaced version 10 with version 9's text. build-4's two D28 tests avoid the case with an empty commit after `git branch old`. This rule is held for tbrewer in the open list.
 - Every other scenario passed in verify-qa-3. Scenario 6.5 is still not verified through the skill. It passes when run by hand.
+
+## Round 4
+
+- tbrewer chose rule (a) for D28. A record from another branch counts only when HEAD is a named branch whose reflog shows it was created after the record was written, from the record's commit or a descendant of it. build-5 built that rule and D40.
+- verify-qa-4 drove every scenario against goodflows_web c1f60c3 running locally, not production. All nine passed, including 4.7 and 4.8.
+- gs-review-4 to gs-review-7 and verify-repair-5 to verify-repair-7 then found more ways a branch without the synced copy could still push an older copy: a branch made from main after a sync, a branch reset below its start, runs from a subdirectory, CRLF and LFS checkouts, and edits to the synced file. fix-5, fix-6 and fix-7 closed them with D41, which compares the branch's files with the creation commit's copy and checks line by line that the local text holds the sync's changes.
+- One narrow false keep remains after those three fix rounds. When the sync's new lines repeat lines the file already has, a stale branch that deletes nearby lines can pass the line check and push the older copy. This is held for tbrewer in the open list.
+- Scenario 6.5 is still not verified through the skill.
 
 ## Close
 

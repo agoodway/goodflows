@@ -4523,13 +4523,11 @@ fn pull_merges_local_edits_and_force_takes_the_servers_copy() {
     assert_eq!(read_dir(&dir), local);
     success(&run(&p, &mock, &["change", "pull", "add-login", "--force"]));
 
-    // A branch holding an older copy merges against the version it came
-    // from, not the record's, when the record's commit is not in its
-    // history (D28).
+    // A branch made before the pull holds an older copy and merges against
+    // the version it came from, not the record's (D28).
     git(&p, &["add", "."]);
     git(&p, &["commit", "-q", "-m", "version 3"]);
     git(&p, &["branch", "old"]);
-    git(&p, &["commit", "-q", "--allow-empty", "-m", "after old"]);
     let mut newer = theirs.clone();
     newer.insert(
         "change.md".into(),
@@ -4548,6 +4546,12 @@ fn pull_merges_local_edits_and_force_takes_the_servers_copy() {
     assert_eq!(state.lock().unwrap().changes["add-login"].len(), 4);
     git(&p, &["checkout", "-q", "--", "."]);
     git(&p, &["checkout", "-q", "plan"]);
+    success(&run(&p, &mock, &["change", "pull", "add-login"]));
+    let record = read_record(&p, "add-login").unwrap();
+    assert_eq!(
+        (record["version"].clone(), record["branch"].clone()),
+        (json!(4), json!("plan"))
+    );
 
     // pull --force on a change with no version drops the record (D25).
     create(&state, "add-empty");
@@ -5371,8 +5375,6 @@ fn pull_on_another_branch_finds_its_base_by_matching() {
     git(&p, &["add", "."]);
     git(&p, &["commit", "-q", "-m", "version 1"]);
     git(&p, &["branch", "old"]);
-    // The pull below runs at a commit `old` does not descend from.
-    git(&p, &["commit", "-q", "--allow-empty", "-m", "after old"]);
     let newer = change_files("add-login", "two");
     other_push(&state, "add-login", &newer);
     success(&run(&p, &mock, &["change", "pull", "add-login"]));
@@ -5435,8 +5437,35 @@ fn status_entry(p: &Project, mock: &Mock, id: &str) -> Value {
     event(&output)["changes"][0].clone()
 }
 
-// A branch made after a pull keeps the record: its commit is in the new
-// branch's history, so status and push use it (D28, D36).
+/// `git` with the reflog and commit time set to `time`, in Unix seconds.
+fn git_at(p: &Project, time: u64, args: &[&str]) {
+    let output = std::process::Command::new("git")
+        .args(["-c", "user.name=T", "-c", "user.email=t@example.com"])
+        .args(args)
+        .env("GIT_COMMITTER_DATE", format!("@{time} +0000"))
+        .current_dir(&p.dir)
+        .output()
+        .unwrap();
+    assert!(output.status.success(), "git {args:?}: {}", stderr(&output));
+}
+
+fn written_at(p: &Project, id: &str) -> u64 {
+    read_record(p, id).unwrap()["written_at"].as_u64().unwrap()
+}
+
+/// Edits a line of `change.md` in `dir` that no sync in these tests
+/// changes, as a build adds to a change without touching what was synced.
+fn edit_why(dir: &Path) {
+    let path = dir.join("change.md");
+    let text = std::fs::read_to_string(&path).unwrap();
+    let edited = text.replace("People sign in.\n", "People sign in with a passkey.\n");
+    assert_ne!(edited, text);
+    std::fs::write(path, edited).unwrap();
+}
+
+// A branch made after a pull, from the pull's commit, keeps the record, so
+// status and push use it (D28, D36). The branch is made a second after the
+// record, since a creation in the same second falls back (D40).
 #[test]
 fn a_branch_made_after_a_sync_keeps_its_record() {
     let p = checkout();
@@ -5444,20 +5473,55 @@ fn a_branch_made_after_a_sync_keeps_its_record() {
     let state = fresh();
     let mock = store(state.clone(), 50);
     success(&run(&p, &mock, &["change", "push", "add-login"]));
+    git(&p, &["add", "."]);
+    git(&p, &["commit", "-q", "-m", "version 1"]);
+    other_push(&state, "add-login", &change_files("add-login", "two"));
+    success(&run(&p, &mock, &["change", "pull", "add-login"]));
     let head = git(&p, &["rev-parse", "HEAD"]);
     let record = read_record(&p, "add-login").unwrap();
     assert_eq!(
-        (record["branch"].clone(), record["commit"].clone()),
-        (json!("plan"), json!(head))
+        (
+            record["version"].clone(),
+            record["branch"].clone(),
+            record["commit"].clone()
+        ),
+        (json!(2), json!("plan"), json!(head))
     );
-    git(&p, &["switch", "-q", "-c", "build"]);
-    std::fs::write(dir.join("change.md"), change_md("add-login", "edited")).unwrap();
+    let time = written_at(&p, "add-login");
+    git_at(&p, time + 1, &["switch", "-q", "-c", "build"]);
+    assert_eq!(status_entry(&p, &mock, "add-login")["sync"], "synced");
+    // A record without its time, or without the synced text, counts as
+    // none (D40, D41).
+    let saved = read_record(&p, "add-login").unwrap();
+    let path = p.dir.join(".goodflows/changes/add-login.json");
+    for field in ["written_at", "texts"] {
+        let mut partial = saved.clone();
+        partial.as_object_mut().unwrap().remove(field);
+        std::fs::write(&path, partial.to_string()).unwrap();
+        assert_eq!(
+            status_entry(&p, &mock, "add-login")["sync"],
+            "untracked",
+            "{field}"
+        );
+    }
+    std::fs::write(&path, saved.to_string()).unwrap();
+    edit_why(&dir);
 
     let entry = status_entry(&p, &mock, "add-login");
     assert_eq!(
         (entry["sync"].clone(), entry["local_version"].clone()),
-        (json!("ahead"), json!(1))
+        (json!("ahead"), json!(2))
     );
+    // Committing the edit on the branch keeps the record: the copy is
+    // compared with the commit the branch was made from, not HEAD (D41).
+    git(&p, &["add", "-A"]);
+    git(&p, &["commit", "-q", "-m", "build"]);
+    let entry = status_entry(&p, &mock, "add-login");
+    assert_eq!(
+        (entry["sync"].clone(), entry["local_version"].clone()),
+        (json!("ahead"), json!(2))
+    );
+
     // Matching would find no version for the edited copy and refuse.
     let output = run(&p, &mock, &["change", "push", "add-login"]);
     success(&output);
@@ -5466,39 +5530,505 @@ fn a_branch_made_after_a_sync_keeps_its_record() {
         "{}",
         stderr(&output)
     );
-    assert_eq!(pushes(&mock).last().unwrap().json()["base_version"], 1);
+    assert_eq!(pushes(&mock).last().unwrap().json()["base_version"], 2);
     let record = read_record(&p, "add-login").unwrap();
     assert_eq!(
         (record["version"].clone(), record["branch"].clone()),
-        (json!(2), json!("build"))
+        (json!(3), json!("build"))
     );
 }
 
-// A record from another branch whose commit HEAD does not descend from,
-// that has no commit, or whose commit the repository does not know counts
-// as no record: status says untracked and push matches (D28, D36).
+/// Switches to `branch`, writes an edited `change.md` there, and asserts
+/// that status says untracked and push refuses, sending nothing.
+fn assert_no_record(p: &Project, mock: &Mock, dir: &Path, branch: &str) {
+    git(p, &["switch", "-q", branch]);
+    std::fs::write(dir.join("change.md"), change_md("add-login", "edited")).unwrap();
+    let entry = status_entry(p, mock, "add-login");
+    assert_eq!(
+        (entry["sync"].clone(), entry["local_version"].clone()),
+        (json!("untracked"), Value::Null),
+        "{branch}"
+    );
+    let sent = pushes(mock).len();
+    let output = run(p, mock, &["change", "push", "add-login"]);
+    assert_eq!(code(&output), 1, "{branch}: {}", stderr(&output));
+    assert!(
+        stderr(&output).contains("run goodflows change pull add-login"),
+        "{branch}: {}",
+        stderr(&output)
+    );
+    assert_eq!(pushes(mock).len(), sent, "{branch}");
+    git(p, &["checkout", "-q", "--", "."]);
+}
+
+// A branch whose reflog does not show it created after the record, from
+// the record's commit or a descendant, uses no record: one created before
+// it, one created in the same second, one created later from an older
+// commit, and one whose reflog expired (D28, D40).
+#[test]
+fn a_branch_not_created_after_the_record_from_its_commit_falls_back() {
+    let p = checkout();
+    let dir = write_change(&p, "add-login");
+    let state = fresh();
+    let mock = store(state.clone(), 50);
+    let parent = git(&p, &["rev-parse", "HEAD"]);
+    git(&p, &["add", "."]);
+    git(&p, &["commit", "-q", "-m", "version 1"]);
+    git_at(&p, 1_000_000_000, &["branch", "before"]);
+    success(&run(&p, &mock, &["change", "push", "add-login"]));
+    let time = written_at(&p, "add-login");
+    git_at(&p, time, &["branch", "same"]);
+    git_at(&p, time + 1, &["branch", "older", &parent]);
+    git(&p, &["switch", "-q", "older"]);
+    git(&p, &["reset", "-q", "--hard", "plan"]);
+    git_at(&p, time + 1, &["branch", "expired", "plan"]);
+    git(&p, &["switch", "-q", "plan"]);
+
+    // A branch made a second after the record from its commit uses it,
+    // until its creation entry expires and a later commit is the oldest.
+    git(&p, &["switch", "-q", "expired"]);
+    assert_eq!(status_entry(&p, &mock, "add-login")["sync"], "synced");
+    git_at(
+        &p,
+        time + 2,
+        &["commit", "-q", "--allow-empty", "-m", "later"],
+    );
+    let log = p.dir.join(".git/logs/refs/heads/expired");
+    let entries = std::fs::read_to_string(&log).unwrap();
+    let (created, rest) = entries.split_once('\n').unwrap();
+    assert!(created.contains("branch: Created from"), "{created}");
+    std::fs::write(&log, rest).unwrap();
+
+    // A branch made a second after the record from a descendant of its
+    // commit uses it, until it is reset below its creation commit (D41).
+    let later = git(
+        &p,
+        &["commit-tree", "-p", "plan", "-m", "later", "plan^{tree}"],
+    );
+    git_at(&p, time + 1, &["branch", "reset", &later]);
+    git(&p, &["switch", "-q", "reset"]);
+    assert_eq!(status_entry(&p, &mock, "add-login")["sync"], "synced");
+    git(&p, &["reset", "-q", "--hard", "plan"]);
+    // A branch made with no reflog cannot show when it was made (D40).
+    git_at(
+        &p,
+        time + 1,
+        &[
+            "-c",
+            "core.logAllRefUpdates=false",
+            "branch",
+            "unlogged",
+            "plan",
+        ],
+    );
+    assert!(!p.dir.join(".git/logs/refs/heads/unlogged").exists());
+    git(&p, &["switch", "-q", "plan"]);
+
+    for branch in ["before", "same", "older", "expired", "reset", "unlogged"] {
+        assert_no_record(&p, &mock, &dir, branch);
+    }
+    assert_eq!(pushes(&mock).len(), 1);
+    assert_eq!(read_record(&p, "add-login").unwrap()["branch"], "plan");
+}
+
+// A branch made after a push from the record's commit holds the copy from
+// before the push, not the pushed one, so it uses no record: status says
+// untracked and push refuses instead of sending the older copy with the
+// latest base_version. That holds whether the push changed a text file or
+// an artifact, added a file or deleted one, or created the change. A
+// branch that carries the pushed copy keeps the record (D28, D41).
+#[test]
+fn a_branch_holding_its_creation_commits_copy_falls_back() {
+    let p = checkout();
+    let dir = artifact_change(&p);
+    let state = fresh();
+    let (mock, _objects) = stores(&state);
+    git(&p, &["add", "."]);
+    git(&p, &["commit", "-q", "-m", "version 1"]);
+    success(&run(&p, &mock, &["change", "push", "add-login"]));
+
+    // What each push changes on plan before a branch is made from the
+    // commit it was written at.
+    for case in ["text", "artifact", "added", "deleted"] {
+        match case {
+            "text" => std::fs::write(dir.join("change.md"), change_md("add-login", "two")).unwrap(),
+            "artifact" => write_artifact(&dir, "artifacts/login-mockup.png", b"mockup two"),
+            "added" => write_artifact(&dir, "artifacts/new.png", b"new"),
+            _ => std::fs::remove_file(dir.join("artifacts/login-mockup.png")).unwrap(),
+        }
+        success(&run(&p, &mock, &["change", "push", "add-login"]));
+        let record = read_record(&p, "add-login").unwrap();
+        let commit = record["commit"].as_str().unwrap().to_owned();
+        git(&p, &["add", "-A"]);
+        git(&p, &["commit", "-q", "-m", case]);
+        let branch = format!("from-{case}");
+        git_at(
+            &p,
+            written_at(&p, "add-login") + 1,
+            &["branch", &branch, &commit],
+        );
+        git(&p, &["switch", "-q", &branch]);
+        write_artifact(&dir, "artifacts/bug/error.png", b"edited");
+        let entry = status_entry(&p, &mock, "add-login");
+        assert_eq!(
+            (entry["sync"].clone(), entry["local_version"].clone()),
+            (json!("untracked"), Value::Null),
+            "{case}"
+        );
+        let sent = pushes(&mock).len();
+        let output = run(&p, &mock, &["change", "push", "add-login"]);
+        assert_eq!(code(&output), 1, "{case}: {}", stderr(&output));
+        assert!(
+            stderr(&output).contains("run goodflows change pull add-login"),
+            "{case}: {}",
+            stderr(&output)
+        );
+        assert_eq!(pushes(&mock).len(), sent, "{case}");
+        git(&p, &["checkout", "-q", "--", "."]);
+        git(&p, &["switch", "-q", "plan"]);
+    }
+
+    // A change created by the push is missing at the record's commit.
+    let twin = p.dir.join("goodflows/changes/add-twin");
+    write_files(&twin, &change_files("add-twin", "proposed"));
+    success(&run(&p, &mock, &["change", "push", "add-twin"]));
+    let commit = read_record(&p, "add-twin").unwrap()["commit"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    git(&p, &["add", "-A"]);
+    git(&p, &["commit", "-q", "-m", "twin"]);
+    git_at(
+        &p,
+        written_at(&p, "add-twin") + 1,
+        &["branch", "from-missing", &commit],
+    );
+    git(&p, &["switch", "-q", "from-missing"]);
+    assert!(!twin.exists());
+    assert_eq!(status_entry(&p, &mock, "add-twin")["sync"], "untracked");
+    git(&p, &["switch", "-q", "plan"]);
+
+    // A branch made after the push, carrying the pushed copy uncommitted,
+    // keeps the record whatever the push changed and the branch edits.
+    std::fs::write(dir.join("change.md"), change_md("add-login", "three")).unwrap();
+    write_artifact(&dir, "artifacts/login-mockup.png", b"mockup three");
+    std::fs::remove_file(dir.join("artifacts/new.png")).unwrap();
+    write_artifact(&dir, "artifacts/newer.png", b"newer");
+    success(&run(&p, &mock, &["change", "push", "add-login"]));
+    let latest = read_record(&p, "add-login").unwrap()["version"].clone();
+    git_at(
+        &p,
+        written_at(&p, "add-login") + 1,
+        &["switch", "-q", "-c", "build"],
+    );
+    edit_why(&dir);
+    write_artifact(&dir, "artifacts/bug/error.png", b"edited");
+    let entry = status_entry(&p, &mock, "add-login");
+    assert_eq!(
+        (entry["sync"].clone(), entry["local_version"].clone()),
+        (json!("ahead"), latest.clone())
+    );
+    success(&run(&p, &mock, &["change", "push", "add-login"]));
+    assert_eq!(pushes(&mock).last().unwrap().json()["base_version"], latest);
+}
+
+/// Runs `goodflows` from `lib/` under the checkout, naming its config.
+fn run_in_lib(p: &Project, mock: &Mock, args: &[&str]) -> Output {
+    std::fs::create_dir_all(p.dir.join("lib")).unwrap();
+    let config = p.dir.join("goodflows.toml");
+    p.command()
+        .current_dir(p.dir.join("lib"))
+        .env("GOODFLOWS_URL", &mock.url)
+        .env("GOODFLOWS_API_KEY", "sk_test")
+        .arg("--config")
+        .arg(config)
+        .args(args)
+        .output()
+        .unwrap()
+}
+
+/// Asserts that status says `add-login` is untracked and push refuses,
+/// sending nothing, from the top level and from `lib/`.
+fn assert_untracked_everywhere(p: &Project, mock: &Mock, case: &str) {
+    for in_lib in [false, true] {
+        let runner = if in_lib { run_in_lib } else { run };
+        let output = runner(p, mock, &["--json", "change", "status", "add-login"]);
+        success(&output);
+        let entry = event(&output)["changes"][0].clone();
+        assert_eq!(
+            (entry["sync"].clone(), entry["local_version"].clone()),
+            (json!("untracked"), Value::Null),
+            "{case}, in lib: {in_lib}"
+        );
+        let sent = pushes(mock).len();
+        let output = runner(p, mock, &["change", "push", "add-login"]);
+        assert_eq!(code(&output), 1, "{case}: {}", stderr(&output));
+        assert!(
+            stderr(&output).contains("run goodflows change pull add-login"),
+            "{case}: {}",
+            stderr(&output)
+        );
+        assert_eq!(pushes(mock).len(), sent, "{case}, in lib: {in_lib}");
+    }
+}
+
+// A branch made after a sync that changed only change.md, from a commit
+// without the synced copy, that edits change.md too, lacks the sync's
+// lines: merging the synced text into it does not give it back, so it
+// uses no record, from the top level and from a subdirectory. The same
+// holds for a checkout whose files git wrote with CRLF line endings
+// (`* text eol=crlf`), compared after git's filters (D41).
+#[test]
+fn a_stale_branch_editing_what_the_sync_changed_falls_back() {
+    let p = checkout();
+    let dir = write_change(&p, "add-login");
+    write_artifact(&dir, "artifacts/login-mockup.png", b"mockup\none\n");
+    let state = fresh();
+    let (mock, _objects) = stores(&state);
+    git(&p, &["add", "."]);
+    git(&p, &["commit", "-q", "-m", "version 1"]);
+    success(&run(&p, &mock, &["change", "push", "add-login"]));
+    let commit = git(&p, &["rev-parse", "HEAD"]);
+
+    // The sync changes only change.md.
+    std::fs::write(dir.join("change.md"), change_md("add-login", "two")).unwrap();
+    success(&run(&p, &mock, &["change", "push", "add-login"]));
+    let latest = read_record(&p, "add-login").unwrap()["version"].clone();
+    assert_eq!(latest, 2);
+    git(&p, &["commit", "-q", "-am", "version 2"]);
+    git_at(
+        &p,
+        written_at(&p, "add-login") + 1,
+        &["branch", "stale", &commit],
+    );
+    git(&p, &["switch", "-q", "stale"]);
+    assert_eq!(
+        std::fs::read_to_string(dir.join("change.md")).unwrap(),
+        change_md("add-login", "proposed")
+    );
+    // An edit to another line, and one to the line the sync changed.
+    edit_why(&dir);
+    assert_untracked_everywhere(&p, &mock, "another line");
+    std::fs::write(dir.join("change.md"), change_md("add-login", "edited")).unwrap();
+    assert_untracked_everywhere(&p, &mock, "the synced line");
+    // A line added right after the line the sync changed.
+    let next = change_md("add-login", "proposed") + "A later note.\n";
+    std::fs::write(dir.join("change.md"), next).unwrap();
+    assert_untracked_everywhere(&p, &mock, "next to the synced line");
+    git(&p, &["checkout", "-q", "--", "."]);
+    git(&p, &["switch", "-q", "plan"]);
+
+    // Git writes every file with CRLF; the sync changes only an artifact.
+    std::fs::write(p.dir.join(".gitattributes"), "* text eol=crlf\n").unwrap();
+    git(&p, &["add", ".gitattributes"]);
+    git(&p, &["commit", "-q", "-m", "crlf"]);
+    let commit = git(&p, &["rev-parse", "HEAD"]);
+    success(&run(&p, &mock, &["change", "pull", "add-login"]));
+    write_artifact(&dir, "artifacts/login-mockup.png", b"mockup\nthree\n");
+    success(&run(&p, &mock, &["change", "push", "add-login"]));
+    git(&p, &["commit", "-q", "-am", "version 3"]);
+    git_at(
+        &p,
+        written_at(&p, "add-login") + 1,
+        &["branch", "crlf", &commit],
+    );
+    git(&p, &["switch", "-q", "crlf"]);
+    std::fs::remove_dir_all(&dir).unwrap();
+    git(&p, &["checkout", "-q", "--", "goodflows"]);
+    let written = std::fs::read(dir.join("artifacts/login-mockup.png")).unwrap();
+    assert_eq!(written, b"mockup\r\none\r\n");
+    assert!(std::fs::read_to_string(dir.join("change.md"))
+        .unwrap()
+        .contains("\r\n"));
+    assert_untracked_everywhere(&p, &mock, "crlf");
+}
+
+// A branch made after a pull that adds a line right after the line the
+// pull changed still holds that change, so it keeps the record: status
+// says ahead and push sends the record's base (D28, D41).
+#[test]
+fn a_branch_editing_next_to_what_a_pull_changed_keeps_its_record() {
+    let p = checkout();
+    let dir = write_change(&p, "add-login");
+    let state = fresh();
+    let mock = store(state.clone(), 50);
+    success(&run(&p, &mock, &["change", "push", "add-login"]));
+    git(&p, &["add", "."]);
+    git(&p, &["commit", "-q", "-m", "version 1"]);
+    other_push(&state, "add-login", &change_files("add-login", "two"));
+    success(&run(&p, &mock, &["change", "pull", "add-login"]));
+    git_at(
+        &p,
+        written_at(&p, "add-login") + 1,
+        &["switch", "-q", "-c", "build"],
+    );
+    let path = dir.join("change.md");
+    let text = std::fs::read_to_string(&path).unwrap();
+    assert!(text.ends_with("\n\ntwo\n"), "{text}");
+    std::fs::write(&path, text + "A later note.\n").unwrap();
+
+    let entry = status_entry(&p, &mock, "add-login");
+    assert_eq!(
+        (entry["sync"].clone(), entry["local_version"].clone()),
+        (json!("ahead"), json!(2))
+    );
+    success(&run(&p, &mock, &["change", "push", "add-login"]));
+    assert_eq!(pushes(&mock).last().unwrap().json()["base_version"], 2);
+}
+
+/// As [`edit_why`], for a `change.md` with CRLF line endings.
+fn edit_why_crlf(dir: &Path) {
+    let path = dir.join("change.md");
+    let text = std::fs::read_to_string(&path).unwrap();
+    let edited = text.replace("People sign in.\r\n", "People sign in with a passkey.\r\n");
+    assert_ne!(edited, text);
+    std::fs::write(path, edited).unwrap();
+}
+
+// On a checkout where git writes CRLF (`* text eol=crlf`), a branch made
+// after a sync that edits another line keeps the record, committed or
+// not, while a stale branch made from the record's commit making the same
+// edit falls back: line endings are compared as LF (D41).
+#[test]
+fn a_crlf_checkout_keeps_the_record_after_a_sync() {
+    let p = checkout();
+    std::fs::write(p.dir.join(".gitattributes"), "* text eol=crlf\n").unwrap();
+    let dir = write_change(&p, "add-login");
+    let state = fresh();
+    let mock = store(state.clone(), 50);
+    git(&p, &["add", "."]);
+    git(&p, &["commit", "-q", "-m", "version 1"]);
+    std::fs::remove_dir_all(&dir).unwrap();
+    git(&p, &["checkout", "-q", "--", "goodflows"]);
+    let crlf = |note| change_md("add-login", note).replace('\n', "\r\n");
+    assert_eq!(
+        std::fs::read_to_string(dir.join("change.md")).unwrap(),
+        crlf("proposed")
+    );
+    success(&run(&p, &mock, &["change", "push", "add-login"]));
+    let commit = git(&p, &["rev-parse", "HEAD"]);
+
+    // The plan's sync changes one line and stays uncommitted.
+    std::fs::write(dir.join("change.md"), crlf("two")).unwrap();
+    success(&run(&p, &mock, &["change", "push", "add-login"]));
+    let time = written_at(&p, "add-login");
+    git_at(&p, time + 1, &["branch", "stale", &commit]);
+    git_at(&p, time + 1, &["switch", "-q", "-c", "build"]);
+    edit_why_crlf(&dir);
+    for committed in [false, true] {
+        if committed {
+            git(&p, &["commit", "-q", "-am", "build"]);
+        }
+        let entry = status_entry(&p, &mock, "add-login");
+        assert_eq!(
+            (entry["sync"].clone(), entry["local_version"].clone()),
+            (json!("ahead"), json!(2)),
+            "committed: {committed}"
+        );
+    }
+
+    git(&p, &["switch", "-q", "stale"]);
+    assert_eq!(
+        std::fs::read_to_string(dir.join("change.md")).unwrap(),
+        crlf("proposed")
+    );
+    edit_why_crlf(&dir);
+    assert_untracked_everywhere(&p, &mock, "stale crlf");
+    git(&p, &["checkout", "-q", "--", "."]);
+
+    git(&p, &["switch", "-q", "build"]);
+    success(&run(&p, &mock, &["change", "push", "add-login"]));
+    assert_eq!(pushes(&mock).last().unwrap().json()["base_version"], 2);
+}
+
+// A branch made after a push whose commit lacks the change directory, as
+// when the plan never committed it, keeps the record once it edits a text
+// file: there is no older copy at that commit to hold (D28, D41).
+#[test]
+fn a_branch_from_a_commit_without_the_change_keeps_its_record() {
+    let p = checkout();
+    let dir = write_change(&p, "add-login");
+    let state = fresh();
+    let mock = store(state.clone(), 50);
+    success(&run(&p, &mock, &["change", "push", "add-login"]));
+    let commit = read_record(&p, "add-login").unwrap()["commit"].clone();
+    assert_eq!(commit, json!(git(&p, &["rev-parse", "HEAD"])));
+    let tree = git(&p, &["ls-tree", "-r", "--name-only", "HEAD"]);
+    assert!(!tree.contains("goodflows/"), "{tree}");
+    git_at(
+        &p,
+        written_at(&p, "add-login") + 1,
+        &["switch", "-q", "-c", "build"],
+    );
+    edit_why(&dir);
+
+    let entry = status_entry(&p, &mock, "add-login");
+    assert_eq!(
+        (entry["sync"].clone(), entry["local_version"].clone()),
+        (json!("ahead"), json!(1))
+    );
+    success(&run(&p, &mock, &["change", "push", "add-login"]));
+    assert_eq!(pushes(&mock).last().unwrap().json()["base_version"], 1);
+}
+
+// A detached HEAD never uses the record, even one written detached (D28).
+#[test]
+fn a_detached_head_never_uses_the_record() {
+    let p = checkout();
+    let dir = write_change(&p, "add-login");
+    let state = fresh();
+    let mock = store(state.clone(), 50);
+    git(&p, &["add", "."]);
+    git(&p, &["commit", "-q", "-m", "version 1"]);
+    success(&run(&p, &mock, &["change", "push", "add-login"]));
+    git(&p, &["switch", "-q", "--detach"]);
+    // Matching finds version 1 and writes a record on the detached HEAD.
+    let output = run(&p, &mock, &["--json", "change", "push", "add-login"]);
+    success(&output);
+    assert_eq!(event(&output)["status"], "unchanged");
+    assert_eq!(read_record(&p, "add-login").unwrap()["branch"], Value::Null);
+    std::fs::write(dir.join("change.md"), change_md("add-login", "edited")).unwrap();
+    let entry = status_entry(&p, &mock, "add-login");
+    assert_eq!(
+        (entry["sync"].clone(), entry["local_version"].clone()),
+        (json!("untracked"), Value::Null)
+    );
+    let output = run(&p, &mock, &["change", "push", "add-login"]);
+    assert_eq!(code(&output), 1, "{}", stderr(&output));
+    assert!(
+        stderr(&output).contains("run goodflows change pull add-login"),
+        "{}",
+        stderr(&output)
+    );
+    assert_eq!(state.lock().unwrap().changes["add-login"].len(), 1);
+}
+
+// On a branch made a second after the record from its commit, a record
+// with no commit, a commit the repository lacks or one that is not a SHA
+// counts as no record: status says untracked and push matches (D28, D36,
+// D39).
 #[test]
 fn a_record_head_does_not_descend_from_counts_as_none() {
     let p = checkout();
     let dir = write_change(&p, "add-login");
     let state = fresh();
     let mock = store(state.clone(), 50);
-    git(&p, &["branch", "other"]);
     git(&p, &["add", "."]);
     git(&p, &["commit", "-q", "-m", "version 1"]);
     success(&run(&p, &mock, &["change", "push", "add-login"]));
     let plan_head = git(&p, &["rev-parse", "HEAD"]);
     assert_eq!(read_record(&p, "add-login").unwrap()["commit"], plan_head);
+    let time = written_at(&p, "add-login");
+    git_at(&p, time + 1, &["branch", "other", &plan_head]);
+    git(&p, &["switch", "-q", "other"]);
+    // With its own commit the record serves this branch.
+    assert_eq!(status_entry(&p, &mock, "add-login")["sync"], "synced");
     let edited = change_md("add-login", "edited");
     std::fs::write(dir.join("change.md"), &edited).unwrap();
     assert_eq!(status_entry(&p, &mock, "add-login")["sync"], "ahead");
-    git(&p, &["stash", "-q"]);
-    git(&p, &["switch", "-q", "other"]);
-    write_change(&p, "add-login");
-    std::fs::write(dir.join("change.md"), &edited).unwrap();
 
     let missing = "0123456789abcdef0123456789abcdef01234567";
-    for commit in [Some(plan_head.as_str()), None, Some(missing), Some("--all")] {
+    for commit in [None, Some(missing), Some("--all")] {
         set_record_commit(&p, "add-login", commit);
         let entry = status_entry(&p, &mock, "add-login");
         assert_eq!(
@@ -5519,7 +6049,6 @@ fn a_record_head_does_not_descend_from_counts_as_none() {
     // On the branch that wrote it, a record without a commit still counts.
     set_record_commit(&p, "add-login", None);
     git(&p, &["checkout", "-q", "--", "."]);
-    std::fs::remove_dir_all(&dir).unwrap();
     git(&p, &["switch", "-q", "plan"]);
     assert_eq!(status_entry(&p, &mock, "add-login")["sync"], "synced");
 }

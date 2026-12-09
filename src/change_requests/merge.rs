@@ -70,6 +70,49 @@ fn lines(text: &str) -> Vec<&str> {
     text.split_inclusive('\n').collect()
 }
 
+/// Lines of context a change of [`holds_changes`] is found with.
+const CONTEXT: usize = 3;
+
+/// Whether `local` demonstrably holds every change that took `base` to
+/// `latest`, whatever else it changed. A change holds when its new lines,
+/// with the lines of `latest` before them or after them, appear in
+/// `local` and nowhere in `base` (for a deletion, the lines around it
+/// joined), and its old lines with one line around them appear in `local`
+/// fewer times than in `base`.
+pub fn holds_changes(base: &str, local: &str, latest: &str) -> bool {
+    // The start and end of the text, so a change there has context.
+    let bounded = |text| {
+        let mut out = vec!["\0start\n"];
+        out.extend(lines(text));
+        out.push("\0end\n");
+        out
+    };
+    let (o, a, b) = (bounded(base), bounded(local), bounded(latest));
+    let count = |x: &[&str], block: &[&str]| x.windows(block.len()).filter(|w| *w == block).count();
+    let fresh = |block: &[&str]| count(&o, block) == 0 && count(&a, block) > 0;
+    let mb = matched(&o, &b);
+    let pairs: Vec<(usize, usize)> = mb
+        .iter()
+        .enumerate()
+        .filter_map(|(i, j)| j.map(|j| (i, j)))
+        .collect();
+    pairs.windows(2).all(|pair| {
+        let ((oi, bi), (oj, bj)) = (pair[0], pair[1]);
+        if oj == oi + 1 && bj == bi + 1 {
+            return true;
+        }
+        let new = &b[bi + 1..bj];
+        let before = &b[(bi + 1).saturating_sub(CONTEXT)..=bi];
+        let after = &b[bj..(bj + CONTEXT).min(b.len())];
+        let found = if new.is_empty() {
+            fresh(&[before, after].concat())
+        } else {
+            fresh(&[before, new].concat()) || fresh(&[new, after].concat())
+        };
+        found && count(&a, &o[oi..=oj]) < count(&o, &o[oi..=oj])
+    })
+}
+
 /// Writes the merge of one unstable region; true when it conflicted.
 fn resolve(o: &[&str], a: &[&str], b: &[&str], label: &str, out: &mut String) -> bool {
     if a == o {
@@ -266,6 +309,33 @@ mod tests {
         ] {
             assert!(!has_markers(text), "{text:?}");
         }
+    }
+
+    #[test]
+    fn holds_changes_needs_every_change_with_its_context() {
+        let latest = "a\nb\nC\nd\ne\nf\ng\n";
+        // The change, and the change with a line added right after it.
+        assert!(holds_changes(BASE, latest, latest));
+        assert!(holds_changes(BASE, "a\nb\nC\nnew\nd\ne\nf\ng\n", latest));
+        // The base edited elsewhere, or on the changed line.
+        assert!(!holds_changes(BASE, "a\nb\nc\nd\nE\nf\ng\n", latest));
+        assert!(!holds_changes(BASE, "a\nb\nX\nd\ne\nf\ng\n", latest));
+        // The new line with its context, but the old line still in place.
+        let copied = "a\nb\nc\nd\ne\nf\ng\nC\nd\ne\nf\n";
+        assert!(!holds_changes(BASE, copied, latest));
+        // A change whose lines and context the base already has elsewhere.
+        let twice = "x\ny\ny\nx\nx\ny\ny\n";
+        assert!(!holds_changes(twice, "x\ny\ny\n", "x\ny\ny\n"));
+        // Only one of two changes (`C`, and `g` deleted).
+        let two = "a\nb\nC\nd\ne\nf\n";
+        assert!(holds_changes(BASE, "A\nb\nC\nd\ne\nf\n", two));
+        assert!(!holds_changes(BASE, latest, two));
+        // An edit inside the context of a deletion is ambiguous.
+        assert!(!holds_changes(BASE, "a\nb\nC\nd\nE\nf\n", two));
+        // A deletion holds once the lines around it are joined.
+        let deleted = "a\nb\nc\nd\nf\ng\n";
+        assert!(holds_changes(BASE, "A\nb\nc\nd\nf\ng\n", deleted));
+        assert!(!holds_changes(BASE, "A\nb\nc\nd\ne\nf\ng\n", deleted));
     }
 
     #[test]
