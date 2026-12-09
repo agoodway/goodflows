@@ -1,7 +1,6 @@
 ---
-format: goodflows-change/1
+format: goodflows-change/2
 id: add-multipart-cache-uploads
-status: approved
 size: small
 door: two_way
 capabilities: [remote-cache]

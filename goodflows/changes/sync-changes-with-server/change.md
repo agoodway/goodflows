@@ -1,7 +1,6 @@
 ---
-format: goodflows-change/1
+format: goodflows-change/2
 id: sync-changes-with-server
-status: approved
 size: project
 door: one_way
 capabilities: [stored-changes, change-validation, goodflows-changes, change-requests]
@@ -178,7 +177,7 @@ decisions:
     rejected: ["one record per branch, which Q16 rejected"]
   - id: D29
     question: What does a version-0 record hold?
-    answer: "After change new writes templates, the record holds the templates' SHA-256, so a later pull overwrites a template still unchanged instead of merging it. A directory that existed before change new is recorded with no files. status reports any version-0 copy that has files as ahead"
+    answer: "After change new writes templates, the record holds the templates' SHA-256, so a later pull overwrites a template still unchanged instead of merging it. A directory that existed before change new is recorded with no files. status counts any version-0 copy that has files as locally edited (D33)"
     by: agent
     why: "A change written first in the dashboard editor would otherwise put conflict markers in every untouched template"
     rejected: []
@@ -200,6 +199,24 @@ decisions:
     by: agent
     why: "Two writers to the record could leave it naming a version the directory does not match, and the next push would send the wrong base"
     rejected: []
+  - id: D33
+    question: Which sync state does status report for a version-0 copy that has files?
+    answer: "It counts as having local edits, so it is ahead while the server has no version and diverged once the server has one"
+    by: agent
+    why: "Found while building: D29 said ahead whatever the server held, but once someone else stores version 1 the copy is both edited and behind, and push merges it as D13 says"
+    rejected: ["ahead even when the server has a version"]
+  - id: D34
+    question: What does status do when the changes list answers 404?
+    answer: "It probes the change requests list as change list does, and says the server does not store changes yet when that answers"
+    by: agent
+    why: "Found while building: status reads the same list route as change list, and a 404 there means the same thing"
+    rejected: []
+  - id: D35
+    question: What do the commands do with a sync record that is not valid JSON or names another change?
+    answer: "push, status and a pull without --force into a directory with files exit 1 naming the record and saying to delete it, changing nothing. change new replaces it and change delete removes it"
+    by: agent
+    why: "Found while building: guessing the base from a broken record could push over newer work, and the commands that write a record never need to read one"
+    rejected: ["treat it as no record"]
 links:
   threads: ["https://ampcode.com/threads/T-01a247d3-57a7-72de-aed3-6517c67221e3"]
 left_to_builder:

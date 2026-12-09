@@ -10,7 +10,9 @@ mod api;
 mod changes;
 mod git;
 pub(crate) mod markdown;
+mod merge;
 mod stored;
+mod sync;
 pub(crate) mod verify_run;
 
 use crate::config::Reporting;

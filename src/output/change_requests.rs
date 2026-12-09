@@ -54,6 +54,8 @@ pub fn renders(kind: &str) -> bool {
             | "change_pull"
             | "change_versions"
             | "change_delete"
+            | "change_status"
+            | "change_new"
             | "project_events"
             | "merge_lease"
             | "merge_resolution"
@@ -197,6 +199,16 @@ pub fn render(event: &Value, out: &mut impl Write) -> Result<()> {
                 )?;
             }
         }
+        "change_push" if matches!(event["status"].as_str(), Some("merged" | "conflicted")) => {
+            writeln!(
+                out,
+                "Version {} of {} was pushed meanwhile; merged it into {} and pushed nothing",
+                s(&event["latest_version"]),
+                s(&event["id"]),
+                s(&event["dir"])
+            )?;
+            conflicts(event, out)?;
+        }
         "change_push" => {
             let unchanged = event["status"] == "unchanged";
             write!(
@@ -213,7 +225,12 @@ pub fn render(event: &Value, out: &mut impl Write) -> Result<()> {
             if !unchanged && !event["replaced_version"].is_null() {
                 write!(out, "; replaced version {}", s(&event["replaced_version"]))?;
             }
-            writeln!(out, " (status {})", s(&event["change"]["status"]))?;
+            writeln!(
+                out,
+                " (state {}, {})",
+                reported(&event["change"], "state", s),
+                reported(&event["change"], "approved_version", approval)
+            )?;
             if unchanged {
                 // The kept version keeps the provenance of the push that made it.
                 writeln!(
@@ -245,10 +262,15 @@ pub fn render(event: &Value, out: &mut impl Write) -> Result<()> {
             for change in &changes {
                 writeln!(
                     out,
-                    "{}  {}  v{}  {}  {}",
+                    "{}  {}  {}  {}  {}  {}",
                     s(&change["change_id"]),
-                    s(&change["status"]),
-                    s(&change["version"]),
+                    reported(change, "state", s),
+                    reported(change, "title", s),
+                    if change["version"].is_null() {
+                        "no version".to_owned()
+                    } else {
+                        format!("v{}", s(&change["version"]))
+                    },
                     s(&change["last_pushed_at"]),
                     linked(&change["change_requests"])
                 )?;
@@ -276,11 +298,37 @@ pub fn render(event: &Value, out: &mut impl Write) -> Result<()> {
             let v = event;
             writeln!(
                 out,
-                "{} version {}{}  {}",
+                "{}  {}  state {}",
                 s(&event["id"]),
+                reported(v, "title", s),
+                reported(v, "state", s)
+            )?;
+            writeln!(
+                out,
+                "Approved: {}",
+                reported(v, "approved_version", approval)
+            )?;
+            if v["version"].is_null() {
+                writeln!(out, "No content yet: no version was pushed")?;
+                writeln!(out, "Change requests: {}", linked(&v["change_requests"]))?;
+                return Ok(());
+            }
+            writeln!(
+                out,
+                "Version {}{}: {}, {}, {}",
                 s(&v["version"]),
                 if v["latest"] == true { " (latest)" } else { "" },
-                s(&v["status"])
+                reported(v, "approved", |a| if a == true {
+                    "approved".into()
+                } else {
+                    "not approved".into()
+                }),
+                reported(v, "archived", |a| if a == true {
+                    "archived".into()
+                } else {
+                    "not archived".into()
+                }),
+                validity(v)
             )?;
             writeln!(
                 out,
@@ -316,7 +364,22 @@ pub fn render(event: &Value, out: &mut impl Write) -> Result<()> {
             }
         }
         "change_pull" => {
-            if event["written"] == true {
+            if event["version"].is_null() {
+                writeln!(
+                    out,
+                    "Stored change {} has no version; dropped its sync record and wrote nothing",
+                    s(&event["id"])
+                )?;
+            } else if event["status"] != "written" {
+                writeln!(
+                    out,
+                    "Merged version {} of {} into {}",
+                    s(&event["version"]),
+                    s(&event["id"]),
+                    s(&event["dir"])
+                )?;
+                conflicts(event, out)?;
+            } else if event["written"] == true {
                 writeln!(
                     out,
                     "Wrote version {} of {} to {} ({} files)",
@@ -342,14 +405,58 @@ pub fn render(event: &Value, out: &mut impl Write) -> Result<()> {
             for v in event["versions"].as_array().into_iter().flatten() {
                 writeln!(
                     out,
-                    "v{}  {}  {}{}",
+                    "v{}  {}  {}  {}{}{}{}",
                     s(&v["version"]),
                     s(&v["pushed_at"]),
                     provenance(&v["source"]),
+                    validity(v),
+                    if v["approved"] == true {
+                        "  approved"
+                    } else {
+                        ""
+                    },
+                    if v["archived"] == true {
+                        "  archived"
+                    } else {
+                        ""
+                    },
                     if v["latest"] == true { "  latest" } else { "" }
                 )?;
             }
         }
+        "change_status" => {
+            let changes = event["changes"].as_array().cloned().unwrap_or_default();
+            if changes.is_empty() {
+                writeln!(out, "No changes under goodflows/changes/")?;
+            }
+            for c in &changes {
+                writeln!(
+                    out,
+                    "{}  {}  state {}  {}  {}  {}  {}  local v{} latest v{}",
+                    s(&c["id"]),
+                    s(&c["sync"]),
+                    reported(c, "state", s),
+                    reported(c, "title", s),
+                    reported(c, "assignee", |a| match a {
+                        Value::Null => "unassigned".to_owned(),
+                        a if a["email"].is_string() => s(&a["email"]),
+                        a => s(&a["user_id"]),
+                    }),
+                    validity(c),
+                    reported(c, "approved_version", approval),
+                    s(&c["local_version"]),
+                    s(&c["latest_version"])
+                )?;
+            }
+        }
+        "change_new" => writeln!(
+            out,
+            "Created change {} ({}) in {} and wrote its draft to {}",
+            s(&event["id"]),
+            s(&event["title"]),
+            s(&event["state"]),
+            s(&event["dir"])
+        )?,
         "change_delete" => writeln!(
             out,
             "Deleted stored change {} and every version",
@@ -490,6 +597,57 @@ fn provenance(source: &Value) -> String {
             "clean"
         }
     )
+}
+
+/// A field of `object` as `show` renders it, or `not reported` when the
+/// server left it out.
+fn reported(object: &Value, key: &str, show: impl Fn(&Value) -> String) -> String {
+    object
+        .get(key)
+        .map_or_else(|| "not reported".to_owned(), show)
+}
+
+fn approval(version: &Value) -> String {
+    match version {
+        Value::Null => "no approval stands".to_owned(),
+        v => format!("version {} approved", s(v)),
+    }
+}
+
+/// `valid`, or a version's `validation.valid`, as valid, invalid, not
+/// validated, or not reported.
+fn validity(v: &Value) -> String {
+    let valid = match (v.get("valid"), v.get("validation")) {
+        (Some(valid), _) => valid,
+        (None, Some(validation)) => &validation["valid"],
+        (None, None) => return "validity not reported".to_owned(),
+    };
+    match valid {
+        Value::Bool(true) => "valid",
+        Value::Bool(false) => "invalid",
+        _ => "not validated",
+    }
+    .to_owned()
+}
+
+/// The conflicted files of a merge, or that none conflicted.
+fn conflicts(event: &Value, out: &mut impl Write) -> Result<()> {
+    if event["conflicted"]
+        .as_array()
+        .is_some_and(|c| !c.is_empty())
+    {
+        writeln!(
+            out,
+            "Conflicted, with conflict markers: {}; resolve each and remove the marker lines",
+            list(&event["conflicted"])
+        )?;
+    } else {
+        writeln!(out, "No file conflicted; review the merge")?;
+    }
+    if event["type"] == "change_push" {
+        writeln!(out, "Then push again to store it")?;
+    }
+    Ok(())
 }
 
 /// The numbers of the change requests that link a stored change.

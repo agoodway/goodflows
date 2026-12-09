@@ -263,12 +263,12 @@ enum Commands {
         #[command(subcommand)]
         command: schema::Command,
     },
-    /// Check goodflows changes (goodflows/changes/<id>/), record them as verified, and archive them into goodflows/specs/
+    /// Check goodflows changes (goodflows/changes/<id>/), sync them with the GoodFlows server, record them as verified, and archive them into goodflows/specs/
     #[command(after_help = "Examples:
   goodflows change validate                  # every change under goodflows/changes/
   goodflows change validate add-login --json # one change's errors and warnings as JSON
-  goodflows change verified add-login        # record what the verified build looks like
-  goodflows change archive add-login         # merge an approved, verified change's deltas and archive it")]
+  goodflows change status                    # which local changes are in step with the server
+  goodflows change archive add-login         # merge a started, verified change's deltas and archive it")]
     Change {
         #[command(subcommand)]
         command: change_requests::ChangeCommand,

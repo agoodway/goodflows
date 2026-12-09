@@ -43,7 +43,7 @@ match for a misspelled job.
 
 `goodflows list` and `goodflows list --workflows` show the names that exist.
 
-## Errors from `cr`, `features`, `policy` and `events`
+## Errors from `cr`, `features`, `policy`, `events` and stored `change` commands
 
 These commands have no codes of their own. Their `error` event has one of
 these codes:
@@ -51,7 +51,7 @@ these codes:
 | `code` | Exit | Meaning |
 |---|---|---|
 | `usage` | `2` | The arguments did not parse or do not go together, such as `--env cannot be used with cr commands`, `--state cannot be used with cr tasks done`, `--base` with `--no-fetch`, a `cr answer` value other than `approve`, `reject`, `request_change` or `choose`, `cr reapply` with no item id and no `--untouched`, with both, with more than 200 ids or with an id named twice, or `cr webhooks add` with stdin that is a terminal, empty, more than one non-empty line, not UTF-8, or longer than 64 KiB |
-| `missing_config`, `config_parse`, `config_invalid` | `2` | The config, as for a run. `cr validate` and `features validate` read no config |
+| `missing_config`, `config_parse`, `config_invalid` | `2` | The config, as for a run. `cr validate`, `features validate`, `change validate`, `change verified` and `change archive --local` read no config |
 | `runtime` | `1` | Everything else: no `[reporting]` block, `GOODFLOWS_URL` or `GOODFLOWS_API_KEY` unset, a file that fails its checks, a git failure, or an error from the server |
 
 `cr wait` exits `75` when `--timeout` passes before the verdict reaches a
@@ -136,15 +136,15 @@ the same as one `schema` event with `template`, `fields`, `body`,
 `goodflows skills install` writes a block pointing at it into the
 project's `AGENTS.md`, and into `CLAUDE.md` for Claude Code.
 
-## Goodflows changes: `goodflows-change/1`
+## Goodflows changes: `goodflows-change/2`
 
 A change is planned before code in `goodflows/changes/<id>/` (`<id>` is
 1-64 characters of a-z, 0-9 and -) and linked with `cr open --change <id>`.
 It holds every decision the builder cannot make alone, and nothing else:
 
 - `change.md`: YAML front matter with these required keys, then prose (why,
-  context, the approaches considered). `format: goodflows-change/1`; `id`
-  (the directory name); `status` (`proposed`, `approved` or `archived`);
+  context, the approaches considered). `format: goodflows-change/2`; `id`
+  (the directory name);
   `size` (`small` or `project`); `door` (`one_way` or `two_way`);
   `capabilities` (the capability names it has deltas for); `depends_on`
   (change ids: this change is written against the specs as they leave
@@ -162,6 +162,14 @@ It holds every decision the builder cannot make alone, and nothing else:
   such as `007`, quoted or not. A thread is an `https` URL with no user
   name, query or fragment, already in normalized form (lowercase host, no
   default port, a path), listed once. `links` with no value is an error; leave the key out instead.
+  There is no `status` key: the GoodFlows server holds each change, and
+  the server's state is the change's status, such as `backlog`,
+  `ready_for_agent`, `in_progress` or `done`, along with the version a
+  person approved. `change status` and `change show` print both.
+  `change validate` and `change push` refuse a `status` key, and a
+  `format` other than `goodflows-change/2`, with `drop status and set
+  format: goodflows-change/2`. Archived directories
+  keep the format they were archived with.
 - `specs/<capability>/spec.md`: a delta with `## ADDED Requirements`,
   `## MODIFIED Requirements`, `## REMOVED Requirements` (each holding
   `### Requirement: <name>` blocks) and `## RENAMED Requirements` (pairs of
@@ -208,11 +216,11 @@ the text of requirements already in the delta where that text comes from
 `by: agent` decisions or `left_to_builder`, or says nothing about a
 behavior the code needs, without changing a goal or anti-goal; it records
 each edit as a `by: agent` decision whose `why` starts with "Found while
-building:" and keeps `status: approved`. Adding, removing or renaming a
+building:", and the change stays approved. Adding, removing or renaming a
 requirement, editing `qa-scenarios.md` (every added or modified
 requirement needs a Must scenario there), or changing what a `by: user`
-decision, a goal or an anti-goal says goes back to the user, and the
-change is `proposed` until they approve it again.
+decision, a goal or an anti-goal says goes back to the user, who approves
+the change again.
 
 `goodflows change verified <id> [--base <rev>]` runs once the code has been
 verified against the change. It writes
@@ -227,16 +235,52 @@ An existing file keeps its `open` list and its body, the verification
 summary; a new one starts with `open: []`. `change validate` checks the
 file's format when it exists.
 
-`goodflows change archive <id>` archives an `approved` change that
+`goodflows change archive <id>` archives a change that the server says is
+`in_progress` or `in_review`, or `done` with no archived version, that
 validates, has no active dependency, and has a `verification.md` with
 nothing `open` whose delta hashes and changed files still match the
-checkout; otherwise it lists each mismatch. Archive in the change's
-branch, before it merges, so the merged code and `goodflows/specs/` agree.
-It applies RENAMED, REMOVED, MODIFIED and then ADDED
-requirements to `goodflows/specs/`, drops the `Refs:` lines, sets
-`status: archived` and moves the change to
+checkout; otherwise it lists each mismatch. It does not check whether the
+local copy is synced. Archive in the change's branch, before it merges, so
+the merged code and `goodflows/specs/` agree. It applies RENAMED, REMOVED,
+MODIFIED and then ADDED requirements to `goodflows/specs/`, drops the
+`Refs:` lines, writes no `status` line and moves the change to
 `goodflows/changes/archive/<UTC date>-<id>/`. On any problem it changes
-nothing. No `change` command needs an API key or `goodflows.toml`.
+nothing. `change archive <id> --local` skips the server's state, sends
+no request and needs no API key or `goodflows.toml`, as `change validate`
+and `change verified` do.
+
+### Stored changes
+
+The GoodFlows server holds the authoritative copy of each change; the
+files in `goodflows/changes/<id>/` are a working copy. These commands use
+the config's `[reporting]` project, URL and key, as `cr` does:
+
+- `change new <id> --title <text>` creates the change on the server in
+  `backlog` and writes a template `change.md` and `qa-scenarios.md`, or,
+  when the directory already exists, leaves its files as they are.
+  `change_exists` exits `1` and writes nothing.
+- `change push <id>` sends the files as a new version with the version
+  they came from. When someone else pushed a newer version, push merges
+  it into the local files three ways and exits `1` with `status` `merged`
+  or `conflicted`, pushing nothing; review the merge, resolve any
+  `<<<<<<< `, `=======` and `>>>>>>> ` lines, and push again. Push refuses
+  files that still hold those lines, and a change the server has not
+  created (run `change new`).
+- `change pull <id> [--version N] [--force]` writes a version into the
+  directory, merging local edits into a newer version; `--force` takes the
+  server's copy as it is.
+- `change status [<id>]` prints each local change's sync state (`synced`,
+  `ahead`, `behind`, `diverged`, `untracked`, `unknown` or
+  `not_on_server`) with the server's state, title, assignee, validity
+  and approved version. It exits `0` whatever the states are.
+- `change list [--state <a,b>]`, `change show <id>`, `change versions
+  <id>` and `change delete <id> --yes` read and delete stored changes.
+
+Push, pull and new keep `.goodflows/changes/<id>.json`, the version the
+copy came from and each file's SHA-256; do not edit it. A second command
+syncing the same change exits `1` until the first one ends. A merged or
+conflicted push and a conflicted pull print their result event, not an
+`error` event, and exit `1`; read `status` and `conflicted`.
 
 ## Read a failure
 
@@ -317,7 +361,11 @@ run keeps the newest 10 finished runs of that config and removes older ones.
 
 ## JSON
 
-`--json` prints JSON Lines on stdout; every event has `schema_version` 1.
+`--json` prints JSON Lines on stdout; every event has `schema_version` 1,
+except the stored change events (`change_push`, `change_list`,
+`change_show`, `change_pull`, `change_versions`, `change_delete`,
+`change_status`, `change_new` and `change_archive`), which have 2. An
+`error` event always has 1.
 `--json=summary` on a run prints only `run_started`, any `error`,
 `sprite_unresolved` when a Sprite run cannot report, the cache events, and
 the `summary`, which is last. A run that called workflows prints each called workflow's `summary`,

@@ -2035,7 +2035,7 @@ fn commit_change(p: &Project, depends_on: &str) {
     std::fs::create_dir_all(&dir).unwrap();
     std::fs::write(
         dir.join("change.md"),
-        format!("---\nformat: goodflows-change/1\nid: add-login\ndepends_on: {depends_on}\n---\n"),
+        format!("---\nformat: goodflows-change/2\nid: add-login\ndepends_on: {depends_on}\n---\n"),
     )
     .unwrap();
     git(p, &["add", "."]);
@@ -2060,7 +2060,7 @@ fn open_sets_dependencies_from_the_committed_change_without_archived_ones() {
     // Only the committed change.md counts, not an edit in the working tree.
     std::fs::write(
         p.dir.join("goodflows/changes/add-login/change.md"),
-        "---\nformat: goodflows-change/1\nid: add-login\ndepends_on: [other]\n---\n",
+        "---\nformat: goodflows-change/2\nid: add-login\ndepends_on: [other]\n---\n",
     )
     .unwrap();
     let mock = server(vec![]);
@@ -2153,7 +2153,7 @@ fn stamp_records_what_the_branch_changed_and_archive_checks_it() {
     std::fs::create_dir_all(dir.join("specs/auth")).unwrap();
     std::fs::write(
         dir.join("change.md"),
-        "---\nformat: goodflows-change/1\nid: add-login\nstatus: approved\nsize: small\ndoor: two_way\ncapabilities: [auth]\ndepends_on: []\ngoals: [{id: G1, text: Sign in}]\nnon_goals: []\nanti_goals: []\ndecisions: []\nleft_to_builder: [The form]\n---\n",
+        "---\nformat: goodflows-change/2\nid: add-login\nsize: small\ndoor: two_way\ncapabilities: [auth]\ndepends_on: []\ngoals: [{id: G1, text: Sign in}]\nnon_goals: []\nanti_goals: []\ndecisions: []\nleft_to_builder: [The form]\n---\n",
     )
     .unwrap();
     std::fs::write(
@@ -2209,7 +2209,7 @@ fn stamp_records_what_the_branch_changed_and_archive_checks_it() {
     std::fs::write(p.dir.join("lib/late.ex"), "late\n").unwrap();
     let archive = p
         .command()
-        .args(["change", "archive", "add-login"])
+        .args(["change", "archive", "add-login", "--local"])
         .output()
         .unwrap();
     assert!(!archive.status.success());
@@ -2226,7 +2226,7 @@ fn stamp_records_what_the_branch_changed_and_archive_checks_it() {
     // Committing what was verified keeps the stamp true.
     success(
         &p.command()
-            .args(["change", "archive", "add-login"])
+            .args(["change", "archive", "add-login", "--local"])
             .output()
             .unwrap(),
     );
