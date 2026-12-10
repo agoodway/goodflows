@@ -7,7 +7,7 @@ Defines how `goodflows cr scenarios` reads `qa-scenarios/2` set files, uploads t
 ## Requirements
 
 ### Requirement: Upload sends the set file byte for byte
-`goodflows cr scenarios upload [FILE]` SHALL read FILE as bytes and MUST send them unchanged as `content` in `POST /api/v1/projects/{project}/change-requests/{number}/scenario-sets`, with JSON body `{content, sections}`. It MUST NOT normalize line endings, trailing whitespace or the final newline. A file that is not UTF-8 SHALL be refused with `<file> is not UTF-8`. The change request is picked as the change-requests capability specifies.
+`goodflows cr scenarios upload [FILE]` SHALL read FILE as bytes and MUST send them unchanged as `content` in `POST /api/v1/projects/{project}/change-requests/{number}/scenario-sets`, with JSON body `{content, sections}`, adding `approval` `"change"` exactly when the file's front matter `source` is `intent` and the change request has a `change_id`, as the branch's listing shows it, or one read of the change request when `--number` picks it; a diff set reads nothing more. It MUST NOT normalize line endings, trailing whitespace or the final newline. A file that is not UTF-8 SHALL be refused with `<file> is not UTF-8`. The change request is picked as the change-requests capability specifies.
 
 #### Scenario: CRLF and trailing spaces are kept
 - **WHEN** `qa.md` uses CRLF line endings and its title line is `# QA: add-login  ` with two trailing spaces, and the user runs `goodflows cr scenarios upload qa.md --json` on a branch whose draft change request is 7
@@ -105,7 +105,7 @@ The CLI SHALL compute the set digest as the lowercase hex SHA-256 of the file's 
 - **THEN** the command exits 1 naming both digests
 
 ### Requirement: Upload reports the version or that it was already stored
-On success `cr scenarios upload` SHALL exit 0 and emit a `scenario_set` event with `number`, `file`, `source`, `digest`, `scenarios` (the IDs), `version`, `duplicate` (true when the server answered `200`, not `201`) and `stored` (the server's data). Text output SHALL be `Uploaded <source> set of change request #<n> as version <v> (digest <digest>)`, starting `Already stored:` in place of `Uploaded` for a duplicate.
+On success `cr scenarios upload` SHALL exit 0 and emit a `scenario_set` event with `number`, `file`, `source`, `digest`, `scenarios` (the IDs), `version`, `duplicate` (true when the server answered `200`, not `201`) and `stored` (the server's data), and `change_approval` as the server answered it (null when the answer has none) when the upload sent `approval`. A `change_approval` with `recorded` false SHALL NOT change the exit code; the text output SHALL name its `reason`, escaped, on a second line with a next step. Text output SHALL be `Uploaded <source> set of change request #<n> as version <v> (digest <digest>)`, starting `Already stored:` in place of `Uploaded` for a duplicate.
 
 #### Scenario: First upload
 - **WHEN** the server answers `201` with version 1

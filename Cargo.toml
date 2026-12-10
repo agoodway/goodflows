@@ -17,7 +17,7 @@ base64 = "0.22"
 clap = { version = "4", features = ["derive"] }
 colored = "2"
 flate2 = "1"
-futures-util = { version = "0.3", default-features = false }
+futures-util = { version = "0.3", default-features = false, features = ["alloc"] }
 md-5 = "0.10"
 reqwest = { version = "0.12", default-features = false, features = ["rustls-tls", "rustls-tls-native-roots", "stream"] }
 # The official MCP SDK (modelcontextprotocol/rust-sdk), for `goodflows mcp`:
@@ -36,6 +36,8 @@ tar = { version = "0.4", default-features = false }
 tempfile = "3"
 tokio = { version = "1", features = ["full"] }
 toml = "0.8"
+# Counts a change move's note in extended grapheme clusters, as the server does.
+unicode-segmentation = "1"
 uuid = { version = "1", features = ["v4", "v5", "serde"] }
 
 [target.'cfg(unix)'.dependencies]

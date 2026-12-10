@@ -55,6 +55,24 @@ impl Git {
         String::from_utf8(output.stdout).map_err(|_| anyhow!("git printed non-UTF-8 output"))
     }
 
+    /// The stdout bytes of a git command that must succeed, such as a blob.
+    pub async fn bytes(&self, args: &[&str]) -> Result<Vec<u8>> {
+        let output = self
+            .command(args)
+            .output()
+            .await
+            .context("could not run git")?;
+        if !output.status.success() {
+            let stderr = String::from_utf8_lossy(&output.stderr);
+            bail!(
+                "git {} failed: {}",
+                args.first().copied().unwrap_or_default(),
+                crate::output::visible(stderr.trim())
+            );
+        }
+        Ok(output.stdout)
+    }
+
     /// The stdout of a git command, or `None` when it fails.
     pub async fn try_output(&self, args: &[&str]) -> Option<String> {
         let output = self
@@ -171,6 +189,23 @@ impl Git {
             );
         }
         Ok(())
+    }
+
+    /// Runs `git fetch` of `branch` from `origin` into
+    /// `refs/remotes/origin/<branch>`, without a credential prompt. `Err`
+    /// holds git's stderr when it fails.
+    pub async fn fetch_origin(&self, branch: &str) -> Result<std::result::Result<(), String>> {
+        let refspec = format!("+refs/heads/{branch}:refs/remotes/origin/{branch}");
+        let output = self
+            .command(&["fetch", "--quiet", "origin", &refspec])
+            .env("GIT_TERMINAL_PROMPT", "0")
+            .output()
+            .await
+            .context("could not run git")?;
+        Ok(match output.status.success() {
+            true => Ok(()),
+            false => Err(String::from_utf8_lossy(&output.stderr).trim().to_owned()),
+        })
     }
 
     /// The commit the target branch points at: `origin/<target>` when this

@@ -1,7 +1,6 @@
 ---
-format: goodflows-change/1
+format: goodflows-change/2
 id: sync-changes-with-server
-status: approved
 size: project
 door: one_way
 capabilities: [stored-changes, change-validation, goodflows-changes, change-requests]
@@ -142,9 +141,9 @@ decisions:
     rejected: []
   - id: D22
     question: What do skills parse from the new and changed --json events?
-    answer: "A merged or conflicted push and a conflicted pull print their result event, not an error event, and exit 1, as change validate does; a pull that merged cleanly exits 0. error events stay at schema_version 1. change_pull carries status written, merged or conflicted. A merged or conflicted change_push has version null and latest_version naming the version merged in. assignee is the server's value as sent. change_status has changes[] with id, sync, state, title, assignee, valid, approved_version, local_version and latest_version. change_new has id, title, state and dir. change_push and change_pull carry conflicted, the list of conflicted paths"
+    answer: "A merged or conflicted push and a conflicted pull print their result event, not an error event, and exit 1, as change validate does; a pull that merged cleanly exits 0. error events stay at schema_version 1. change_pull carries status written, merged or conflicted. A merged or conflicted change_push has version null and latest_version naming the version merged in. assignee is the server's value as sent. change_status has changes[] with id, sync, state, title, assignee, valid, approved_version, local_version and latest_version. change_new has id, title, state and dir. change_push and change_pull carry conflicted, the list of conflicted paths. A merged or conflicted change_push also has change null and replaced_version null. A created or unchanged change_push has latest_version equal to its own version and conflicted []. A not_on_server change_status entry has state, title, assignee, valid, approved_version and latest_version null, and an entry for a change with no version has latest_version 0. pull --force on a change with no version prints change_pull with version null, status written and written false"
     by: user
-    why: "Accepted recommendation (Q22): run-gf-skills-on-server-changes builds the skills on these fields"
+    why: "Accepted recommendation (Q22): run-gf-skills-on-server-changes builds the skills on these fields. tbrewer answered held question 6: the values the delta left unsaid stay as built and are written here"
     rejected: ["an error event with the merge result inside it"]
   - id: D23
     question: Can pull bring back a change that is done or archived?
@@ -172,13 +171,13 @@ decisions:
     rejected: []
   - id: D28
     question: What stops a branch switch from pushing an older copy over newer work?
-    answer: "The sync record keeps the branch it was written on. On another branch, push and pull ignore the record and find their base as D1 does without one, so an older copy merges against the version it came from"
+    answer: "The sync record keeps the branch, HEAD's commit and the time it was written at. Push, pull and status use it on the branch that wrote it. On another branch they use it only when HEAD is a named branch whose reflog shows it was created after that time, from the record's commit or a descendant of it. A detached HEAD never counts as the record's branch, even when the record was written detached. Otherwise push and pull find their base by matching as D1 does without a record, so an older copy merges against the version it came from, and status counts the change as untracked (D36)"
     by: user
-    why: "Accepted recommendation (Q19): With D16's one record per checkout, a branch holding an older copy looks ahead of the latest version and base_version would let it replace the newer work"
-    rejected: ["one record per branch, which Q16 rejected"]
+    why: "Accepted recommendation (Q19): With D16's one record per checkout, a branch holding an older copy looks ahead of the latest version and base_version would let it replace the newer work. tbrewer answered held question 4: a branch made after a pull, as the gf-* skills do, must keep its record. tbrewer chose option (a): the ancestor rule let a branch made before an uncommitted pull push an older copy over newer work (A1)"
+    rejected: ["one record per branch, which Q16 rejected", "use another branch's record whenever its commit is an ancestor of HEAD"]
   - id: D29
     question: What does a version-0 record hold?
-    answer: "After change new writes templates, the record holds the templates' SHA-256, so a later pull overwrites a template still unchanged instead of merging it. A directory that existed before change new is recorded with no files. status reports any version-0 copy that has files as ahead"
+    answer: "After change new writes templates, the record holds the templates' SHA-256, so a later pull overwrites a template still unchanged instead of merging it. A directory that existed before change new is recorded with no files. status counts any version-0 copy that has files as locally edited (D33)"
     by: agent
     why: "A change written first in the dashboard editor would otherwise put conflict markers in every untouched template"
     rejected: []
@@ -200,6 +199,60 @@ decisions:
     by: agent
     why: "Two writers to the record could leave it naming a version the directory does not match, and the next push would send the wrong base"
     rejected: []
+  - id: D33
+    question: Which sync state does status report for a version-0 copy that has files?
+    answer: "It counts as having local edits, so it is ahead while the server has no version and diverged once the server has one"
+    by: agent
+    why: "Found while building: D29 said ahead whatever the server held, but once someone else stores version 1 the copy is both edited and behind, and push merges it as D13 says"
+    rejected: ["ahead even when the server has a version"]
+  - id: D34
+    question: What does status do when the changes list answers 404?
+    answer: "It probes the change requests list as change list does, and says the server does not store changes yet when that answers"
+    by: agent
+    why: "Found while building: status reads the same list route as change list, and a 404 there means the same thing"
+    rejected: []
+  - id: D35
+    question: What do the commands do with a sync record that is not valid JSON or names another change?
+    answer: "push, status and a pull without --force into a directory with files exit 1 naming the record and saying to delete it, changing nothing. change new replaces it and change delete removes it"
+    by: agent
+    why: "Found while building: guessing the base from a broken record could push over newer work, and the commands that write a record never need to read one"
+    rejected: ["treat it as no record"]
+  - id: D36
+    question: Which sync record does change status read?
+    answer: "The one push and pull would use. A record they would ignore under D28 counts as no record, so status reports the change as untracked"
+    by: user
+    why: "tbrewer answered held question 5: status must not say synced or ahead for a copy that push refuses"
+    rejected: ["read the record whatever branch wrote it"]
+  - id: D37
+    question: What filter field does the change_list event carry?
+    answer: "state, the --state value as given, or null without it. It carries no status"
+    by: user
+    why: "tbrewer answered held question 7: accepted as built"
+    rejected: []
+  - id: D38
+    question: Does change show --json say whether the shown version is the latest?
+    answer: "Yes. change_show carries latest, true when the shown version is the change's latest"
+    by: user
+    why: "tbrewer answered held question 8: accepted as built"
+    rejected: []
+  - id: D39
+    question: On another branch, which commit does a sync record without one, or with one the repository lacks, count as?
+    answer: "One the branch was not created from, so push and pull find their base by matching and status says untracked. On the branch that wrote it the record is used as before, so a record written before the first commit, which holds no commit, keeps working there"
+    by: agent
+    why: "Found while building: records written before D28 kept a commit have none, and a commit from a deleted branch or another clone cannot be checked, so trusting either could push an older copy over newer work"
+    rejected: ["use such a record on any branch"]
+  - id: D40
+    question: What does a record from another branch count as when D28's reflog check cannot be made?
+    answer: "No record. That covers a record with no time, a branch with no reflog, a branch whose oldest reflog entry is not its creation because older entries expired, and a creation entry in the same second as the record or earlier. Push and pull then match as D1 does and status says untracked"
+    by: agent
+    why: "Found while building: records written before D28 kept a time have none, an expired or missing reflog cannot show when the branch was made, and the reflog keeps whole seconds, so a branch created in the record's second may have been made before it. Matching finds the base of an unedited copy and refuses an edited one, so falling back never pushes over newer work"
+    rejected: ["count a creation in the same second as the record as after it"]
+  - id: D41
+    question: On another branch, what does a record count as when HEAD no longer contains the commit the branch was created from, or the local copy is that commit's rather than the synced one?
+    answer: "No record, so push and pull match as D1 does and status says untracked. The record also keeps the text of each file outside artifacts/ at its version, and on another branch a record without that text counts as none. The copy is that commit's when a file that differs from the record is missing both locally and at the commit, when a file, artifacts included, equals the commit's file at the same path after git's filters for that path (such as autocrlf, eol or LFS) run, or when a text file the commit has lacks some change the sync made. A text file holds every change the sync made when a clean three-way merge of the commit's text, the local text and the record's text gives the local text back, or when each change from the commit's text to the record's is in the local text: its new lines with the three lines of the record's text before them or after them form one block that the local text has and the commit's text lacks (for a deleted block, the lines around it joined), the new lines appear in the local text more times than in the commit's text or at least as many times as in the record's text, and the changed lines with one line around them appear in the local text fewer times than in the commit's text. Anything else counts as lacking a change. The texts are compared with LF line endings, and nothing on disk or in the record changes. Git runs at the checkout's top level, so the answer is the same from a subdirectory. The check reads no server, so push, pull and status apply it alike. A branch made with the synced copy carried uncommitted keeps the record, whether or not it commits its edits, including an edit next to a line the sync changed: its unedited files equal the record and its edited files still hold each change the sync made. A branch made after the sync falls back as a stale one would when the clean merge does not give its text back and some change fails one of those tests, as when it rewrites a line the sync changed or edits lines on both sides of a change within three lines of it"
+    by: agent
+    why: "Found while building: the record's commit holds the copy from before the sync, so a branch made later from that commit, or from a descendant without the synced copy, passed D28's reflog check, and so did one reset below its creation commit. Each would push the older copy with the latest base_version (A1). Comparing whole files missed the common case of a sync that changed only change.md on a branch that edits change.md too, raw bytes never match the commit under autocrlf, and git run from a subdirectory listed none of the commit's files. A file that changes only the lines the sync changed is the same text on a stale branch and on one made after the sync, so it cannot keep the record. The clean merge alone dropped the record for a branch made after a pull that added a line right after one the sync changed, which D28's answer says keeps it, and CRLF text on disk never merged with the LF text git stores. Requiring each change's new lines with their context, and the old lines gone, keeps those branches while a stale branch, which lacks the new lines, still falls back. A stale branch could still pass when the sync's new lines repeat lines the file already has, such as a task-list item it already lists elsewhere. Deleting lines next to where the sync added that item puts an old copy beside the context and removes the old lines. Requiring more copies of the new lines than the commit's text has refuses that. A sync that moves a line adds no copy of it, so that rule alone also dropped the record for a branch made after the sync that edits next to the moved line. Accepting as many copies as the record's text has keeps that branch. tbrewer accepted the narrow case that remains, a file made almost entirely of one or two repeated lines. A search of every single-line sync and single-line branch edit on files of up to five lines finds 600 such false keeps, all in five-line files with one or two distinct lines, and none for syncs that move a line. These cases only add to the ones where a record counts as none"
+    rejected: ["compare with HEAD's files too, which drops the record once the branch commits its edits", "compare whole files only, which keeps the record for a stale branch that edits the file the sync changed", "read the record's version from the server, which status may not do per change (D17)", "keep the record when the local text is closer to the record's text than to the commit's, which a stale branch with a large edit can pass"]
 links:
   threads: ["https://ampcode.com/threads/T-01a247d3-57a7-72de-aed3-6517c67221e3"]
 left_to_builder:
