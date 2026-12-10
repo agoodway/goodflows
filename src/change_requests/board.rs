@@ -1,6 +1,6 @@
 //! The board commands of stored changes: `change move`, `set`, `tags`,
-//! `moves` and `specs push`, and the specs upload and server validation
-//! that `change archive` and the gated moves run first.
+//! `moves` and `specs push`, and the specs upload that `change archive`
+//! and the gated moves run first.
 //!
 //! The server holds each change's state, work fields and moves; these
 //! commands send one request each, except that a move or a validation
@@ -86,7 +86,7 @@ async fn retried(api: &Api, segments: &[&str], body: &Value) -> Result<Value> {
 }
 
 /// Each validation problem as `path: message`, escaped, one per line.
-fn problems(validation: &Value) -> String {
+pub(super) fn problems(validation: &Value) -> String {
     let lines: Vec<String> = validation["errors"]
         .as_array()
         .into_iter()
@@ -471,6 +471,14 @@ async fn snapshot(api: &Api, git: &Git, commit: &str) -> Result<Value> {
         };
         files.insert(path.to_owned(), text);
     }
+    let archived = archived_at(git, commit).await?;
+    Ok(json!({"commit": commit, "files": files, "archived": archived}))
+}
+
+/// The id of every change archived at `commit`: each
+/// `goodflows/changes/archive/` entry named `YYYY-MM-DD-<id>`, as a
+/// directory or with `.md` as a file, each id once.
+pub(super) async fn archived_at(git: &Git, commit: &str) -> Result<BTreeSet<String>> {
     let listing = git
         .output(&[
             "ls-tree",
@@ -501,7 +509,7 @@ async fn snapshot(api: &Api, git: &Git, commit: &str) -> Result<Value> {
             archived.insert(id);
         }
     }
-    Ok(json!({"commit": commit, "files": files, "archived": archived}))
+    Ok(archived)
 }
 
 /// `PUT .../specs` with the default branch's specs at `commit`.
@@ -715,27 +723,4 @@ pub async fn validate(api: &Api, git: &Git, ids: &[String], no_fetch: bool) -> R
     let ok = files.iter().all(|file| file["ok"] == true);
     let event = json!({"type": "change_validation", "ok": ok, "files": files});
     Ok((event, if ok { 0 } else { 1 }))
-}
-
-/// Validates the change's files through the server, as `change archive`
-/// without `--local` needs: push's local checks first, then the validate
-/// route. Refuses on any error, naming each with its file.
-pub async fn validated(api: &Api, git: &Git, id: &str) -> Result<()> {
-    let top = git.toplevel().await?;
-    let (validation, checked) = validate_one(api, &top, id).await?;
-    if !checked {
-        bail!(
-            "{} failed: {}\nNothing was archived; try again, or pass --local to archive with the offline checks",
-            api.command(),
-            problems(&validation).trim_start()
-        );
-    }
-    if validation["ok"] != true {
-        bail!(
-            "{} failed: {id} has errors against the project's specs snapshot, so nothing was archived; fix them and archive again:\n{}",
-            api.command(),
-            problems(&validation)
-        );
-    }
-    Ok(())
 }

@@ -210,7 +210,7 @@ pub fn render(event: &Value, out: &mut impl Write) -> Result<()> {
                 out,
                 "Archived change {} to {}",
                 s(&event["id"]),
-                s(&event["archived_to"])
+                s(&event["path"])
             )?;
             for spec in event["specs"].as_array().into_iter().flatten() {
                 writeln!(

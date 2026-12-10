@@ -36,7 +36,7 @@ pub struct Record {
     pub texts: Option<BTreeMap<String, String>>,
 }
 
-fn path(top: &Path, id: &str) -> PathBuf {
+pub fn path(top: &Path, id: &str) -> PathBuf {
     top.join(RECORDS).join(format!("{id}.json"))
 }
 
@@ -119,20 +119,36 @@ fn same_file(file: &File, path: &Path) -> bool {
 /// Takes the lock on `id`'s sync record, failing at once when another
 /// goodflows command holds it.
 pub fn lock(top: &Path, id: &str) -> Result<Lock> {
+    take(top, &format!("{id}.lock"), || {
+        anyhow!("another goodflows command is syncing change {id}, so nothing was changed; wait for it to finish and run this again")
+    })
+}
+
+/// Takes the checkout's archive lock, failing at once while another
+/// `change archive` runs: two archives merging into the same spec file
+/// from one base would drop one change's requirements.
+pub fn archive_lock(top: &Path) -> Result<Lock> {
+    // A change id never starts with a dot, so no sync lock has this name.
+    take(top, ".archive.lock", || {
+        anyhow!("another goodflows change archive is running in this checkout, so nothing was changed; wait for it to finish and run this again")
+    })
+}
+
+fn take(top: &Path, name: &str, busy: impl Fn() -> anyhow::Error) -> Result<Lock> {
     let dir = top.join(RECORDS);
     std::fs::create_dir_all(&dir).with_context(|| format!("could not create {RECORDS}"))?;
-    let path = dir.join(format!("{id}.lock"));
+    let path = dir.join(name);
     loop {
         let file = std::fs::OpenOptions::new()
             .create(true)
             .truncate(false)
             .write(true)
             .open(&path)
-            .with_context(|| format!("could not open {RECORDS}/{id}.lock"))?;
+            .with_context(|| format!("could not open {RECORDS}/{name}"))?;
         if !crate::retention::flock(&file, true)
-            .with_context(|| format!("could not lock {RECORDS}/{id}.lock"))?
+            .with_context(|| format!("could not lock {RECORDS}/{name}"))?
         {
-            bail!("another goodflows command is syncing change {id}, so nothing was changed; wait for it to finish and run this again");
+            return Err(busy());
         }
         // The command that held it removed the file as it let go.
         if same_file(&file, &path) {

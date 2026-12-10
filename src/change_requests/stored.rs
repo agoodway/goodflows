@@ -136,10 +136,7 @@ pub async fn command(
         }
         ChangeCommand::New { id, title } => (Some(new(&api, &git, id, title).await?), 0),
         ChangeCommand::Archive { id, no_fetch, .. } => {
-            archivable(&api, id).await?;
-            board::specs_first(&api, &git, *no_fetch).await?;
-            board::validated(&api, &git, id).await?;
-            return super::changes::change(command, output).await;
+            (Some(archive(&api, &git, id, *no_fetch).await?), 0)
         }
         ChangeCommand::Move {
             id,
@@ -284,8 +281,9 @@ pub(super) fn no_symlink(top: &Path, relative: &str) -> Result<()> {
     Ok(())
 }
 
-/// The archive directories of `id`, `goodflows/changes/archive/<date>-<id>`.
-fn archived_dirs(top: &Path, id: &str) -> Result<Vec<String>> {
+/// The archive entries of `id`: directories `goodflows/changes/archive/<date>-<id>`
+/// and summaries `goodflows/changes/archive/<date>-<id>.md`.
+pub(super) fn archived_entries(top: &Path, id: &str) -> Result<Vec<String>> {
     for relative in ["goodflows", CHANGES, ARCHIVE] {
         no_symlink(top, relative)?;
     }
@@ -293,17 +291,29 @@ fn archived_dirs(top: &Path, id: &str) -> Result<Vec<String>> {
     for entry in std::fs::read_dir(top.join(ARCHIVE)).into_iter().flatten() {
         let entry = entry.context("could not read goodflows/changes/archive")?;
         let name = entry.file_name().to_string_lossy().into_owned();
-        if archived_id(&name).as_deref() != Some(id) {
+        let relative = format!("{ARCHIVE}/{name}");
+        let dir = entry.file_type().is_ok_and(|t| t.is_dir());
+        let named = match dir {
+            true => archived_id(&name),
+            false => name.strip_suffix(".md").and_then(archived_id),
+        };
+        if named.as_deref() != Some(id) {
             continue;
         }
-        let relative = format!("{ARCHIVE}/{name}");
         no_symlink(top, &relative)?;
-        if entry.path().is_dir() {
-            found.push(relative);
-        }
+        found.push(relative);
     }
     found.sort();
     Ok(found)
+}
+
+/// The refusal of a command that would bring back or archive again the
+/// change archived in `entries`.
+pub(super) fn already_archived(id: &str, entries: &[String]) -> anyhow::Error {
+    anyhow!(
+        "change {id} is already archived in this checkout as {}, so nothing was sent or changed; read it there or with goodflows change show {id} --version <N>, and pick a new id for new work",
+        listed(entries)
+    )
 }
 
 /// The directory push reads for `id`, relative to the top level.
@@ -633,6 +643,9 @@ fn refusal(error: anyhow::Error, id: &str, read: &ChangeDir) -> anyhow::Error {
     let Some(http) = error.downcast_ref::<HttpError>() else {
         return error;
     };
+    if let Some(refused) = storage_refusal(http, id, read, "push") {
+        return refused;
+    }
     let errors = &http.body["errors"];
     let declared = !read.artifacts.is_empty();
     match http.status {
@@ -642,23 +655,6 @@ fn refusal(error: anyhow::Error, id: &str, read: &ChangeDir) -> anyhow::Error {
                 .is_some_and(|d| d.contains("is archived")) =>
         {
             archived_refusal(id)
-        }
-        507 => anyhow!(
-            "change push failed: the project's artifact storage is full on the GoodFlows server, so nothing was stored; delete stored changes the project no longer needs, or ask an admin to raise the cap, then push {id} again"
-        ),
-        422 if errors["error"] == "artifact_size_mismatch" => {
-            let digest = errors["sha256"].as_str().unwrap_or_default();
-            let paths: Vec<String> = read
-                .holding(digest)
-                .iter()
-                .map(|a| format!("{} ({} bytes)", a.path, a.size))
-                .collect();
-            anyhow!(
-                "change push failed: the server stores SHA-256 {} with a size of {} bytes, which differs from {}; nothing was stored. Check those files and push {id} again",
-                quoted(&errors["sha256"]),
-                quoted(&errors["size"]),
-                if paths.is_empty() { "the declared size".to_owned() } else { listed(&paths) }
-            )
         }
         422 if declared
             && errors["body"]
@@ -672,6 +668,38 @@ fn refusal(error: anyhow::Error, id: &str, read: &ChangeDir) -> anyhow::Error {
         ),
         503 if declared => cannot_store(id),
         _ => error,
+    }
+}
+
+/// The refusal of a push or an archive push (`command`) for full artifact
+/// storage (`507`) or an artifact whose size the server holds otherwise,
+/// naming the cause and the next step; `None` for any other refusal.
+fn storage_refusal(
+    http: &HttpError,
+    id: &str,
+    read: &ChangeDir,
+    command: &str,
+) -> Option<anyhow::Error> {
+    let errors = &http.body["errors"];
+    match http.status {
+        507 => Some(anyhow!(
+            "change {command} failed: the project's artifact storage is full on the GoodFlows server, so nothing was stored; delete stored changes the project no longer needs, or ask an admin to raise the cap, then {command} {id} again"
+        )),
+        422 if errors["error"] == "artifact_size_mismatch" => {
+            let digest = errors["sha256"].as_str().unwrap_or_default();
+            let paths: Vec<String> = read
+                .holding(digest)
+                .iter()
+                .map(|a| format!("{} ({} bytes)", a.path, a.size))
+                .collect();
+            Some(anyhow!(
+                "change {command} failed: the server stores SHA-256 {} with a size of {} bytes, which differs from {}; nothing was stored. Check those files and {command} {id} again",
+                quoted(&errors["sha256"]),
+                quoted(&errors["size"]),
+                if paths.is_empty() { "the declared size".to_owned() } else { listed(&paths) }
+            ))
+        }
+        _ => None,
     }
 }
 
@@ -1869,6 +1897,18 @@ async fn delete(api: &Api, git: &Git, id: &str) -> Result<Value> {
     // Outside a checkout there is no sync record to keep in step.
     let top = git.toplevel().await.ok();
     let _lock = top.as_deref().map(|top| sync::lock(top, id)).transpose()?;
+    if let Some(top) = &top {
+        let summaries: Vec<String> = archived_entries(top, id)?
+            .into_iter()
+            .filter(|entry| entry.ends_with(".md"))
+            .collect();
+        if !summaries.is_empty() {
+            bail!(
+                "change delete failed: {} summarizes the archived change {id} and names its version on the server, so nothing was sent; deleting the change would leave the summary pointing at nothing. The archived change stays on the server; read it with goodflows change show {id} --version <N>, the version the summary names",
+                listed(&summaries)
+            );
+        }
+    }
     api.send(Method::DELETE, &["changes", id], &[], Body::None)
         .await
         .map_err(|error| {
@@ -1974,10 +2014,10 @@ async fn pull(
 ) -> Result<(Option<Value>, u8)> {
     let top = git.toplevel().await?;
     let _lock = sync::lock(&top, id)?;
-    let archived = archived_dirs(&top, id)?;
+    let archived = archived_entries(&top, id)?;
     if !archived.is_empty() {
         bail!(
-            "{} is the archived change {id}; pulling it would make it active again, so nothing was written. Read it there, or pick a new id for new work",
+            "{} is the archived change {id}; pulling it would make it active again, so nothing was written. Read it there or with goodflows change show {id} --version <N>, or pick a new id for new work",
             listed(&archived)
         );
     }
@@ -2214,8 +2254,11 @@ async fn status(api: &Api, git: &Git, id: Option<&str>) -> Result<Value> {
             false => BTreeMap::new(),
         };
         let local = hashes(&tree);
+        // An id with no directory and an archive entry is archived (D17).
+        let archived = !top.join(&dir).exists() && !archived_entries(&top, id)?.is_empty();
         // A record push and pull would ignore counts as none (D36).
         let record = match sync::read(&top, id)? {
+            Some(_) if archived => None,
             Some(record) if usable(git, &top, &branch, &record, &tree).await => Some(record),
             _ => None,
         };
@@ -2239,6 +2282,7 @@ async fn status(api: &Api, git: &Git, id: Option<&str>) -> Result<Value> {
             .as_ref()
             .map_or(0, |r| r["version"].as_u64().unwrap_or(0));
         let sync = match &row {
+            _ if archived => "archived",
             None => "not_on_server",
             Some(_) => sync_state(record.as_ref(), &local, latest),
         };
@@ -2287,6 +2331,13 @@ async fn new(api: &Api, git: &Git, id: &str, title: &str) -> Result<Value> {
         Ok(meta) if meta.is_dir() => true,
         Ok(_) => bail!("{dir} is not a directory, so nothing was created; move the file away and run change new again"),
     };
+    let archived = archived_entries(&top, id)?;
+    if !archived.is_empty() {
+        bail!(
+            "{} is the archived change {id}, so change new sent nothing and wrote nothing; pick a new id for new work",
+            listed(&archived)
+        );
+    }
     let created = api
         .post(&["changes"], Body::Json(json!({"id": id, "title": title})))
         .await
@@ -2343,9 +2394,42 @@ async fn new(api: &Api, git: &Git, id: &str, title: &str) -> Result<Value> {
     }))
 }
 
-/// Refuses unless the server says the change is `in_progress` or
-/// `in_review`, or `done` with no archived version.
-async fn archivable(api: &Api, id: &str) -> Result<()> {
+/// How many times an archive push answered `503` with `retry-after` is
+/// sent again (D28).
+const ARCHIVE_RETRIES: u32 = 3;
+
+/// `change archive <id>` without `--local`: pushes the change directory as
+/// the archived version, then writes the merged specs and the summary and
+/// deletes the directory and its sync record. A rerun after the server
+/// stored the archived version finishes the local step without pushing.
+async fn archive(api: &Api, git: &Git, id: &str, no_fetch: bool) -> Result<Value> {
+    let top = git.toplevel().await?;
+    let _archiving = sync::archive_lock(&top)?;
+    let _lock = sync::lock(&top, id)?;
+    let entries = archived_entries(&top, id)?;
+    let dir = format!("{CHANGES}/{id}");
+    no_symlink(&top, &dir)?;
+    if !entries.is_empty() {
+        // Only a summary beside the directory it summarizes can be a
+        // rerun killed after it wrote the summary (D20, D22).
+        let summary = match entries.as_slice() {
+            [entry] if entry.ends_with(".md") && top.join(&dir).is_dir() => {
+                std::fs::read_to_string(top.join(entry))
+                    .ok()
+                    .and_then(|text| super::summary::read(&text, entry).ok())
+                    .filter(|summary| summary.id == id)
+                    .map(|summary| (entry.clone(), summary.version))
+            }
+            _ => None,
+        };
+        let Some((entry, named)) = summary else {
+            return Err(already_archived(id, &entries));
+        };
+        return finish_summarized(api, &top, id, &dir, &entry, named)
+            .await?
+            .ok_or_else(|| already_archived(id, &entries));
+    }
+    let dir = locate(&top, id)?;
     let change = match api.get(&["changes", id], &[]).await {
         Ok(change) => data(change, api.command())?,
         Err(error) if HttpError::of(&error, 404).is_some() => bail!(
@@ -2353,23 +2437,288 @@ async fn archivable(api: &Api, id: &str) -> Result<()> {
         ),
         Err(error) => return Err(error),
     };
+    let rows = every_page(api, &["changes", id, "versions"], Vec::new()).await?;
     let state = &change["state"];
-    let allowed = match state.as_str() {
-        Some("in_progress" | "in_review") => true,
-        Some("done") => {
-            let rows = every_page(api, &["changes", id, "versions"], Vec::new()).await?;
-            !finished(&Value::Null, &rows)
+    let building = matches!(state.as_str(), Some("in_progress" | "in_review"));
+    if let Some(row) = latest_archived(&rows) {
+        let number = row["version"].as_u64().unwrap_or_default();
+        let stored = fetch(api, id, number).await?;
+        let local = hashes(&read_tree(&top.join(&dir), &dir)?);
+        let wanted = stored.hashes();
+        if local == wanted {
+            if state == "abandoned" {
+                bail!(
+                    "change archive failed: the GoodFlows server says change {id} is abandoned, so nothing was archived; {dir}/ equals its archived version {number}, but an abandoned change is not archived. Move it back on the server first"
+                );
+            }
+            let changed = super::changes::changed_since_stamp(git, &top, id).await?;
+            let checked = super::changes::ready(&top, id, false, true, &changed)?;
+            let read = read_change(&top, &dir, id)?;
+            return leave_summary(api, &top, id, &dir, &read, &checked, number, row, &change);
         }
-        _ => false,
-    };
-    if !allowed {
+        if !building {
+            let differ: Vec<String> = local
+                .keys()
+                .chain(wanted.keys())
+                .filter(|path| local.get(*path) != wanted.get(*path))
+                .cloned()
+                .collect::<BTreeSet<_>>()
+                .into_iter()
+                .collect();
+            bail!(
+                "change archive failed: the GoodFlows server says change {id} is {} with archived version {number}, and {dir}/ differs from it in {}, so nothing was archived; a new archived version is stored only while the change is in_progress or in_review. To keep the archived version, move {dir}/ out of the checkout and run goodflows change pull {id} --version {number}, then goodflows change archive {id} again; to archive the local files, move the change back to in_progress on the server and archive again",
+                quoted(state),
+                listed(&differ)
+            );
+        }
+    } else if !(building || state == "done") {
         bail!(
-            "change archive failed: the GoodFlows server says change {id} is {}{}, so nothing was archived; a change is archived once it is in_progress or in_review, or done with no archived version. Start it on the server, or archive without the server with --local",
-            quoted(state),
-            if state == "done" { " with an archived version" } else { "" }
+            "change archive failed: the GoodFlows server says change {id} is {}, so nothing was archived; a change is archived once it is in_progress or in_review, or done with no archived version. Start it on the server, or archive without the server with --local",
+            quoted(state)
         );
     }
+    board::specs_first(api, git, no_fetch).await?;
+    let changed = super::changes::changed_since_stamp(git, &top, id).await?;
+    let checked = super::changes::ready(&top, id, false, false, &changed)?;
+    let read = read_change(&top, &dir, id)?;
+    let source = source(git, &top, &dir, &read.paths()).await?;
+    // The server's latest version, read just before sending (D3).
+    let latest = data(api.get(&["changes", id], &[]).await?, api.command())?;
+    let mut body = read.listing();
+    body["source"] = source;
+    body["base_version"] = json!(latest["version"].as_u64().unwrap_or(0));
+    body["archive"] = json!(true);
+    let stored = archive_push(api, &top, id, &dir, &body, &read)
+        .await
+        .map_err(|error| archive_refusal(error, id, &read))?;
+    let stored = data(stored, api.command())?;
+    let number = stored["version"].as_u64().ok_or_else(|| {
+        anyhow!("change archive failed: the server's response has no version number, so nothing was changed here; run goodflows change archive {id} again, which finishes once the server holds the archived version")
+    })?;
+    leave_summary(
+        api, &top, id, &dir, &read, &checked, number, &stored, &change,
+    )
+}
+
+/// The newest archived version's row, if any.
+fn latest_archived(rows: &[Value]) -> Option<&Value> {
+    rows.iter()
+        .filter(|row| row["archived"] == true)
+        .max_by_key(|row| row["version"].as_u64())
+}
+
+/// Sends the archive push, again up to [`ARCHIVE_RETRIES`] times while the
+/// server answers `503` with `retry-after`, that many seconds apart and at
+/// most 10, then uploads the artifacts the server asks for and commits.
+async fn archive_push(
+    api: &Api,
+    top: &Path,
+    id: &str,
+    dir: &str,
+    body: &Value,
+    read: &ChangeDir,
+) -> Result<Value> {
+    let mut cancel = api.cancel();
+    let mut retries = 0;
+    let (status, response) = loop {
+        let sent = api
+            .send(
+                Method::POST,
+                &["changes", id, "versions"],
+                &[],
+                Body::Json(body.clone()),
+            )
+            .await;
+        let error = match sent {
+            Ok(answer) => break answer,
+            Err(error) => error,
+        };
+        match HttpError::of(&error, 503).and_then(|e| e.retry_after) {
+            Some(seconds) if retries < ARCHIVE_RETRIES => {
+                retries += 1;
+                tokio::select! {
+                    biased;
+                    _ = cancel.wait_for(Option::is_some) => bail!("change archive interrupted; nothing was archived"),
+                    _ = tokio::time::sleep(Duration::from_secs(seconds.min(10))) => {}
+                }
+            }
+            _ => return Err(error),
+        }
+    };
+    if status != 202 {
+        return Ok(response);
+    }
+    let mut uploads = Uploads::default();
+    let (_, response) = upload(api, &top.join(dir), id, body, read, response, &mut uploads).await?;
+    Ok(response)
+}
+
+/// The server's refusal of an archive push, naming its reason.
+fn archive_refusal(error: anyhow::Error, id: &str, read: &ChangeDir) -> anyhow::Error {
+    let nothing = "so nothing was archived and the checkout is unchanged";
+    let Some(http) = error.downcast_ref::<HttpError>() else {
+        return anyhow!("{error:#}; nothing was archived and the checkout is unchanged");
+    };
+    if let Some(refused) = storage_refusal(http, id, read, "archive") {
+        return anyhow!("{refused}; the checkout is unchanged");
+    }
+    let errors = &http.body["errors"];
+    let message = match (http.status, errors["error"].as_str()) {
+        (409, Some("version_conflict")) => format!(
+            "change archive failed: version {} of {id} was stored after archive read the latest version (version_conflict), {nothing}; run goodflows change archive {id} again",
+            quoted(&errors["latest_version"])
+        ),
+        (409, Some("archive_not_allowed")) => format!(
+            "change archive failed: the GoodFlows server takes no archive push while change {id} is {} (archive_not_allowed), {nothing}; a change is archived while it is in_progress or in_review",
+            quoted(&errors["state"])
+        ),
+        (409, Some("change_invalid")) => format!(
+            "change archive failed: the GoodFlows server found errors in {id} against the project's specs (change_invalid), {nothing}; fix them, verify again and archive again:\n{}",
+            board::problems(&errors["validation"])
+        ),
+        (409, Some("change_locked")) => format!(
+            "change archive failed: the GoodFlows server says change {id} is {} and takes no push (change_locked), {nothing}",
+            quoted(&errors["state"])
+        ),
+        (409, Some("change_archived")) => format!(
+            "change archive failed: stored change {id} is done and archived (change_archived), {nothing}; pick a new id for new work"
+        ),
+        (422, _) if errors.get("files.qa-scenarios.md").is_some() => format!(
+            "change archive failed: {CHANGES}/{id}/qa-scenarios.md differs from the approved version's, and the server archives only the approved scenarios unchanged, {nothing}; restore the approved qa-scenarios.md (goodflows change show {id} --version <approved> --file qa-scenarios.md), or get the change approved again"
+        ),
+        (422, _) if errors.get("files.verification.md").is_some() => format!(
+            "change archive failed: {CHANGES}/{id}/verification.md is missing, {nothing}; run goodflows change verified {id}"
+        ),
+        _ => return anyhow!("{error:#}; nothing was archived and the checkout is unchanged"),
+    };
+    anyhow!(message)
+}
+
+/// An RFC 3339 time as UTC with whole seconds, `YYYY-MM-DDTHH:MM:SSZ`.
+fn utc(time: &Value) -> Option<String> {
+    let seconds = time.as_str().and_then(unix_seconds)?;
+    let (year, month, day) = crate::retention::civil_from_days(seconds.div_euclid(86_400));
+    let rest = seconds.rem_euclid(86_400);
+    Some(format!(
+        "{year:04}-{month:02}-{day:02}T{:02}:{:02}:{:02}Z",
+        rest / 3600,
+        rest % 3600 / 60,
+        rest % 60
+    ))
+}
+
+/// The local step of a server archive for archived version `number`
+/// (`row` carrying its `pushed_at`): checks the directory still holds
+/// exactly `read` (D27), then writes the merged specs and the summary and
+/// deletes the directory and the sync record.
+#[allow(clippy::too_many_arguments)]
+fn leave_summary(
+    api: &Api,
+    top: &Path,
+    id: &str,
+    dir: &str,
+    read: &ChangeDir,
+    checked: &super::changes::Checked,
+    number: u64,
+    row: &Value,
+    change: &Value,
+) -> Result<Value> {
+    let archived_at = utc(&row["pushed_at"]).ok_or_else(|| {
+        anyhow!("change archive failed: the server's archived version {number} of {id} has no readable pushed_at, so the summary cannot be named and the checkout is unchanged; run goodflows change archive {id} again")
+    })?;
+    let text = std::fs::read_to_string(top.join(dir).join("change.md")).unwrap_or_default();
+    let links = super::changes::front_matter(&text, "", &mut Vec::new())
+        .and_then(|fields| fields.get("links").cloned())
+        .filter(|links| !links.is_null());
+    let summary = super::summary::render(
+        id,
+        change["title"].as_str().unwrap_or(id),
+        api.project(),
+        number,
+        &archived_at,
+        &checked.capabilities(),
+        links.as_ref(),
+    );
+    let path = format!("{ARCHIVE}/{}-{id}.md", &archived_at[..10]);
+    super::summary::read(&summary, &path).map_err(|error| {
+        anyhow!("change archive failed: the summary of {id} would not be valid ({error:#}), so the checkout is unchanged; archived version {number} is on the server")
+    })?;
+    let now = hashes(&read_tree(&top.join(dir), dir)?);
+    if now != read.hashes() {
+        bail!(
+            "change archive failed: {dir}/ changed after archive read it, so the checkout is unchanged; run goodflows change archive {id} again, which stores the files as they are now while the change is in_progress or in_review"
+        );
+    }
+    let cancel = api.cancel();
+    let specs = super::changes::land(
+        top,
+        checked,
+        &[(path.clone(), summary)],
+        &|| cancel.borrow().is_some(),
+        || remove_change(top, id, dir),
+        &format!(
+            "the GoodFlows server holds archived version {number} of {id} and the checkout is as it was; run goodflows change archive {id} again to finish it"
+        ),
+    )?;
+    Ok(json!({
+        "type": "change_archive",
+        "id": id,
+        "version": number,
+        "path": path,
+        "specs": specs,
+    }))
+}
+
+/// Deletes the change directory and its sync record, both or neither.
+fn remove_change(top: &Path, id: &str, dir: &str) -> Result<()> {
+    let staging = top.join(format!("goodflows/.archive-{id}-{}", std::process::id()));
+    std::fs::rename(top.join(dir), &staging).with_context(|| format!("could not remove {dir}"))?;
+    if let Err(error) = sync::remove(top, id) {
+        let _ = std::fs::rename(&staging, top.join(dir));
+        return Err(error);
+    }
+    let _ = std::fs::remove_dir_all(&staging);
     Ok(())
+}
+
+/// A rerun killed after it wrote the summary `entry` naming version
+/// `named`: when that is the server's newest archived version and each
+/// file left in `dir` equals that version's, deletes them and the sync
+/// record. `None` when that does not hold, so the caller refuses.
+async fn finish_summarized(
+    api: &Api,
+    top: &Path,
+    id: &str,
+    dir: &str,
+    entry: &str,
+    named: u64,
+) -> Result<Option<Value>> {
+    let rows = every_page(api, &["changes", id, "versions"], Vec::new()).await?;
+    if latest_archived(&rows).and_then(|row| row["version"].as_u64()) != Some(named) {
+        return Ok(None);
+    }
+    let wanted = fetch(api, id, named).await?.hashes();
+    let left = hashes(&read_tree(&top.join(dir), dir)?);
+    if left
+        .iter()
+        .any(|(path, hash)| wanted.get(path) != Some(hash))
+    {
+        return Ok(None);
+    }
+    let change = data(api.get(&["changes", id], &[]).await?, api.command())?;
+    if change["state"] == "abandoned" {
+        bail!(
+            "change archive failed: the GoodFlows server says change {id} is abandoned, so nothing was archived; {dir}/ and {entry} name its archived version {named}, but an abandoned change is not archived. Move it back on the server first"
+        );
+    }
+    remove_change(top, id, dir)?;
+    Ok(Some(json!({
+        "type": "change_archive",
+        "id": id,
+        "version": named,
+        "path": entry,
+        "specs": [],
+    })))
 }
 
 /// A file pull writes: text from the version, the bytes of a checked

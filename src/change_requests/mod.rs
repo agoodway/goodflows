@@ -13,6 +13,7 @@ mod git;
 pub(crate) mod markdown;
 mod merge;
 mod stored;
+pub(crate) mod summary;
 mod sync;
 pub(crate) mod verify_run;
 
@@ -157,7 +158,8 @@ Examples:
     #[command(
         after_help = "Each file is checked by the format in its front matter: change-claims/2 as cr open and cr claims
 read it, qa-scenarios/2 as cr scenarios upload reads it, and a .verify/<app>/<run-id>/ folder (or
-its run.md) as cr runs upload reads it. Every problem in a file is listed; warnings name what an
+its run.md) as cr runs upload reads it, and goodflows-change-summary/1 as change archive writes it,
+under goodflows/changes/archive/ named <archived_at date>-<id>.md. Every problem in a file is listed; warnings name what an
 upload would trip on later, such as claims for a head other than HEAD. Exits 1 when any file has
 errors. Needs no API key or goodflows.toml. The server checks more of a claims file than its
 format, cr and head; of the rest, missing and unknown keys, door, proof, ran facts without evidence and
@@ -165,7 +167,8 @@ recommendations outside their options are warnings. Feature files: goodflows fea
 How to write each format: goodflows schema show <format>.
 
 Without paths it checks the branch's claims file and diff set (goodflows cr path), each
-goodflows/changes/*/qa-scenarios.md and each .verify/<app>/<run-id>/ run folder.
+goodflows/changes/*/qa-scenarios.md, each .verify/<app>/<run-id>/ run folder and each
+goodflows/changes/archive/<date>-<id>.md summary an archived change left.
 
 Examples:
   goodflows cr validate                       # every change request file in the checkout
@@ -1100,18 +1103,7 @@ impl<'a> Ctx<'a> {
         else {
             return Ok((Value::Null, cr));
         };
-        let archive: Vec<String> = self
-            .git
-            .try_output(&[
-                "ls-tree",
-                "--name-only",
-                &format!("{head}:goodflows/changes/archive"),
-            ])
-            .await
-            .unwrap_or_default()
-            .lines()
-            .map(str::to_owned)
-            .collect();
+        let archive = board::archived_at(&self.git, head).await?;
         let ids = dependencies_at(&text, &archive)
             .ok_or_else(|| anyhow!("{file} at {head} has no readable front matter; check it with goodflows change validate {change}"))?;
         let stored: Vec<&str> = cr["dependencies"]
@@ -1629,9 +1621,10 @@ async fn validate(paths: &[PathBuf], git: &Git, output: &Output) -> Result<u8> {
 }
 
 /// The change request files of the checkout: the branch's claims file and
-/// diff set, each goodflows change's `qa-scenarios.md`, and every
-/// `.verify/<app>/<run-id>/` run folder, relative to the working directory
-/// when they are under it.
+/// diff set, each goodflows change's `qa-scenarios.md`, every
+/// `.verify/<app>/<run-id>/` run folder, and every
+/// `goodflows/changes/archive/<date>-<id>.md` summary, relative to the
+/// working directory when they are under it.
 async fn discover(git: &Git) -> Result<Vec<PathBuf>> {
     let top = git.toplevel().await?;
     let mut found = Vec::new();
@@ -1665,8 +1658,24 @@ async fn discover(git: &Git) -> Result<Vec<PathBuf>> {
                 .filter(|run| run.join("run.md").is_file()),
         );
     }
+    let mut summaries: Vec<PathBuf> = std::fs::read_dir(top.join("goodflows/changes/archive"))
+        .into_iter()
+        .flatten()
+        .flatten()
+        .map(|entry| entry.path())
+        .filter(|path| {
+            path.is_file()
+                && path
+                    .file_name()
+                    .and_then(|name| name.to_str()?.strip_suffix(".md"))
+                    .and_then(changes::archived_id)
+                    .is_some()
+        })
+        .collect();
+    summaries.sort();
+    found.extend(summaries);
     if found.is_empty() {
-        bail!("found no change request files (the claims file at goodflows cr path, goodflows/changes/*/qa-scenarios.md or .verify/<app>/<run-id>/ run folders); pass the files to check");
+        bail!("found no change request files (the claims file at goodflows cr path, goodflows/changes/*/qa-scenarios.md, .verify/<app>/<run-id>/ run folders or goodflows/changes/archive/<date>-<id>.md summaries); pass the files to check");
     }
     let cwd = std::env::current_dir().unwrap_or_default();
     Ok(found
@@ -1726,6 +1735,7 @@ fn check_file(
         Some(markdown::CLAIMS_FORMAT) => "claims",
         Some(markdown::SET_FORMAT) => "scenario_set",
         Some(verify_run::NOTES_FORMAT) => "verify_run",
+        Some(summary::FORMAT) => "change_summary",
         _ if name == "cr.md" => "claims",
         _ if name.ends_with("scenarios.md") => "scenario_set",
         _ if name == "run.md" => "verify_run",
@@ -1735,14 +1745,16 @@ fn check_file(
         "claims" => check_claims(&text, shown, head, warnings),
         "scenario_set" => check_set(&text, shown, warnings),
         "verify_run" => verify_run::read(path.parent().unwrap_or(Path::new("."))).map(drop),
+        "change_summary" => summary::check(&text, shown, path),
         _ if in_features_dir(path) => Err(anyhow!(
             "{shown} is a feature file; check it with goodflows features validate"
         )),
         _ => Err(anyhow!(
-            "{shown}: the front matter's format must be {}, {} or {}",
+            "{shown}: the front matter's format must be {}, {}, {} or {}",
             markdown::CLAIMS_FORMAT,
             markdown::SET_FORMAT,
-            verify_run::NOTES_FORMAT
+            verify_run::NOTES_FORMAT,
+            summary::FORMAT
         )),
     };
     (kind, result)

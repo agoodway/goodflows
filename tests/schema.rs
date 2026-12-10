@@ -161,6 +161,7 @@ fn list_and_show_need_no_config_and_check_names() {
                 "review-policy/1",
                 "goodflows policy set <file> (the server checks it and stores a version only when it passes)"
             ),
+            ("goodflows-change-summary/1", "goodflows cr validate <file>"),
         ]
     );
 
@@ -185,6 +186,10 @@ fn list_and_show_need_no_config_and_check_names() {
         (&["change-claims/2"], "cr.md"),
         (&["feature-file/1"], "features/<feature>.md"),
         (&["review-policy/1"], "goodflows/review-policy.toml"),
+        (
+            &["goodflows-change-summary/1"],
+            "goodflows/changes/archive/<date>-<id>.md",
+        ),
     ] {
         assert!(
             text.contains(&format!("{}\n", args[0])) || text.contains(&format!("{}  (", args[0])),
@@ -253,6 +258,90 @@ fn list_and_show_need_no_config_and_check_names() {
             stderr(&output)
         );
     }
+}
+
+#[test]
+fn the_summary_template_names_every_key_and_passes_cr_validate() {
+    let p = Project::new("");
+    std::fs::remove_file(p.dir.join("goodflows.toml")).unwrap();
+    let event = show(&p, &["goodflows-change-summary"]);
+    assert_eq!(
+        (&event["format"], &event["syntax"], &event["validate"]),
+        (
+            &"goodflows-change-summary/1".into(),
+            &"markdown".into(),
+            &"goodflows cr validate <file>".into()
+        )
+    );
+    let rules = event["fields"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(Value::as_str)
+        .collect::<Vec<_>>()
+        .join("\n");
+    for key in [
+        "format",
+        "id",
+        "title",
+        "project",
+        "version",
+        "archived_at",
+        "capabilities",
+        "links",
+    ] {
+        assert!(rules.contains(&format!("{key}:")), "{key}: {rules}");
+    }
+
+    // The filled template's archived_at is 2026-11-19 and its id filled-text.
+    let filled = fill(template(&event), "");
+    let archive = p.dir.join("goodflows/changes/archive");
+    std::fs::create_dir_all(&archive).unwrap();
+    std::fs::write(archive.join("2026-11-19-filled-text.md"), &filled).unwrap();
+    std::fs::write(archive.join("2026-11-20-filled-text.md"), &filled).unwrap();
+    std::fs::write(
+        archive.join("2026-11-19-bad.md"),
+        filled
+            .replace("id: \"filled-text\"", "id: \"bad\"")
+            .replace("version: 1", "version: 0"),
+    )
+    .unwrap();
+    // Outside archive/ the name is not checked.
+    std::fs::write(p.dir.join("summary.md"), &filled).unwrap();
+
+    let output = p.run(&[
+        "cr",
+        "validate",
+        "goodflows/changes/archive/2026-11-19-filled-text.md",
+        "summary.md",
+        "goodflows/changes/archive/2026-11-20-filled-text.md",
+        "goodflows/changes/archive/2026-11-19-bad.md",
+        "--json",
+    ]);
+    assert_eq!(output.status.code(), Some(1), "{}", stderr(&output));
+    let event: Value = serde_json::from_str(stdout(&output).trim()).unwrap();
+    let files = event["files"].as_array().unwrap();
+    for file in files {
+        assert_eq!(file["kind"], "change_summary", "{file}");
+    }
+    let errors = |i: usize| files[i]["errors"].as_array().unwrap().clone();
+    assert_eq!(errors(0), Vec::<Value>::new());
+    assert_eq!(errors(1), Vec::<Value>::new());
+    assert_eq!(errors(2).len(), 1, "{:?}", errors(2));
+    assert!(
+        errors(2)[0]
+            .as_str()
+            .unwrap()
+            .contains("2026-11-19-filled-text.md"),
+        "{:?}",
+        errors(2)
+    );
+    assert_eq!(errors(3).len(), 1, "{:?}", errors(3));
+    assert!(
+        errors(3)[0].as_str().unwrap().contains("version"),
+        "{:?}",
+        errors(3)
+    );
 }
 
 #[test]
@@ -563,8 +652,8 @@ fn the_agent_guide_documents_the_board_and_its_commands() {
         "at most 4 changes at once",
         "`{path, message}`",
         "`errors_total`",
-        // Archive validates through the server.
-        "validates it through the server as `change validate` does",
+        // Archive is validated by its push (archive-changes-to-summary D18).
+        "archive sends no separate validation request",
         "not archived in this checkout",
         // The intent set's approval.
         "`approval: \"change\"`",
@@ -579,6 +668,7 @@ fn the_agent_guide_documents_the_board_and_its_commands() {
         "`change list [--state <a,b>]`",
         "that validates, has no active dependency",
         "as `change validate` and `change verified` do",
+        "validates it through the server as `change validate` does",
     ] {
         assert!(!section.contains(stale), "{stale}: {section}");
     }

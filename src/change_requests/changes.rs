@@ -13,6 +13,7 @@
 use super::git::Git;
 use super::markdown::{self, Invalid};
 use super::stored::{artifact_path, case_clashes, hash_file};
+use super::sync;
 use crate::output::{visible, Output};
 use anyhow::{bail, Context, Result};
 use clap::Subcommand;
@@ -103,28 +104,37 @@ Examples:
         #[arg(long, value_name = "REV", default_value = "origin/HEAD")]
         base: String,
     },
-    /// Merge a verified change's spec deltas into goodflows/specs/ and move it to goodflows/changes/archive/
+    /// Push a verified change as its archived version, merge its deltas into goodflows/specs/ and leave a summary
     #[command(
         after_help = "Refuses, changing nothing, unless the GoodFlows server says the stored change is
-in_progress or in_review, or done with no archived version, the server validates the change's files
-against the project's specs snapshot, every delta merges into this checkout's goodflows/specs/,
-every depends_on change is archived in this checkout, and its verification.md (written by change
+in_progress or in_review, or done with no archived version, every delta merges into this
+checkout's goodflows/specs/, every depends_on change is archived in this checkout (a dated
+directory or summary under goodflows/changes/archive/), and its verification.md (written by change
 verified) lists nothing open and still matches the checkout: the same delta contents, and the same
-changed files with the same contents since its merge base. Before validating it uploads the specs
-of the project's default branch as change specs push does, unless the server already has that
-commit; --no-fetch skips the upload and validates against the server's current snapshot. It does
-not check whether the local copy is synced with the server. Applies RENAMED, REMOVED, MODIFIED and
-then ADDED requirements to goodflows/specs/<capability>/spec.md, creating a capability spec that
-does not exist, and drops the Refs: lines, whose ids mean something only inside the change. Then
-moves the change to goodflows/changes/archive/<UTC date>-<id>/. Archive in the change's branch,
-before it merges. Uses the config's [reporting] project, URL and key; --local skips the server,
-checks the change offline as goodflows change validate does, and needs neither.
+changed files with the same contents since its merge base. It does not check whether the local copy
+is synced with the server. Before pushing it uploads the specs of the project's default branch as
+change specs push does, unless the server already has that commit; --no-fetch skips the upload.
+
+It then sends goodflows/changes/<id>/ as it is on disk, every file and artifact, as an archive push
+named against the server's latest version; the server validates it, and refuses a qa-scenarios.md
+other than the approved version's. A push answered 503 with retry-after is sent again up to 3 times.
+Once the server stores the archived version, archive applies RENAMED, REMOVED, MODIFIED and then
+ADDED requirements to goodflows/specs/<capability>/spec.md (dropping the Refs: lines), writes the
+summary goodflows/changes/archive/<date>-<id>.md (format goodflows-change-summary/1, dated by the
+archived version's pushed_at in UTC), and deletes the change directory and its sync record. Read the
+archived change with goodflows change show <id> --version <N>. When the server already holds an
+archived version equal to the directory, a rerun finishes these steps without pushing. An id
+archived in this checkout is refused. Archive in the change's branch, before it merges.
+
+Uses the config's [reporting] project, URL and key; --local skips the server, checks the change
+offline as goodflows change validate does, needs neither, and moves the whole directory to
+goodflows/changes/archive/<UTC date>-<id>/ instead of writing a summary.
 
 Examples:
   goodflows change verified add-login         # after verifying the build
-  goodflows change archive add-login          # merge and move add-login once the server has started it
+  goodflows change archive add-login          # push, merge and summarize add-login once the server has started it
   goodflows change archive add-login --local  # without the server, as gf-change-build --local does
-  goodflows change archive add-login --json   # print the merged specs as JSON"
+  goodflows change archive add-login --json   # print the summary path, version and merged specs as JSON"
     )]
     Archive {
         /// The change id under goodflows/changes/
@@ -510,22 +520,19 @@ pub async fn change(command: &ChangeCommand, output: &Output) -> Result<u8> {
                 .await?;
             Ok(if ok { 0 } else { 1 })
         }
-        ChangeCommand::Archive { id, local, .. } => {
+        ChangeCommand::Archive { id, .. } => {
+            let _archiving = sync::archive_lock(&top)?;
+            let _lock = sync::lock(&top, id)?;
             let secs = std::time::SystemTime::now()
                 .duration_since(std::time::UNIX_EPOCH)?
                 .as_secs();
             let (year, month, day) = crate::retention::civil_from_days((secs / 86_400) as i64);
-            let dir = top.join(CHANGES).join(id);
-            let changed = match read_stamp(&dir, &format!("{CHANGES}/{id}")) {
-                Ok(Some(stamp)) => changed_files(&git, &stamp.base).await?,
-                _ => Vec::new(),
-            };
+            let changed = changed_since_stamp(&git, &top, id).await?;
             let event = archive(
                 &top,
                 id,
                 &format!("{year:04}-{month:02}-{day:02}"),
                 &changed,
-                *local,
             )?;
             output.emit(event).await?;
             Ok(0)
@@ -577,6 +584,16 @@ async fn changed_files(git: &Git, base: &str) -> Result<Vec<String>> {
         .map(str::to_owned)
         .collect();
     Ok(paths.into_iter().collect())
+}
+
+/// The files the branch changed since the merge base `verification.md`
+/// names, or none when the change has no readable `verification.md`.
+pub(super) async fn changed_since_stamp(git: &Git, top: &Path, id: &str) -> Result<Vec<String>> {
+    let dir = top.join(CHANGES).join(id);
+    match read_stamp(&dir, &format!("{CHANGES}/{id}")) {
+        Ok(Some(stamp)) => changed_files(git, &stamp.base).await,
+        _ => Ok(Vec::new()),
+    }
 }
 
 /// One change's entry of a `change_validation` event, `errors` and
@@ -659,12 +676,10 @@ pub(super) fn archived_id(name: &str) -> Option<String> {
 }
 
 /// The `depends_on` of a `change.md`, in order and without repeats,
-/// leaving out each change archived in `archive`, the names of the
-/// `goodflows/changes/archive/` directories at the same commit. `None` when
-/// the text has no readable front matter.
-pub fn dependencies_at(change_md: &str, archive: &[String]) -> Option<Vec<String>> {
+/// leaving out each change id in `archived`, the changes archived at the
+/// same commit. `None` when the text has no readable front matter.
+pub fn dependencies_at(change_md: &str, archived: &BTreeSet<String>) -> Option<Vec<String>> {
     let fields = front_matter(change_md, "", &mut Vec::new())?;
-    let archived: BTreeSet<String> = archive.iter().filter_map(|n| archived_id(n)).collect();
     let mut ids: Vec<String> = Vec::new();
     for id in fields["depends_on"].as_array().into_iter().flatten() {
         if let Some(id) = id.as_str() {
@@ -677,7 +692,8 @@ pub fn dependencies_at(change_md: &str, archive: &[String]) -> Option<Vec<String
 }
 
 /// Every active change with its `depends_on` and spec deltas, as read from
-/// disk, and the ids of archived changes. A change's own problems are left
+/// disk, and the ids of archived changes: each `YYYY-MM-DD-<id>` directory
+/// and `YYYY-MM-DD-<id>.md` summary under `goodflows/changes/archive/`. A change's own problems are left
 /// to its own check.
 struct Graph {
     active: BTreeMap<String, (Vec<String>, Vec<Delta>)>,
@@ -706,9 +722,17 @@ impl Graph {
             let deltas = deltas(&dir, &format!("{CHANGES}/{id}"), &mut Vec::new());
             active.insert(id, (depends_on, deltas));
         }
-        let archived = dirs(&root.join("archive"))
-            .iter()
-            .filter_map(|name| archived_id(name))
+        let archived = std::fs::read_dir(root.join("archive"))
+            .into_iter()
+            .flatten()
+            .flatten()
+            .filter_map(|entry| {
+                let name = entry.file_name().to_string_lossy().into_owned();
+                match entry.path().is_dir() {
+                    true => archived_id(&name),
+                    false => archived_id(name.strip_suffix(".md")?),
+                }
+            })
             .collect();
         Graph { active, archived }
     }
@@ -827,12 +851,23 @@ pub(super) struct Checked {
     merged: Vec<Merged>,
 }
 
+impl Checked {
+    /// The capabilities the change's deltas touch, sorted.
+    pub(super) fn capabilities(&self) -> Vec<String> {
+        let all: BTreeSet<&String> = self.merged.iter().map(|m| &m.capability).collect();
+        all.into_iter().cloned().collect()
+    }
+}
+
 /// A capability spec after the change's delta is applied.
 struct Merged {
     capability: String,
     created: bool,
     spec: Spec,
     counts: [usize; 4],
+    /// The spec already holds the delta as the merge leaves it, so
+    /// nothing is written (a rerun after a kill, D25).
+    unchanged: bool,
 }
 
 #[derive(Clone, Copy, PartialEq)]
@@ -937,6 +972,7 @@ pub(super) fn check(top: &Path, id: &str) -> (Report, Option<Checked>) {
                 created,
                 spec,
                 counts,
+                unchanged: false,
             }),
             Err(problems) => report.errors.extend(problems),
         }
@@ -1722,6 +1758,21 @@ impl Spec {
         Ok((self, counts))
     }
 
+    /// Whether the spec already holds `delta` as merging it would leave it.
+    fn holds(&self, delta: &Delta) -> bool {
+        let renamed = delta
+            .renames
+            .iter()
+            .all(|(from, to)| self.find(from).is_none() && self.find(to).is_some());
+        renamed
+            && delta.requirements.iter().all(|r| match r.op {
+                Op::Removed => self.find(&r.name).is_none(),
+                _ => self
+                    .find(&r.name)
+                    .is_some_and(|i| self.blocks[i].1.trim_end() == merged_text(r).trim_end()),
+            })
+    }
+
     /// The `#### Scenario:` names of a requirement.
     fn scenarios(&self, name: &str) -> Vec<String> {
         let Some(i) = self.find(name) else {
@@ -2186,7 +2237,7 @@ fn stamp(top: &Path, id: &str, base: &str, changed: &[String]) -> Result<Value> 
 
 /// Why the stamp no longer describes the checkout, given the files changed
 /// since its base; empty when it still does.
-fn stale(top: &Path, dir: &Path, stamp: &Stamp, changed: &[String]) -> Vec<String> {
+fn stale(top: &Path, dir: &Path, stamp: &Stamp, changed: &[String], rerun: bool) -> Vec<String> {
     let mut problems: Vec<String> = stamp
         .open
         .iter()
@@ -2210,6 +2261,10 @@ fn stale(top: &Path, dir: &Path, stamp: &Stamp, changed: &[String]) -> Vec<Strin
         .chain(stamp.files.keys())
         .collect::<BTreeSet<_>>()
     {
+        // A rerun's own merge may already have written goodflows/specs/ (D25).
+        if rerun && path.starts_with(&format!("{SPECS}/")) {
+            continue;
+        }
         match (stamp.files.get(path), files.get(path)) {
             (Some(_), None) => problems.push(format!(
                 "{path} was verified as changed, but it now matches the base"
@@ -2227,7 +2282,7 @@ fn stale(top: &Path, dir: &Path, stamp: &Stamp, changed: &[String]) -> Vec<Strin
 /// every `depends_on` change archived under `goodflows/changes/archive/`,
 /// and every delta merging into `goodflows/specs/` as it is here. Refuses,
 /// naming each problem, otherwise.
-fn mergeable(top: &Path, id: &str) -> Result<Checked> {
+fn mergeable(top: &Path, id: &str, rerun: bool) -> Result<Checked> {
     let base = format!("{CHANGES}/{id}");
     let dir = top.join(CHANGES).join(id);
     let mut problems = Vec::new();
@@ -2254,13 +2309,30 @@ fn mergeable(top: &Path, id: &str) -> Result<Checked> {
                 continue;
             }
         };
-        match spec.merge(&delta, &shown, &|_| None) {
+        match spec.clone().merge(&delta, &shown, &|_| None) {
             Ok((spec, counts)) => merged.push(Merged {
                 capability: delta.capability.clone(),
                 created,
                 spec,
                 counts,
+                unchanged: false,
             }),
+            Err(_) if rerun && spec.holds(&delta) => {
+                let of = |op: Op| delta.requirements.iter().filter(|r| r.op == op).count();
+                let counts = [
+                    of(Op::Added),
+                    of(Op::Modified),
+                    of(Op::Removed),
+                    delta.renames.len(),
+                ];
+                merged.push(Merged {
+                    capability: delta.capability.clone(),
+                    created,
+                    spec,
+                    counts,
+                    unchanged: true,
+                });
+            }
             Err(found) => problems.extend(found),
         }
     }
@@ -2274,12 +2346,20 @@ fn mergeable(top: &Path, id: &str) -> Result<Checked> {
     Ok(Checked { merged })
 }
 
-/// Merges the change into `goodflows/specs/` and moves it to the archive.
-/// `changed` lists the files the branch changed since the stamp's base.
-/// With `local` the change must pass the offline checks; without it the
-/// server validated it, and only the merge into this checkout's specs and
-/// its dependencies being archived here are checked.
-fn archive(top: &Path, id: &str, date: &str, changed: &[String], local: bool) -> Result<Value> {
+/// Every check `change archive` makes in the checkout before it writes:
+/// with `local` today's offline checks, otherwise the merge into this
+/// checkout's specs and the dependencies archived here (`rerun` counting a
+/// delta the specs already hold as merged); then no active dependency, and
+/// a `verification.md` that lists nothing open and still matches the
+/// checkout, ignoring `goodflows/specs/` on a rerun. `changed` lists the
+/// files the branch changed since the stamp's base.
+pub(super) fn ready(
+    top: &Path,
+    id: &str,
+    local: bool,
+    rerun: bool,
+    changed: &[String],
+) -> Result<Checked> {
     let checked = if local {
         let (report, checked) = check(top, id);
         let Some(checked) = checked else {
@@ -2291,7 +2371,7 @@ fn archive(top: &Path, id: &str, date: &str, changed: &[String], local: bool) ->
         };
         checked
     } else {
-        mergeable(top, id)?
+        mergeable(top, id, rerun)?
     };
     let graph = Graph::read(top);
     let active: Vec<&str> = graph
@@ -2312,7 +2392,7 @@ fn archive(top: &Path, id: &str, date: &str, changed: &[String], local: bool) ->
             "change {id} has no verification.md; verify the code against the change, then run goodflows change verified {id}"
         );
     };
-    let problems = stale(top, &dir, &stamp, changed);
+    let problems = stale(top, &dir, &stamp, changed, rerun);
     if !problems.is_empty() {
         let mut all = vec![format!(
             "change {id}'s verification.md does not match the checkout; nothing was archived. Resolve what is open, verify the change again, then run goodflows change verified {id}"
@@ -2320,35 +2400,129 @@ fn archive(top: &Path, id: &str, date: &str, changed: &[String], local: bool) ->
         all.extend(problems);
         return Err(Invalid(all).into());
     }
-    let destination = format!("{CHANGES}/archive/{date}-{id}");
-    if top.join(&destination).exists() {
-        bail!("{destination} already exists");
-    }
-    let mut specs = Vec::new();
-    for merged in &checked.merged {
-        let path = format!("{SPECS}/{}/spec.md", merged.capability);
-        let absolute = top.join(&path);
-        if let Some(parent) = absolute.parent() {
-            std::fs::create_dir_all(parent)?;
+    Ok(checked)
+}
+
+/// The local step of an archive: writes the merged specs and `extra`
+/// (paths relative to the top level, with their text), then runs
+/// `finish`, which moves or deletes the change directory. When a write,
+/// `finish` or an interruption fails it, every file written is put back as
+/// it was, so the checkout is left as it was (D7), and the error carries
+/// `undone`, which says where the archive stands. Returns the
+/// `change_archive` event's `specs`.
+pub(super) fn land(
+    top: &Path,
+    checked: &Checked,
+    extra: &[(String, String)],
+    interrupted: &dyn Fn() -> bool,
+    finish: impl FnOnce() -> Result<()>,
+    undone: &str,
+) -> Result<Vec<Value>> {
+    let mut files: Vec<(String, String)> = checked
+        .merged
+        .iter()
+        .filter(|m| !m.unchanged)
+        .map(|m| (format!("{SPECS}/{}/spec.md", m.capability), m.spec.render()))
+        .collect();
+    files.extend(extra.iter().cloned());
+    let mut undo: Vec<(PathBuf, Option<Vec<u8>>)> = Vec::new();
+    let mut made: Vec<PathBuf> = Vec::new();
+    let stop = || anyhow::anyhow!("change archive interrupted; nothing was changed");
+    let landed = (|| -> Result<()> {
+        for (path, text) in &files {
+            if interrupted() {
+                return Err(stop());
+            }
+            let absolute = top.join(path);
+            let parent = absolute.parent().context("a spec path has a parent")?;
+            let missing: Vec<PathBuf> = parent
+                .ancestors()
+                .take_while(|dir| !dir.exists())
+                .map(Path::to_path_buf)
+                .collect();
+            std::fs::create_dir_all(parent)
+                .with_context(|| format!("could not create {}", parent.display()))?;
+            made.extend(missing.into_iter().rev());
+            let before = match std::fs::read(&absolute) {
+                Ok(bytes) => Some(bytes),
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
+                Err(e) => return Err(e).with_context(|| format!("could not read {path}")),
+            };
+            let name = absolute.file_name().unwrap_or_default().to_string_lossy();
+            let staged = parent.join(format!(".{name}.{}", std::process::id()));
+            if let Err(error) = std::fs::write(&staged, text) {
+                let _ = std::fs::remove_file(&staged);
+                return Err(error).with_context(|| format!("could not write {path}"));
+            }
+            undo.push((absolute.clone(), before));
+            if let Err(error) = std::fs::rename(&staged, &absolute) {
+                let _ = std::fs::remove_file(&staged);
+                return Err(error).with_context(|| format!("could not write {path}"));
+            }
         }
-        std::fs::write(&absolute, merged.spec.render())?;
-        let [added, modified, removed, renamed] = merged.counts;
-        specs.push(json!({
-            "capability": merged.capability,
-            "path": path,
-            "created": merged.created,
-            "added": added,
-            "modified": modified,
-            "removed": removed,
-            "renamed": renamed,
-        }));
+        if interrupted() {
+            return Err(stop());
+        }
+        finish()
+    })();
+    if let Err(error) = landed {
+        for (path, before) in undo.iter().rev() {
+            let _ = match before {
+                Some(bytes) => std::fs::write(path, bytes),
+                None => std::fs::remove_file(path),
+            };
+        }
+        for dir in made.iter().rev() {
+            let _ = std::fs::remove_dir(dir);
+        }
+        return Err(error.context(undone.to_owned()));
     }
-    std::fs::create_dir_all(top.join(CHANGES).join("archive"))?;
-    std::fs::rename(&dir, top.join(&destination))?;
+    Ok(checked
+        .merged
+        .iter()
+        .map(|merged| {
+            let [added, modified, removed, renamed] = merged.counts;
+            json!({
+                "capability": merged.capability,
+                "path": format!("{SPECS}/{}/spec.md", merged.capability),
+                "created": merged.created,
+                "added": added,
+                "modified": modified,
+                "removed": removed,
+                "renamed": renamed,
+            })
+        })
+        .collect())
+}
+
+/// `change archive --local`: checks the change offline, merges it into
+/// `goodflows/specs/` and moves it to `goodflows/changes/archive/<date>-<id>`.
+/// `changed` lists the files the branch changed since the stamp's base.
+fn archive(top: &Path, id: &str, date: &str, changed: &[String]) -> Result<Value> {
+    let entries = super::stored::archived_entries(top, id)?;
+    if !entries.is_empty() {
+        return Err(super::stored::already_archived(id, &entries));
+    }
+    let checked = ready(top, id, true, false, changed)?;
+    let dir = top.join(CHANGES).join(id);
+    let destination = format!("{CHANGES}/archive/{date}-{id}");
+    let specs = land(
+        top,
+        &checked,
+        &[],
+        &|| false,
+        || {
+            std::fs::create_dir_all(top.join(CHANGES).join("archive"))?;
+            std::fs::rename(&dir, top.join(&destination))
+                .with_context(|| format!("could not move {CHANGES}/{id} to {destination}"))
+        },
+        "nothing was archived; the checkout is as it was",
+    )?;
     Ok(json!({
         "type": "change_archive",
         "id": id,
-        "archived_to": destination,
+        "version": null,
+        "path": destination,
         "specs": specs,
     }))
 }
@@ -2884,9 +3058,9 @@ steps
         let files: Vec<(&str, &str)> = files.iter().map(|(p, t)| (*p, t.as_str())).collect();
         let top = project(&files);
         stamp(top.path(), "add-login", BASE, &[]).unwrap();
-        let event = archive(top.path(), "add-login", "2026-11-25", &[], true).unwrap();
+        let event = archive(top.path(), "add-login", "2026-11-25", &[]).unwrap();
         assert_eq!(
-            event["archived_to"],
+            event["path"],
             "goodflows/changes/archive/2026-11-25-add-login"
         );
         assert_eq!(
@@ -2914,7 +3088,7 @@ steps
         let files = with("change.md", "size: small", "status: approved\nsize: small");
         let files: Vec<(&str, &str)> = files.iter().map(|(p, t)| (*p, t.as_str())).collect();
         let top = project(&files);
-        let error = archive(top.path(), "add-login", "2026-11-25", &[], true).unwrap_err();
+        let error = archive(top.path(), "add-login", "2026-11-25", &[]).unwrap_err();
         assert!(error.to_string().contains("has errors"), "{error}");
         let files = with(
             "goodflows/specs/auth/spec.md",
@@ -2923,7 +3097,7 @@ steps
         );
         let files: Vec<(&str, &str)> = files.iter().map(|(p, t)| (*p, t.as_str())).collect();
         let top = project(&files);
-        let error = archive(top.path(), "add-login", "2026-11-25", &[], true).unwrap_err();
+        let error = archive(top.path(), "add-login", "2026-11-25", &[]).unwrap_err();
         assert!(
             error
                 .to_string()
@@ -2949,7 +3123,7 @@ steps
         let files: Vec<(&str, &str)> = files.iter().map(|(p, t)| (*p, t.as_str())).collect();
         let top = project(&files);
         stamp(top.path(), "add-login", BASE, &[]).unwrap();
-        let event = archive(top.path(), "add-login", "2026-11-25", &[], true).unwrap();
+        let event = archive(top.path(), "add-login", "2026-11-25", &[]).unwrap();
         assert_eq!(event["specs"][0]["created"], true);
         let spec =
             std::fs::read_to_string(top.path().join("goodflows/specs/auth/spec.md")).unwrap();
@@ -2969,7 +3143,7 @@ steps
         let files: Vec<(&str, &str)> = files.iter().map(|(p, t)| (*p, t.as_str())).collect();
         let top = project(&files);
         let top = top.path();
-        let error = archive(top, "add-login", "2026-11-25", &[], true).unwrap_err();
+        let error = archive(top, "add-login", "2026-11-25", &[]).unwrap_err();
         assert!(
             error.to_string().contains("has no verification.md"),
             "{error}"
@@ -2987,7 +3161,7 @@ steps
         );
 
         let refused = |changed: &[String], text: &str| {
-            let error = archive(top, "add-login", "2026-11-25", changed, true).unwrap_err();
+            let error = archive(top, "add-login", "2026-11-25", changed).unwrap_err();
             assert!(error.to_string().contains(text), "{text}: {error}");
             assert!(!archived(top));
         };
@@ -3011,7 +3185,7 @@ steps
         refused(&changed, "the auth delta changed after it was verified");
         std::fs::write(&delta, text).unwrap();
 
-        archive(top, "add-login", "2026-11-25", &changed, true).unwrap();
+        archive(top, "add-login", "2026-11-25", &changed).unwrap();
         assert!(archived(top));
         assert!(top
             .join("goodflows/changes/archive/2026-11-25-add-login/verification.md")
@@ -3050,7 +3224,7 @@ steps
         );
         assert_eq!(check(top, "add-login").0.errors, Vec::<String>::new());
 
-        let error = archive(top, "add-login", "2026-11-25", &changed, true).unwrap_err();
+        let error = archive(top, "add-login", "2026-11-25", &changed).unwrap_err();
         assert!(
             error.to_string().contains(&format!("open: {finding}")),
             "{error}"
@@ -3175,12 +3349,144 @@ left_to_builder: [x]
         assert_eq!(r.errors, Vec::<String>::new());
     }
 
+    /// A checkout whose change modifies goodflows/specs/auth/spec.md and
+    /// creates goodflows/specs/billing/spec.md, with what archiving it
+    /// would write.
+    fn landing() -> (tempfile::TempDir, Checked) {
+        let mut files = valid();
+        files.push((
+            "goodflows/changes/add-login/specs/billing/spec.md",
+            "## ADDED Requirements\n\n### Requirement: Invoices\nRefs: G1\nAn invoice SHALL be sent monthly.\n\n#### Scenario: Month end\n- **WHEN** a month ends\n- **THEN** an invoice is sent\n".to_owned(),
+        ));
+        let files: Vec<(&str, &str)> = files.iter().map(|(p, t)| (*p, t.as_str())).collect();
+        let top = project(&files);
+        let checked = mergeable(top.path(), "add-login", false).unwrap();
+        (top, checked)
+    }
+
+    const SUMMARY_PATH: &str = "goodflows/changes/archive/2026-11-25-add-login.md";
+
+    fn assert_as_it_was(top: &Path) {
+        assert_eq!(
+            std::fs::read_to_string(top.join("goodflows/specs/auth/spec.md")).unwrap(),
+            SPEC
+        );
+        assert!(!top.join("goodflows/specs/billing").exists());
+        assert!(!top.join("goodflows/changes/archive").exists());
+        assert!(!top.join(SUMMARY_PATH).exists());
+        let mut left: Vec<String> = std::fs::read_dir(top.join("goodflows/specs"))
+            .unwrap()
+            .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+            .collect();
+        left.sort();
+        assert_eq!(left, ["auth"]);
+        assert_eq!(
+            std::fs::read_dir(top.join("goodflows/specs/auth"))
+                .unwrap()
+                .count(),
+            1,
+            "no staged file is left"
+        );
+    }
+
+    #[test]
+    fn land_puts_the_checkout_back_when_finish_fails() {
+        let (top, checked) = landing();
+        let extra = [(SUMMARY_PATH.to_owned(), "summary".to_owned())];
+        let error = land(
+            top.path(),
+            &checked,
+            &extra,
+            &|| false,
+            || anyhow::bail!("could not remove the directory"),
+            "the checkout is as it was",
+        )
+        .unwrap_err();
+        assert_eq!(
+            format!("{error:#}"),
+            "the checkout is as it was: could not remove the directory"
+        );
+        assert_as_it_was(top.path());
+    }
+
+    #[test]
+    fn land_puts_the_checkout_back_when_interrupted_after_the_first_write() {
+        let (top, checked) = landing();
+        let extra = [(SUMMARY_PATH.to_owned(), "summary".to_owned())];
+        let checks = std::cell::Cell::new(0);
+        let finished = std::cell::Cell::new(false);
+        let error = land(
+            top.path(),
+            &checked,
+            &extra,
+            &|| {
+                checks.set(checks.get() + 1);
+                checks.get() > 1
+            },
+            || {
+                finished.set(true);
+                Ok(())
+            },
+            "the checkout is as it was",
+        )
+        .unwrap_err();
+        assert!(format!("{error:#}").contains("interrupted"), "{error:#}");
+        assert_eq!(checks.get(), 2, "interrupted before the second write");
+        assert!(!finished.get());
+        assert_as_it_was(top.path());
+    }
+
+    /// A staged file whose write fails partway, as on a full disk, is
+    /// removed with the rest: its path links to /dev/full.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn land_removes_a_staged_file_whose_write_fails() {
+        let (top, checked) = landing();
+        let staged = top.path().join(format!(
+            "goodflows/specs/auth/.spec.md.{}",
+            std::process::id()
+        ));
+        std::os::unix::fs::symlink("/dev/full", &staged).unwrap();
+        let extra = [(SUMMARY_PATH.to_owned(), "summary".to_owned())];
+        let error = land(
+            top.path(),
+            &checked,
+            &extra,
+            &|| false,
+            || Ok(()),
+            "the checkout is as it was",
+        )
+        .unwrap_err();
+        assert!(
+            format!("{error:#}").contains("could not write goodflows/specs/auth/spec.md"),
+            "{error:#}"
+        );
+        assert!(std::fs::symlink_metadata(&staged).is_err());
+        assert_as_it_was(top.path());
+    }
+
+    #[test]
+    fn land_writes_every_file_when_nothing_fails() {
+        let (top, checked) = landing();
+        let extra = [(SUMMARY_PATH.to_owned(), "summary".to_owned())];
+        land(top.path(), &checked, &extra, &|| false, || Ok(()), "unused").unwrap();
+        assert_ne!(
+            std::fs::read_to_string(top.path().join("goodflows/specs/auth/spec.md")).unwrap(),
+            SPEC
+        );
+        assert!(top.path().join("goodflows/specs/billing/spec.md").is_file());
+        assert_eq!(
+            std::fs::read_to_string(top.path().join(SUMMARY_PATH)).unwrap(),
+            "summary"
+        );
+    }
+
     #[test]
     fn archive_waits_for_active_dependencies() {
         let files = with_passkeys("depends_on: [add-passkeys]");
         let files: Vec<(&str, &str)> = files.iter().map(|(p, t)| (*p, t.as_str())).collect();
         let top = project(&files);
-        let error = archive(top.path(), "add-login", "2026-11-25", &[], true).unwrap_err();
+        let error = archive(top.path(), "add-login", "2026-11-25", &[]).unwrap_err();
         assert!(
             error
                 .to_string()

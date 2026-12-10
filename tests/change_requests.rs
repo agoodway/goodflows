@@ -2510,6 +2510,197 @@ fn open_sets_dependencies_from_the_committed_change_without_archived_ones() {
 }
 
 #[test]
+fn dependencies_leave_out_changes_archived_as_summaries() {
+    let p = checkout();
+    let archive = p.dir.join("goodflows/changes/archive");
+    std::fs::create_dir_all(archive.join("2026-11-01-add-roles")).unwrap();
+    std::fs::write(archive.join("2026-11-01-add-roles/change.md"), "x\n").unwrap();
+    // add-users is archived both as a directory and as a summary: one id.
+    std::fs::create_dir_all(archive.join("2026-10-01-add-users")).unwrap();
+    std::fs::write(archive.join("2026-10-01-add-users/change.md"), "x\n").unwrap();
+    for id in ["add-users", "add-login-base"] {
+        std::fs::write(archive.join(format!("2026-11-02-{id}.md")), "summary\n").unwrap();
+    }
+    // A .md file without a date names no change.
+    std::fs::write(archive.join("add-session.md"), "x\n").unwrap();
+    commit_change(
+        &p,
+        "[add-login-base, add-session, add-users, add-roles, add-logout]",
+    );
+    // A summary not committed at the head does not count.
+    std::fs::write(archive.join("2026-11-03-add-logout.md"), "summary\n").unwrap();
+    let mock = server(vec![]);
+    let output = run(
+        &p,
+        &mock,
+        &[
+            "cr",
+            "open",
+            "--change",
+            "add-login",
+            "--title",
+            "Add login",
+            "--json",
+        ],
+    );
+    success(&output);
+    assert_eq!(
+        dependency_puts(&mock),
+        vec![json!({"change_ids": ["add-session", "add-logout"]})]
+    );
+
+    // cr push reads the archive at its head the same way.
+    let remote = tempfile::tempdir().unwrap();
+    git(
+        &p,
+        &["init", "-q", "--bare", remote.path().to_str().unwrap()],
+    );
+    git(
+        &p,
+        &["remote", "add", "origin", remote.path().to_str().unwrap()],
+    );
+    git(&p, &["add", "."]);
+    git(&p, &["commit", "-q", "-m", "archive add-logout"]);
+    let mut stored = cr(7, "draft", Some("add-login"));
+    stored["dependencies"] = json!(["add-session", "add-logout"]);
+    let mock = server(vec![stored]);
+    let output = run(
+        &p,
+        &mock,
+        &[
+            "cr",
+            "push",
+            "-n",
+            "7",
+            "--no-fetch",
+            "--json",
+            "--",
+            "-q",
+            "origin",
+            "HEAD",
+        ],
+    );
+    success(&output);
+    assert_eq!(
+        dependency_puts(&mock),
+        vec![json!({"change_ids": ["add-session"]})]
+    );
+}
+
+#[test]
+fn cr_validate_finds_summaries_under_the_archive() {
+    let p = checkout();
+    std::fs::remove_file(p.dir.join("goodflows.toml")).unwrap();
+    let summary = |id: &str, date: &str, version: u32| {
+        format!(
+            "---\nformat: goodflows-change-summary/1\nid: \"{id}\"\ntitle: \"T\"\nproject: \"goodcases\"\nversion: {version}\narchived_at: \"{date}T10:00:00Z\"\ncapabilities: [\"auth\"]\n---\n\nRead the archived change with goodflows change show {id} --version {version}.\n"
+        )
+    };
+    let archive = p.dir.join("goodflows/changes/archive");
+    std::fs::create_dir_all(archive.join("2026-01-01-old")).unwrap();
+    std::fs::write(archive.join("2026-01-01-old/qa-scenarios.md"), "x\n").unwrap();
+    std::fs::write(
+        archive.join("2026-01-02-filled.md"),
+        summary("filled", "2026-01-02", 3),
+    )
+    .unwrap();
+    std::fs::write(
+        archive.join("2026-01-03-bad.md"),
+        summary("bad", "2026-01-03", 0),
+    )
+    .unwrap();
+    std::fs::write(
+        archive.join("2026-01-04-filled.md"),
+        summary("filled", "2026-01-02", 3),
+    )
+    .unwrap();
+    std::fs::write(archive.join("README.md"), "not a summary\n").unwrap();
+    let run_dir = p.dir.join(".verify/web/20261119T143000Z-a1b2c3d");
+    std::fs::create_dir_all(&run_dir).unwrap();
+    std::fs::write(run_dir.join("run.md"), "x\n").unwrap();
+
+    let output = p
+        .command()
+        .args(["cr", "validate", "--json"])
+        .output()
+        .unwrap();
+    assert_eq!(output.status.code(), Some(1), "{}", stderr(&output));
+    let files = last_event(&output)["files"].as_array().unwrap().clone();
+    let names: Vec<&str> = files.iter().map(|f| f["file"].as_str().unwrap()).collect();
+    assert_eq!(
+        names,
+        [
+            ".verify/web/20261119T143000Z-a1b2c3d",
+            "goodflows/changes/archive/2026-01-02-filled.md",
+            "goodflows/changes/archive/2026-01-03-bad.md",
+            "goodflows/changes/archive/2026-01-04-filled.md",
+        ]
+    );
+    for file in &files[1..] {
+        assert_eq!(file["kind"], "change_summary", "{file}");
+    }
+    assert_eq!(files[1]["ok"], true, "{}", files[1]);
+    let errors = |i: usize| files[i]["errors"].to_string();
+    assert_eq!(files[2]["ok"], false);
+    assert!(errors(2).contains("version"), "{}", errors(2));
+    assert_eq!(files[3]["ok"], false);
+    assert!(errors(3).contains("2026-01-04-filled.md"), "{}", errors(3));
+
+    // A summary alone is found.
+    std::fs::remove_dir_all(p.dir.join(".verify")).unwrap();
+    for name in ["2026-01-03-bad.md", "2026-01-04-filled.md"] {
+        std::fs::remove_file(archive.join(name)).unwrap();
+    }
+    let output = p
+        .command()
+        .args(["cr", "validate", "--json"])
+        .output()
+        .unwrap();
+    assert_eq!(output.status.code(), Some(0), "{}", stderr(&output));
+    assert_eq!(
+        last_event(&output)["files"][0]["file"],
+        "goodflows/changes/archive/2026-01-02-filled.md"
+    );
+
+    // A present archived_at: null is a problem, not a crash.
+    std::fs::write(
+        archive.join("2026-01-05-unset.md"),
+        summary("unset", "2026-01-05", 3)
+            .replace("archived_at: \"2026-01-05T10:00:00Z\"", "archived_at: null"),
+    )
+    .unwrap();
+    let output = p
+        .command()
+        .args([
+            "cr",
+            "validate",
+            "goodflows/changes/archive/2026-01-05-unset.md",
+        ])
+        .output()
+        .unwrap();
+    assert_eq!(output.status.code(), Some(1), "{}", stderr(&output));
+    assert!(
+        stdout(&output).contains("archived_at must be an RFC 3339 UTC time"),
+        "{}",
+        stdout(&output)
+    );
+    std::fs::remove_file(archive.join("2026-01-05-unset.md")).unwrap();
+
+    // A file without front matter names every format, the summary's too.
+    std::fs::write(p.dir.join("n.txt"), "hi\n").unwrap();
+    let output = p
+        .command()
+        .args(["cr", "validate", "n.txt"])
+        .output()
+        .unwrap();
+    assert_eq!(output.status.code(), Some(1));
+    assert_eq!(
+        stdout(&output),
+        "failed n.txt (unknown)\n  error: n.txt: the front matter's format must be change-claims/2, qa-scenarios/2, verify-run-notes/1 or goodflows-change-summary/1\n1 checked: 0 ok, 1 failed\n"
+    );
+}
+
+#[test]
 fn push_sends_dependencies_only_when_they_changed() {
     let p = checkout();
     let remote = tempfile::tempdir().unwrap();

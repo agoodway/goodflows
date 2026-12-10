@@ -257,6 +257,9 @@ struct State {
     validate_busy: BTreeSet<String>,
     /// Change ids whose every validation answers the given status.
     validate_status: BTreeMap<String, u16>,
+    /// How many archive pushes answer `503` with `retry-after: 0`, as an
+    /// archive gate whose validation cannot finish does.
+    archive_busy: usize,
 }
 
 type Shared = Arc<Mutex<State>>;
@@ -740,11 +743,21 @@ fn refused(state: &State, id: &str, body: &Value) -> Option<Reply> {
             json!({"errors": {"files": ["change.md must be goodflows-change/2 without status, for this id"]}}),
         ));
     }
+    let archive = body["archive"] == true;
+    if archive && body["files"].get("verification.md").is_none() {
+        return Some(reply(
+            422,
+            json!({"errors": {"files.verification.md": ["is required on an archive push; record the verification before archiving"]}}),
+        ));
+    }
     let versions = &state.changes[id];
     let latest = versions.last();
     let artifacts = version_artifacts(state, body);
     if let Some(latest) = latest {
-        if latest.files == body["files"] && latest.artifacts == artifacts {
+        if latest.files == body["files"]
+            && latest.artifacts == artifacts
+            && latest.archived == archive
+        {
             let mut out = data(state, id, latest);
             merge_into(&mut out, change_state(state, id));
             out["duplicate"] = json!(true);
@@ -760,7 +773,15 @@ fn refused(state: &State, id: &str, body: &Value) -> Option<Reply> {
             ));
         }
     }
-    if ["in_progress", "in_review", "done", "abandoned"].contains(&meta.state.as_str()) {
+    if archive {
+        if !["in_progress", "in_review", "done"].contains(&meta.state.as_str()) {
+            return Some(reply(
+                409,
+                json!({"errors": {"error": "archive_not_allowed", "state": meta.state,
+                                  "detail": format!("An archive push is accepted only while the change is in_progress, in_review, or done while its latest version is not archived; this change is {}", meta.state)}}),
+            ));
+        }
+    } else if ["in_progress", "in_review", "done", "abandoned"].contains(&meta.state.as_str()) {
         return Some(reply(
             409,
             json!({"errors": {"error": "change_locked", "state": meta.state,
@@ -783,6 +804,26 @@ fn refused(state: &State, id: &str, body: &Value) -> Option<Reply> {
         }
         return Some(reply(409, json!({"errors": errors})));
     }
+    if archive {
+        let approved = meta
+            .approved_version
+            .and_then(|n| versions.iter().find(|v| v.number == n))
+            .map(|v| v.files["qa-scenarios.md"].clone());
+        if approved.is_none() || approved.as_ref() != body["files"].get("qa-scenarios.md") {
+            return Some(reply(
+                422,
+                json!({"errors": {"files.qa-scenarios.md": ["must equal the qa-scenarios.md of the approved version byte for byte; push the approved scenarios unchanged with the archive"]}}),
+            ));
+        }
+        let validation = validate_files(&body["files"]);
+        if validation["valid"] != true {
+            return Some(reply(
+                409,
+                json!({"errors": {"error": "change_invalid", "validation": validation,
+                    "detail": "The change's latest version does not validate against the project's specs"}}),
+            ));
+        }
+    }
     None
 }
 
@@ -796,7 +837,7 @@ fn store_version(state: &mut State, id: &str, body: Value) -> Reply {
     let latest = state.changes[id].last().cloned();
     let version = Version {
         number: latest.as_ref().map_or(1, |l| l.number + 1),
-        archived: false,
+        archived: body["archive"] == true,
         source: body["source"].clone(),
         files: body["files"].clone(),
         artifacts,
@@ -991,6 +1032,15 @@ fn store(state: Shared, page: usize) -> Mock {
                     }
                 }
                 let body = r.json();
+                if body["archive"] == true && state.archive_busy > 0 {
+                    state.archive_busy -= 1;
+                    let body = json!({"errors": {"detail": "Validating the change could not finish; nothing was changed, so retry the request"}});
+                    return Reply::Status(
+                        503,
+                        vec![("retry-after".into(), "0".into())],
+                        body.to_string(),
+                    );
+                }
                 if state.no_artifacts && body.get("artifacts").is_some() {
                     return reply(422, json!({"errors": {"body": ["has an unknown field"]}}));
                 }
@@ -5301,12 +5351,14 @@ fn archive_asks_the_server_and_delete_removes_the_record() {
     assert_eq!(state.lock().unwrap().changes["add-login"].len(), 1);
 
     // Archive does not check the sync state: the ahead copy archives.
-    std::fs::write(dir.join("change.md"), change_md("add-login", "proposed")).unwrap();
-    std::fs::write(
-        dir.join("qa-scenarios.md"),
-        qa("add-login").replace("# QA", "# QA, built"),
-    )
-    .unwrap();
+    state
+        .lock()
+        .unwrap()
+        .meta
+        .get_mut("add-login")
+        .unwrap()
+        .approved_version = Some(1);
+    std::fs::write(dir.join("change.md"), change_md("add-login", "built")).unwrap();
     success(&p.run(&["change", "verified", "add-login", "--base", "plan"]));
     let output = run(
         &p,
@@ -5317,15 +5369,10 @@ fn archive_asks_the_server_and_delete_removes_the_record() {
     assert_eq!(event(&output)["schema_version"], 2);
     assert!(!dir.exists());
     assert!(p.dir.join("goodflows/specs/auth/spec.md").is_file());
-    let archived = std::fs::read_dir(p.dir.join("goodflows/changes/archive"))
+    assert!(event(&output)["path"]
+        .as_str()
         .unwrap()
-        .next()
-        .unwrap()
-        .unwrap()
-        .path();
-    assert!(!std::fs::read_to_string(archived.join("change.md"))
-        .unwrap()
-        .contains("status:"));
+        .ends_with("-add-login.md"));
 
     let output = run(&p, &mock, &["change", "pull", "add-login"]);
     assert_eq!(code(&output), 1);
@@ -5340,10 +5387,12 @@ fn archive_asks_the_server_and_delete_removes_the_record() {
             "archived-before"
         };
         let change = write_own_change(&p, id);
-        seed(&state, id, &[("proposed", change_files(id, "proposed"))]);
+        seed(&state, id, &[("proposed", read_dir(&change))]);
         {
             let mut state = state.lock().unwrap();
-            state.meta.get_mut(id).unwrap().state = "done".into();
+            let meta = state.meta.get_mut(id).unwrap();
+            meta.state = "done".into();
+            meta.approved_version = Some(1);
             state.changes.get_mut(id).unwrap()[0].archived = archived_version;
         }
         success(&p.run(&["change", "verified", id, "--base", "plan"]));
@@ -5399,6 +5448,13 @@ fn status_new_and_archive_use_the_reporting_project_url_and_key() {
         .get_mut("add-login")
         .unwrap()
         .state = "in_progress".into();
+    state
+        .lock()
+        .unwrap()
+        .meta
+        .get_mut("add-login")
+        .unwrap()
+        .approved_version = Some(1);
     std::fs::write(
         p.dir.join("custom.toml"),
         CONFIG.replace(
@@ -7620,39 +7676,34 @@ fn specs_push_uploads_the_default_branchs_specs() {
     assert!(writes(&mock, before).is_empty());
 }
 
-// QA scenario 10
+// QA scenario 10, as archive-changes-to-summary D18 changes it: the
+// archive push's own gate validates, and no validation request is sent.
 #[test]
-fn archive_validates_through_the_server_before_it_moves_the_change() {
+fn archive_is_validated_by_its_push_before_it_changes_the_checkout() {
     let p = checkout();
     let _origin = with_origin(&p, &[]);
     let dir = write_change(&p, "add-login");
     let state = fresh();
     let mock = store(state.clone(), 50);
     success(&run(&p, &mock, &["change", "push", "add-login"]));
-    state
-        .lock()
-        .unwrap()
-        .meta
-        .get_mut("add-login")
-        .unwrap()
-        .state = "in_progress".into();
+    {
+        let mut state = state.lock().unwrap();
+        let meta = state.meta.get_mut("add-login").unwrap();
+        meta.state = "in_progress".into();
+        meta.approved_version = Some(1);
+    }
     success(&p.run(&["change", "verified", "add-login", "--base", "plan"]));
 
-    // The server's errors refuse the archive, changing nothing.
-    let invalid = json!({"data": {"valid": false, "errors_total": 1, "warnings_total": 0,
-        "errors": [{"path": "qa-scenarios.md", "message": "covers requirement Nope\u{1b}[2J\u{9b}2J\u{85}"}],
-        "warnings": [], "specs_commit": null, "validated_at": "2026-11-20T10:00:00Z"}});
-    state
-        .lock()
-        .unwrap()
-        .validate_replies
-        .push_back((200, None, invalid));
+    // The gate's errors refuse the archive, escaped, changing nothing.
+    let change = dir.join("change.md");
+    let good = std::fs::read_to_string(&change).unwrap();
+    std::fs::write(&change, format!("{good}\nBROKEN\n")).unwrap();
     let before = mock.requests().len();
     let output = run(&p, &mock, &["change", "archive", "add-login"]);
     assert_eq!(code(&output), 1);
     let message = stderr(&output);
     assert!(
-        message.contains("qa-scenarios.md: covers requirement Nope"),
+        message.contains("change.md: covers requirement Nope"),
         "{message}"
     );
     assert!(
@@ -7663,29 +7714,26 @@ fn archive_validates_through_the_server_before_it_moves_the_change() {
     assert!(!p.dir.join("goodflows/specs/auth/spec.md").exists());
     assert_eq!(
         writes(&mock, before),
-        ["PUT /specs", "POST /changes/validate"]
+        ["PUT /specs", "POST /changes/add-login/versions"]
     );
+    std::fs::write(&change, &good).unwrap();
 
     // A 503 with retry-after is retried; then the change archives.
-    state.lock().unwrap().validate_replies.push_back((
-        503,
-        Some("0".into()),
-        json!({"errors": {"detail": "busy"}}),
-    ));
+    state.lock().unwrap().archive_busy = 1;
+    let files = read_dir(&dir);
     let before = mock.requests().len();
     let output = run(&p, &mock, &["--json", "change", "archive", "add-login"]);
     success(&output);
     assert_eq!(event(&output)["type"], "change_archive");
     assert_eq!(
         writes(&mock, before),
-        ["POST /changes/validate", "POST /changes/validate"]
+        [
+            "POST /changes/add-login/versions",
+            "POST /changes/add-login/versions"
+        ]
     );
-    let sent = last_body(&mock, "POST", "/changes/validate");
-    assert_eq!(
-        sent,
-        json!({"files": files_value(&read_dir(
-        &p.dir.join(event(&output)["archived_to"].as_str().unwrap())))})
-    );
+    let sent = last_body(&mock, "POST", "/changes/add-login/versions");
+    assert_eq!(sent["files"], files_value(&files));
     assert!(!dir.exists());
     assert!(p.dir.join("goodflows/specs/auth/spec.md").is_file());
 
@@ -8305,4 +8353,726 @@ fn validating_fifty_changes_sends_at_most_four_at_once_in_id_order() {
     assert_eq!(mock.requests().len(), 50);
     assert_eq!(flight.lock().unwrap().1, 4);
     assert!(elapsed < std::time::Duration::from_secs(15), "{elapsed:?}");
+}
+
+// archive-changes-to-summary: change archive pushes the archived version
+// and leaves a summary.
+
+/// Starts `id` on the server: pushed as version 1, approved and moved to
+/// `in_progress`, then verified.
+fn start(p: &Project, state: &Shared, mock: &Mock, id: &str) {
+    success(&run(p, mock, &["change", "push", id]));
+    {
+        let mut state = state.lock().unwrap();
+        let meta = state.meta.get_mut(id).unwrap();
+        meta.state = "in_progress".into();
+        meta.approved_version = Some(1);
+    }
+    success(&p.run(&["change", "verified", id, "--base", "plan"]));
+}
+
+/// Stores the files of `goodflows/changes/<id>/` as on disk as an archive
+/// push, as `api` sends one; returns the archived version.
+fn archive_push(p: &Project, state: &Shared, id: &str) -> u64 {
+    let files = read_dir(&p.dir.join("goodflows/changes").join(id));
+    let mut state = state.lock().unwrap();
+    let latest = state.changes[id].last().map_or(0, |v| v.number);
+    let body = json!({"files": files_value(&files), "base_version": latest, "archive": true,
+                      "source": {"commit": null, "branch": null, "dirty": true}});
+    let answer = store_version(&mut state, id, body);
+    assert!(
+        matches!(answer, Reply::Status(201, ..)),
+        "the archive push was not stored"
+    );
+    state.changes[id].last().unwrap().number
+}
+
+/// The summaries of `id` under `goodflows/changes/archive/`, by path
+/// relative to the checkout.
+fn summaries(p: &Project, id: &str) -> BTreeMap<String, String> {
+    let archive = p.dir.join("goodflows/changes/archive");
+    std::fs::read_dir(&archive)
+        .into_iter()
+        .flatten()
+        .flatten()
+        .map(|e| e.file_name().to_string_lossy().into_owned())
+        .filter(|name| name.ends_with(&format!("-{id}.md")))
+        .map(|name| {
+            let text = std::fs::read_to_string(archive.join(&name)).unwrap();
+            (format!("goodflows/changes/archive/{name}"), text)
+        })
+        .collect()
+}
+
+fn archived_versions(state: &Shared, id: &str) -> Vec<u64> {
+    state.lock().unwrap().changes[id]
+        .iter()
+        .filter(|v| v.archived)
+        .map(|v| v.number)
+        .collect()
+}
+
+fn archive_pushes(mock: &Mock, from: usize, id: &str) -> usize {
+    writes(mock, from)
+        .iter()
+        .filter(|w| *w == &format!("POST /changes/{id}/versions"))
+        .count()
+}
+
+// archive-changes-to-summary QA scenario 1
+#[test]
+fn archive_pushes_the_archived_version_and_leaves_a_summary() {
+    let p = checkout();
+    let state = created(&["add-login"]);
+    let (mock, objects) = stores(&state);
+    let dir = write_own_change(&p, "add-login");
+    let text = std::fs::read_to_string(dir.join("change.md"))
+        .unwrap()
+        .replace(
+            "left_to_builder: [The form]\n",
+            "left_to_builder: [The form]\nlinks: {tickets: [\"GOO-1\"]}\n",
+        );
+    std::fs::write(dir.join("change.md"), text).unwrap();
+    write_artifact(&dir, "artifacts/shot.png", MOCKUP);
+    start(&p, &state, &mock, "add-login");
+    // An artifact the server does not hold yet: the archive push uploads
+    // it (202), then sends the archive push again to commit.
+    let fresh = b"\x89PNG\r\n\x1a\n archived shot".to_vec();
+    write_artifact(&dir, "artifacts/new.png", &fresh);
+    success(&p.run(&["change", "verified", "add-login", "--base", "plan"]));
+    let verification = dir.join("verification.md");
+    let edited = std::fs::read_to_string(&verification).unwrap() + "\nVerified by hand.\n";
+    std::fs::write(&verification, &edited).unwrap();
+    // The archive gate cannot finish twice; the push is sent again.
+    state.lock().unwrap().archive_busy = 2;
+
+    let uploaded = puts(&objects).len();
+    let before = mock.requests().len();
+    let output = run(
+        &p,
+        &mock,
+        &["--json", "change", "archive", "add-login", "--no-fetch"],
+    );
+    success(&output);
+    let e = event(&output);
+    let summary = "goodflows/changes/archive/2026-11-22-add-login.md";
+    assert_eq!(e["type"], "change_archive");
+    assert_eq!(e["id"], "add-login");
+    assert_eq!(e["version"], 2);
+    assert_eq!(e["path"], summary);
+    assert!(e.get("archived_to").is_none(), "{e}");
+    // Two 503s, then the push answered 202 and committed after the upload.
+    assert_eq!(archive_pushes(&mock, before, "add-login"), 3);
+    let commits = writes(&mock, before)
+        .iter()
+        .filter(|w| w.starts_with("POST /changes/pushes/") && w.ends_with("/commit"))
+        .count();
+    assert_eq!(commits, 1, "{:?}", writes(&mock, before));
+    let sent = last_body(&mock, "POST", "/changes/add-login/versions");
+    assert_eq!(sent["archive"], true);
+    assert_eq!(sent["base_version"], 1);
+    let new_puts: Vec<String> = puts(&objects)[uploaded..]
+        .iter()
+        .map(|r| r.path.clone())
+        .collect();
+    assert_eq!(new_puts.len(), 1, "{new_puts:?}");
+    assert!(new_puts[0].contains(&sha(&fresh)), "{new_puts:?}");
+    {
+        let state = state.lock().unwrap();
+        let latest = state.changes["add-login"].last().unwrap();
+        assert!(latest.archived);
+        assert_eq!(latest.number, 2);
+        let archived: Vec<u64> = state.changes["add-login"]
+            .iter()
+            .filter(|v| v.archived)
+            .map(|v| v.number)
+            .collect();
+        assert_eq!(archived, [2]);
+        assert_eq!(latest.files["verification.md"], json!(edited));
+        let mut paths: Vec<&str> = latest
+            .artifacts
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|a| a["path"].as_str().unwrap())
+            .collect();
+        paths.sort();
+        assert_eq!(paths, ["artifacts/new.png", "artifacts/shot.png"]);
+    }
+
+    assert!(!dir.exists());
+    assert!(read_record(&p, "add-login").is_none());
+    assert!(p
+        .read("goodflows/specs/add-login/spec.md")
+        .contains("### Requirement: Sign in"));
+    let text = p.read(summary);
+    for line in [
+        "format: goodflows-change-summary/1",
+        "id: \"add-login\"",
+        "title: \"add-login\"",
+        "project: \"goodcases\"",
+        "version: 2",
+        "archived_at: 2026-11-22T10:00:00Z",
+        "capabilities: [\"add-login\"]",
+        "GOO-1",
+        "goodflows change show add-login --version 2",
+    ] {
+        assert!(text.contains(line), "{line}: {text}");
+    }
+    let validated = p.run(&["--json", "cr", "validate", summary]);
+    success(&validated);
+    assert_eq!(event(&validated)["files"][0]["kind"], "change_summary");
+
+    let entry = status_entry(&p, &mock, "add-login");
+    assert_eq!(entry["sync"], "archived");
+    assert_eq!(entry["local_version"], Value::Null);
+    let shown = run(
+        &p,
+        &mock,
+        &[
+            "change",
+            "show",
+            "add-login",
+            "--version",
+            "2",
+            "--file",
+            "change.md",
+        ],
+    );
+    success(&shown);
+    assert!(stdout(&shown).contains("id: add-login"));
+}
+
+// archive-changes-to-summary QA scenario 2
+#[test]
+fn a_refused_archive_push_changes_nothing() {
+    let p = checkout();
+    let state = created(&["edit-me"]);
+    let (mock, _objects) = stores(&state);
+    let dir = write_own_change(&p, "edit-me");
+    start(&p, &state, &mock, "edit-me");
+    let unchanged = |p: &Project| {
+        assert!(dir.join("change.md").is_file());
+        assert!(!p.dir.join("goodflows/specs").exists());
+        assert!(summaries(p, "edit-me").is_empty());
+        assert!(archived_versions(&state, "edit-me").is_empty());
+    };
+
+    // A qa-scenarios.md other than the approved version's.
+    let qa_file = dir.join("qa-scenarios.md");
+    let approved = std::fs::read_to_string(&qa_file).unwrap();
+    std::fs::write(&qa_file, approved.replace("Sign in.", "Sign in twice.")).unwrap();
+    success(&p.run(&["change", "verified", "edit-me", "--base", "plan"]));
+    let before = read_dir(&dir);
+    let output = run(&p, &mock, &["change", "archive", "edit-me", "--no-fetch"]);
+    assert_eq!(code(&output), 1);
+    assert!(
+        stderr(&output).contains("qa-scenarios.md") && stderr(&output).contains("approved"),
+        "{}",
+        stderr(&output)
+    );
+    assert_eq!(read_dir(&dir), before);
+    unchanged(&p);
+    std::fs::write(&qa_file, &approved).unwrap();
+
+    // change_invalid lists the server's errors with their files.
+    let change = dir.join("change.md");
+    let good = std::fs::read_to_string(&change).unwrap();
+    std::fs::write(&change, format!("{good}\nBROKEN\n")).unwrap();
+    success(&p.run(&["change", "verified", "edit-me", "--base", "plan"]));
+    let output = run(&p, &mock, &["change", "archive", "edit-me", "--no-fetch"]);
+    assert_eq!(code(&output), 1);
+    let message = stderr(&output);
+    assert!(message.contains("change_invalid"), "{message}");
+    assert!(
+        message.contains("change.md: covers requirement Nope"),
+        "{message}"
+    );
+    unchanged(&p);
+    std::fs::write(&change, &good).unwrap();
+    success(&p.run(&["change", "verified", "edit-me", "--base", "plan"]));
+
+    // A version_conflict and archive_not_allowed name the reason.
+    for (errors, named) in [
+        (
+            json!({"error": "version_conflict", "latest_version": 3, "detail": "The latest version is 3"}),
+            "version_conflict",
+        ),
+        (
+            json!({"error": "archive_not_allowed", "state": "abandoned", "detail": "no"}),
+            "abandoned",
+        ),
+    ] {
+        state.lock().unwrap().push_reply = Some((409, json!({ "errors": errors })));
+        let output = run(&p, &mock, &["change", "archive", "edit-me", "--no-fetch"]);
+        assert_eq!(code(&output), 1);
+        assert!(stderr(&output).contains(named), "{}", stderr(&output));
+        unchanged(&p);
+    }
+    // A full artifact store names the cause and the next step, as push does.
+    state.lock().unwrap().push_reply =
+        Some((507, json!({"errors": {"detail": "Insufficient Storage"}})));
+    let output = run(&p, &mock, &["change", "archive", "edit-me", "--no-fetch"]);
+    assert_eq!(code(&output), 1);
+    let message = stderr(&output);
+    assert!(
+        message.contains("change archive failed")
+            && message.contains("artifact storage is full")
+            && !message.contains("HTTP 507"),
+        "{message}"
+    );
+    unchanged(&p);
+    state.lock().unwrap().push_reply = None;
+
+    // A 503 answered more than 3 times stops after 4 sends.
+    state.lock().unwrap().archive_busy = 4;
+    let before = mock.requests().len();
+    let output = run(&p, &mock, &["change", "archive", "edit-me", "--no-fetch"]);
+    assert_eq!(code(&output), 1);
+    assert_eq!(archive_pushes(&mock, before, "edit-me"), 4);
+    unchanged(&p);
+
+    // A failed artifact upload.
+    let fresh = b"\x89PNG\r\n\x1a\n fresh shot".to_vec();
+    write_artifact(&dir, "artifacts/new.png", &fresh);
+    state.lock().unwrap().fail_put.insert(sha(&fresh));
+    let output = run(&p, &mock, &["change", "archive", "edit-me", "--no-fetch"]);
+    assert_eq!(code(&output), 1);
+    assert!(
+        stderr(&output).contains("artifacts/new.png"),
+        "{}",
+        stderr(&output)
+    );
+    unchanged(&p);
+
+    // The local step fails after the server stored the archived version:
+    // the checkout is as it was, and the error says a rerun finishes it.
+    state.lock().unwrap().fail_put.clear();
+    let record = p.dir.join(".goodflows/changes/edit-me.json");
+    let kept = std::fs::read(&record).unwrap();
+    std::fs::remove_file(&record).unwrap();
+    std::fs::create_dir_all(record.join("in-the-way")).unwrap();
+    let output = run(&p, &mock, &["change", "archive", "edit-me", "--no-fetch"]);
+    assert_eq!(code(&output), 1);
+    let message = stderr(&output);
+    assert!(
+        message.contains("the GoodFlows server holds archived version 2 of edit-me")
+            && message.contains("run goodflows change archive edit-me again to finish it")
+            && !message.contains("nothing was archived"),
+        "{message}"
+    );
+    assert!(dir.join("change.md").is_file());
+    assert!(!p.dir.join("goodflows/specs").exists());
+    assert!(summaries(&p, "edit-me").is_empty());
+    assert_eq!(archived_versions(&state, "edit-me"), [2]);
+    std::fs::remove_dir_all(&record).unwrap();
+    std::fs::write(&record, kept).unwrap();
+    let before = mock.requests().len();
+    success(&run(
+        &p,
+        &mock,
+        &["change", "archive", "edit-me", "--no-fetch"],
+    ));
+    assert!(
+        writes(&mock, before).is_empty(),
+        "{:?}",
+        writes(&mock, before)
+    );
+    assert!(!dir.exists());
+    assert_eq!(summaries(&p, "edit-me").len(), 1);
+}
+
+// archive-changes-to-summary QA scenario 3
+#[test]
+fn a_rerun_finishes_an_archive_the_server_already_stored() {
+    let p = checkout();
+    let ids = [
+        "half-done",
+        "specs-done",
+        "reshaped",
+        "drifted",
+        "dropped",
+        "given-up",
+        "frozen",
+    ];
+    let state = created(&ids);
+    let mock = store(state.clone(), 50);
+
+    // The server holds the archived version; the checkout still has the
+    // directory.
+    let half = write_own_change(&p, "half-done");
+    start(&p, &state, &mock, "half-done");
+    assert_eq!(archive_push(&p, &state, "half-done"), 2);
+    let before = mock.requests().len();
+    let output = run(
+        &p,
+        &mock,
+        &["--json", "change", "archive", "half-done", "--no-fetch"],
+    );
+    success(&output);
+    assert_eq!(event(&output)["version"], 2);
+    assert!(
+        writes(&mock, before).is_empty(),
+        "{:?}",
+        writes(&mock, before)
+    );
+    assert_eq!(archived_versions(&state, "half-done"), [2]);
+    assert!(!half.exists());
+    assert!(p
+        .read("goodflows/specs/half-done/spec.md")
+        .contains("Sign in"));
+    let (summary, text) = summaries(&p, "half-done").into_iter().next().unwrap();
+    assert!(text.contains("--version 2"), "{text}");
+
+    // Killed after the summary: what is left of the directory equals the
+    // archived version, so it is deleted and nothing is sent.
+    let version = state.lock().unwrap().changes["half-done"][1].files.clone();
+    std::fs::create_dir_all(&half).unwrap();
+    std::fs::write(
+        half.join("change.md"),
+        version["change.md"].as_str().unwrap(),
+    )
+    .unwrap();
+    let before = mock.requests().len();
+    success(&run(
+        &p,
+        &mock,
+        &["change", "archive", "half-done", "--no-fetch"],
+    ));
+    assert!(writes(&mock, before).is_empty());
+    assert!(!half.exists());
+    assert_eq!(p.read(&summary), text);
+
+    // Killed after the specs were written: the merged delta counts as
+    // merged and goodflows/specs/ is not checked against verification.md.
+    let specs_done = write_own_change(&p, "specs-done");
+    start(&p, &state, &mock, "specs-done");
+    archive_push(&p, &state, "specs-done");
+    let spec = p.dir.join("goodflows/specs/specs-done/spec.md");
+    std::fs::create_dir_all(spec.parent().unwrap()).unwrap();
+    std::fs::write(
+        &spec,
+        "# specs-done Specification\n\n## Requirements\n\n### Requirement: Sign in\nPeople SHALL sign in.\n",
+    )
+    .unwrap();
+    success(&run(
+        &p,
+        &mock,
+        &["change", "archive", "specs-done", "--no-fetch"],
+    ));
+    assert!(!specs_done.exists());
+    assert_eq!(
+        std::fs::read_to_string(&spec)
+            .unwrap()
+            .matches("Sign in")
+            .count(),
+        1
+    );
+
+    // REMOVED and RENAMED requirements already merged count as merged too.
+    let reshaped = write_own_change(&p, "reshaped");
+    std::fs::write(
+        reshaped.join("specs/reshaped/spec.md"),
+        "## ADDED Requirements\n\n### Requirement: Sign in\nRefs: G1\nPeople SHALL sign in.\n\n## REMOVED Requirements\n\n### Requirement: Remember me\nRefs: G1\n\n## RENAMED Requirements\n\n- FROM: `### Requirement: Login`\n- TO: `### Requirement: Log in`\n",
+    )
+    .unwrap();
+    let spec = p.dir.join("goodflows/specs/reshaped/spec.md");
+    std::fs::create_dir_all(spec.parent().unwrap()).unwrap();
+    std::fs::write(
+        &spec,
+        "# reshaped Specification\n\n## Requirements\n\n### Requirement: Login\nPeople log in.\n\n### Requirement: Remember me\nA checkbox.\n",
+    )
+    .unwrap();
+    start(&p, &state, &mock, "reshaped");
+    archive_push(&p, &state, "reshaped");
+    let merged = "# reshaped Specification\n\n## Requirements\n\n### Requirement: Log in\nPeople log in.\n\n### Requirement: Sign in\nPeople SHALL sign in.\n";
+    std::fs::write(&spec, merged).unwrap();
+    let before = mock.requests().len();
+    let output = run(
+        &p,
+        &mock,
+        &["--json", "change", "archive", "reshaped", "--no-fetch"],
+    );
+    success(&output);
+    assert_eq!(event(&output)["version"], 2);
+    assert!(
+        writes(&mock, before).is_empty(),
+        "{:?}",
+        writes(&mock, before)
+    );
+    assert!(!reshaped.exists());
+    assert_eq!(std::fs::read_to_string(&spec).unwrap(), merged);
+    assert_eq!(summaries(&p, "reshaped").len(), 1);
+
+    // Edited after the archive push while in progress: a new archived version.
+    let drifted = write_own_change(&p, "drifted");
+    start(&p, &state, &mock, "drifted");
+    archive_push(&p, &state, "drifted");
+    let change = drifted.join("change.md");
+    let text = std::fs::read_to_string(&change).unwrap();
+    std::fs::write(
+        &change,
+        text.replace("People sign in.", "People sign in fast."),
+    )
+    .unwrap();
+    success(&p.run(&["change", "verified", "drifted", "--base", "plan"]));
+    let output = run(
+        &p,
+        &mock,
+        &["--json", "change", "archive", "drifted", "--no-fetch"],
+    );
+    success(&output);
+    assert_eq!(event(&output)["version"], 3);
+    assert_eq!(archived_versions(&state, "drifted"), [2, 3]);
+    let stored = state.lock().unwrap().changes["drifted"][2].files["change.md"].clone();
+    assert!(stored.as_str().unwrap().contains("sign in fast"));
+    let (_, text) = summaries(&p, "drifted").into_iter().next().unwrap();
+    assert!(text.contains("version: 3"), "{text}");
+
+    // Abandoned: refused even when the files match.
+    let dropped = write_own_change(&p, "dropped");
+    start(&p, &state, &mock, "dropped");
+    archive_push(&p, &state, "dropped");
+    state.lock().unwrap().meta.get_mut("dropped").unwrap().state = "abandoned".into();
+    let before = mock.requests().len();
+    let output = run(&p, &mock, &["change", "archive", "dropped", "--no-fetch"]);
+    assert_eq!(code(&output), 1);
+    assert!(stderr(&output).contains("abandoned"), "{}", stderr(&output));
+    assert!(writes(&mock, before).is_empty());
+    assert!(dropped.join("change.md").is_file());
+    assert!(!p.dir.join("goodflows/specs/dropped").exists());
+    assert!(summaries(&p, "dropped").is_empty());
+
+    // Abandoned after the summary was written: refused too, and what is
+    // left of the directory stays.
+    let given_up = write_own_change(&p, "given-up");
+    start(&p, &state, &mock, "given-up");
+    success(&run(
+        &p,
+        &mock,
+        &["change", "archive", "given-up", "--no-fetch"],
+    ));
+    let (summary, text) = summaries(&p, "given-up").into_iter().next().unwrap();
+    let version = state.lock().unwrap().changes["given-up"][1].files.clone();
+    std::fs::create_dir_all(&given_up).unwrap();
+    std::fs::write(
+        given_up.join("change.md"),
+        version["change.md"].as_str().unwrap(),
+    )
+    .unwrap();
+    state
+        .lock()
+        .unwrap()
+        .meta
+        .get_mut("given-up")
+        .unwrap()
+        .state = "abandoned".into();
+    let before = mock.requests().len();
+    let output = run(&p, &mock, &["change", "archive", "given-up", "--no-fetch"]);
+    assert_eq!(code(&output), 1);
+    assert!(stderr(&output).contains("abandoned"), "{}", stderr(&output));
+    assert!(writes(&mock, before).is_empty());
+    assert!(given_up.join("change.md").is_file());
+    assert_eq!(p.read(&summary), text);
+
+    // Done with differing files: refused, naming the files.
+    let frozen = write_own_change(&p, "frozen");
+    start(&p, &state, &mock, "frozen");
+    archive_push(&p, &state, "frozen");
+    state.lock().unwrap().meta.get_mut("frozen").unwrap().state = "done".into();
+    let change = frozen.join("change.md");
+    let text = std::fs::read_to_string(&change).unwrap();
+    std::fs::write(
+        &change,
+        text.replace("People sign in.", "People sign in late."),
+    )
+    .unwrap();
+    success(&p.run(&["change", "verified", "frozen", "--base", "plan"]));
+    let output = run(&p, &mock, &["change", "archive", "frozen", "--no-fetch"]);
+    assert_eq!(code(&output), 1);
+    assert!(
+        stderr(&output).contains("change.md") && stderr(&output).contains("done"),
+        "{}",
+        stderr(&output)
+    );
+    // The step it names works: pull refuses --force while the directory
+    // exists, so the error says to move it out first.
+    assert!(
+        stderr(&output).contains("move goodflows/changes/frozen/ out of the checkout and run goodflows change pull frozen --version 2")
+            && !stderr(&output).contains("--force"),
+        "{}",
+        stderr(&output)
+    );
+    assert!(frozen.join("change.md").is_file());
+    assert_eq!(archived_versions(&state, "frozen"), [2]);
+    // Moved out of the checkout.
+    std::fs::remove_dir_all(&frozen).unwrap();
+    success(&run(
+        &p,
+        &mock,
+        &["change", "pull", "frozen", "--version", "2"],
+    ));
+    let output = run(
+        &p,
+        &mock,
+        &["--json", "change", "archive", "frozen", "--no-fetch"],
+    );
+    success(&output);
+    assert_eq!(event(&output)["version"], 2);
+    assert!(!frozen.exists());
+}
+
+// archive-changes-to-summary QA scenario 4
+#[test]
+fn an_id_already_archived_is_refused_everywhere() {
+    let p = checkout();
+    let state = created(&["add-login", "other"]);
+    let mock = store(state.clone(), 50);
+    let dir = write_own_change(&p, "add-login");
+    start(&p, &state, &mock, "add-login");
+    success(&run(
+        &p,
+        &mock,
+        &["change", "archive", "add-login", "--no-fetch"],
+    ));
+    let (summary, text) = summaries(&p, "add-login").into_iter().next().unwrap();
+
+    for args in [
+        &["change", "archive", "add-login", "--no-fetch"][..],
+        &["change", "pull", "add-login", "--force"],
+        &["change", "pull", "add-login", "--version", "1"],
+        &["change", "new", "add-login", "--title", "Again"],
+        &["change", "delete", "add-login", "--yes"],
+    ] {
+        let before = mock.requests().len();
+        let output = run(&p, &mock, args);
+        assert_eq!(code(&output), 1, "{args:?}");
+        assert!(
+            stderr(&output).contains(&summary),
+            "{args:?}: {}",
+            stderr(&output)
+        );
+        assert_eq!(mock.requests().len(), before, "{args:?}");
+        assert!(!dir.exists(), "{args:?}");
+    }
+    assert!(state.lock().unwrap().meta.contains_key("add-login"));
+    let output = run(&p, &mock, &["change", "delete", "add-login", "--yes"]);
+    assert!(
+        stderr(&output).contains("read it with goodflows change show add-login --version <N>"),
+        "{}",
+        stderr(&output)
+    );
+
+    // A directory made by hand beside the summary.
+    write_own_change(&p, "add-login");
+    let change = dir.join("change.md");
+    let edited = std::fs::read_to_string(&change)
+        .unwrap()
+        .replace("People sign in.", "People sign in again.");
+    std::fs::write(&change, &edited).unwrap();
+    success(&p.run(&["change", "verified", "add-login", "--base", "plan"]));
+    let made = read_dir(&dir);
+    for args in [
+        &["change", "archive", "add-login", "--no-fetch"][..],
+        &["change", "archive", "add-login", "--local"],
+    ] {
+        let before = mock.requests().len();
+        let output = run(&p, &mock, args);
+        assert_eq!(code(&output), 1, "{args:?}");
+        assert!(
+            stderr(&output).contains(&summary),
+            "{args:?}: {}",
+            stderr(&output)
+        );
+        assert!(writes(&mock, before).is_empty(), "{args:?}");
+        assert_eq!(read_dir(&dir), made);
+        assert_eq!(p.read(&summary), text);
+    }
+
+    // The change's sync lock, and the checkout's archive lock.
+    let other = write_own_change(&p, "other");
+    start(&p, &state, &mock, "other");
+    for held in ["other", ".archive"] {
+        let lock = hold_lock(&p, held);
+        let before = mock.requests().len();
+        let output = run(&p, &mock, &["change", "archive", "other", "--no-fetch"]);
+        assert_eq!(code(&output), 1, "{held}");
+        assert!(
+            stderr(&output).contains("another goodflows"),
+            "{held}: {}",
+            stderr(&output)
+        );
+        assert_eq!(mock.requests().len(), before, "{held}");
+        assert!(other.join("change.md").is_file());
+        drop(lock);
+    }
+}
+
+fn utc_today() -> String {
+    let output = std::process::Command::new("date")
+        .args(["-u", "+%F"])
+        .output()
+        .unwrap();
+    String::from_utf8(output.stdout).unwrap().trim().to_owned()
+}
+
+// archive-changes-to-summary QA scenario 5
+#[test]
+fn local_archive_keeps_the_full_directory() {
+    let p = checkout();
+    let dir = write_own_change(&p, "offline");
+    std::fs::remove_file(p.dir.join("goodflows.toml")).unwrap();
+    success(&p.run(&["change", "verified", "offline", "--base", "plan"]));
+    let files = read_dir(&dir);
+    let output = p.run(&["--json", "change", "archive", "offline", "--local"]);
+    success(&output);
+    let e = event(&output);
+    let path = format!("goodflows/changes/archive/{}-offline", utc_today());
+    assert_eq!(e["version"], Value::Null);
+    assert_eq!(e["path"], path.as_str());
+    assert!(e.get("archived_to").is_none(), "{e}");
+    assert_eq!(read_dir(&p.dir.join(&path)), files);
+    assert!(summaries(&p, "offline").is_empty());
+    assert!(!dir.exists());
+}
+
+// archive-changes-to-summary QA scenario 6, step 2
+#[test]
+fn validate_and_archive_local_count_a_dependency_archived_as_a_summary() {
+    let p = checkout();
+    let dir = write_own_change(&p, "add-logout");
+    let change = dir.join("change.md");
+    let text = std::fs::read_to_string(&change)
+        .unwrap()
+        .replace("depends_on: []", "depends_on: [add-login]");
+    std::fs::write(&change, text).unwrap();
+    std::fs::remove_file(p.dir.join("goodflows.toml")).unwrap();
+
+    let output = p.run(&["change", "validate", "add-logout", "--local"]);
+    assert_eq!(code(&output), 1, "{}", stdout(&output));
+    assert!(stdout(&output).contains("depends_on names add-login"));
+
+    let summary = "goodflows/changes/archive/2026-01-02-add-login.md";
+    write_files(
+        &p.dir,
+        &BTreeMap::from([(
+            summary.to_owned(),
+            "---\nformat: goodflows-change-summary/1\nid: add-login\ntitle: \"Sign in\"\nproject: goodcases\nversion: 3\narchived_at: 2026-01-02T10:00:00Z\ncapabilities: [\"auth\"]\n---\n\nRead it with goodflows change show add-login --version 3.\n".to_owned(),
+        )]),
+    );
+    success(&p.run(&["cr", "validate", summary]));
+    let output = p.run(&["--json", "change", "validate", "add-logout", "--local"]);
+    success(&output);
+    assert!(
+        !stdout(&output).contains("add-login"),
+        "{}",
+        stdout(&output)
+    );
+
+    // archive --local counts it too, and leaves the summary alone.
+    success(&p.run(&["change", "verified", "add-logout", "--base", "plan"]));
+    let output = p.run(&["--json", "change", "archive", "add-logout", "--local"]);
+    success(&output);
+    assert!(!dir.exists());
+    assert!(p.read(summary).contains("id: add-login"));
 }
