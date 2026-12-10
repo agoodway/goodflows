@@ -1,7 +1,6 @@
 ---
-format: goodflows-change/1
+format: goodflows-change/2
 id: run-gf-skills-on-server-changes
-status: approved
 size: project
 door: two_way
 capabilities: [change-skills, goodflows-changes]
