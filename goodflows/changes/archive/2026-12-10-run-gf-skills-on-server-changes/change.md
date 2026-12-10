@@ -220,6 +220,60 @@ decisions:
     by: user
     why: "Accepted recommendation (Q19): re-archiving is out of scope (Q15 on archive-changes-to-summary)"
     rejected: ["re-approval on the server after archiving"]
+  - id: D37
+    question: What does preflight do with a committed copy older than the approved version?
+    answer: "When change status reports the committed copy behind or diverged, preflight commits the local found-while-building edits, pulls the change, which merges them into the approved version, and commits the result before it saves the approved text; a conflicted pull stops, naming the files"
+    by: agent
+    why: "Found while building: after a re-approval of edits made in another session, a build that kept the committed copy would build, check and archive the older version, and the archive push would store it over the approved one"
+    rejected: ["always use the committed copy"]
+  - id: D38
+    question: Does preflight pull a change an earlier run already archived?
+    answer: "No: when the branch holds the change's archive summary or archived directory, preflight neither pulls nor commits the change"
+    by: agent
+    why: "Found while building: change pull refuses an archived change, so a verdict-loop resume of an archived build would stop in preflight"
+    rejected: []
+  - id: D39
+    question: What does a skill do when the server answers with a 5xx?
+    answer: "The same as when the server cannot be reached (D13): every gf-change-* skill and gf-change-request keeps the local files and stops with the error, and none continues in local mode by itself"
+    by: agent
+    why: "Found while building: only gf-change-write's requirement stated D13, and a 5xx leaves the server's state as unknown as no answer does"
+    rejected: []
+  - id: D40
+    question: Does the requirement name the build branch a build creates on the default branch?
+    answer: "Yes: a build that starts on the default branch first creates a build branch named after the change id, under gf-change-write's branch rules (D22)"
+    by: agent
+    why: "Found while building: D22 decided it, but the requirement did not say so"
+    rejected: []
+  - id: D41
+    question: Does the requirement say gf-change-write pushes the current branch before a build thread in another environment?
+    answer: "Yes: when the build goes to a build thread in another environment and the build branch must start from the current branch, gf-change-write pushes the current branch first (D22)"
+    by: agent
+    why: "Found while building: D22 decided it, but the requirement did not say so"
+    rejected: []
+  - id: D42
+    question: Where does gf-change-request read the intent set of a change archived in local mode?
+    answer: "From qa-scenarios.md in the change's goodflows/changes/archive/<date>-<id>/ directory, which has no summary or server version (D27)"
+    by: agent
+    why: "Found while building: D12 covers an unarchived change and one archived with a summary, not a local-mode archive"
+    rejected: []
+  - id: D43
+    question: How do ship, gf-change-request and gf-change-merge treat other changes' untracked directories, and what does ship's hiding leave behind?
+    answer: "Another change's untracked goodflows/changes/<other id>/ stops none of preflight, ship, gf-change-request or gf-change-merge, and none commits it. Ship hides those directories in info/exclude only while it runs and leaves the ignore files as it found them; the orchestrator removes a block ship left, preflight removes a stale block of its own change, and preflight stops, naming the other change, when another change's block hides this change's directory"
+    by: agent
+    why: "Found while building: D23 named only preflight and the build, so gf-change-merge stopped on another planned change and never took its lease, and info/exclude is shared by every worktree, so a ship killed mid-wait or running in another worktree left a directory ignored that a later preflight could not commit"
+    rejected: ["move the other directories out of the checkout during ship"]
+  - id: D44
+    question: What does preflight do with a committed copy when change status reports it untracked?
+    answer: "It compares the copy as the branch first committed or last pulled it with the approved version. When they match it uses the copy; otherwise it commits the local edits, restores the copy to the bytes it came from, pulls, and reapplies the edits. It stops naming the files when the pull or the reapply conflicts or is refused, or when the copy matches no server version"
+    by: agent
+    why: "Found while building: a fresh checkout has no sync record, so status reports untracked, and under D37 the build would run on version N while N+1 is approved"
+    rejected: ["always pull an untracked copy"]
+  - id: D45
+    question: What do the skills do when the server has no change state route?
+    answer: "gf-change-write, on a bare 404 from change move, and gf-change-build, when the server's OpenAPI document lacks the state route, keep the local files and stop, saying the GoodFlows server must be upgraded"
+    by: agent
+    why: "Found while building: D15 covers an older CLI only, and an older server answers change move with a bare 404 that would otherwise read as a missing change"
+    rejected: []
 links:
   threads: ["https://ampcode.com/threads/T-01a247d3-57a7-72de-aed3-6517c67221e3"]
 left_to_builder:

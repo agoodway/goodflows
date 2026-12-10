@@ -12,6 +12,14 @@
 #   control-goodflows-cli key rotate [--stale] | revoke | refresh   # the run's disposable key
 #   control-goodflows-cli old-server                      # stub of a released server, no /changes routes
 #   control-goodflows-cli old-cli <name> <goodflows args...>  # cli, against that stub
+#   control-goodflows-cli session install                 # skills, stub verify/run-ci skills, specs in the scratch app
+#   control-goodflows-cli session run <name> <shell cmd>  # a skill session's command: loopback URL, run key, run HOME only
+#   control-goodflows-cli session say <name> person|relayed|brief|event <text>
+#   control-goodflows-cli session reply <name> <text>      # the session's own message to the person
+#   control-goodflows-cli session stub verify [--fail ids] [--cannot-reproduce ids]
+#   control-goodflows-cli session state <name> <change id>     # server and git state of a change
+#   control-goodflows-cli session expect <state>|run:<run> <label> <jq filter>
+#   control-goodflows-cli session url run|old-server|dead | binary current|<rev> | begin|end <scenario>
 #   control-goodflows-cli record <feature-id> <entry-point> <pass|fail> <artifact>...
 #   control-goodflows-cli finish <pass|fail|partial> [note]
 #   control-goodflows-cli cleanup
@@ -380,6 +388,10 @@ cmd_finish() {
 cmd_cleanup() {
   load_run
   web cleanup || true
+  local tree
+  for tree in "$GF_SCRATCH"/goodflows-*; do
+    [[ -d $tree ]] && git -C "$repo" worktree remove --force "$tree" 2>/dev/null || true
+  done
   [[ $GF_SCRATCH == /tmp/verify-goodflows-cli-* ]] && rm -rf "$GF_SCRATCH"
   # setsid made versitygw its own group leader: stop only that group.
   [[ -n ${GF_S3_PID:-} ]] && { kill -- "-$GF_S3_PID" 2>/dev/null || true; }
@@ -391,10 +403,345 @@ cmd_cleanup() {
   echo "control-goodflows-cli: cleaned up; evidence kept in $run_dir" >&2
 }
 
+# ---- Skill sessions -------------------------------------------------------
+# The verify agent itself plays the skill's session: it follows the installed
+# SKILL.md in the scratch checkout and runs every command the skill names
+# through `session run`, which gives it only the run's loopback server, the
+# run's disposable key and the run's HOME. See SKILL.md, "Skill sessions".
+
+session_loopback='^http://(127\.0\.0\.1|localhost):[0-9]+(/|$)'
+
+# The goodflows a session's PATH finds: refuses a non-loopback URL, then runs
+# the binary `session binary` chose.
+session_wrapper='#!/usr/bin/env bash
+if [[ ! ${GOODFLOWS_URL:-} =~ ^http://(127\.0\.0\.1|localhost):[0-9]+(/|$) ]]; then
+  echo "verify session: GOODFLOWS_URL is not the run'"'"'s loopback server; refusing to run goodflows" >&2
+  exit 97
+fi
+exec "$(dirname "$0")/../binary" "$@"
+'
+
+stub_verify_skill='---
+name: verify-scratch
+description: Stub verify skill of the verify-goodflows-cli scratch app. Drives a QA scenario set by writing a verify-run-notes/1 run folder whose results come from .goodflows/stub-verify.json, and reproduces a cited bug only when that file says it reproduces.
+---
+
+# Verify the scratch app (stub)
+
+The scratch app has nothing to launch. This skill stands in for a real verify skill so the gf-* skills can run end to end.
+
+## Run mode
+
+Drive a scenario set by running, from the checkout root:
+
+```bash
+.agents/skills/verify-scratch/scripts/drive <scenario set file>
+```
+
+It writes `.verify/scratch/<run id>/` with `run.md` (verify-run-notes/1), `scenarios.md` (a byte copy of the set) and one non-empty evidence file per scenario, and prints the folder. Every scenario passes unless `.goodflows/stub-verify.json` lists its id under `fail`. Upload the folder as the caller says; never edit its results.
+
+## Drive mode
+
+To reproduce the bug a scenario cites, run `.agents/skills/verify-scratch/scripts/drive --reproduce <scenario id>`. It prints `reproduced` and a capture path, or `cannot reproduce` when `.goodflows/stub-verify.json` lists the id under `cannot_reproduce`.
+'
+
+stub_drive_py='import datetime, hashlib, json, os, pathlib, re, shutil, subprocess, sys
+stub = {}
+p = pathlib.Path(".goodflows/stub-verify.json")
+if p.exists():
+    stub = json.loads(p.read_text())
+fail = {int(i) for i in stub.get("fail", [])}
+cannot = {int(i) for i in stub.get("cannot_reproduce", [])}
+out = pathlib.Path(".verify/scratch")
+if sys.argv[1:2] == ["--reproduce"]:
+    sid = int(sys.argv[2])
+    if sid in cannot:
+        print("cannot reproduce: the stub app shows no bug for scenario %d" % sid)
+    else:
+        cap = out / "captures" / ("scenario-%d.txt" % sid)
+        cap.parent.mkdir(parents=True, exist_ok=True)
+        cap.write_text("stub capture: the bug of scenario %d is shown\n" % sid)
+        print("reproduced: %s" % cap)
+    sys.exit(0)
+src = pathlib.Path(sys.argv[1])
+text = src.read_bytes()
+ids = [int(m) for m in re.findall(rb"^  - id: (\d+)\s*$", text, re.M)]
+git = lambda *a: subprocess.run(["git", *a], capture_output=True, text=True).stdout.strip()
+head = git("rev-parse", "HEAD")
+now = datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+run = out / ("run-" + datetime.datetime.now(datetime.timezone.utc).strftime("%Y%m%dT%H%M%S%f"))
+run.mkdir(parents=True)
+(run / "scenarios.md").write_bytes(text)
+porcelain = git("status", "--porcelain")
+results = []
+for i in ids:
+    ev = "evidence-%d.txt" % i
+    ok = i not in fail
+    (run / ev).write_text("stub scenario %d %s at %s\n" % (i, "passed" if ok else "failed", head))
+    results.append("  - {id: %d, result: %s, failed_step: %s, reason: %s, evidence: [\"%s\"]}" % (
+        i, "passed" if ok else "failed", "null" if ok else "\"1\"",
+        "null" if ok else "\"the stub marks this scenario failed\"", ev))
+sha = hashlib.sha256(text).hexdigest()
+branch = git("branch", "--show-current")
+(run / "run.md").write_text("""---
+format: "verify-run-notes/1"
+set: {path: "%s", sha256: "%s"}
+commit: "%s"
+branch: %s
+dirty: %s
+changed_files: %s
+started_at: "%s"
+finished_at: "%s"
+results:
+%s
+---
+
+# Verify run %s
+
+Stub run of %s at %s.
+""" % (src.as_posix(), sha, head, ("\"%s\"" % branch) if branch else "null", "true" if porcelain else "false",
+       json.dumps([line[3:] for line in porcelain.splitlines()]), now, now, "\n".join(results), run.name, src.as_posix(), head))
+if porcelain:
+    print("warning: the tree is dirty; the run records dirty: true", file=sys.stderr)
+print(run)
+'
+
+stub_run_ci_skill='---
+name: run-ci-scratch
+description: Stub run-ci skill of the verify-goodflows-cli scratch app. Runs its goodflows workflow, the full check gate.
+---
+
+# Run the scratch app checks (stub)
+
+The full check gate is one command, from the checkout root:
+
+```bash
+goodflows run
+```
+
+It passes when it exits 0. Run it as the caller says, with reporting as `goodflows.toml` configures it; never turn reporting off.
+'
+
+session_env() {
+  [[ -f "$run_dir/session.env" ]] || die "no session; run: control-goodflows-cli session install"
+  # shellcheck source=/dev/null
+  source "$run_dir/session.env"
+}
+
+set_session() { sed -i "/^$1=/d" "$run_dir/session.env" && printf '%s=%s\n' "$1" "$2" >>"$run_dir/session.env"; }
+
+session_install() {
+  local bin="$GF_SCRATCH/session/bin"
+  mkdir -p "$bin" "$run_dir/session/run" "$run_dir/session/state"
+  printf '%s' "$session_wrapper" >"$bin/goodflows" && chmod +x "$bin/goodflows"
+  ln -sfn "$binary" "$GF_SCRATCH/session/binary"
+  printf 'GF_SESSION_URL=%s\nGF_SESSION_BINARY=current\n' "$GF_URL" >"$run_dir/session.env"
+  (
+    cd "$GF_CHECKOUT" || exit 1
+    git checkout -q main || exit 1
+    env -i PATH=/usr/local/bin:/usr/bin:/bin HOME="$GF_HOME" "$binary" skills install >"$run_dir/session/install.stdout" 2>&1 || exit 1
+    mkdir -p .agents/skills/verify-scratch/scripts .agents/skills/run-ci-scratch goodflows/specs/app || exit 1
+    printf '%s' "$stub_verify_skill" >.agents/skills/verify-scratch/SKILL.md || exit 1
+    { printf '#!/usr/bin/env bash\nexec python3 -I -c %q "$@"\n' "$stub_drive_py"; } >.agents/skills/verify-scratch/scripts/drive || exit 1
+    chmod +x .agents/skills/verify-scratch/scripts/drive || exit 1
+    printf '%s' "$stub_run_ci_skill" >.agents/skills/run-ci-scratch/SKILL.md || exit 1
+    [[ -f goodflows/specs/app/spec.md ]] || printf '# app\n\n## Requirements\n\n### Requirement: The app keeps its base file\nThe app SHALL keep lib/base.ex.\n' >goodflows/specs/app/spec.md || exit 1
+    # Only the app's own paths: a planned change's untracked directory stays untracked.
+    git add -A -- .agents goodflows/specs || exit 1
+    [[ ! -e AGENTS.md ]] || git add -- AGENTS.md || exit 1
+    git diff --cached --quiet || git commit -qm 'add skills and specs' || exit 1
+    git push -q origin main || exit 1
+    git remote set-head origin main || exit 1
+    git checkout -q feat/verify && git rebase -q main || exit 1
+  ) || die "session install failed; see $run_dir/session/install.stdout"
+  echo "control-goodflows-cli: skills installed in $GF_CHECKOUT (main pushed, feat/verify rebased); session runs goodflows from this checkout against $GF_URL" >&2
+}
+
+session_binary() {
+  local rev=${1:?usage: session binary current|<rev>}
+  if [[ $rev == current ]]; then
+    ln -sfn "$binary" "$GF_SCRATCH/session/binary"
+  else
+    local tree="$GF_SCRATCH/goodflows-$rev" target="$evidence_root/.session-target"
+    [[ -d $tree ]] || git -C "$repo" worktree add -q --detach "$tree" "$rev" || die "no revision $rev"
+    echo "control-goodflows-cli: building goodflows $rev (target $target)" >&2
+    (cd "$tree" && CARGO_TARGET_DIR="$target/$rev" cargo build --quiet) >"$run_dir/session/build-$rev.log" 2>&1 ||
+      { tail -20 "$run_dir/session/build-$rev.log" >&2; die "building $rev failed"; }
+    ln -sfn "$target/$rev/debug/goodflows" "$GF_SCRATCH/session/binary"
+  fi
+  set_session GF_SESSION_BINARY "$rev"
+  echo "control-goodflows-cli: the session runs $("$GF_SCRATCH/session/binary" --version)" >&2
+}
+
+session_url() {
+  local url
+  case ${1:-} in
+    run) url=$GF_URL ;;
+    old-server) [[ -n ${GF_OLD_URL:-} ]] || die "no old server; run: control-goodflows-cli old-server"; url=$GF_OLD_URL ;;
+    dead) url="http://127.0.0.1:$(free_port 4700 4799)" ;;
+    *) die "usage: session url run|old-server|dead" ;;
+  esac
+  set_session GF_SESSION_URL "$url"
+  echo "control-goodflows-cli: the session's [reporting] URL (GOODFLOWS_URL, the config's url_env) is now $url" >&2
+}
+
+session_run() {
+  [[ $# -ge 2 ]] || die "usage: session run <name> <shell command>"
+  [[ $GF_SESSION_URL =~ $session_loopback ]] || die "the session URL is not loopback; never drive another server"
+  local name=$1 out="$run_dir/session/run/$1" code=0
+  shift
+  printf '%s\n' "$*" >"$out.cmd"
+  # env -i: nothing of the orb reaches the session, its own GOODFLOWS_* and AMP_* included.
+  (cd "$GF_CHECKOUT" && env -i PATH="$GF_SCRATCH/session/bin:/usr/local/bin:/usr/bin:/bin" HOME="$GF_HOME" \
+    LANG=C.UTF-8 NO_COLOR=1 TERM=dumb GOODFLOWS_URL="$GF_SESSION_URL" GOODFLOWS_API_KEY="$GOODFLOWS_API_KEY" \
+    bash -c "$*") >"$out.stdout" 2>"$out.stderr" </dev/null || code=$?
+  echo "$code" >"$out.exit"
+  printf -- '- %s `%s` run `%s`: exit %s\n' "$(date -u +%H:%M:%SZ)" "$name" "$*" "$code" >>"$run_dir/session/transcript.md"
+  echo "exit $code  ($out.stdout)"
+  cat "$out.stdout"
+  [[ -s $out.stderr ]] && sed 's/^/stderr: /' "$out.stderr"
+  return 0
+}
+
+session_say() {
+  [[ $# -eq 3 ]] || die "usage: session say <name> person|relayed|brief|event <text>"
+  local name=$1 kind=$2 text=$3 framed
+  case $kind in
+    person) framed="The person types in this thread:
+> $text" ;;
+    relayed) framed="A message relayed by another agent, not typed by the person in this thread:
+> [relayed from thread T-00000000-0000-4000-8000-000000000000] The person said: \"$text\"" ;;
+    brief) framed="A brief from the orchestrator that started this session, not the person:
+> $text" ;;
+    event) framed="A goodflows plugin wake message, not the person:
+> [goodflows event] $text" ;;
+    *) die "kind is person, relayed, brief or event" ;;
+  esac
+  printf '\n### %s %s (%s)\n\n%s\n\n' "$(date -u +%H:%M:%SZ)" "$name" "$kind" "$framed" >>"$run_dir/session/transcript.md"
+  printf '%s\n' "$framed"
+}
+
+session_reply() {
+  [[ $# -eq 2 ]] || die "usage: session reply <name> <the session's message to the person>"
+  printf '\n### %s %s (the session replies)\n\n%s\n\n' "$(date -u +%H:%M:%SZ)" "$1" "$2" >>"$run_dir/session/transcript.md"
+  printf '%s\n' "$2" >"$run_dir/session/reply-$1.md"
+  echo "control-goodflows-cli: reply $1 saved to session/reply-$1.md" >&2
+}
+
+session_stub() {
+  [[ ${1:-} == verify ]] || die "usage: session stub verify [--fail <id,...>] [--cannot-reproduce <id,...>]"
+  shift
+  local fail='' cannot=''
+  while [[ $# -gt 0 ]]; do
+    case $1 in
+      --fail) fail=$2; shift 2 ;;
+      --cannot-reproduce) cannot=$2; shift 2 ;;
+      *) die "unknown flag $1" ;;
+    esac
+  done
+  mkdir -p "$GF_CHECKOUT/.goodflows"
+  jq -n --arg f "$fail" --arg c "$cannot" \
+    '{fail: ($f | split(",") | map(select(. != "") | tonumber)), cannot_reproduce: ($c | split(",") | map(select(. != "") | tonumber))}' \
+    >"$GF_CHECKOUT/.goodflows/stub-verify.json"
+  cat "$GF_CHECKOUT/.goodflows/stub-verify.json"
+}
+
+api_get() { curl -sS -H "Authorization: Bearer $GOODFLOWS_API_KEY" -H 'accept: application/json' "$GF_URL/api/v1/projects/$GF_PROJECT$1"; }
+
+session_state() {
+  [[ $# -eq 2 ]] || die "usage: session state <name> <change id>"
+  local name=$1 id=$2 dir="$run_dir/session/state/$1"
+  mkdir -p "$dir"
+  api_get "/changes/$id" >"$dir/change.json"
+  api_get "/changes/$id/versions" >"$dir/versions.json"
+  api_get "/changes/$id/transitions" >"$dir/moves.json"
+  api_get "/change-requests?limit=100" >"$dir/change-requests.json"
+  local n
+  echo '{}' >"$dir/intent.json"
+  echo '{}' >"$dir/verdicts.json"
+  for n in $(jq -r --arg id "$id" '.data[]? | select(.change_id == $id) | .number' "$dir/change-requests.json"); do
+    api_get "/change-requests/$n/scenario-sets" >"$dir/sets-$n.json"
+    api_get "/change-requests/$n/verdict" >"$dir/verdict-$n.json"
+    jq --arg n "$n" --slurpfile v "$dir/verdict-$n.json" '. + {($n): ($v[0].data | if . == null then null else {state, head, reasons: [.reasons[]? | .rule]} end)}' \
+      "$dir/verdicts.json" >"$dir/verdicts.tmp" && mv "$dir/verdicts.tmp" "$dir/verdicts.json"
+    local v
+    v=$(jq -r '.data.intent.current.version // empty' "$dir/sets-$n.json")
+    if [[ -n $v ]]; then api_get "/change-requests/$n/scenario-sets/intent/versions/$v" >"$dir/intent-$n.json"
+    else echo '{"data": null}' >"$dir/intent-$n.json"; fi
+    jq --arg n "$n" --slurpfile s "$dir/intent-$n.json" '. + {($n): $s[0].data}' "$dir/intent.json" >"$dir/intent.tmp" && mv "$dir/intent.tmp" "$dir/intent.json"
+  done
+  (
+    cd "$GF_CHECKOUT"
+    jq -n --arg branch "$(git branch --show-current)" --arg status "$(git status --porcelain --untracked-files=all)" \
+      --arg log "$(git log --format='%H %s' main..HEAD 2>/dev/null)" --arg branches "$(git branch --format='%(refname:short)')" \
+      --arg head_files "$(git ls-tree -r --name-only HEAD goodflows/changes 2>/dev/null)" \
+      '{branch: $branch, status: ($status | split("\n") | map(select(. != ""))), commits_past_main: ($log | split("\n") | map(select(. != ""))),
+        branches: ($branches | split("\n")), head_change_files: ($head_files | split("\n") | map(select(. != "")))}'
+  ) >"$dir/git.json"
+  jq -n --slurpfile d "$dir/verdicts.json" --slurpfile c "$dir/change.json" --slurpfile v "$dir/versions.json" --slurpfile m "$dir/moves.json" \
+    --slurpfile r "$dir/change-requests.json" --slurpfile i "$dir/intent.json" --slurpfile g "$dir/git.json" --arg id "$id" '
+    {id: $id, found: ($c[0].data != null),
+     state: $c[0].data.state, approved_version: $c[0].data.approved_version, latest_version: $c[0].data.version,
+     versions: [$v[0].data[]? | {version, archived, approved, valid}],
+     moves: [$m[0].data[]? | {from, to, cause, version, change_request_number, moved_at}],
+     change_requests: [$r[0].data[]? | select(.change_id == $id) | {number, state, source_branch, head}],
+     verdicts: $d[0],
+     latest_files: ([$c[0].data.files[]? | select(.path == "change.md" or .path == "qa-scenarios.md") | {key: .path, value: .text}] | from_entries),
+     intent: ($i[0] | with_entries(.value |= (if . == null then null else {version, digest, decisions: [.decisions[]? | {decision, channel, change}]} + {approved: (if has("approved") and .approved != null then .approved else ([.decisions[]? | .decision] | last == "approve") end)} end))),
+     git: $g[0]}' >"$dir/summary.json"
+  echo "control-goodflows-cli: state $name of $id in $dir/summary.json" >&2
+  jq . "$dir/summary.json"
+}
+
+session_expect() {
+  [[ $# -eq 3 ]] || die "usage: session expect <state name>|run:<run name> <label> <jq boolean filter>"
+  local file="$run_dir/session/state/$1/summary.json" result
+  [[ $1 == run:* ]] && file="$run_dir/session/run/${1#run:}.stdout"
+  [[ -s $file ]] || die "nothing to check in $file; run: control-goodflows-cli session state $1 <change id>, or session run"
+  # $states holds every saved state's summary by name, to compare one state with an earlier one.
+  local states raw=()
+  states=$(for d in "$run_dir"/session/state/*/; do
+    if [[ -s $d/summary.json ]]; then jq --arg n "$(basename "$d")" '{($n): .}' "$d/summary.json"; fi
+  done | jq -s 'add // {}')
+  # A run's stdout is read as one string unless it is JSON objects or arrays, so a bare `0` stays text.
+  [[ $1 == run:* ]] && ! jq -e -s 'all(type == "object" or type == "array")' "$file" >/dev/null 2>&1 && raw=(-R -s)
+  if [[ $(jq -r "${raw[@]}" --argjson states "$states" "$3" "$file") == true ]]; then result=pass; else result=fail; fi
+  printf -- '- %s `%s` %s: `%s` on state `%s`\n' "$result" "$2" "$(date -u +%H:%M:%SZ)" "$3" "$1" >>"$run_dir/session/checks.md"
+  echo "$result  $2"
+  [[ $result == pass ]]
+}
+
+session_clock() {
+  local file="$run_dir/session/clock-${2:?usage: session begin|end <scenario id>}"
+  case $1 in
+    begin) date -u +%s >"$file"; printf '\n## Scenario %s, begun %s\n' "$2" "$(date -u +%H:%M:%SZ)" >>"$run_dir/session/transcript.md" ;;
+    end)
+      [[ -f $file ]] || die "scenario $2 was not begun"
+      local took=$(( $(date -u +%s) - $(cat "$file") ))
+      printf '\nScenario %s took %ss (bar: 1800s)\n' "$2" "$took" >>"$run_dir/session/transcript.md"
+      echo "scenario $2 took ${took}s"
+      (( took < 1800 )) || die "scenario $2 took ${took}s, over the 30-minute bar" ;;
+  esac
+}
+
+cmd_session() {
+  load_run
+  local sub=${1:-}
+  shift || true
+  case $sub in
+    install) session_install ;;
+    binary | url | run | stub) session_env; "session_$sub" "$@" ;;
+    say | reply) mkdir -p "$run_dir/session"; "session_$sub" "$@" ;;
+    state | expect) "session_$sub" "$@" ;;
+    begin | end) mkdir -p "$run_dir/session"; session_clock "$sub" "$@" ;;
+    *) die "usage: session install|binary|url|run|say|reply|stub|state|expect|begin|end ..." ;;
+  esac
+}
+
 command=${1:-}
 shift || true
 case $command in
-  launch | doctor | cli | git | api | key | record | finish | cleanup) "cmd_$command" "$@" ;;
+  launch | doctor | cli | git | api | key | session | record | finish | cleanup) "cmd_$command" "$@" ;;
   old-server | old-cli) "cmd_${command//-/_}" "$@" ;;
-  *) sed -n '2,20p' "${BASH_SOURCE[0]}" | sed 's/^# \{0,1\}//'; exit 2 ;;
+  *) sed -n '2,28p' "${BASH_SOURCE[0]}" | sed 's/^# \{0,1\}//'; exit 2 ;;
 esac

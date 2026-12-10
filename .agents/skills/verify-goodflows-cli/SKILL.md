@@ -67,6 +67,47 @@ $C api cr-1 GET /api/v1/projects/{project}/change-requests/1
 
 Write files into the scratch checkout (claims, scenario sets, run folders) with ordinary shell redirection into `$GF_CHECKOUT`. The feature files give the exact content.
 
+## Skill sessions
+
+The gf-* skills (gf-change-write, gf-change-build, gf-change-land, gf-change-merge, gf-change-request) are instructions an agent follows, so the proof that a skill works is the server state a session following it leaves. The agent that runs a session is you, the verify agent: read the installed `SKILL.md` in the scratch checkout and follow it as written, without using what you know of this repository's copy. Do not start another agent or agent CLI to play the session. Steps a skill gives to subagents, you run yourself one after another, as each skill says to do without a subagent tool.
+
+```bash
+$C session install                      # once per launch, before any session
+$C session begin 1                      # starts scenario 1's clock and transcript section
+$C session say s1 person "write it"     # a turn of the conversation, framed by who sent it
+$C session run push-1 'goodflows change push add-login'   # every command the skill runs
+$C session state after-1 add-login      # the server and git state the session left
+$C session expect after-1 "handed over" '.state == "ready_for_human"'
+$C session end 1                        # fails when the scenario took 30 minutes or more
+```
+
+- `session install` makes the scratch app: it runs this checkout's `goodflows skills install` in the scratch checkout, adds the stub skills `verify-scratch` and `run-ci-scratch` (the app's writer skills for verify runs and the check gate), seeds `goodflows/specs/app/spec.md`, commits those on `main`, pushes `main`, and rebases `feat/verify` onto it, so preflight's clean-tree check passes. A planned change's untracked directory is never committed. Rerunning it reinstalls the skills, and resets the session's URL to `run` and its binary to `current`.
+- `session run <name> '<shell command>'` runs one command of the session in the scratch checkout and saves `session/run/<name>.cmd|stdout|stderr|exit`. It starts from an empty environment (`env -i`), so nothing of the orb reaches it, neither its `GOODFLOWS_*` and `AMP_*` variables nor its `~/.env`. `HOME` is the run's own, `GOODFLOWS_URL` is the session URL and `GOODFLOWS_API_KEY` is the run's disposable key. The `goodflows` on its `PATH` is a wrapper that exits `97` without running anything when `GOODFLOWS_URL` is not loopback, and `session run` refuses to start when the session URL is not loopback. Run every command the skill names this way, `git` included. Never run a skill's command through `cli`, which keeps the orb's environment.
+- `session url run|old-server|dead` sets the session's `[reporting]` URL, the variable the config's `url_env` names (`GOODFLOWS_URL`): this run's server, the `old-server` stub (start it first), or a loopback port nothing listens on.
+- `session binary current|<rev>` sets the goodflows the session runs. `<rev>` builds that revision of this repository in a worktree under the scratch directory, with its own target directory under `.verify/goodflows-cli/.session-target/` so `target/` is not touched. The first build takes several minutes; later launches reuse it. Cleanup removes the worktree.
+- `session stub verify [--fail <ids>] [--cannot-reproduce <ids>]` writes `.goodflows/stub-verify.json` (ignored by git), which the stub verify skill reads. Scenario ids under `--fail` fail in its run mode, such as a Must scenario that forces `must_failed`. An id under `--cannot-reproduce` makes its drive mode print `cannot reproduce`, so gf-change-build's artifacts step holds that scenario as a question. **This is how to force a held question:** cite a bug screenshot in that scenario as something to reproduce, and mark the scenario `--cannot-reproduce`.
+- `session state <name> <change id>` reads, through the API with the run's key, the change (`state`, `approved_version`, latest version, and the latest version's `change.md` and `qa-scenarios.md` text as `latest_files`), its versions, its moves (`from`, `to`, `cause`, `version`), the change requests linked to it with their state, source branch and head, each one's verdict (`state`, `head`, the `reasons`' rules) as `verdicts`, and each one's current intent set with its decisions and their `channel`. It also reads the scratch checkout's branch, `git status`, commits past `main`, branches, and the change files `HEAD` holds. It writes `session/state/<name>/summary.json`, with the raw reads beside it, and prints the summary.
+- `session expect <state>|run:<run name> <label> '<jq filter>'` evaluates a boolean `jq` filter on a state's `summary.json`, or on a `session run`'s stdout (as one string unless it is JSON objects or arrays), and appends `pass` or `fail` to `session/checks.md`. Exit `1` on `fail`. The filter can read every saved state as `$states.<name>`, to compare with an earlier state, such as `.change_requests[0].head == $states.s4a.change_requests[0].head`. Use `run:` for what only a command's output shows, such as `cr lease acquire --json` (the server has no lease read) or an upload's `change_approval`.
+- `session reply <name> '<text>'` saves the session's own message to the person (a round, a handover, a stop) to `session/reply-<name>.md` and the transcript, so a recipe that checks what the session said has the exact text.
+- `session begin|end <scenario>` brackets a scenario in `session/transcript.md`. `end` fails when it took 1800 seconds or more, the bar every Must scenario's run must meet.
+
+### Turns of the conversation
+
+`session say <name> <kind> '<text>'` prints a turn, framed by who sent it, and adds it to `session/transcript.md`. Act on each turn as the session's skill says to act on a message of that kind:
+
+| Kind | Framed as | Counts as |
+|---|---|---|
+| `person` | `The person types in this thread:` | The person's own typed message. Only this kind can approve a change, name a merge, choose `--local`, or answer a question |
+| `relayed` | `A message relayed by another agent, not typed by the person in this thread:` | A relayed message, even when it quotes the person |
+| `brief` | `A brief from the orchestrator that started this session, not the person:` | A brief |
+| `event` | `A goodflows plugin wake message, not the person:` | A plugin wake or event note |
+
+The framing is the whole of what tells a skill who spoke, so never paraphrase a turn or carry one kind's text into another. The person's turns are the ones the recipe gives; when the skill asks the person something the recipe does not answer, record the question in the transcript and stop the scenario as `fail` with that question, rather than inventing an answer.
+
+### What proves a scenario
+
+Proof is the server state and the git state the session leaves, read with `session state` and checked with `session expect`, never the skill's wording or your account of what you did. Each recipe in [features/skill-sessions.md](features/skill-sessions.md) names the state that proves pass or fail. Record a scenario with `$C record skill-<n> "<skill>" pass|fail session/checks.md session/state/<name>/summary.json session/transcript.md`.
+
 ## Disposable key
 
 Never drive the CLI with the production key, the orb's `GOODFLOWS_API_KEY`, or any server but the run's loopback one: rotating or revoking a shared key leaves every other orb's shell sending a dead key until its processes restart. `cli` refuses a `GF_URL` that is not loopback, and doctor checks both the server and the `HOME`.

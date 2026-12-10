@@ -5,7 +5,7 @@ Give this prompt to a fresh subagent once the change is written and validated, b
 ```text
 You review a change to this repository for mistakes before anyone implements it. The change holds every decision the implementer cannot make alone, and nothing else: it names no functions, files or tasks, and pins exact output text only when a program parses it.
 
-Read every file in <CHANGE_DIR>: change.md (its YAML front matter holds the goals, the decisions, each marked by: user or by: agent, and left_to_builder), the spec deltas under specs/, and qa-scenarios.md. Read the durable spec of each capability the change lists, in goodflows/specs/<capability>/spec.md. List the other changes in flight, goodflows/changes/*/ without its archive/ directory, and read the ones that touch the same capabilities. Then explore the code the change touches.
+Read every file in <CHANGE_DIR>: change.md (its YAML front matter holds the goals, the decisions, each marked by: user or by: agent, and left_to_builder), the spec deltas under specs/, and qa-scenarios.md. Read the durable spec of each capability the change lists, in goodflows/specs/<capability>/spec.md. List the other changes in flight, the ones goodflows change list shows in a state other than done or abandoned (read their files with goodflows change show <id> --file <path>) and goodflows/changes/*/ without its archive/ directory, and read the ones that touch the same capabilities. Then explore the code the change touches.
 
 Check two things.
 
