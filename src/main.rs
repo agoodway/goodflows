@@ -941,7 +941,14 @@ async fn run(cli: &Cli, output: &mut Output, cancel: watch::Receiver<Option<i32>
                     "change delete removes every stored version of {id}; pass --yes to confirm"
                 )));
             }
-            let (document, _) = Config::load(cli.config.as_deref())?;
+            let (document, _) = Config::load(cli.config.as_deref()).map_err(|error| {
+                match command {
+                    change_requests::ChangeCommand::Validate { .. } => error.context(
+                        "change validate without --local reads the config's [reporting] block; pass --local to check the changes offline without a config",
+                    ),
+                    _ => error,
+                }
+            })?;
             return change_requests::stored_change(
                 document.reporting.as_ref(),
                 command,

@@ -16,6 +16,18 @@ fn s(value: &Value) -> String {
     }
 }
 
+/// What a `change_approval` reason means and what to do next. The event
+/// does not carry the linked change's id, so the hints name no id.
+fn change_approval_hint(reason: &Value) -> &'static str {
+    match reason.as_str() {
+        Some("content_differs") => ": this file is not, byte for byte, the qa-scenarios.md of the linked change's approved version; upload that file, or push the change and approve it again by moving it to ready_for_agent with goodflows change move",
+        Some("no_approved_change_version") => ": the linked change has no approved version; approve it by moving it to ready_for_agent with goodflows change move, then upload again",
+        Some("digest_rejected") => ": this set's digest was rejected; upload a revised set",
+        Some("approver_forbidden") => ": scenarios.approver no longer allows the person who approved the change, or their key is revoked or expired; approve the set with goodflows cr scenarios approve",
+        _ => ": the set still needs approval; approve it with goodflows cr scenarios approve, or fix the cause and upload again",
+    }
+}
+
 fn short(value: &Value) -> String {
     value.as_str().map_or_else(
         || "-".to_owned(),
@@ -56,6 +68,13 @@ pub fn renders(kind: &str) -> bool {
             | "change_delete"
             | "change_status"
             | "change_new"
+            | "change_move"
+            | "change_set"
+            | "change_tags"
+            | "change_tag"
+            | "change_tag_delete"
+            | "change_moves"
+            | "change_specs_push"
             | "project_events"
             | "merge_lease"
             | "merge_resolution"
@@ -87,19 +106,30 @@ pub fn render(event: &Value, out: &mut impl Write) -> Result<()> {
             }
         }
         "change_request_path" => writeln!(out, "{}", s(&event["absolute_path"]))?,
-        "scenario_set" => writeln!(
-            out,
-            "{} {} set of change request #{} as version {} (digest {})",
-            if event["duplicate"] == true {
-                "Already stored:"
-            } else {
-                "Uploaded"
-            },
-            s(&event["source"]),
-            event["number"],
-            s(&event["version"]),
-            s(&event["digest"])
-        )?,
+        "scenario_set" => {
+            writeln!(
+                out,
+                "{} {} set of change request #{} as version {} (digest {})",
+                if event["duplicate"] == true {
+                    "Already stored:"
+                } else {
+                    "Uploaded"
+                },
+                s(&event["source"]),
+                event["number"],
+                s(&event["version"]),
+                s(&event["digest"])
+            )?;
+            let approval = &event["change_approval"];
+            if approval["recorded"] == false {
+                writeln!(
+                    out,
+                    "  change approval not recorded ({}){}",
+                    s(&approval["reason"]),
+                    change_approval_hint(&approval["reason"])
+                )?;
+            }
+        }
         "scenario_decision" => {
             let decision = &event["decision"];
             let verb = if decision["decision"] == "reject" {
@@ -262,10 +292,13 @@ pub fn render(event: &Value, out: &mut impl Write) -> Result<()> {
             for change in &changes {
                 writeln!(
                     out,
-                    "{}  {}  {}  {}  {}  {}",
+                    "{}  {}  {}  {}  {}  {}  {}  {}  {}",
                     s(&change["change_id"]),
                     reported(change, "state", s),
                     reported(change, "title", s),
+                    reported(change, "assignee", assignee),
+                    reported(change, "priority", s),
+                    reported(change, "tags", tag_names),
                     if change["version"].is_null() {
                         "no version".to_owned()
                     } else {
@@ -437,11 +470,7 @@ pub fn render(event: &Value, out: &mut impl Write) -> Result<()> {
                     s(&c["sync"]),
                     reported(c, "state", s),
                     reported(c, "title", s),
-                    reported(c, "assignee", |a| match a {
-                        Value::Null => "unassigned".to_owned(),
-                        a if a["email"].is_string() => s(&a["email"]),
-                        a => s(&a["user_id"]),
-                    }),
+                    reported(c, "assignee", assignee),
                     validity(c),
                     reported(c, "approved_version", approval),
                     s(&c["local_version"]),
@@ -449,6 +478,88 @@ pub fn render(event: &Value, out: &mut impl Write) -> Result<()> {
                 )?;
             }
         }
+        "change_move" => writeln!(
+            out,
+            "Moved change {} ({}) to {}; {}",
+            s(&event["id"]),
+            s(&event["title"]),
+            s(&event["state"]),
+            approval(&event["approved_version"])
+        )?,
+        "change_set" => {
+            let c = &event["change"];
+            writeln!(
+                out,
+                "Set change {}: {}  {}  priority {}  tags {}",
+                s(&event["id"]),
+                reported(c, "title", s),
+                reported(c, "assignee", assignee),
+                reported(c, "priority", s),
+                reported(c, "tags", tag_names)
+            )?;
+        }
+        "change_tags" => {
+            let tags = event["tags"].as_array().cloned().unwrap_or_default();
+            if tags.is_empty() {
+                writeln!(out, "The project has no tags")?;
+            }
+            for tag in &tags {
+                writeln!(out, "{}  {}", s(&tag["name"]), s(&tag["color"]))?;
+            }
+        }
+        "change_tag" => writeln!(
+            out,
+            "Tag {} ({})",
+            s(&event["tag"]["name"]),
+            s(&event["tag"]["color"])
+        )?,
+        "change_tag_delete" => writeln!(
+            out,
+            "Deleted tag {} and removed it from every change",
+            s(&event["name"])
+        )?,
+        "change_moves" => {
+            let moves = event["moves"].as_array().cloned().unwrap_or_default();
+            if moves.is_empty() {
+                writeln!(out, "No recorded moves")?;
+            }
+            for m in &moves {
+                let from = if m["from"].is_null() {
+                    "created".to_owned()
+                } else {
+                    s(&m["from"])
+                };
+                let by = match (&m["change_request_number"], &m["member"]) {
+                    (Value::Null, Value::Null) => "by a key".to_owned(),
+                    (Value::Null, member) => format!("by {}", s(&member["user_id"])),
+                    (number, _) => format!("by change request #{}", s(number)),
+                };
+                let mut line = format!(
+                    "{}  {from} → {}  {}  {by}",
+                    s(&m["moved_at"]),
+                    s(&m["to"]),
+                    s(&m["cause"])
+                );
+                if !m["version"].is_null() {
+                    line.push_str(&format!("  v{}", s(&m["version"])));
+                }
+                if !m["note"].is_null() {
+                    line.push_str(&format!("  note: {}", s(&m["note"])));
+                }
+                writeln!(out, "{line}")?;
+            }
+        }
+        "change_specs_push" => writeln!(
+            out,
+            "{} the specs snapshot at {} ({} files)",
+            if event["unchanged"] == true {
+                "The server already had"
+            } else {
+                "Uploaded"
+            },
+            s(&event["commit"]),
+            s(&event["files"])
+        )?,
         "change_new" => writeln!(
             out,
             "Created change {} ({}) in {} and wrote its draft to {}",
@@ -605,6 +716,29 @@ fn reported(object: &Value, key: &str, show: impl Fn(&Value) -> String) -> Strin
     object
         .get(key)
         .map_or_else(|| "not reported".to_owned(), show)
+}
+
+fn assignee(a: &Value) -> String {
+    match a {
+        Value::Null => "unassigned".to_owned(),
+        a if a["email"].is_string() => s(&a["email"]),
+        a => s(&a["user_id"]),
+    }
+}
+
+/// A change's tags by name, `no tags` for none.
+fn tag_names(tags: &Value) -> String {
+    let names: Vec<String> = tags
+        .as_array()
+        .into_iter()
+        .flatten()
+        .map(|t| if t.is_string() { s(t) } else { s(&t["name"]) })
+        .collect();
+    if names.is_empty() {
+        "no tags".to_owned()
+    } else {
+        names.join(", ")
+    }
 }
 
 fn approval(version: &Value) -> String {
@@ -796,8 +930,26 @@ fn validation(files: &Value, errors: &[Value], out: &mut impl Write) -> Result<(
             s(&file["file"])
         )?;
         for (label, key) in [("error", "errors"), ("warning", "warnings")] {
-            for problem in file[key].as_array().into_iter().flatten() {
-                writeln!(out, "  {label}: {}", s(problem))?;
+            let problems = file[key].as_array().map_or(&[][..], Vec::as_slice);
+            for problem in problems {
+                // A change's problems are {path, message}, path relative
+                // to the change directory or null.
+                match (&problem["path"], &problem["message"]) {
+                    (Value::String(path), message @ Value::String(_)) => writeln!(
+                        out,
+                        "  {label}: {}/{}: {}",
+                        s(&file["file"]),
+                        visible(path),
+                        s(message)
+                    )?,
+                    (_, message @ Value::String(_)) => writeln!(out, "  {label}: {}", s(message))?,
+                    _ => writeln!(out, "  {label}: {}", s(problem))?,
+                }
+            }
+            let total = file[format!("{key}_total")].as_u64().unwrap_or(0);
+            if total > problems.len() as u64 {
+                let more = total - problems.len() as u64;
+                writeln!(out, "  … and {more} more {key} the server did not list")?;
             }
         }
     }

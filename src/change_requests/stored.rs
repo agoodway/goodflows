@@ -17,10 +17,10 @@
 //! holds one.
 
 use super::api::{data, explain_conflict, presigned, quoted, Api, Body, HttpError};
-use super::changes::{archived_id, capability_name, check, ChangeCommand, CHANGES};
+use super::changes::{archived_id, capability_name, structure, ChangeCommand, CHANGES};
 use super::git::Git;
 use super::sync::{self, Record};
-use super::{markdown, merge, verify_run, COMMIT_RETRIES};
+use super::{board, markdown, merge, verify_run, COMMIT_RETRIES};
 use crate::config::Reporting;
 use crate::output::{visible, Output};
 use anyhow::{anyhow, bail, Context, Result};
@@ -61,8 +61,15 @@ pub async fn command(
         ChangeCommand::Status { .. } => "change status",
         ChangeCommand::New { .. } => "change new",
         ChangeCommand::Archive { .. } => "change archive",
+        ChangeCommand::Move { .. } => "change move",
+        ChangeCommand::Set { .. } => "change set",
+        ChangeCommand::Tags { .. } => "change tags",
+        ChangeCommand::Moves { .. } => "change moves",
+        ChangeCommand::Specs { .. } => "change specs push",
+        ChangeCommand::Validate { .. } => "change validate",
         _ => unreachable!("offline change commands run in changes::change"),
     };
+    board::usage(command)?;
     if let ChangeCommand::Show {
         file: Some(path), ..
     } = command
@@ -84,11 +91,30 @@ pub async fn command(
             }
         }
     }
-    let api = Api::new(reporting, name, cancel)?;
+    let api = Api::new(reporting, name, cancel).map_err(|error| match command {
+        ChangeCommand::Validate { .. } => {
+            anyhow!("{error:#}; or pass --local to check the changes offline without the server")
+        }
+        _ => error,
+    })?;
     let git = Git::new(api.token_env());
     let (event, code) = match command {
         ChangeCommand::Push { id } => push(&api, &git, id).await?,
-        ChangeCommand::List { state } => (Some(list(&api, state.as_deref()).await?), 0),
+        ChangeCommand::List {
+            state,
+            assignee,
+            tag,
+            priority,
+            sort,
+        } => {
+            let filters = [
+                ("state", state),
+                ("assignee", assignee),
+                ("tag", tag),
+                ("priority", priority),
+            ];
+            (Some(list(&api, &filters, sort).await?), 0)
+        }
         ChangeCommand::Show { id, version, file } => {
             (show(&api, id, *version, file.as_deref()).await?, 0)
         }
@@ -109,9 +135,31 @@ pub async fn command(
             (Some(event), 0)
         }
         ChangeCommand::New { id, title } => (Some(new(&api, &git, id, title).await?), 0),
-        ChangeCommand::Archive { id, .. } => {
+        ChangeCommand::Archive { id, no_fetch, .. } => {
             archivable(&api, id).await?;
+            board::specs_first(&api, &git, *no_fetch).await?;
+            board::validated(&api, &git, id).await?;
             return super::changes::change(command, output).await;
+        }
+        ChangeCommand::Move {
+            id,
+            state,
+            note,
+            version,
+            no_fetch,
+        } => {
+            let event = board::r#move(&api, &git, id, state, note.as_deref(), *version, *no_fetch);
+            (Some(event.await?), 0)
+        }
+        ChangeCommand::Set { id, .. } => (Some(board::set(&api, id, command).await?), 0),
+        ChangeCommand::Tags { command } => (Some(board::tags(&api, command).await?), 0),
+        ChangeCommand::Moves { id } => (Some(board::moves(&api, id).await?), 0),
+        ChangeCommand::Specs {
+            command: super::changes::SpecsCommand::Push { no_fetch },
+        } => (Some(board::specs_push(&api, &git, *no_fetch).await?), 0),
+        ChangeCommand::Validate { ids, no_fetch, .. } => {
+            let (event, code) = board::validate(&api, &git, ids, *no_fetch).await?;
+            (Some(event), code)
         }
         _ => unreachable!(),
     };
@@ -225,7 +273,7 @@ fn hex(hasher: Sha256) -> String {
 }
 
 /// Fails when `relative`, under the checkout's top level, is a symlink.
-fn no_symlink(top: &Path, relative: &str) -> Result<()> {
+pub(super) fn no_symlink(top: &Path, relative: &str) -> Result<()> {
     let is_link = top
         .join(relative)
         .symlink_metadata()
@@ -259,7 +307,7 @@ fn archived_dirs(top: &Path, id: &str) -> Result<Vec<String>> {
 }
 
 /// The directory push reads for `id`, relative to the top level.
-fn locate(top: &Path, id: &str) -> Result<String> {
+pub(super) fn locate(top: &Path, id: &str) -> Result<String> {
     for relative in ["goodflows", CHANGES] {
         no_symlink(top, relative)?;
     }
@@ -274,7 +322,7 @@ fn locate(top: &Path, id: &str) -> Result<String> {
 
 /// A file of a change directory as read from disk.
 #[derive(Debug, PartialEq)]
-enum Local {
+pub(super) enum Local {
     /// A file outside `artifacts/`, with its bytes.
     Text(Vec<u8>),
     /// A file under `artifacts/`, hashed without keeping its bytes.
@@ -291,7 +339,7 @@ impl Local {
 }
 
 /// The SHA-256 of every file of a local copy, by path.
-fn hashes(tree: &BTreeMap<String, Local>) -> BTreeMap<String, String> {
+pub(super) fn hashes(tree: &BTreeMap<String, Local>) -> BTreeMap<String, String> {
     tree.iter()
         .map(|(path, local)| (path.clone(), local.sha256()))
         .collect()
@@ -299,7 +347,7 @@ fn hashes(tree: &BTreeMap<String, Local>) -> BTreeMap<String, String> {
 
 /// Every file under `dir`, by path relative to it. Fails naming every
 /// symlink.
-fn read_tree(dir: &Path, shown: &str) -> Result<BTreeMap<String, Local>> {
+pub(super) fn read_tree(dir: &Path, shown: &str) -> Result<BTreeMap<String, Local>> {
     fn walk(
         dir: &Path,
         prefix: &str,
@@ -342,7 +390,7 @@ fn read_tree(dir: &Path, shown: &str) -> Result<BTreeMap<String, Local>> {
 }
 
 /// An artifact push declares.
-struct Declared {
+pub(super) struct Declared {
     path: String,
     size: u64,
     sha256: String,
@@ -350,7 +398,7 @@ struct Declared {
 }
 
 /// What push sends of a change directory.
-struct ChangeDir {
+pub(super) struct ChangeDir {
     /// The text files, by path.
     files: BTreeMap<String, String>,
     /// The artifacts, by path.
@@ -358,6 +406,21 @@ struct ChangeDir {
 }
 
 impl ChangeDir {
+    /// The files and, when there are any, the artifact listings, as push
+    /// declares them and the validate route takes them.
+    pub(super) fn listing(&self) -> Value {
+        let mut body = json!({"files": self.files});
+        if !self.artifacts.is_empty() {
+            let artifacts: Vec<Value> = self
+                .artifacts
+                .iter()
+                .map(|a| json!({"path": a.path, "size": a.size, "content_type": a.content_type, "sha256": a.sha256}))
+                .collect();
+            body["artifacts"] = json!(artifacts);
+        }
+        body
+    }
+
     /// Every path of the directory, sorted.
     fn paths(&self) -> Vec<String> {
         let all = self
@@ -403,7 +466,7 @@ impl ChangeDir {
 
 /// The change files of `dir`, refusing any other file and any artifact
 /// path push refuses.
-fn read_change(top: &Path, dir: &str, id: &str) -> Result<ChangeDir> {
+pub(super) fn read_change(top: &Path, dir: &str, id: &str) -> Result<ChangeDir> {
     let tree = read_tree(&top.join(dir), dir)?;
     let others: Vec<&String> = tree
         .keys()
@@ -448,11 +511,11 @@ fn read_change(top: &Path, dir: &str, id: &str) -> Result<ChangeDir> {
         );
     }
     {
-        let (report, _) = check(top, id);
-        if !report.errors.is_empty() {
+        let errors = structure(top, id);
+        if !errors.is_empty() {
             bail!(
-                "change {id} has errors, so nothing was sent; fix them and push again (goodflows change validate {id} lists them):\n  {}",
-                report.errors.join("\n  ")
+                "change {id} has errors, so nothing was sent; fix them and try again:\n  {}",
+                errors.join("\n  ")
             );
         }
     }
@@ -1111,7 +1174,7 @@ async fn usable(
 
 /// The sync record of `id` that push and pull use, under [`usable`], for
 /// the copy `local`.
-async fn usable_record(
+pub(super) async fn usable_record(
     git: &Git,
     top: &Path,
     id: &str,
@@ -1152,15 +1215,9 @@ async fn push(api: &Api, git: &Git, id: &str) -> Result<(Option<Value>, u8)> {
                 })?
         }
     };
-    let mut body = json!({"files": read.files, "source": source, "base_version": base.version});
-    if !read.artifacts.is_empty() {
-        let artifacts: Vec<Value> = read
-            .artifacts
-            .iter()
-            .map(|a| json!({"path": a.path, "size": a.size, "content_type": a.content_type, "sha256": a.sha256}))
-            .collect();
-        body["artifacts"] = json!(artifacts);
-    }
+    let mut body = read.listing();
+    body["source"] = source.clone();
+    body["base_version"] = json!(base.version);
     let mut uploads = Uploads::default();
     let sent = async {
         let (status, response) = api
@@ -1555,7 +1612,7 @@ async fn commit(api: &Api, id: &str, push_id: &str) -> Result<(u16, Value)> {
 }
 
 /// Every row of a paged list, following `next_cursor` until it is null.
-async fn every_page(
+pub(super) async fn every_page(
     api: &Api,
     segments: &[&str],
     mut query: Vec<(&str, String)>,
@@ -2075,8 +2132,13 @@ fn take(local: &BTreeMap<String, Local>, wanted: &Contents) -> BTreeMap<String, 
     texts.chain(artifacts).collect()
 }
 
-async fn list(api: &Api, state: Option<&str>) -> Result<Value> {
-    let query = state.iter().map(|s| ("state", (*s).to_owned())).collect();
+async fn list(api: &Api, filters: &[(&str, &Option<String>)], sort: &str) -> Result<Value> {
+    let mut query: Vec<(&str, String)> = filters
+        .iter()
+        .filter_map(|(key, value)| value.as_ref().map(|v| (*key, v.clone())))
+        .collect();
+    query.push(("sort", sort.to_owned()));
+    let state = filters[0].1;
     let changes = match every_page(api, &["changes"], query).await {
         Ok(changes) => changes,
         Err(error) => return Err(without_routes(api, error).await),
@@ -2101,7 +2163,7 @@ fn local_ids(top: &Path) -> Result<Vec<String>> {
 }
 
 /// The sync state of a local copy against the server's latest version.
-fn sync_state(
+pub(super) fn sync_state(
     record: Option<&Record>,
     local: &BTreeMap<String, String>,
     latest: u64,

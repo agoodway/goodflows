@@ -800,6 +800,203 @@ fn reopen_finds_the_closed_change_request_of_the_branch() {
     assert!(!output.status.success());
 }
 
+/// A server whose branch has no change request and that answers the
+/// create with `status` and `{"errors": errors}`.
+fn refuses_create(status: u16, errors: Value) -> Mock {
+    let body = json!({ "errors": errors }).to_string();
+    Mock::start(move |r: &Request, _| {
+        let path = r.path.strip_prefix("/api/v1/projects/goodcases").unwrap();
+        match (r.method.as_str(), path.split('?').next().unwrap()) {
+            ("GET", "/change-requests") => ok(json!({"data": [], "next_cursor": null})),
+            ("POST", "/change-requests") => Reply::Status(status, vec![], body.clone()),
+            _ => Reply::Status(404, vec![], String::new()),
+        }
+    })
+}
+
+// QA scenario 7 steps 1 and 5, and "Known 409 conflicts are rewritten into
+// next steps": cr open --change refused for its stored change names the
+// change, its state and what to do, and opens nothing.
+#[test]
+fn open_with_an_unapproved_missing_or_done_change_says_what_to_do() {
+    let p = checkout();
+    let open = |mock: &Mock, id: &str, json: bool| {
+        let mut args = vec!["cr", "open", "--change", id, "--title", "Draft"];
+        if json {
+            args.push("--json");
+        }
+        let output = run(&p, mock, &args);
+        let creates = mock
+            .requests()
+            .iter()
+            .filter(|r| r.method == "POST")
+            .count();
+        assert_eq!(creates, 1, "{id}: one create and nothing after it");
+        output
+    };
+    let cases = [
+        (
+            409,
+            json!({"error": "change_not_approved", "state": "backlog",
+                   "detail": "draft-only is backlog, so no one approved it"}),
+            "draft-only",
+            vec![
+                "cr open failed: change draft-only is backlog",
+                "approve the change first",
+                "goodflows change move draft-only ready_for_agent",
+                "no change request was opened",
+            ],
+        ),
+        (
+            409,
+            json!({"error": "change_not_approved", "state": "abandoned", "detail": "x"}),
+            "old-plan",
+            vec![
+                "change old-plan is abandoned",
+                "approve the change first",
+                "goodflows change move old-plan backlog",
+            ],
+        ),
+        (
+            409,
+            json!({"error": "change_done", "detail": "pair is done"}),
+            "pair",
+            vec![
+                "cr open failed: change pair is done",
+                "no change request was opened",
+                "new id",
+            ],
+        ),
+        (
+            404,
+            json!({"error": "change_not_found", "detail": "no ghost"}),
+            "ghost",
+            vec![
+                "cr open failed: the project has no stored change ghost",
+                "goodflows change push ghost",
+                "no change request was opened",
+            ],
+        ),
+    ];
+    for (status, errors, id, wanted) in cases {
+        let output = open(&refuses_create(status, errors.clone()), id, false);
+        assert_eq!(output.status.code(), Some(1), "{errors}");
+        let text = stderr(&output);
+        for want in &wanted {
+            assert!(text.contains(want), "{errors}: wanted {want:?} in {text}");
+        }
+        assert!(!text.contains("(HTTP "), "{errors}: {text}");
+
+        let output = open(&refuses_create(status, errors.clone()), id, true);
+        assert_eq!(output.status.code(), Some(1), "{errors}");
+        let event = last_event(&output);
+        assert_eq!(event["type"], "error");
+        assert!(
+            event["message"].as_str().unwrap().contains(wanted[0]),
+            "{event}"
+        );
+    }
+
+    // The server's state is escaped.
+    let output = open(
+        &refuses_create(
+            409,
+            json!({"error": "change_not_approved", "state": "back\u{1b}[2J\u{9b}2J\u{85}log"}),
+        ),
+        "draft-only",
+        false,
+    );
+    assert_eq!(output.status.code(), Some(1));
+    assert!(
+        !stderr(&output).chars().any(|c| c.is_control() && c != '\n'),
+        "{:?}",
+        stderr(&output)
+    );
+    assert!(
+        stderr(&output).contains("back\\u{1b}[2J\\u{9b}2J\\u{85}log"),
+        "{}",
+        stderr(&output)
+    );
+
+    // Other 409s and a 404 without change_not_found keep the generic message.
+    for (status, errors) in [
+        (409, json!({"detail": "something else"})),
+        (409, json!({"error": "unknown_reason", "detail": "x"})),
+        (404, json!({"detail": "Not Found"})),
+    ] {
+        let output = open(&refuses_create(status, errors.clone()), "add-login", false);
+        assert_eq!(output.status.code(), Some(1), "{errors}");
+        assert!(
+            stderr(&output).contains("cr open failed: "),
+            "{}",
+            stderr(&output)
+        );
+        assert!(
+            stderr(&output).contains(&format!("(HTTP {status})")),
+            "{errors}: {}",
+            stderr(&output)
+        );
+    }
+}
+
+// "Known 409 conflicts are rewritten into next steps": a reopen refused
+// because the linked change is not approved names the change and its state.
+#[test]
+fn reopen_of_a_change_request_whose_change_is_not_approved_says_to_approve_it() {
+    let p = checkout();
+    let server = |errors: Value| {
+        let body = json!({ "errors": errors }).to_string();
+        Mock::start(move |r: &Request, _| {
+            let path = r.path.strip_prefix("/api/v1/projects/goodcases").unwrap();
+            match (r.method.as_str(), path.split('?').next().unwrap()) {
+                ("GET", "/change-requests") if path.contains("state=closed") => {
+                    ok(json!({"data": [cr(4, "closed", Some("close-me"))], "next_cursor": null}))
+                }
+                ("GET", "/change-requests") => ok(json!({"data": [], "next_cursor": null})),
+                ("GET", "/change-requests/4") => {
+                    ok(json!({"data": cr(4, "closed", Some("close-me"))}))
+                }
+                ("POST", "/change-requests/4/reopen") => Reply::Status(409, vec![], body.clone()),
+                _ => Reply::Status(404, vec![], String::new()),
+            }
+        })
+    };
+    let refused = json!({"error": "change_not_approved", "state": "ready_for_human", "detail": "close-me is ready_for_human"});
+    for args in [&["cr", "reopen"][..], &["cr", "reopen", "-n", "4"][..]] {
+        let mock = server(refused.clone());
+        let output = run(&p, &mock, args);
+        assert_eq!(output.status.code(), Some(1), "{args:?}");
+        let text = stderr(&output);
+        for want in [
+            "cr reopen failed: change request #4 links change close-me, which is ready_for_human",
+            "stays closed",
+            "approve the change first",
+            "goodflows change move close-me ready_for_agent",
+        ] {
+            assert!(text.contains(want), "{args:?}: wanted {want:?} in {text}");
+        }
+        let reopens = mock
+            .requests()
+            .iter()
+            .filter(|r| r.method == "POST")
+            .count();
+        assert_eq!(reopens, 1, "{args:?}");
+    }
+
+    // A reopen the change request's own state refuses keeps the generic message.
+    let output = run(
+        &p,
+        &server(json!({"detail": "The change request's state does not allow this"})),
+        &["cr", "reopen", "-n", "4"],
+    );
+    assert_eq!(output.status.code(), Some(1));
+    assert!(
+        stderr(&output).contains("(HTTP 409)"),
+        "{}",
+        stderr(&output)
+    );
+}
+
 #[test]
 fn open_without_claims_creates_a_linked_draft_before_code() {
     let p = checkout();
@@ -1166,6 +1363,219 @@ fn scenario_sets_are_uploaded_byte_for_byte_with_section_digests() {
         "/api/v1/projects/goodcases/change-requests/7/scenario-sets/intent/approvals"
     );
     assert_eq!(request.json(), json!({"digest": sha256(SET.as_bytes())}));
+}
+
+/// QA scenario 7 steps 2-4 (D10): an intent upload to a change request
+/// linked to a change asks for the change's approval; one to a change
+/// request with no change, and any diff set, does not. A change approval
+/// the server does not record still exits 0 and names its reason.
+#[test]
+fn an_intent_upload_to_a_linked_change_request_asks_for_the_change_approval() {
+    let p = checkout();
+    let edited = SET.replace("Click **Sign in**.", "Click **Log in**.");
+    let head = git(&p, &["rev-parse", "--short", "HEAD"]);
+    let diff_set = format!("---\nformat: qa-scenarios/2\nsource: diff\nbranch: \"feat/login\"\nbase: \"main\"\nrevision: \"{head}\"\nreview: \"7\"\nscenarios:\n  - {{id: 1, name: Sign in, priority: must}}\nregressions: []\n---\n# QA: feat/login\n\n## Scenarios\n\n### 1. Sign in (Must)\n\n1. Click **Sign in**.\n");
+    std::fs::write(p.dir.join("qa.md"), SET).unwrap();
+    std::fs::write(p.dir.join("edited.md"), &edited).unwrap();
+    std::fs::write(p.dir.join("qa-diff.md"), &diff_set).unwrap();
+    let mock = Mock::start(move |r, _| {
+        let path = r
+            .path
+            .strip_prefix("/api/v1/projects/goodcases/change-requests")
+            .unwrap();
+        match (r.method.as_str(), path.split('?').next().unwrap()) {
+            ("GET", "") if path.contains("state=draft") => {
+                ok(json!({"data": [cr(7, "draft", Some("add-login"))], "next_cursor": null}))
+            }
+            ("GET", "") => ok(json!({"data": [], "next_cursor": null})),
+            ("GET", "/7") => {
+                ok(json!({"data": full(cr(7, "draft", Some("add-login")), Value::Null)}))
+            }
+            ("GET", "/8") => ok(json!({"data": full(cr(8, "draft", None), Value::Null)})),
+            ("POST", "/7/scenario-sets") | ("POST", "/8/scenario-sets") => {
+                let body = r.json();
+                let content = body["content"].as_str().unwrap().to_owned();
+                let mut data = json!({"version": if content == SET { 1 } else { 2 },
+                    "digest": sha256(content.as_bytes()), "source": "intent"});
+                if body.get("approval").is_some() {
+                    data["change_approval"] = if content == SET {
+                        json!({"recorded": true})
+                    } else if content.contains("Log in") {
+                        json!({"recorded": false, "reason": "content_differs"})
+                    } else {
+                        json!({"recorded": false, "reason": "odd\u{1b}[31m\u{9b}31m\u{85}"})
+                    };
+                }
+                created(json!({"data": data}))
+            }
+            _ => Reply::Status(404, vec![], String::new()),
+        }
+    });
+    let keys = |request: &Request| {
+        let mut keys: Vec<String> = request
+            .json()
+            .as_object()
+            .unwrap()
+            .keys()
+            .cloned()
+            .collect();
+        keys.sort();
+        keys
+    };
+
+    // Step 2: picked from the branch, linked to add-login.
+    let output = run(&p, &mock, &["cr", "scenarios", "upload", "qa.md", "--json"]);
+    success(&output);
+    let upload = mock.requests().pop().unwrap();
+    assert_eq!(
+        upload.path,
+        "/api/v1/projects/goodcases/change-requests/7/scenario-sets"
+    );
+    assert_eq!(keys(&upload), ["approval", "content", "sections"]);
+    assert_eq!(upload.json()["approval"], "change");
+    assert_eq!(
+        upload.json()["content"].as_str().unwrap(),
+        SET,
+        "the bytes are still sent as they are"
+    );
+    let event = last_event(&output);
+    assert_eq!(event["change_approval"], json!({"recorded": true}));
+    assert_eq!(event["version"], 1);
+    assert_eq!(event["duplicate"], false);
+    let text = run(
+        &p,
+        &mock,
+        &["cr", "scenarios", "upload", "qa.md", "-n", "7"],
+    );
+    success(&text);
+    assert_eq!(
+        stdout(&text),
+        format!(
+            "Uploaded intent set of change request #7 as version 1 (digest {})\n",
+            sha256(SET.as_bytes())
+        ),
+        "a recorded change approval adds no line"
+    );
+    assert_eq!(
+        mock.requests().pop().unwrap().json()["approval"],
+        "change",
+        "--number reads the change request's change_id"
+    );
+
+    // Step 3: a file the change's approved version does not hold.
+    let output = run(
+        &p,
+        &mock,
+        &["cr", "scenarios", "upload", "edited.md", "--json"],
+    );
+    assert_eq!(output.status.code(), Some(0), "{}", stderr(&output));
+    assert_eq!(mock.requests().pop().unwrap().json()["approval"], "change");
+    assert_eq!(
+        last_event(&output)["change_approval"],
+        json!({"recorded": false, "reason": "content_differs"}),
+        "as the server sent it"
+    );
+    let text = run(&p, &mock, &["cr", "scenarios", "upload", "edited.md"]);
+    assert_eq!(text.status.code(), Some(0), "{}", stderr(&text));
+    let shown = stdout(&text);
+    assert!(
+        shown.starts_with(&format!(
+            "Uploaded intent set of change request #7 as version 2 (digest {})\n",
+            sha256(edited.as_bytes())
+        )),
+        "{shown}"
+    );
+    assert!(shown.contains("content_differs"), "{shown}");
+    assert!(shown.contains("not recorded"), "{shown}");
+    assert!(
+        shown.contains("moving it to ready_for_agent with goodflows change move"),
+        "{shown}"
+    );
+    assert!(
+        !shown.contains("<id>"),
+        "no placeholder in the hint: {shown}"
+    );
+    // The server's reason is escaped, and an unknown reason still gets a next step.
+    let odd = SET.replace("Wrong password", "Odd");
+    std::fs::write(p.dir.join("odd.md"), &odd).unwrap();
+    let text = run(&p, &mock, &["cr", "scenarios", "upload", "odd.md"]);
+    assert_eq!(text.status.code(), Some(0), "{}", stderr(&text));
+    let shown = stdout(&text);
+    assert!(
+        !shown.chars().any(|c| c.is_control() && c != '\n'),
+        "{shown:?}"
+    );
+    assert!(shown.contains("odd"), "{shown}");
+    assert!(
+        shown.contains("approve it with goodflows cr scenarios approve"),
+        "{shown}"
+    );
+
+    // The same bytes again: version 1, a duplicate, and the approval as sent.
+    let digest = sha256(SET.as_bytes());
+    let again = Mock::start(move |r, _| match r.method.as_str() {
+        "GET" => ok(json!({"data": full(cr(7, "draft", Some("add-login")), Value::Null)})),
+        _ => ok(
+            json!({"data": {"version": 1, "digest": digest, "source": "intent",
+            "duplicate": true, "change_approval": {"recorded": true}}}),
+        ),
+    });
+    let output = run(
+        &p,
+        &again,
+        &["cr", "scenarios", "upload", "qa.md", "-n", "7", "--json"],
+    );
+    success(&output);
+    assert_eq!(again.requests().pop().unwrap().json()["approval"], "change");
+    let event = last_event(&output);
+    assert_eq!(event["version"], 1);
+    assert_eq!(event["duplicate"], true);
+    assert_eq!(event["change_approval"], json!({"recorded": true}));
+    let text = run(
+        &p,
+        &again,
+        &["cr", "scenarios", "upload", "qa.md", "-n", "7"],
+    );
+    assert_eq!(
+        stdout(&text),
+        format!(
+            "Already stored: intent set of change request #7 as version 1 (digest {})\n",
+            sha256(SET.as_bytes())
+        )
+    );
+
+    // A change request with no linked change: no approval is asked for.
+    let output = run(
+        &p,
+        &mock,
+        &["cr", "scenarios", "upload", "qa.md", "-n", "8", "--json"],
+    );
+    success(&output);
+    let upload = mock.requests().pop().unwrap();
+    assert!(upload.path.ends_with("/8/scenario-sets"), "{}", upload.path);
+    assert_eq!(keys(&upload), ["content", "sections"]);
+    assert_eq!(last_event(&output).get("change_approval"), None);
+
+    // Step 4: a diff set never asks, even on a linked change request.
+    let before = mock.requests().len();
+    let output = run(
+        &p,
+        &mock,
+        &["cr", "scenarios", "upload", "qa-diff.md", "--json"],
+    );
+    success(&output);
+    let sent = mock.requests();
+    let upload = sent.last().unwrap();
+    assert!(upload.path.ends_with("/7/scenario-sets"), "{}", upload.path);
+    assert_eq!(keys(upload), ["content", "sections"]);
+    assert_eq!(last_event(&output).get("change_approval"), None);
+    assert!(
+        sent[before..]
+            .iter()
+            .all(|r| r.method != "GET" || r.path.contains('?')),
+        "a diff set reads no change request: {:?}",
+        sent[before..].iter().map(|r| &r.path).collect::<Vec<_>>()
+    );
 }
 
 /// A change request with only a diff set: the default set file, versions

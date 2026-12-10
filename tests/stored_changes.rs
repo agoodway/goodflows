@@ -148,6 +148,9 @@ struct Meta {
     title: String,
     approved_version: Option<u64>,
     assignee: Value,
+    priority: String,
+    /// Tag names, as the change carries them.
+    tags: Vec<String>,
 }
 
 impl Meta {
@@ -157,9 +160,14 @@ impl Meta {
             title: title.into(),
             approved_version: None,
             assignee: Value::Null,
+            priority: "none".into(),
+            tags: Vec::new(),
         }
     }
 }
+
+/// The members of the account, by email.
+const MEMBERS: [&str; 2] = ["t@example.com", "m@example.com"];
 
 #[derive(Default)]
 struct State {
@@ -228,6 +236,25 @@ struct State {
     /// right after a read of the change answers, as a push landing
     /// between pull's reads does.
     push_after_read: Option<BTreeMap<String, String>>,
+    /// The project's `default_branch`; `main` when unset.
+    default_branch: Option<String>,
+    /// The current specs snapshot: `{commit, files, archived}`.
+    snapshot: Option<Value>,
+    /// The project's tags as `(name, color)`, in creation order.
+    tags: Vec<(String, String)>,
+    /// Each change's recorded moves, oldest first.
+    transitions: BTreeMap<String, Vec<Value>>,
+    /// The board order of `sort=rank`; ids not in it follow in id order.
+    rank: Vec<String>,
+    /// `scenarios.approver` is `other_member` and refuses every approving move.
+    approver_other: bool,
+    /// Answers to the next moves, before the real one: status,
+    /// `retry-after` and body.
+    move_replies: VecDeque<(u16, Option<String>, Value)>,
+    /// Answers to the next validations, before the real one.
+    validate_replies: VecDeque<(u16, Option<String>, Value)>,
+    /// Change ids whose every validation answers `503` with `retry-after: 0`.
+    validate_busy: BTreeSet<String>,
 }
 
 type Shared = Arc<Mutex<State>>;
@@ -312,7 +339,8 @@ fn listed(state: &State, id: &str) -> Value {
     let mut row = json!({"change_id": id, "state": meta.state, "title": meta.title,
            "approved_version": meta.approved_version,
            "version": latest.map(|l| l.number), "size": "small", "door": "two_way",
-           "capabilities": ["auth"], "depends_on": [], "priority": "none", "tags": [],
+           "capabilities": ["auth"], "depends_on": [], "priority": meta.priority,
+           "tags": tag_values(state, &meta.tags),
            "updated_at": "2026-11-20T10:00:00Z",
            "last_pushed_at": latest.map(pushed_at)});
     if !state.unlinked_rows.contains(id) {
@@ -321,6 +349,316 @@ fn listed(state: &State, id: &str) -> Value {
         row["valid"] = json!(latest.map(|_| true));
     }
     row
+}
+
+/// A change's tags as the server renders them: `[{name, color}]`.
+fn tag_values(state: &State, names: &[String]) -> Value {
+    json!(names
+        .iter()
+        .map(|name| {
+            let color = state
+                .tags
+                .iter()
+                .find(|(n, _)| n == name)
+                .map_or("gray", |(_, c)| c.as_str());
+            json!({"name": name, "color": color})
+        })
+        .collect::<Vec<_>>())
+}
+
+/// The tag named `name`, ignoring case, as its index in `state.tags`.
+fn find_tag(state: &State, name: &str) -> Option<usize> {
+    state
+        .tags
+        .iter()
+        .position(|(n, _)| n.eq_ignore_ascii_case(name))
+}
+
+/// goodflows_web's validation of a change's files, reduced to one rule:
+/// a file holding `BROKEN` has an error on that file.
+fn validate_files(files: &Value) -> Value {
+    let errors: Vec<Value> = files
+        .as_object()
+        .into_iter()
+        .flatten()
+        .filter(|(_, text)| text.as_str().is_some_and(|t| t.contains("BROKEN")))
+        .map(|(path, _)| {
+            json!({"path": path, "message": "covers requirement Nope, which no delta has\u{1b}[2J\u{9b}2J\u{85}"})
+        })
+        .collect();
+    json!({"valid": errors.is_empty(), "errors_total": errors.len(), "errors": errors,
+           "warnings": [], "warnings_total": 0, "specs_commit": null,
+           "validated_at": "2026-11-20T10:00:00Z"})
+}
+
+/// The change as `GET .../changes/:id` renders it, files included.
+fn shown(state: &State, id: &str) -> Value {
+    let meta = &state.meta[id];
+    let mut out = match state.changes[id].last() {
+        Some(latest) => {
+            let mut out = data(state, id, latest);
+            out["files"] = file_list(latest);
+            out["artifacts"] = latest.artifacts.clone();
+            out["links"] = version_links(latest);
+            out
+        }
+        None => json!({"change_id": id, "version": null, "archived": null,
+                       "approved": null, "validation": null, "files": [],
+                       "artifacts": [], "links": null}),
+    };
+    merge_into(&mut out, change_state(state, id));
+    out["title"] = json!(meta.title);
+    out["assignee"] = meta.assignee.clone();
+    out["priority"] = json!(meta.priority);
+    out["tags"] = tag_values(state, &meta.tags);
+    out["change_requests"] = links(state, id);
+    out
+}
+
+/// `POST .../changes/:id/state` as goodflows_web's StoredChanges.move/3
+/// decides it, recording each move that changes the state.
+fn move_reply(state: &mut State, id: &str, body: &Value) -> Reply {
+    let Some(meta) = state.meta.get(id) else {
+        return not_found();
+    };
+    let from = meta.state.clone();
+    let Some(to) = body["to"].as_str().filter(|t| STATES.contains(t)) else {
+        return reply(422, json!({"errors": {"to": ["is invalid"]}}));
+    };
+    let latest = state.changes[id].last().map(|v| v.number);
+    let conflict = |error: &str, extra: Value| {
+        let mut errors = json!({"error": error, "detail": format!("{error} detail")});
+        merge_into(&mut errors, extra);
+        reply(409, json!({"errors": errors}))
+    };
+    let moves = json!({"from": from, "to": to});
+    if from == "done" {
+        return conflict("transition_not_allowed", moves);
+    }
+    if ["in_review", "done"].contains(&to) || (from == "in_review" && to == "in_progress") {
+        return conflict("state_derived", moves);
+    }
+    let approving = to == "ready_for_agent" && from != "ready_for_agent";
+    if from == to && (to != "ready_for_agent" || body["version"] == json!(meta.approved_version)) {
+        return reply(
+            200,
+            json!({"data": {"change_id": id, "state": from, "title": meta.title,
+                                          "approved_version": meta.approved_version}}),
+        );
+    }
+    let allowed = match (from.as_str(), to) {
+        ("backlog", "ready_for_human") => latest.is_some(),
+        ("ready_for_human", "backlog") => true,
+        ("ready_for_agent", "backlog" | "ready_for_human" | "in_progress") => true,
+        (
+            "backlog" | "ready_for_human" | "ready_for_agent" | "in_progress" | "in_review",
+            "abandoned",
+        ) => true,
+        ("abandoned", "backlog") => true,
+        ("backlog" | "ready_for_human", "ready_for_agent") => true,
+        _ => false,
+    };
+    if !allowed {
+        return conflict("transition_not_allowed", moves);
+    }
+    if to == "abandoned" && state.links.get(id).is_some_and(|l| !l.is_empty()) {
+        return conflict(
+            "change_request_active",
+            json!({"change_requests": links(state, id)}),
+        );
+    }
+    if approving {
+        if state.approver_other {
+            return reply(
+                403,
+                json!({"errors": {"error": "approver_forbidden", "detail": "The project's scenarios.approver does not let this key's member approve this version"}}),
+            );
+        }
+        if body["version"].as_u64() != latest {
+            return conflict(
+                "version_conflict",
+                json!({"latest_version": latest.unwrap_or(0)}),
+            );
+        }
+    }
+    if approving || (from == "backlog" && to == "ready_for_human") {
+        let files = &state.changes[id].last().unwrap().files;
+        let validation = validate_files(files);
+        if validation["valid"] == false {
+            return conflict("change_invalid", json!({"validation": validation}));
+        }
+    }
+    let meta = state.meta.get_mut(id).unwrap();
+    if approving {
+        meta.approved_version = latest;
+    } else if ["ready_for_agent", "in_progress", "in_review"].contains(&from.as_str())
+        && ["backlog", "ready_for_human", "abandoned"].contains(&to)
+    {
+        meta.approved_version = None;
+    }
+    meta.state = to.to_owned();
+    let answer = json!({"change_id": id, "state": to, "title": meta.title,
+                        "approved_version": meta.approved_version});
+    let moved = json!({"from": from, "to": to, "cause": "person", "version": body["version"],
+                       "note": body["note"], "change_request_number": null,
+                       "verdict_state": null, "member": {"user_id": "u1"}, "key_id": "k1",
+                       "moved_at": "2026-11-21T10:00:00Z"});
+    state
+        .transitions
+        .entry(id.to_owned())
+        .or_default()
+        .push(moved);
+    reply(200, json!({"data": answer}))
+}
+
+/// `PATCH .../changes/:id` as goodflows_web's StoredChanges.update/4
+/// decides it.
+fn edit_reply(state: &mut State, id: &str, body: &Value) -> Reply {
+    if !state.meta.contains_key(id) {
+        return not_found();
+    }
+    let unprocessable = |errors: Value| reply(422, json!({"errors": errors}));
+    if let Some(email) = body["assignee"].as_str() {
+        if !MEMBERS.contains(&email) {
+            return unprocessable(
+                json!({"error": "unknown_assignee", "detail": "assignee is not the email of a member"}),
+            );
+        }
+    }
+    if let Some(tags) = body.get("tags") {
+        let unknown: Vec<&str> = tags
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(Value::as_str)
+            .filter(|t| find_tag(state, t).is_none())
+            .collect();
+        if !unknown.is_empty() {
+            return unprocessable(
+                json!({"error": "unknown_tag", "names": unknown, "detail": "The project has no such tag"}),
+            );
+        }
+    }
+    if let Some(rank) = body.get("rank") {
+        let (before, neighbor) = match (rank["before"].as_str(), rank["after"].as_str()) {
+            (Some(n), None) => (true, n),
+            (None, Some(n)) => (false, n),
+            _ => return unprocessable(json!({"rank": ["is invalid"]})),
+        };
+        if neighbor == id || !state.meta.contains_key(neighbor) {
+            return unprocessable(
+                json!({"error": "unknown_neighbor", "detail": "rank must name another change"}),
+            );
+        }
+        let mut order: Vec<String> = state.rank.clone();
+        for other in state.meta.keys() {
+            if !order.contains(other) {
+                order.push(other.clone());
+            }
+        }
+        order.retain(|o| o != id);
+        let at = order.iter().position(|o| o == neighbor).unwrap();
+        order.insert(if before { at } else { at + 1 }, id.to_owned());
+        state.rank = order;
+    }
+    let tags: Option<Vec<String>> = body.get("tags").map(|tags| {
+        tags.as_array()
+            .unwrap()
+            .iter()
+            .map(|t| {
+                state.tags[find_tag(state, t.as_str().unwrap()).unwrap()]
+                    .0
+                    .clone()
+            })
+            .collect()
+    });
+    let meta = state.meta.get_mut(id).unwrap();
+    if let Some(title) = body["title"].as_str() {
+        meta.title = title.to_owned();
+    }
+    if let Some(assignee) = body.get("assignee") {
+        meta.assignee = match assignee.as_str() {
+            Some(email) => json!({"user_id": "u-assignee", "email": email}),
+            None => Value::Null,
+        };
+    }
+    if let Some(priority) = body["priority"].as_str() {
+        meta.priority = priority.to_owned();
+    }
+    if let Some(tags) = tags {
+        meta.tags = tags;
+    }
+    let mut out = shown(state, id);
+    out.as_object_mut().unwrap().remove("files");
+    reply(200, json!({"data": out}))
+}
+
+/// The tag routes of goodflows_web's ChangeTagController.
+fn tag_reply(state: &mut State, method: &str, name: Option<&str>, body: Option<Value>) -> Reply {
+    let render = |name: &str, color: &str| json!({"data": {"name": name, "color": color}});
+    let exists = |state: &State, at: usize| {
+        let (name, color) = &state.tags[at];
+        reply(
+            409,
+            json!({"errors": {"error": "tag_exists", "name": name, "color": color,
+                              "detail": "The project already has a tag with this name"}}),
+        )
+    };
+    match (method, name) {
+        ("GET", None) => {
+            let mut tags = state.tags.clone();
+            tags.sort_by_key(|(n, _)| n.to_lowercase());
+            let rows: Vec<Value> = tags
+                .iter()
+                .map(|(n, c)| json!({"name": n, "color": c}))
+                .collect();
+            reply(200, json!({"data": rows}))
+        }
+        ("POST", None) => {
+            let body = body.unwrap();
+            let name = body["name"].as_str().unwrap().to_owned();
+            let color = body["color"].as_str().unwrap_or("gray").to_owned();
+            if let Some(at) = find_tag(state, &name) {
+                return exists(state, at);
+            }
+            state.tags.push((name.clone(), color.clone()));
+            Reply::Status(201, vec![], render(&name, &color).to_string())
+        }
+        ("PATCH", Some(name)) => {
+            let Some(at) = find_tag(state, name) else {
+                return not_found();
+            };
+            let body = body.unwrap();
+            if let Some(new) = body["name"].as_str() {
+                if find_tag(state, new).is_some_and(|other| other != at) {
+                    return exists(state, find_tag(state, new).unwrap());
+                }
+                let old = state.tags[at].0.clone();
+                for meta in state.meta.values_mut() {
+                    for tag in meta.tags.iter_mut().filter(|t| **t == old) {
+                        *tag = new.to_owned();
+                    }
+                }
+                state.tags[at].0 = new.to_owned();
+            }
+            if let Some(color) = body["color"].as_str() {
+                state.tags[at].1 = color.to_owned();
+            }
+            let (name, color) = &state.tags[at];
+            reply(200, render(name, color))
+        }
+        ("DELETE", Some(name)) => {
+            let Some(at) = find_tag(state, name) else {
+                return not_found();
+            };
+            let (old, _) = state.tags.remove(at);
+            for meta in state.meta.values_mut() {
+                meta.tags.retain(|t| *t != old);
+            }
+            Reply::Status(204, vec![], String::new())
+        }
+        _ => not_found(),
+    }
 }
 
 fn field<'a>(text: &'a str, key: &str) -> Option<&'a str> {
@@ -619,6 +957,11 @@ fn store(state: Shared, page: usize) -> Mock {
                 }
                 state.meta.insert(id.to_owned(), Meta::new(title.trim()));
                 state.changes.insert(id.to_owned(), Vec::new());
+                let created = json!({"from": null, "to": "backlog", "cause": "person",
+                    "version": null, "note": null, "change_request_number": null,
+                    "verdict_state": null, "member": {"user_id": "u1"}, "key_id": "k1",
+                    "moved_at": "2026-11-20T09:00:00Z"});
+                state.transitions.insert(id.to_owned(), vec![created]);
                 let mut out = change_state(&state, id);
                 merge_into(
                     &mut out,
@@ -724,35 +1067,130 @@ fn store(state: Shared, page: usize) -> Mock {
                         return reply(422, json!({"errors": {"state": ["is invalid"]}}));
                     }
                 }
-                let rows: Vec<Value> = state
-                    .meta
+                let split = |key: &str| -> Option<Vec<String>> {
+                    query(path, key).map(|s| s.split("%2C").map(str::to_owned).collect())
+                };
+                let tags = split("tag");
+                if tags.iter().flatten().any(|t| find_tag(&state, t).is_none()) {
+                    return reply(422, json!({"errors": {"tag": ["is unknown"]}}));
+                }
+                let priorities = split("priority");
+                let assignee = query(path, "assignee").map(|a| a.replace("%40", "@"));
+                let mut ids: Vec<String> = state.meta.keys().cloned().collect();
+                match query(path, "sort").as_deref() {
+                    None | Some("updated") => {}
+                    Some("rank") => {
+                        let mut order = state.rank.clone();
+                        order.extend(ids.iter().filter(|i| !state.rank.contains(i)).cloned());
+                        ids = order;
+                    }
+                    Some(_) => return reply(422, json!({"errors": {"sort": ["is invalid"]}})),
+                }
+                let rows: Vec<Value> = ids
                     .iter()
-                    .filter(|(id, _)| !state.unlisted.contains(*id))
-                    .filter(|(_, m)| wanted.as_ref().is_none_or(|w| w.contains(&m.state)))
-                    .map(|(id, _)| listed(&state, id))
+                    .filter(|id| !state.unlisted.contains(*id))
+                    .filter(|id| {
+                        let m = &state.meta[*id];
+                        wanted.as_ref().is_none_or(|w| w.contains(&m.state))
+                            && priorities.as_ref().is_none_or(|p| p.contains(&m.priority))
+                            && tags
+                                .iter()
+                                .flatten()
+                                .all(|t| m.tags.iter().any(|have| have.eq_ignore_ascii_case(t)))
+                            && assignee.as_deref().is_none_or(|a| match a {
+                                "none" => m.assignee.is_null(),
+                                email => m.assignee["email"] == email,
+                            })
+                    })
+                    .map(|id| listed(&state, id))
                     .collect();
                 paged(rows, path, page)
             }
+            ("GET", [""]) => {
+                let branch = state.default_branch.clone().unwrap_or("main".into());
+                reply(
+                    200,
+                    json!({"data": {"slug": "goodcases", "default_branch": branch}}),
+                )
+            }
+            ("GET", ["specs"]) => match &state.snapshot {
+                Some(snapshot) => reply(200, json!({"data": snapshot})),
+                None => reply(
+                    404,
+                    json!({"errors": {"detail": "This project has no specs snapshot"}}),
+                ),
+            },
+            ("PUT", ["specs"]) => {
+                let body = r.json();
+                let unchanged = state.snapshot.as_ref() == Some(&body);
+                let answer = json!({"data": {"commit": body["commit"],
+                    "file_count": body["files"].as_object().unwrap().len(),
+                    "uploaded_at": "2026-11-21T10:00:00Z", "unchanged": unchanged}});
+                state.snapshot = Some(body);
+                reply(if unchanged { 200 } else { 201 }, answer)
+            }
+            ("POST", ["changes", "validate"]) => {
+                let text = r.json()["files"]["change.md"]
+                    .as_str()
+                    .unwrap_or("")
+                    .to_owned();
+                if state
+                    .validate_busy
+                    .iter()
+                    .any(|id| text.contains(&format!("\nid: {id}\n")))
+                {
+                    let headers = vec![("retry-after".into(), "0".into())];
+                    let body = json!({"errors": {"detail": "busy"}}).to_string();
+                    return Reply::Status(503, headers, body);
+                }
+                if let Some((status, retry, body)) = state.validate_replies.pop_front() {
+                    let headers = retry
+                        .map(|r| ("retry-after".into(), r))
+                        .into_iter()
+                        .collect();
+                    return Reply::Status(status, headers, body.to_string());
+                }
+                reply(200, json!({"data": validate_files(&r.json()["files"])}))
+            }
+            ("POST", ["changes", id, "state"]) => {
+                if let Some((status, retry, body)) = state.move_replies.pop_front() {
+                    let headers = retry
+                        .map(|r| ("retry-after".into(), r))
+                        .into_iter()
+                        .collect();
+                    return Reply::Status(status, headers, body.to_string());
+                }
+                move_reply(&mut state, id, &r.json())
+            }
+            ("PATCH", ["changes", id]) => edit_reply(&mut state, id, &r.json()),
+            ("GET", ["changes", id, "transitions"]) => match state.meta.get(*id) {
+                None => not_found(),
+                Some(_) => {
+                    let rows = state
+                        .transitions
+                        .get(*id)
+                        .cloned()
+                        .unwrap_or_default()
+                        .into_iter()
+                        .rev()
+                        .collect();
+                    paged(rows, path, page)
+                }
+            },
+            (method, ["tags"]) => {
+                let body = (method != "GET").then(|| r.json());
+                tag_reply(&mut state, method, None, body)
+            }
+            (method, ["tags", name]) => {
+                let body = (method == "PATCH").then(|| r.json());
+                let name = name.replace("%20", " ");
+                tag_reply(&mut state, method, Some(&name), body)
+            }
             ("GET", ["changes", id]) => {
-                let Some(meta) = state.meta.get(*id) else {
+                if !state.meta.contains_key(*id) {
                     return not_found();
-                };
-                let mut out = match state.changes[*id].last() {
-                    Some(latest) => {
-                        let mut out = data(&state, id, latest);
-                        out["files"] = file_list(latest);
-                        out["artifacts"] = latest.artifacts.clone();
-                        out["links"] = version_links(latest);
-                        out
-                    }
-                    None => json!({"change_id": id, "version": null, "archived": null,
-                                   "approved": null, "validation": null, "files": [],
-                                   "artifacts": [], "links": null}),
-                };
-                merge_into(&mut out, change_state(&state, id));
-                out["title"] = json!(meta.title);
-                out["assignee"] = meta.assignee.clone();
-                out["change_requests"] = links(&state, id);
+                }
+                let out = shown(&state, id);
                 if let Some(files) = state.push_after_read.take() {
                     let base = state.changes[*id].last().map_or(0, |v| v.number);
                     let body = json!({"files": files_value(&files), "base_version": base,
@@ -953,17 +1391,20 @@ fn push_refuses_stray_files_invalid_changes_and_a_reused_id_and_sends_nothing() 
     std::fs::remove_file(dir.join("notes.txt")).unwrap();
     std::fs::remove_dir_all(dir.join("specs/auth/extra")).unwrap();
 
-    // A validate error refuses the push.
-    std::fs::write(
-        dir.join("specs/auth/spec.md"),
-        DELTA.replace("Refs: G1\n", ""),
-    )
-    .unwrap();
-    let output = run(&p, &mock, &["change", "push", "add-login"]);
-    assert_eq!(code(&output), 1);
-    assert!(stderr(&output).contains("Refs:"), "{}", stderr(&output));
-    assert!(mock.requests().is_empty());
-    std::fs::write(dir.join("specs/auth/spec.md"), DELTA).unwrap();
+    // A change.md that is not goodflows-change/2 for this id refuses the push.
+    for (from, to) in [
+        ("format: goodflows-change/2", "format: goodflows-change/1"),
+        ("id: add-login", "id: add-other"),
+        ("door: two_way", "door: two_way\nstatus: proposed"),
+    ] {
+        let text = change_md("add-login", "proposed").replace(from, to);
+        std::fs::write(dir.join("change.md"), text).unwrap();
+        let output = run(&p, &mock, &["change", "push", "add-login"]);
+        assert_eq!(code(&output), 1, "{to}");
+        assert!(stderr(&output).contains("change.md"), "{}", stderr(&output));
+        assert!(mock.requests().is_empty());
+    }
+    std::fs::write(dir.join("change.md"), change_md("add-login", "proposed")).unwrap();
 
     // A symlinked file refuses the push.
     std::fs::rename(dir.join("qa-scenarios.md"), p.dir.join("qa.md")).unwrap();
@@ -981,7 +1422,7 @@ fn push_refuses_stray_files_invalid_changes_and_a_reused_id_and_sends_nothing() 
         "decisions: [{id: D1, question: Form?, answer: Plain, by: agent, why: Simple, rejected: []}]",
     );
     std::fs::write(dir.join("change.md"), warned).unwrap();
-    let validate = p.run(&["change", "validate", "add-login", "--json"]);
+    let validate = p.run(&["change", "validate", "add-login", "--json", "--local"]);
     assert_eq!(code(&validate), 0);
     assert!(!event(&validate)["files"][0]["warnings"]
         .as_array()
@@ -1361,9 +1802,9 @@ fn list_follows_every_page_and_filters_by_state() {
     assert_eq!(
         paths,
         [
-            format!("{PREFIX}/changes?limit=200"),
-            format!("{PREFIX}/changes?limit=200&cursor=2"),
-            format!("{PREFIX}/changes?limit=200&cursor=4"),
+            format!("{PREFIX}/changes?sort=updated&limit=200"),
+            format!("{PREFIX}/changes?sort=updated&limit=200&cursor=2"),
+            format!("{PREFIX}/changes?sort=updated&limit=200&cursor=4"),
         ]
     );
 
@@ -1378,16 +1819,16 @@ fn list_follows_every_page_and_filters_by_state() {
     assert_eq!(lines.len(), 5, "{lines:?}");
     assert_eq!(
         lines[4],
-        "add-e  ready_for_agent  Sign in  v2  2026-11-22T10:00:00Z  #7, #9"
+        "add-e  ready_for_agent  Sign in  unassigned  none  no tags  v2  2026-11-22T10:00:00Z  #7, #9"
     );
     // No linking change request, and a row without the field, both read `-`.
     assert_eq!(
         lines[0],
-        "add-a  backlog  add-a  v1  2026-11-21T10:00:00Z  -"
+        "add-a  backlog  add-a  unassigned  none  no tags  v1  2026-11-21T10:00:00Z  -"
     );
     assert_eq!(
         lines[1],
-        "add-b  backlog  add-b  v1  2026-11-21T10:00:00Z  -"
+        "add-b  backlog  add-b  not reported  none  no tags  v1  2026-11-21T10:00:00Z  -"
     );
 
     let ready = run(
@@ -1427,7 +1868,8 @@ fn list_follows_every_page_and_filters_by_state() {
     create(&state, "add-f");
     let text = run(&p, &mock, &["change", "list"]);
     assert!(
-        stdout(&text).contains("add-f  backlog  add-f  no version  -  -"),
+        stdout(&text)
+            .contains("add-f  backlog  add-f  unassigned  none  no tags  no version  -  -"),
         "{}",
         stdout(&text)
     );
@@ -2345,13 +2787,20 @@ fn stored_change_commands_follow_the_change_request_conventions() {
         &mock,
         &["--config", "other.toml", "change", "list"],
     ));
-    let output = p.run(&["--config", "other.toml", "change", "validate", "add-login"]);
+    let output = p.run(&[
+        "--config",
+        "other.toml",
+        "change",
+        "validate",
+        "add-login",
+        "--local",
+    ]);
     assert_eq!(code(&output), 2);
     assert!(stderr(&output).contains("--config cannot be used with change commands"));
 
     // No goodflows.toml: validate needs none, list exits 2.
     let before = mock.requests().len();
-    success(&p.run(&["change", "validate", "add-login"]));
+    success(&p.run(&["change", "validate", "add-login", "--local"]));
     let output = run(&p, &mock, &["change", "list"]);
     assert_eq!(code(&output), 2, "{}", stderr(&output));
     assert_eq!(mock.requests().len(), before);
@@ -3772,14 +4221,21 @@ fn cite(dir: &Path, cited: &str) {
 
 /// The errors and warnings `change validate --json` reports for `add-login`.
 fn validation(p: &Project, mock: &Mock) -> (i32, Vec<String>, Vec<String>) {
-    let output = run(p, mock, &["--json", "change", "validate", "add-login"]);
+    let output = run(
+        p,
+        mock,
+        &["--json", "change", "validate", "add-login", "--local"],
+    );
     let event = event(&output);
     let strings = |key: &str| -> Vec<String> {
         event["files"][0][key]
             .as_array()
             .unwrap()
             .iter()
-            .map(|e| e.as_str().unwrap().to_owned())
+            .map(|e| match e["path"].as_str() {
+                Some(path) => format!("{path}: {}", e["message"].as_str().unwrap()),
+                None => e["message"].as_str().unwrap().to_owned(),
+            })
             .collect()
     };
     (code(&output), strings("errors"), strings("warnings"))
@@ -3807,11 +4263,12 @@ fn validate_checks_citations_and_skips_artifacts_for_leftover_markers() {
     assert!(errors[0].contains(&mockup), "{errors:?}");
     assert!(errors[0].contains(&fixed), "{errors:?}");
 
-    // A stale citation fails push too, and nothing is sent.
+    // A stale citation no longer stops push: the server validates it (D20).
     let output = run(&p, &mock, &["change", "push", "add-login"]);
     assert_eq!(code(&output), 1, "{}", stderr(&output));
-    assert!(stderr(&output).contains(&fixed), "{}", stderr(&output));
-    assert!(mock.requests().is_empty());
+    assert!(stderr(&output).contains("HTTP 500"), "{}", stderr(&output));
+    let pushed = mock.requests().len();
+    assert!(pushed > 0);
     write_artifact(&dir, "artifacts/login-mockup.png", MOCKUP);
 
     // A missing file and a malformed citation are one error each, also in a
@@ -3920,7 +4377,7 @@ fn validate_checks_citations_and_skips_artifacts_for_leftover_markers() {
             std::fs::remove_file(dir.join(path)).unwrap();
         }
     }
-    assert!(mock.requests().is_empty());
+    assert_eq!(mock.requests().len(), pushed);
 }
 
 const THREAD: &str = "https://ampcode.com/threads/T-3bb6cad7-8c04-413a-b23c-5fca67cd4f7b";
@@ -3976,8 +4433,8 @@ fn links_are_pushed_shown_and_checked_before_sending() {
         .unwrap();
         let before = mock.requests().len();
         for output in [
-            p.run(&["change", "validate", "add-login"]),
-            p.run(&["change", "validate", "add-login", "--json"]),
+            p.run(&["change", "validate", "add-login", "--local"]),
+            p.run(&["change", "validate", "add-login", "--json", "--local"]),
             run(&p, &mock, &["change", "push", "add-login"]),
             run(&p, &mock, &["--json", "change", "push", "add-login"]),
         ] {
@@ -4013,7 +4470,7 @@ fn links_are_pushed_shown_and_checked_before_sending() {
         with_links("add-login", "proposed", &links),
     )
     .unwrap();
-    success(&p.run(&["change", "validate", "add-login"]));
+    success(&p.run(&["change", "validate", "add-login", "--local"]));
     success(&run(&p, &mock, &["change", "push", "add-login"]));
     let shown = run(&p, &mock, &["--json", "change", "show", "add-login"]);
     success(&shown);
@@ -4065,7 +4522,7 @@ fn validate_accepts_only_goodflows_change_2() {
         let status_error = errors.iter().any(|e| e.contains("status"));
         assert!(status_error, "{errors:?}");
     }
-    let output = run(&p, &mock, &["change", "validate", "add-login"]);
+    let output = run(&p, &mock, &["change", "validate", "add-login", "--local"]);
     assert_eq!(code(&output), 1);
     assert!(
         format!("{}{}", stdout(&output), stderr(&output)).contains(advice),
@@ -4197,7 +4654,7 @@ fn new_creates_a_change_and_push_sends_its_first_version_against_base_0() {
         valid.replace("size: small", "status: proposed\nsize: small"),
     )
     .unwrap();
-    let validate = p.run(&["change", "validate", "add-login"]);
+    let validate = p.run(&["change", "validate", "add-login", "--local"]);
     assert_eq!(code(&validate), 1);
     assert!(
         stdout(&validate).contains("status"),
@@ -4840,7 +5297,11 @@ fn archive_asks_the_server_and_delete_removes_the_record() {
     )
     .unwrap();
     success(&p.run(&["change", "verified", "add-login", "--base", "plan"]));
-    let output = run(&p, &mock, &["--json", "change", "archive", "add-login"]);
+    let output = run(
+        &p,
+        &mock,
+        &["--json", "change", "archive", "add-login", "--no-fetch"],
+    );
     success(&output);
     assert_eq!(event(&output)["schema_version"], 2);
     assert!(!dir.exists());
@@ -4875,7 +5336,7 @@ fn archive_asks_the_server_and_delete_removes_the_record() {
             state.changes.get_mut(id).unwrap()[0].archived = archived_version;
         }
         success(&p.run(&["change", "verified", id, "--base", "plan"]));
-        let output = run(&p, &mock, &["change", "archive", id]);
+        let output = run(&p, &mock, &["change", "archive", id, "--no-fetch"]);
         assert_eq!(code(&output) == 0, allowed, "{id}: {}", stderr(&output));
         assert_eq!(change.exists(), !allowed, "{id}");
     }
@@ -4940,7 +5401,7 @@ fn status_new_and_archive_use_the_reporting_project_url_and_key() {
     let commands = [
         &["change", "status"][..],
         &["change", "new", "add-signup", "--title", "Sign up"][..],
-        &["change", "archive", "add-login"][..],
+        &["change", "archive", "add-login", "--no-fetch"][..],
     ];
 
     // The key variable token_env names is unset: the default one does not
@@ -5007,18 +5468,112 @@ fn status_new_and_archive_use_the_reporting_project_url_and_key() {
     }
     assert!(!dir.exists());
 
-    // Result events of other capabilities stay at schema_version 1.
-    for (args, kind) in [
-        (&["--json", "cr", "path"][..], "change_request_path"),
+    // Result events of other capabilities stay at schema_version 1;
+    // change_validation is at 2 in both modes (D22).
+    for (args, kind, version) in [
+        (&["--json", "cr", "path"][..], "change_request_path", 1),
         (
-            &["--json", "change", "validate", "add-signup"][..],
+            &["--json", "change", "validate", "add-signup", "--local"][..],
             "change_validation",
+            2,
         ),
     ] {
         let e = event(&p.run(args));
         assert_eq!(e["type"], kind, "{args:?}");
-        assert_eq!(e["schema_version"], 1, "{args:?}");
+        assert_eq!(e["schema_version"], version, "{args:?}");
     }
+}
+
+// QA scenario 6 and the change-requests requirement "Commands use the
+// reporting project, URL and key": move, set, tags, moves, specs push and
+// validate without --local read [reporting]'s project and the variables
+// url_env and token_env name, and send nothing without the key.
+#[test]
+fn the_board_commands_use_the_reporting_project_url_and_key() {
+    let p = checkout();
+    let _origin = with_origin(&p, &[]);
+    write_change(&p, "add-login");
+    let state = fresh();
+    let mock = store(state.clone(), 50);
+    success(&run(&p, &mock, &["change", "push", "add-login"]));
+    std::fs::write(
+        p.dir.join("custom.toml"),
+        CONFIG.replace(
+            "project = 'goodcases'",
+            "project = 'goodcases'\nurl_env = 'STORE_URL'\ntoken_env = 'STORE_KEY'",
+        ),
+    )
+    .unwrap();
+    let custom = ["--config", "custom.toml", "--json"];
+    let commands = [
+        (&["change", "specs", "push"][..], "change_specs_push"),
+        (
+            &["change", "validate", "add-login"][..],
+            "change_validation",
+        ),
+        (
+            &["change", "move", "add-login", "ready_for_human"][..],
+            "change_move",
+        ),
+        (
+            &["change", "set", "add-login", "--priority", "high"][..],
+            "change_set",
+        ),
+        (&["change", "tags", "create", "ui"][..], "change_tag"),
+        (&["change", "tags", "list"][..], "change_tags"),
+        (&["change", "moves", "add-login"][..], "change_moves"),
+    ];
+
+    // Without the key token_env names, the default one does not stand in
+    // and nothing is sent.
+    for (args, _) in commands {
+        let before = mock.requests().len();
+        let output = p
+            .command()
+            .args(custom)
+            .args(args)
+            .env("STORE_URL", &mock.url)
+            .env("GOODFLOWS_URL", &mock.url)
+            .env("GOODFLOWS_API_KEY", "sk_default")
+            .output()
+            .unwrap();
+        assert_eq!(code(&output), 1, "{args:?}");
+        let message = event(&output)["message"].as_str().unwrap().to_owned();
+        assert!(
+            message.contains("STORE_URL and STORE_KEY"),
+            "{args:?}: {message}"
+        );
+        assert_eq!(mock.requests().len(), before, "{args:?}");
+    }
+
+    // With it, every request goes to the [reporting] project with the
+    // token_env key as a bearer token, and the default URL is ignored.
+    for (args, kind) in commands {
+        let before = mock.requests().len();
+        let output = p
+            .command()
+            .args(custom)
+            .args(args)
+            .env("STORE_URL", &mock.url)
+            .env("STORE_KEY", "sk_custom")
+            .env("GOODFLOWS_URL", "http://127.0.0.1:1")
+            .env("GOODFLOWS_API_KEY", "sk_default")
+            .output()
+            .unwrap();
+        success(&output);
+        assert_eq!(event(&output)["type"], kind, "{args:?}");
+        let sent = &mock.requests()[before..];
+        assert!(!sent.is_empty(), "{args:?} sent nothing");
+        for r in sent {
+            assert!(
+                r.path == PREFIX || r.path.starts_with(&format!("{PREFIX}/")),
+                "{args:?}: {}",
+                r.path
+            );
+            assert_eq!(r.headers["authorization"], "Bearer sk_custom", "{args:?}");
+        }
+    }
+    assert_eq!(meta_of(&state, "add-login").state, "ready_for_human");
 }
 
 // QA scenario 7
@@ -6077,4 +6632,1580 @@ fn a_record_written_before_the_first_commit_serves_its_branch() {
     assert_eq!(status_entry(&p, &mock, "add-login")["sync"], "ahead");
     success(&run(&p, &mock, &["change", "push", "add-login"]));
     assert_eq!(pushes(&mock).last().unwrap().json()["base_version"], 1);
+}
+
+const SPEC: &str =
+    "# auth Specification\n\n## Requirements\n\n### Requirement: Sign out\nPeople SHALL sign out.\n";
+
+/// A bare origin whose `main` holds `goodflows/specs/auth/spec.md` and
+/// `extra` (path and bytes), pushed from the checkout, which is back on
+/// `plan` with `origin` pointing at it.
+fn with_origin(p: &Project, extra: &[(&str, &[u8])]) -> tempfile::TempDir {
+    let origin = tempfile::tempdir().unwrap();
+    let path = origin.path().to_str().unwrap().to_owned();
+    git(p, &["init", "-q", "--bare", &path]);
+    git(p, &["checkout", "-q", "-b", "main"]);
+    let spec = p.dir.join("goodflows/specs/auth/spec.md");
+    std::fs::create_dir_all(spec.parent().unwrap()).unwrap();
+    std::fs::write(spec, SPEC).unwrap();
+    for (file, bytes) in extra {
+        let file = p.dir.join(file);
+        std::fs::create_dir_all(file.parent().unwrap()).unwrap();
+        std::fs::write(file, bytes).unwrap();
+    }
+    git(p, &["add", "."]);
+    git(p, &["commit", "-q", "-m", "specs"]);
+    git(p, &["remote", "add", "origin", &path]);
+    git(p, &["push", "-q", "origin", "main"]);
+    git(p, &["checkout", "-q", "plan"]);
+    origin
+}
+
+/// The requests after the first `from` that are not reads, as `METHOD
+/// path` without the project prefix and the query.
+fn writes(mock: &Mock, from: usize) -> Vec<String> {
+    mock.requests()[from..]
+        .iter()
+        .filter(|r| r.method != "GET")
+        .map(|r| {
+            let path = r.path.trim_start_matches(PREFIX);
+            format!("{} {}", r.method, path.split('?').next().unwrap())
+        })
+        .collect()
+}
+
+/// The body of the last request sent to `path` under the project.
+fn last_body(mock: &Mock, method: &str, path: &str) -> Value {
+    let wanted = format!("{PREFIX}{path}");
+    mock.requests()
+        .into_iter()
+        .rev()
+        .find(|r| r.method == method && r.path == wanted)
+        .unwrap_or_else(|| panic!("no {method} {path}"))
+        .json()
+}
+
+fn meta_of(state: &Shared, id: &str) -> Meta {
+    state.lock().unwrap().meta[id].clone()
+}
+
+// QA scenario 1
+#[test]
+fn move_uploads_the_specs_first_and_approves_the_synced_version() {
+    let p = checkout();
+    let _origin = with_origin(&p, &[]);
+    let tip = git(&p, &["rev-parse", "origin/main"]);
+    write_change(&p, "add-login");
+    let state = fresh();
+    let mock = store(state.clone(), 50);
+    success(&run(&p, &mock, &["change", "push", "add-login"]));
+
+    let before = mock.requests().len();
+    let args = ["--json", "change", "move", "add-login", "ready_for_human"];
+    let output = run(&p, &mock, &args);
+    success(&output);
+    let moved = event(&output);
+    assert_eq!(moved["type"], "change_move");
+    assert_eq!(moved["schema_version"], 2);
+    assert_eq!(moved["state"], "ready_for_human");
+    assert_eq!(moved["title"], "add-login");
+    assert_eq!(moved["approved_version"], Value::Null);
+    // The snapshot goes up before the move, from main's tip.
+    assert_eq!(
+        writes(&mock, before),
+        ["PUT /specs", "POST /changes/add-login/state"]
+    );
+    let snapshot = last_body(&mock, "PUT", "/specs");
+    assert_eq!(snapshot["commit"], tip.as_str());
+    assert_eq!(
+        snapshot["files"],
+        json!({"goodflows/specs/auth/spec.md": SPEC})
+    );
+    assert_eq!(snapshot["archived"], json!([]));
+    assert_eq!(
+        last_body(&mock, "POST", "/changes/add-login/state"),
+        json!({"to": "ready_for_human"})
+    );
+
+    // The approving move names the synced version; the snapshot is current.
+    let before = mock.requests().len();
+    let args = [
+        "--json",
+        "change",
+        "move",
+        "add-login",
+        "ready_for_agent",
+        "--note",
+        "Looks right",
+    ];
+    let output = run(&p, &mock, &args);
+    success(&output);
+    assert_eq!(event(&output)["state"], "ready_for_agent");
+    assert_eq!(event(&output)["approved_version"], 1);
+    assert_eq!(writes(&mock, before), ["POST /changes/add-login/state"]);
+    assert_eq!(
+        last_body(&mock, "POST", "/changes/add-login/state"),
+        json!({"to": "ready_for_agent", "version": 1, "note": "Looks right"})
+    );
+
+    // The start move keeps the approval.
+    let output = run(&p, &mock, &["change", "move", "add-login", "in_progress"]);
+    success(&output);
+    assert!(
+        stdout(&output).contains("in_progress"),
+        "{}",
+        stdout(&output)
+    );
+    let meta = meta_of(&state, "add-login");
+    assert_eq!(meta.state, "in_progress");
+    assert_eq!(meta.approved_version, Some(1));
+}
+
+// QA scenario 2
+#[test]
+fn refused_moves_name_the_reason_and_the_next_step() {
+    let p = checkout();
+    let state = created(&["pics", "pics2", "broken"]);
+    let mock = store(state.clone(), 50);
+    let dir = write_change(&p, "pics");
+    success(&run(&p, &mock, &["change", "push", "pics"]));
+    let to_human = ["change", "move", "pics", "ready_for_human", "--no-fetch"];
+    success(&run(&p, &mock, &to_human));
+    let approve = ["change", "move", "pics", "ready_for_agent", "--no-fetch"];
+
+    // A local copy ahead of its record: nothing is sent.
+    std::fs::write(dir.join("change.md"), change_md("pics", "edited")).unwrap();
+    let before = mock.requests().len();
+    let output = run(&p, &mock, &approve);
+    assert_eq!(code(&output), 1);
+    assert!(stderr(&output).contains("ahead"), "{}", stderr(&output));
+    assert!(writes(&mock, before).is_empty());
+
+    // No sync record counts as not synced, and sends nothing at all.
+    std::fs::write(dir.join("change.md"), change_md("pics", "proposed")).unwrap();
+    std::fs::remove_file(p.dir.join(".goodflows/changes/pics.json")).unwrap();
+    let before = mock.requests().len();
+    let output = run(&p, &mock, &approve);
+    assert_eq!(code(&output), 1);
+    assert!(
+        stderr(&output).contains("not synced"),
+        "{}",
+        stderr(&output)
+    );
+    assert!(stderr(&output).contains("--version"), "{}", stderr(&output));
+    assert_eq!(mock.requests().len(), before);
+    // --version names the version explicitly.
+    let mut explicit = vec!["--json"];
+    explicit.extend(approve);
+    explicit.extend(["--version", "1"]);
+    let output = run(&p, &mock, &explicit);
+    success(&output);
+    assert_eq!(event(&output)["approved_version"], 1);
+    let output = run(&p, &mock, &[&approve[..], &["--version", "0"]].concat());
+    assert_eq!(code(&output), 2);
+
+    // A move no one makes names the reason, the states and a next step.
+    success(&run(&p, &mock, &["change", "move", "pics", "in_progress"]));
+    let output = run(&p, &mock, &["change", "move", "pics", "backlog"]);
+    assert_eq!(code(&output), 1);
+    let message = stderr(&output);
+    for part in [
+        "transition_not_allowed",
+        "in_progress",
+        "backlog",
+        "abandoned",
+    ] {
+        assert!(message.contains(part), "{part}: {message}");
+    }
+    assert_eq!(meta_of(&state, "pics").state, "in_progress");
+    let output = run(
+        &p,
+        &mock,
+        &["change", "move", "pics", "ready_for_agent", "--no-fetch"],
+    );
+    assert_eq!(code(&output), 1);
+
+    // A move the change requests make: state_derived names who makes it.
+    state.lock().unwrap().meta.get_mut("pics").unwrap().state = "in_review".into();
+    let before = mock.requests().len();
+    let output = run(&p, &mock, &["change", "move", "pics", "in_progress"]);
+    assert_eq!(code(&output), 1);
+    let message = stderr(&output);
+    for part in [
+        "state_derived",
+        "from in_review to in_progress",
+        "not a person",
+        "nothing moved",
+        "goodflows cr",
+    ] {
+        assert!(message.contains(part), "{part}: {message}");
+    }
+    assert_eq!(writes(&mock, before), ["POST /changes/pics/state"]);
+    assert_eq!(meta_of(&state, "pics").state, "in_review");
+
+    // Abandoning a linked change: change_request_active lists its change requests.
+    state
+        .lock()
+        .unwrap()
+        .links
+        .insert("pics".into(), vec![3, 5]);
+    let output = run(&p, &mock, &["change", "move", "pics", "abandoned"]);
+    assert_eq!(code(&output), 1);
+    let message = stderr(&output);
+    for part in [
+        "change_request_active",
+        "#3 (open), #5 (open)",
+        "link pics",
+        "not moved to abandoned",
+        "goodflows cr close -n <number>",
+    ] {
+        assert!(message.contains(part), "{part}: {message}");
+    }
+    assert_eq!(meta_of(&state, "pics").state, "in_review");
+    state.lock().unwrap().links.remove("pics");
+
+    // change_invalid lists each error with its file, escaped.
+    let broken = write_change(&p, "broken");
+    let qa_text = qa("broken").replace("Sign in.\n\n- Expect", "BROKEN.\n\n- Expect");
+    std::fs::write(broken.join("qa-scenarios.md"), qa_text).unwrap();
+    success(&run(&p, &mock, &["change", "push", "broken"]));
+    let output = run(
+        &p,
+        &mock,
+        &["change", "move", "broken", "ready_for_human", "--no-fetch"],
+    );
+    assert_eq!(code(&output), 1);
+    let message = stderr(&output);
+    assert!(message.contains("change_invalid"), "{message}");
+    assert!(
+        message.contains("qa-scenarios.md: covers requirement Nope"),
+        "{message}"
+    );
+    assert!(
+        !message.chars().any(|c| c.is_control() && c != '\n'),
+        "{message:?}"
+    );
+    assert_eq!(meta_of(&state, "broken").state, "backlog");
+
+    // The approver policy refuses the approving move.
+    write_change(&p, "pics2");
+    success(&run(&p, &mock, &["change", "push", "pics2"]));
+    let pics2 = ["change", "move", "pics2", "ready_for_agent", "--no-fetch"];
+    success(&run(
+        &p,
+        &mock,
+        &["change", "move", "pics2", "ready_for_human", "--no-fetch"],
+    ));
+    state.lock().unwrap().approver_other = true;
+    let output = run(&p, &mock, &pics2);
+    assert_eq!(code(&output), 1);
+    assert!(
+        stderr(&output).contains("approver_forbidden"),
+        "{}",
+        stderr(&output)
+    );
+    assert!(
+        stderr(&output).contains("ready_for_agent"),
+        "{}",
+        stderr(&output)
+    );
+    assert_eq!(meta_of(&state, "pics2").state, "ready_for_human");
+    state.lock().unwrap().approver_other = false;
+
+    // A newer version on the server: version_conflict names it.
+    other_push(&state, "pics2", &change_files("pics2", "theirs"));
+    let output = run(&p, &mock, &[&pics2[..], &["--version", "1"]].concat());
+    assert_eq!(code(&output), 1);
+    assert!(stderr(&output).contains("version 2"), "{}", stderr(&output));
+    // Behind its record, the copy is not approved either.
+    let before = mock.requests().len();
+    let output = run(&p, &mock, &pics2);
+    assert_eq!(code(&output), 1);
+    assert!(stderr(&output).contains("behind"), "{}", stderr(&output));
+    assert!(writes(&mock, before).is_empty());
+
+    // Usage errors send nothing.
+    let before = mock.requests().len();
+    let long = "e\u{301}".repeat(4001);
+    for args in [
+        vec!["change", "move", "pics2", "shipped"],
+        vec!["change", "move", "pics2", "in_review"],
+        vec!["change", "move", "pics2", "backlog", "--note", &long],
+        vec!["change", "move", "pics2", "backlog", "--note"],
+    ] {
+        let output = run(&p, &mock, &args);
+        assert_eq!(code(&output), 2, "{args:?}: {}", stderr(&output));
+    }
+    assert_eq!(mock.requests().len(), before);
+    // 4,000 grapheme clusters of two code points each are a note the server takes.
+    let note = "e\u{301}".repeat(4000);
+    success(&run(
+        &p,
+        &mock,
+        &["change", "move", "pics2", "backlog", "--note", &note],
+    ));
+    assert_eq!(
+        last_body(&mock, "POST", "/changes/pics2/state")["note"],
+        note.as_str()
+    );
+
+    // A 503 with retry-after is sent again, up to 3 times.
+    let busy = || {
+        (
+            503,
+            Some("0".to_owned()),
+            json!({"errors": {"detail": "busy"}}),
+        )
+    };
+    let moves = |mock: &Mock, from: usize| {
+        writes(mock, from)
+            .iter()
+            .filter(|w| w.ends_with("/state"))
+            .count()
+    };
+    state.lock().unwrap().move_replies = VecDeque::from([busy(), busy(), busy()]);
+    let before = mock.requests().len();
+    let to_human = ["change", "move", "pics2", "ready_for_human", "--no-fetch"];
+    success(&run(&p, &mock, &to_human));
+    assert_eq!(moves(&mock, before), 4);
+    state.lock().unwrap().move_replies = VecDeque::from([busy(), busy(), busy(), busy()]);
+    let before = mock.requests().len();
+    let output = run(&p, &mock, &["change", "move", "pics2", "backlog"]);
+    assert_eq!(code(&output), 1);
+    assert_eq!(moves(&mock, before), 4);
+    state.lock().unwrap().move_replies.clear();
+    // Without retry-after, or for any other answer, it is not sent again.
+    state.lock().unwrap().move_replies =
+        VecDeque::from([(503, None, json!({"errors": {"detail": "busy"}}))]);
+    let before = mock.requests().len();
+    assert_eq!(
+        code(&run(&p, &mock, &["change", "move", "pics2", "backlog"])),
+        1
+    );
+    assert_eq!(moves(&mock, before), 1);
+}
+
+// QA scenario 3
+#[test]
+fn set_edits_work_fields_and_tags_label_changes_the_list_filters() {
+    let p = checkout();
+    let state = Shared::default();
+    for id in ["add-login", "pics"] {
+        seed(&state, id, &[("proposed", change_files(id, "proposed"))]);
+    }
+    let mock = store(state.clone(), 50);
+
+    let output = run(
+        &p,
+        &mock,
+        &[
+            "--json", "change", "tags", "create", "ui", "--color", "blue",
+        ],
+    );
+    success(&output);
+    assert_eq!(event(&output)["type"], "change_tag");
+    assert_eq!(event(&output)["schema_version"], 2);
+    assert_eq!(
+        event(&output)["tag"],
+        json!({"name": "ui", "color": "blue"})
+    );
+    assert_eq!(
+        last_body(&mock, "POST", "/tags"),
+        json!({"name": "ui", "color": "blue"})
+    );
+    success(&run(&p, &mock, &["change", "tags", "create", "backend"]));
+    assert_eq!(
+        last_body(&mock, "POST", "/tags"),
+        json!({"name": "backend"})
+    );
+    let output = run(&p, &mock, &["change", "tags", "create", "UI"]);
+    assert_eq!(code(&output), 1);
+    assert!(stderr(&output).contains("ui (blue)"), "{}", stderr(&output));
+
+    // Every field given goes in one PATCH; no version is stored.
+    let before = mock.requests().len();
+    let output = run(
+        &p,
+        &mock,
+        &[
+            "--json",
+            "change",
+            "set",
+            "add-login",
+            "--title",
+            "Sign in with a link",
+            "--assignee",
+            "t@example.com",
+            "--priority",
+            "high",
+            "--tags",
+            "ui,backend",
+        ],
+    );
+    success(&output);
+    let set = event(&output);
+    assert_eq!(set["type"], "change_set");
+    assert_eq!(set["schema_version"], 2);
+    assert_eq!(set["change"]["title"], "Sign in with a link");
+    assert_eq!(set["change"]["assignee"]["email"], "t@example.com");
+    assert_eq!(set["change"]["priority"], "high");
+    assert_eq!(
+        set["change"]["tags"],
+        json!([{"name": "ui", "color": "blue"}, {"name": "backend", "color": "gray"}])
+    );
+    assert_eq!(writes(&mock, before), ["PATCH /changes/add-login"]);
+    assert_eq!(
+        last_body(&mock, "PATCH", "/changes/add-login"),
+        json!({"title": "Sign in with a link", "assignee": "t@example.com",
+               "priority": "high", "tags": ["ui", "backend"]})
+    );
+    assert_eq!(state.lock().unwrap().changes["add-login"].len(), 1);
+
+    // Rank, none and an empty tag list.
+    success(&run(
+        &p,
+        &mock,
+        &["change", "set", "pics", "--before", "add-login"],
+    ));
+    assert_eq!(
+        last_body(&mock, "PATCH", "/changes/pics"),
+        json!({"rank": {"before": "add-login"}})
+    );
+    let output = run(&p, &mock, &["--json", "change", "list", "--sort", "rank"]);
+    success(&output);
+    let ids: Vec<Value> = event(&output)["changes"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|c| c["change_id"].clone())
+        .collect();
+    assert_eq!(ids, [json!("pics"), json!("add-login")]);
+    assert!(mock.requests().last().unwrap().path.contains("sort=rank"));
+    success(&run(
+        &p,
+        &mock,
+        &[
+            "change",
+            "set",
+            "pics",
+            "--assignee",
+            "none",
+            "--tags",
+            "",
+            "--after",
+            "add-login",
+        ],
+    ));
+    assert_eq!(
+        last_body(&mock, "PATCH", "/changes/pics"),
+        json!({"assignee": null, "tags": [], "rank": {"after": "add-login"}})
+    );
+
+    // An unknown value is named; usage errors send nothing.
+    let output = run(&p, &mock, &["change", "set", "add-login", "--tags", "nope"]);
+    assert_eq!(code(&output), 1);
+    assert!(stderr(&output).contains("nope"), "{}", stderr(&output));
+    let output = run(
+        &p,
+        &mock,
+        &["change", "set", "add-login", "--assignee", "x@example.com"],
+    );
+    assert_eq!(code(&output), 1);
+    assert!(
+        stderr(&output).contains("x@example.com"),
+        "{}",
+        stderr(&output)
+    );
+    let output = run(
+        &p,
+        &mock,
+        &["change", "set", "add-login", "--after", "ghost"],
+    );
+    assert_eq!(code(&output), 1);
+    assert!(stderr(&output).contains("ghost"), "{}", stderr(&output));
+    let before = mock.requests().len();
+    for args in [
+        vec![
+            "change",
+            "set",
+            "add-login",
+            "--before",
+            "pics",
+            "--after",
+            "pics",
+        ],
+        vec!["change", "set", "add-login"],
+        vec!["change", "set", "add-login", "--priority", "highest"],
+    ] {
+        let output = run(&p, &mock, &args);
+        assert_eq!(code(&output), 2, "{args:?}: {}", stderr(&output));
+    }
+    assert_eq!(mock.requests().len(), before);
+
+    // The list's filters, and its rows' work fields.
+    let output = run(
+        &p,
+        &mock,
+        &[
+            "--json",
+            "change",
+            "list",
+            "--tag",
+            "ui",
+            "--priority",
+            "high,urgent",
+        ],
+    );
+    success(&output);
+    let rows = event(&output)["changes"].clone();
+    assert_eq!(rows.as_array().unwrap().len(), 1);
+    assert_eq!(rows[0]["change_id"], "add-login");
+    let path = mock.requests().last().unwrap().path.clone();
+    assert!(path.contains("tag=ui"), "{path}");
+    assert!(path.contains("priority=high%2Curgent"), "{path}");
+    assert!(path.contains("sort=updated"), "{path}");
+    let output = run(&p, &mock, &["change", "list", "--tag", "ui"]);
+    success(&output);
+    assert_eq!(
+        stdout(&output).trim_end(),
+        "add-login  backlog  Sign in with a link  t@example.com  high  ui, backend  v1  2026-11-21T10:00:00Z  -"
+    );
+    let output = run(
+        &p,
+        &mock,
+        &["--json", "change", "list", "--assignee", "none"],
+    );
+    success(&output);
+    let ids: Vec<Value> = event(&output)["changes"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|c| c["change_id"].clone())
+        .collect();
+    assert_eq!(ids, [json!("pics")]);
+    success(&run(
+        &p,
+        &mock,
+        &["change", "list", "--assignee", "t@example.com"],
+    ));
+    assert!(mock
+        .requests()
+        .last()
+        .unwrap()
+        .path
+        .contains("assignee=t%40example.com"));
+    let output = run(&p, &mock, &["change", "list", "--tag", "nope"]);
+    assert_eq!(code(&output), 1);
+    assert!(stderr(&output).contains("HTTP 422"), "{}", stderr(&output));
+    assert_eq!(
+        code(&run(&p, &mock, &["change", "list", "--sort", "nope"])),
+        2
+    );
+
+    // Rename and recolor, list, and delete only with --yes.
+    success(&run(
+        &p,
+        &mock,
+        &[
+            "change", "tags", "edit", "ui", "--name", "frontend", "--color", "teal",
+        ],
+    ));
+    assert_eq!(
+        last_body(&mock, "PATCH", "/tags/ui"),
+        json!({"name": "frontend", "color": "teal"})
+    );
+    let before = mock.requests().len();
+    assert_eq!(
+        code(&run(&p, &mock, &["change", "tags", "edit", "frontend"])),
+        2
+    );
+    assert_eq!(
+        code(&run(&p, &mock, &["change", "tags", "delete", "backend"])),
+        2
+    );
+    assert_eq!(mock.requests().len(), before);
+    let output = run(&p, &mock, &["--json", "change", "tags", "list"]);
+    success(&output);
+    assert_eq!(event(&output)["type"], "change_tags");
+    assert_eq!(event(&output)["schema_version"], 2);
+    assert_eq!(
+        event(&output)["tags"],
+        json!([{"name": "backend", "color": "gray"}, {"name": "frontend", "color": "teal"}])
+    );
+    let output = run(&p, &mock, &["change", "tags", "list"]);
+    assert!(
+        stdout(&output).contains("frontend  teal"),
+        "{}",
+        stdout(&output)
+    );
+
+    // A tag name holding control characters is escaped in the list and in change set.
+    let odd = "odd\u{1b}[2J\u{9b}2J\u{85}tag";
+    {
+        let mut state = state.lock().unwrap();
+        state.tags.push((odd.into(), "red\u{1b}[31m".into()));
+        state
+            .meta
+            .get_mut("add-login")
+            .unwrap()
+            .tags
+            .push(odd.into());
+    }
+    let no_raw_controls = |text: &str| !text.chars().any(|c| c.is_control() && c != '\n');
+    let output = run(&p, &mock, &["change", "tags", "list"]);
+    success(&output);
+    let text = stdout(&output);
+    assert!(no_raw_controls(&text), "{text:?}");
+    assert!(
+        text.contains("odd\\u{1b}[2J\\u{9b}2J\\u{85}tag  red\\u{1b}[31m"),
+        "{text}"
+    );
+    let output = run(
+        &p,
+        &mock,
+        &["change", "set", "add-login", "--priority", "low"],
+    );
+    success(&output);
+    let text = stdout(&output);
+    assert!(no_raw_controls(&text), "{text:?}");
+    assert!(text.contains("odd\\u{1b}[2J\\u{9b}2J\\u{85}tag"), "{text}");
+    {
+        let mut state = state.lock().unwrap();
+        state.tags.retain(|(name, _)| name != odd);
+        state
+            .meta
+            .get_mut("add-login")
+            .unwrap()
+            .tags
+            .retain(|name| name != odd);
+    }
+    let output = run(
+        &p,
+        &mock,
+        &["--json", "change", "tags", "delete", "backend", "--yes"],
+    );
+    success(&output);
+    assert_eq!(event(&output)["type"], "change_tag_delete");
+    assert_eq!(event(&output)["schema_version"], 2);
+    assert_eq!(event(&output)["name"], "backend");
+    assert_eq!(meta_of(&state, "add-login").tags, ["frontend"]);
+    assert_eq!(
+        code(&run(
+            &p,
+            &mock,
+            &["change", "tags", "delete", "ghost", "--yes"]
+        )),
+        1
+    );
+    assert_eq!(
+        code(&run(
+            &p,
+            &mock,
+            &["change", "tags", "edit", "ghost", "--color", "red"]
+        )),
+        1
+    );
+}
+
+// QA scenario 4
+#[test]
+fn moves_lists_every_recorded_move_newest_first() {
+    let p = checkout();
+    let state = Shared::default();
+    seed(
+        &state,
+        "add-login",
+        &[("proposed", change_files("add-login", "proposed"))],
+    );
+    let moved = |from: Value, to: &str, cause: &str, version: Value, note: Value, cr: Value| {
+        json!({"from": from, "to": to, "cause": cause, "version": version, "note": note,
+               "change_request_number": cr, "verdict_state": null,
+               "member": if cr.is_null() { json!({"user_id": "u1"}) } else { Value::Null },
+               "key_id": "k1", "moved_at": "2026-11-21T10:00:00Z"})
+    };
+    let recorded = vec![
+        moved(
+            Value::Null,
+            "backlog",
+            "person",
+            Value::Null,
+            Value::Null,
+            Value::Null,
+        ),
+        moved(
+            json!("backlog"),
+            "ready_for_human",
+            "person",
+            Value::Null,
+            Value::Null,
+            Value::Null,
+        ),
+        moved(
+            json!("ready_for_human"),
+            "ready_for_agent",
+            "person",
+            json!(1),
+            json!("Looks right\u{1b}[2J\u{9b}2J\u{85}"),
+            Value::Null,
+        ),
+        moved(
+            json!("ready_for_agent"),
+            "in_progress",
+            "person",
+            Value::Null,
+            Value::Null,
+            Value::Null,
+        ),
+        moved(
+            json!("in_progress"),
+            "in_review",
+            "change_request",
+            Value::Null,
+            Value::Null,
+            json!(12),
+        ),
+    ];
+    state
+        .lock()
+        .unwrap()
+        .transitions
+        .insert("add-login".into(), recorded.clone());
+    let mock = store(state.clone(), 2);
+
+    let output = run(&p, &mock, &["--json", "change", "moves", "add-login"]);
+    success(&output);
+    let listed = event(&output);
+    assert_eq!(listed["type"], "change_moves");
+    assert_eq!(listed["schema_version"], 2);
+    assert_eq!(listed["id"], "add-login");
+    let newest_first: Vec<Value> = recorded.iter().rev().cloned().collect();
+    assert_eq!(listed["moves"], json!(newest_first));
+    let paths: Vec<String> = mock.requests().iter().map(|r| r.path.clone()).collect();
+    assert_eq!(
+        paths,
+        [
+            format!("{PREFIX}/changes/add-login/transitions?limit=200"),
+            format!("{PREFIX}/changes/add-login/transitions?limit=200&cursor=2"),
+            format!("{PREFIX}/changes/add-login/transitions?limit=200&cursor=4"),
+        ]
+    );
+
+    let output = run(&p, &mock, &["change", "moves", "add-login"]);
+    success(&output);
+    let text = stdout(&output);
+    let lines: Vec<&str> = text.lines().collect();
+    assert_eq!(lines.len(), 5, "{text}");
+    assert!(lines[0].contains("in_progress → in_review"), "{text}");
+    assert!(lines[0].contains("change request #12"), "{text}");
+    assert!(
+        lines[2].contains("ready_for_human → ready_for_agent"),
+        "{text}"
+    );
+    assert!(lines[2].contains("v1"), "{text}");
+    assert!(lines[2].contains("Looks right"), "{text}");
+    assert!(lines[2].contains("u1"), "{text}");
+    assert!(lines[2].contains("2026-11-21T10:00:00Z"), "{text}");
+    assert!(lines[4].contains("created → backlog"), "{text}");
+    assert!(
+        !text.chars().any(|c| c.is_control() && c != '\n'),
+        "{text:?}"
+    );
+
+    assert_eq!(code(&run(&p, &mock, &["change", "moves", "ghost"])), 1);
+}
+
+// QA scenario 5
+#[test]
+fn specs_push_uploads_the_default_branchs_specs() {
+    let p = checkout();
+    let nested =
+        "# sub Specification\n\n## Requirements\n\n### Requirement: Nested\nIt SHALL nest.\n";
+    let _origin = with_origin(
+        &p,
+        &[
+            (
+                "goodflows/changes/archive/2026-01-01-old-one/change.md",
+                b"old\n",
+            ),
+            ("goodflows/changes/archive/notes.txt", b"stray\n"),
+            (
+                "goodflows/changes/archive/2026-02-02-summary-one.md",
+                b"summary\n",
+            ),
+            (
+                "goodflows/changes/archive/2026-03-03-old-one.md",
+                b"again\n",
+            ),
+            (
+                "goodflows/changes/archive/2026-04-04-Bad_Id/change.md",
+                b"bad\n",
+            ),
+            ("goodflows/changes/archive/2026-05-05-notes.txt", b"stray\n"),
+            ("goodflows/specs/README.md", b"not a spec\n"),
+            ("goodflows/specs/area/sub/spec.md", nested.as_bytes()),
+        ],
+    );
+    let first = git(&p, &["rev-parse", "origin/main"]);
+    // main moves on; this checkout's origin/main is left behind.
+    git(&p, &["checkout", "-q", "main"]);
+    std::fs::write(
+        p.dir.join("goodflows/specs/auth/spec.md"),
+        format!("{SPEC}\nNewer.\n"),
+    )
+    .unwrap();
+    git(&p, &["commit", "-q", "-am", "newer"]);
+    git(&p, &["push", "-q", "origin", "main"]);
+    let tip = git(&p, &["rev-parse", "HEAD"]);
+    git(&p, &["checkout", "-q", "plan"]);
+    git(&p, &["update-ref", "refs/remotes/origin/main", &first]);
+    // The feature branch's own specs are never uploaded.
+    let billing = p.dir.join("goodflows/specs/billing/spec.md");
+    std::fs::create_dir_all(billing.parent().unwrap()).unwrap();
+    std::fs::write(&billing, SPEC.replace("auth", "billing")).unwrap();
+    git(&p, &["add", "."]);
+    git(&p, &["commit", "-q", "-m", "billing"]);
+    let state = Shared::default();
+    seed(
+        &state,
+        "add-login",
+        &[("proposed", change_files("add-login", "proposed"))],
+    );
+    let mock = store(state.clone(), 50);
+
+    let output = run(&p, &mock, &["--json", "change", "specs", "push"]);
+    success(&output);
+    let pushed = event(&output);
+    assert_eq!(pushed["type"], "change_specs_push");
+    assert_eq!(pushed["schema_version"], 2);
+    assert_eq!(pushed["commit"], tip.as_str());
+    assert_eq!(pushed["files"], 2);
+    assert_eq!(pushed["unchanged"], false);
+    let body = last_body(&mock, "PUT", "/specs");
+    assert_eq!(
+        body,
+        json!({"commit": tip, "files": {
+                   "goodflows/specs/area/sub/spec.md": nested,
+                   "goodflows/specs/auth/spec.md": format!("{SPEC}\nNewer.\n")},
+               "archived": ["old-one", "summary-one"]})
+    );
+
+    let output = run(&p, &mock, &["--json", "change", "specs", "push"]);
+    success(&output);
+    assert_eq!(event(&output)["unchanged"], true);
+
+    // A fetch that fails stops the move before anything is sent.
+    git(&p, &["update-ref", "refs/remotes/origin/main", &first]);
+    let url = git(&p, &["remote", "get-url", "origin"]);
+    git(&p, &["remote", "set-url", "origin", "/nonexistent"]);
+    let before = mock.requests().len();
+    let output = run(
+        &p,
+        &mock,
+        &["change", "move", "add-login", "ready_for_human"],
+    );
+    assert_eq!(code(&output), 1);
+    assert!(
+        stderr(&output).contains("--no-fetch"),
+        "{}",
+        stderr(&output)
+    );
+    assert!(stderr(&output).contains("fetch"), "{}", stderr(&output));
+    assert!(writes(&mock, before).is_empty());
+    let output = run(&p, &mock, &["change", "specs", "push"]);
+    assert_eq!(code(&output), 1);
+    assert!(writes(&mock, before).is_empty());
+
+    // --no-fetch reads origin/main as this checkout has it.
+    let output = run(
+        &p,
+        &mock,
+        &["--json", "change", "specs", "push", "--no-fetch"],
+    );
+    success(&output);
+    assert_eq!(event(&output)["commit"], first.as_str());
+    git(&p, &["remote", "set-url", "origin", &url]);
+
+    // A default branch origin does not have: named, nothing sent.
+    state.lock().unwrap().default_branch = Some("trunk".into());
+    let before = mock.requests().len();
+    for args in [
+        vec!["change", "specs", "push"],
+        vec!["change", "specs", "push", "--no-fetch"],
+    ] {
+        let output = run(&p, &mock, &args);
+        assert_eq!(code(&output), 1, "{args:?}");
+        assert!(stderr(&output).contains("trunk"), "{}", stderr(&output));
+        assert!(stderr(&output).contains("server"), "{}", stderr(&output));
+    }
+    assert!(writes(&mock, before).is_empty());
+    state.lock().unwrap().default_branch = None;
+
+    // A spec file the server cannot store as text: named, nothing sent.
+    for (name, bytes) in [
+        ("latin", &b"## Requirements\n\xff\n"[..]),
+        ("nul", &b"## Requirements\n\0\n"[..]),
+    ] {
+        git(&p, &["checkout", "-q", "main"]);
+        let file = p.dir.join(format!("goodflows/specs/{name}/spec.md"));
+        std::fs::create_dir_all(file.parent().unwrap()).unwrap();
+        std::fs::write(&file, bytes).unwrap();
+        git(&p, &["add", "."]);
+        git(&p, &["commit", "-q", "-m", name]);
+        git(&p, &["push", "-q", "origin", "main"]);
+        git(
+            &p,
+            &["rm", "-q", &format!("goodflows/specs/{name}/spec.md")],
+        );
+        git(&p, &["commit", "-q", "-m", "drop"]);
+        git(&p, &["checkout", "-q", "plan"]);
+        let before = mock.requests().len();
+        let output = run(&p, &mock, &["change", "specs", "push"]);
+        assert_eq!(code(&output), 1, "{name}");
+        assert!(
+            stderr(&output).contains(&format!("goodflows/specs/{name}/spec.md")),
+            "{}",
+            stderr(&output)
+        );
+        assert!(
+            stderr(&output).contains("--no-fetch"),
+            "{}",
+            stderr(&output)
+        );
+        assert!(writes(&mock, before).is_empty());
+        git(&p, &["checkout", "-q", "main"]);
+        git(&p, &["push", "-q", "origin", "main"]);
+        git(&p, &["checkout", "-q", "plan"]);
+    }
+
+    // Without an origin remote nothing is sent.
+    git(&p, &["remote", "remove", "origin"]);
+    let before = mock.requests().len();
+    for args in [
+        vec!["change", "specs", "push"],
+        vec!["change", "specs", "push", "--no-fetch"],
+    ] {
+        let output = run(&p, &mock, &args);
+        assert_eq!(code(&output), 1, "{args:?}");
+        assert!(stderr(&output).contains("origin"), "{}", stderr(&output));
+    }
+    assert!(writes(&mock, before).is_empty());
+}
+
+// QA scenario 10
+#[test]
+fn archive_validates_through_the_server_before_it_moves_the_change() {
+    let p = checkout();
+    let _origin = with_origin(&p, &[]);
+    let dir = write_change(&p, "add-login");
+    let state = fresh();
+    let mock = store(state.clone(), 50);
+    success(&run(&p, &mock, &["change", "push", "add-login"]));
+    state
+        .lock()
+        .unwrap()
+        .meta
+        .get_mut("add-login")
+        .unwrap()
+        .state = "in_progress".into();
+    success(&p.run(&["change", "verified", "add-login", "--base", "plan"]));
+
+    // The server's errors refuse the archive, changing nothing.
+    let invalid = json!({"data": {"valid": false, "errors_total": 1, "warnings_total": 0,
+        "errors": [{"path": "qa-scenarios.md", "message": "covers requirement Nope\u{1b}[2J\u{9b}2J\u{85}"}],
+        "warnings": [], "specs_commit": null, "validated_at": "2026-11-20T10:00:00Z"}});
+    state
+        .lock()
+        .unwrap()
+        .validate_replies
+        .push_back((200, None, invalid));
+    let before = mock.requests().len();
+    let output = run(&p, &mock, &["change", "archive", "add-login"]);
+    assert_eq!(code(&output), 1);
+    let message = stderr(&output);
+    assert!(
+        message.contains("qa-scenarios.md: covers requirement Nope"),
+        "{message}"
+    );
+    assert!(
+        !message.chars().any(|c| c.is_control() && c != '\n'),
+        "{message:?}"
+    );
+    assert!(dir.is_dir());
+    assert!(!p.dir.join("goodflows/specs/auth/spec.md").exists());
+    assert_eq!(
+        writes(&mock, before),
+        ["PUT /specs", "POST /changes/validate"]
+    );
+
+    // A 503 with retry-after is retried; then the change archives.
+    state.lock().unwrap().validate_replies.push_back((
+        503,
+        Some("0".into()),
+        json!({"errors": {"detail": "busy"}}),
+    ));
+    let before = mock.requests().len();
+    let output = run(&p, &mock, &["--json", "change", "archive", "add-login"]);
+    success(&output);
+    assert_eq!(event(&output)["type"], "change_archive");
+    assert_eq!(
+        writes(&mock, before),
+        ["POST /changes/validate", "POST /changes/validate"]
+    );
+    let sent = last_body(&mock, "POST", "/changes/validate");
+    assert_eq!(
+        sent,
+        json!({"files": files_value(&read_dir(
+        &p.dir.join(event(&output)["archived_to"].as_str().unwrap())))})
+    );
+    assert!(!dir.exists());
+    assert!(p.dir.join("goodflows/specs/auth/spec.md").is_file());
+
+    // Valid on the server, yet a dependency is not archived here.
+    let needs = write_own_change(&p, "needs-dep");
+    write_own_change(&p, "other-active");
+    let text = std::fs::read_to_string(needs.join("change.md"))
+        .unwrap()
+        .replace("depends_on: []", "depends_on: [other-active]");
+    std::fs::write(needs.join("change.md"), text).unwrap();
+    // And a delta that cannot merge into goodflows/specs/.
+    let unmerged = write_own_change(&p, "unmerged");
+    std::fs::write(
+        unmerged.join("specs/unmerged/spec.md"),
+        "## MODIFIED Requirements\n\n### Requirement: Missing\nRefs: G1\nIt SHALL be.\n",
+    )
+    .unwrap();
+    for id in ["needs-dep", "unmerged"] {
+        seed(&state, id, &[("proposed", change_files(id, "proposed"))]);
+        state.lock().unwrap().meta.get_mut(id).unwrap().state = "in_progress".into();
+        success(&p.run(&["change", "verified", id, "--base", "plan"]));
+        let output = run(&p, &mock, &["change", "archive", id, "--no-fetch"]);
+        assert_eq!(code(&output), 1, "{id}");
+        let message = stderr(&output);
+        let named = if id == "needs-dep" {
+            "other-active"
+        } else {
+            "Missing"
+        };
+        assert!(message.contains(named), "{id}: {message}");
+        assert!(p.dir.join("goodflows/changes").join(id).is_dir());
+    }
+    assert!(!p.dir.join("goodflows/specs/unmerged").exists());
+
+    // A failed upload stops the archive before it validates.
+    seed(
+        &state,
+        "other-active",
+        &[("proposed", change_files("other-active", "proposed"))],
+    );
+    state
+        .lock()
+        .unwrap()
+        .meta
+        .get_mut("other-active")
+        .unwrap()
+        .state = "in_progress".into();
+    let url = git(&p, &["remote", "get-url", "origin"]);
+    git(&p, &["remote", "set-url", "origin", "/nonexistent"]);
+    let before = mock.requests().len();
+    let output = run(&p, &mock, &["change", "archive", "other-active"]);
+    assert_eq!(code(&output), 1);
+    assert!(
+        stderr(&output).contains("--no-fetch"),
+        "{}",
+        stderr(&output)
+    );
+    assert!(writes(&mock, before).is_empty());
+    assert!(p.dir.join("goodflows/changes/other-active").is_dir());
+    git(&p, &["remote", "set-url", "origin", &url]);
+}
+
+/// The `POST .../changes/validate` requests after the first `from`.
+fn validations(mock: &Mock, from: usize) -> Vec<Request> {
+    mock.requests()[from..]
+        .iter()
+        .filter(|r| r.method == "POST" && r.path == format!("{PREFIX}/changes/validate"))
+        .cloned()
+        .collect()
+}
+
+// add-change-state-commands QA scenario 6
+#[test]
+fn validate_asks_the_server_and_local_works_offline() {
+    let p = checkout();
+    let _origin = with_origin(&p, &[]);
+    let login = write_change(&p, "add-login");
+    let broken = write_change(&p, "broken");
+    std::fs::write(broken.join("qa-scenarios.md"), qa("broken") + "\nBROKEN\n").unwrap();
+    let state = fresh();
+    let mock = store(state.clone(), 50);
+
+    // The specs go up first, then one validation per change; the server's
+    // error is that change's, with its file.
+    let before = mock.requests().len();
+    let output = run(
+        &p,
+        &mock,
+        &["--json", "change", "validate", "add-login", "broken"],
+    );
+    assert_eq!(code(&output), 1, "{}", stderr(&output));
+    let e = event(&output);
+    assert_eq!(e["type"], "change_validation");
+    assert_eq!(e["schema_version"], 2);
+    assert_eq!(e["ok"], false);
+    let files = e["files"].as_array().unwrap();
+    assert_eq!(files[0]["file"], "goodflows/changes/add-login");
+    assert_eq!(files[0]["ok"], true);
+    assert_eq!(files[0]["errors"], json!([]));
+    assert_eq!(
+        (
+            files[0]["errors_total"].clone(),
+            files[0]["warnings_total"].clone()
+        ),
+        (json!(0), json!(0))
+    );
+    assert_eq!(files[1]["file"], "goodflows/changes/broken");
+    assert_eq!(files[1]["errors"][0]["path"], "qa-scenarios.md");
+    assert!(files[1]["errors"][0]["message"]
+        .as_str()
+        .unwrap()
+        .contains("covers requirement Nope"));
+    assert_eq!(files[1]["errors_total"], 1);
+    assert_eq!(
+        writes(&mock, before),
+        [
+            "PUT /specs",
+            "POST /changes/validate",
+            "POST /changes/validate"
+        ]
+    );
+    let bodies: Vec<Value> = validations(&mock, before)
+        .iter()
+        .map(|r| r.json())
+        .collect();
+    for dir in [&login, &broken] {
+        assert!(bodies.contains(&json!({"files": files_value(&read_dir(dir))})));
+    }
+
+    // The text names each error's file, escaped; the snapshot is not sent again.
+    let before = mock.requests().len();
+    let output = run(&p, &mock, &["change", "validate", "add-login", "broken"]);
+    assert_eq!(code(&output), 1);
+    let text = stdout(&output);
+    assert!(
+        text.contains("goodflows/changes/broken/qa-scenarios.md: covers requirement Nope"),
+        "{text}"
+    );
+    assert!(
+        !text.chars().any(|c| c.is_control() && c != '\n'),
+        "{text:?}"
+    );
+    assert_eq!(
+        writes(&mock, before),
+        ["POST /changes/validate", "POST /changes/validate"]
+    );
+
+    // Warnings never fail it; a capped list says how many it left out.
+    let warned = json!({"data": {"valid": true, "errors": [], "errors_total": 0,
+        "warnings": [{"path": null, "message": "goal G1 is cited by no requirement"}],
+        "warnings_total": 3, "specs_commit": null, "validated_at": "2026-11-20T10:00:00Z"}});
+    state
+        .lock()
+        .unwrap()
+        .validate_replies
+        .push_back((200, None, warned));
+    let output = run(&p, &mock, &["change", "validate", "add-login"]);
+    success(&output);
+    let text = stdout(&output);
+    assert!(
+        text.contains("goal G1 is cited by no requirement"),
+        "{text}"
+    );
+    assert!(text.contains("2 more"), "{text}");
+
+    // A 503 with retry-after is sent again; one still busy after 3 retries
+    // is reported as not validated, naming --local, and the others are kept.
+    state.lock().unwrap().validate_replies.push_back((
+        503,
+        Some("0".into()),
+        json!({"errors": {"detail": "busy"}}),
+    ));
+    let before = mock.requests().len();
+    success(&run(&p, &mock, &["change", "validate", "add-login"]));
+    assert_eq!(validations(&mock, before).len(), 2);
+    state
+        .lock()
+        .unwrap()
+        .validate_busy
+        .insert("add-login".into());
+    let before = mock.requests().len();
+    let output = run(
+        &p,
+        &mock,
+        &["--json", "change", "validate", "add-login", "broken"],
+    );
+    assert_eq!(code(&output), 1);
+    let e = event(&output);
+    let error = &e["files"][0]["errors"];
+    assert_eq!(error.as_array().unwrap().len(), 1, "{e}");
+    assert_eq!(error[0]["path"], Value::Null);
+    let message = error[0]["message"].as_str().unwrap();
+    assert!(message.contains("could not validate"), "{message}");
+    assert!(message.contains("--local"), "{message}");
+    assert_eq!(e["files"][1]["errors"][0]["path"], "qa-scenarios.md");
+    assert_eq!(validations(&mock, before).len(), 5);
+    state.lock().unwrap().validate_busy.clear();
+
+    // A 422 or 413 from the route is that change's error, not retried.
+    let declared = format!(
+        "cites artifacts/a.png#sha256={}, but this push declares no artifact artifacts/a.png",
+        "a".repeat(64)
+    );
+    state.lock().unwrap().validate_replies.push_back((
+        422,
+        None,
+        json!({"errors": {"files.qa-scenarios.md": [declared], "body": ["is odd"]}}),
+    ));
+    let before = mock.requests().len();
+    let output = run(&p, &mock, &["--json", "change", "validate", "add-login"]);
+    assert_eq!(code(&output), 1);
+    let errors = event(&output)["files"][0]["errors"].clone();
+    assert!(
+        errors
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|e| e["path"] == "qa-scenarios.md"
+                && e["message"].as_str().unwrap().contains(&declared)),
+        "{errors}"
+    );
+    assert!(
+        errors
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|e| e["path"].is_null() && e["message"].as_str().unwrap().contains("is odd")),
+        "{errors}"
+    );
+    assert_eq!(validations(&mock, before).len(), 1);
+    // A key past a file's path names that file, with the rest in the message;
+    // a key naming no file that was sent has no path.
+    state.lock().unwrap().validate_replies.push_back((
+        422,
+        None,
+        json!({"errors": {
+            "files.qa-scenarios.md.change": ["must equal the id in change.md"],
+            "files.qa-scenarios.md.scenarios[0].id": ["is not an integer"],
+            "files.qa-scenarios.mdx": ["is unknown"],
+        }}),
+    ));
+    let output = run(&p, &mock, &["--json", "change", "validate", "add-login"]);
+    assert_eq!(code(&output), 1);
+    let errors = event(&output)["files"][0]["errors"].clone();
+    let found = |path: Value, part: &str| {
+        errors
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|e| e["path"] == path && e["message"].as_str().unwrap().contains(part))
+    };
+    assert!(
+        found(
+            json!("qa-scenarios.md"),
+            "change: must equal the id in change.md"
+        ),
+        "{errors}"
+    );
+    assert!(
+        found(
+            json!("qa-scenarios.md"),
+            "scenarios[0].id: is not an integer"
+        ),
+        "{errors}"
+    );
+    assert!(
+        found(Value::Null, "files.qa-scenarios.mdx: is unknown"),
+        "{errors}"
+    );
+    assert_eq!(errors.as_array().unwrap().len(), 3, "{errors}");
+    state.lock().unwrap().validate_replies.push_back((
+        413,
+        None,
+        json!({"errors": {"detail": "Body exceeds the size limit"}}),
+    ));
+    let output = run(&p, &mock, &["--json", "change", "validate", "add-login"]);
+    assert_eq!(code(&output), 1);
+    let error = &event(&output)["files"][0]["errors"][0];
+    assert_eq!(error["path"], Value::Null);
+    assert!(error["message"].as_str().unwrap().contains("size limit"));
+
+    // An id with no directory, a stray file and a status key are found
+    // locally; nothing is sent for those changes.
+    let before = mock.requests().len();
+    let output = run(
+        &p,
+        &mock,
+        &["--json", "change", "validate", "add-login", "ghost"],
+    );
+    assert_eq!(code(&output), 1);
+    let e = event(&output);
+    assert_eq!(e["files"][1]["file"], "goodflows/changes/ghost");
+    assert_eq!(e["files"][1]["errors"][0]["path"], Value::Null);
+    assert_eq!(validations(&mock, before).len(), 1);
+    std::fs::write(broken.join("notes.txt"), "stray\n").unwrap();
+    let before = mock.requests().len();
+    let output = run(&p, &mock, &["change", "validate", "broken"]);
+    assert_eq!(code(&output), 1);
+    assert!(stdout(&output).contains("notes.txt"), "{}", stdout(&output));
+    assert!(validations(&mock, before).is_empty());
+    std::fs::remove_file(broken.join("notes.txt")).unwrap();
+    let text =
+        change_md("broken", "proposed").replace("size: small", "status: proposed\nsize: small");
+    std::fs::write(broken.join("change.md"), &text).unwrap();
+    let before = mock.requests().len();
+    let output = run(&p, &mock, &["change", "validate", "broken"]);
+    assert_eq!(code(&output), 1);
+    assert!(
+        stdout(&output).contains("drop status and set format: goodflows-change/2"),
+        "{}",
+        stdout(&output)
+    );
+    assert!(validations(&mock, before).is_empty());
+
+    // Conflict markers are that change's error and send nothing for it;
+    // the other change is still validated and its result kept.
+    let marked = change_md("broken", "proposed").replace(
+        "size: small",
+        "<<<<<<< ours\nsize: small\n=======\nsize: medium\n>>>>>>> theirs",
+    );
+    std::fs::write(broken.join("change.md"), &marked).unwrap();
+    let before = mock.requests().len();
+    let output = run(
+        &p,
+        &mock,
+        &["--json", "change", "validate", "add-login", "broken"],
+    );
+    assert_eq!(code(&output), 1, "{}", stderr(&output));
+    let e = event(&output);
+    assert_eq!(e["type"], "change_validation");
+    assert_eq!(e["files"][0]["file"], "goodflows/changes/add-login");
+    assert_eq!(e["files"][0]["ok"], true, "{e}");
+    assert_eq!(e["files"][1]["file"], "goodflows/changes/broken");
+    assert_eq!(e["files"][1]["ok"], false, "{e}");
+    let errors = e["files"][1]["errors"].as_array().unwrap();
+    assert!(
+        errors.iter().any(|error| {
+            let message = error["message"].as_str().unwrap();
+            message.contains("conflict markers") && message.contains("change.md")
+        }),
+        "{e}"
+    );
+    let sent = validations(&mock, before);
+    assert_eq!(sent.len(), 1, "only the clean change is sent");
+    assert_eq!(
+        sent[0].json(),
+        json!({"files": files_value(&read_dir(&login))})
+    );
+    std::fs::write(broken.join("change.md"), change_md("broken", "proposed")).unwrap();
+
+    // Push stores a change the server finds invalid.
+    create(&state, "broken");
+    success(&run(&p, &mock, &["change", "push", "broken"]));
+
+    // A failed fetch stops validate before any validation is sent.
+    let url = git(&p, &["remote", "get-url", "origin"]);
+    git(&p, &["remote", "set-url", "origin", "/nonexistent"]);
+    state.lock().unwrap().snapshot = None;
+    let before = mock.requests().len();
+    let output = run(&p, &mock, &["change", "validate", "add-login"]);
+    assert_eq!(code(&output), 1);
+    assert!(stderr(&output).contains("fetch"), "{}", stderr(&output));
+    assert!(
+        stderr(&output).contains("--no-fetch"),
+        "{}",
+        stderr(&output)
+    );
+    assert!(writes(&mock, before).is_empty());
+    git(&p, &["remote", "set-url", "origin", &url]);
+
+    // A wrong citation: --local prints the file's current SHA-256, the
+    // server's error comes back as {path, message}.
+    let shot = b"\x89PNG shot".as_slice();
+    write_artifact(&login, "artifacts/a.png", shot);
+    let wrong = format!("artifacts/a.png#sha256={}", "a".repeat(64));
+    cite(&login, &format!("See `{wrong}`."));
+    let output = run(
+        &p,
+        &mock,
+        &["--json", "change", "validate", "add-login", "--local"],
+    );
+    assert_eq!(code(&output), 1);
+    let error = &event(&output)["files"][0]["errors"][0];
+    assert_eq!(error["path"], "qa-scenarios.md");
+    let message = error["message"].as_str().unwrap();
+    assert!(message.starts_with("line "), "{message}");
+    assert!(
+        message.contains(&format!("artifacts/a.png#sha256={}", sha(shot))),
+        "{message}"
+    );
+    std::fs::remove_dir_all(login.join("artifacts")).unwrap();
+    std::fs::write(login.join("qa-scenarios.md"), qa("add-login")).unwrap();
+
+    // An unreachable server: exit 1 saying so and naming --local, with no
+    // offline result.
+    let port = std::net::TcpListener::bind("127.0.0.1:0")
+        .unwrap()
+        .local_addr()
+        .unwrap()
+        .port();
+    let dead = |args: &[&str]| {
+        p.command()
+            .env("GOODFLOWS_URL", format!("http://127.0.0.1:{port}"))
+            .env("GOODFLOWS_API_KEY", "sk_test")
+            .args(args)
+            .output()
+            .unwrap()
+    };
+    let output = dead(&["change", "validate", "add-login"]);
+    assert_eq!(code(&output), 1);
+    let all = format!("{}{}", stdout(&output), stderr(&output));
+    assert!(all.contains("could not validate"), "{all}");
+    assert!(all.contains("--local"), "{all}");
+    assert!(!stdout(&output).contains("ok "), "{all}");
+    let output = dead(&["--json", "change", "validate", "add-login", "--no-fetch"]);
+    assert_eq!(code(&output), 1);
+    let error = &event(&output)["files"][0]["errors"][0];
+    assert_eq!(error["path"], Value::Null);
+    assert!(error["message"].as_str().unwrap().contains("--local"));
+
+    // Offline: an error about a file outside the change has path null.
+    let outside = write_change(&p, "outside");
+    let durable = p.dir.join("goodflows/specs/auth/spec.md");
+    std::fs::create_dir_all(durable.parent().unwrap()).unwrap();
+    std::fs::write(&durable, "# auth\n\nNo requirements heading.\n").unwrap();
+    let output = p.run(&["--json", "change", "validate", "outside", "--local"]);
+    assert_eq!(code(&output), 1);
+    let errors = event(&output)["files"][0]["errors"].clone();
+    assert!(
+        errors
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|e| e["path"].is_null()
+                && e["message"]
+                    .as_str()
+                    .unwrap()
+                    .contains("goodflows/specs/auth/spec.md")),
+        "{errors}"
+    );
+    std::fs::remove_dir_all(&outside).unwrap();
+    std::fs::remove_dir_all(p.dir.join("goodflows/specs")).unwrap();
+
+    // Without [reporting]: --local needs nothing, the server mode names --local.
+    let config = p.read("goodflows.toml");
+    std::fs::write(
+        p.dir.join("goodflows.toml"),
+        "[[jobs]]\nname = 'test'\ncommand = 'true'\n",
+    )
+    .unwrap();
+    let before = mock.requests().len();
+    let output = run(
+        &p,
+        &mock,
+        &["--json", "change", "validate", "add-login", "--local"],
+    );
+    success(&output);
+    let e = event(&output);
+    assert_eq!(
+        (e["type"].clone(), e["schema_version"].clone()),
+        (json!("change_validation"), json!(2))
+    );
+    assert_eq!(e["files"][0]["errors"], json!([]));
+    let output = run(&p, &mock, &["change", "validate", "add-login"]);
+    assert_eq!(code(&output), 1);
+    assert!(
+        stderr(&output).contains("[reporting]"),
+        "{}",
+        stderr(&output)
+    );
+    assert!(stderr(&output).contains("--local"), "{}", stderr(&output));
+    std::fs::write(p.dir.join("goodflows.toml"), &config).unwrap();
+    // Without the key, and without any config.
+    let output = p.run(&["change", "validate", "add-login"]);
+    assert_eq!(code(&output), 1);
+    assert!(
+        stderr(&output).contains("GOODFLOWS_API_KEY"),
+        "{}",
+        stderr(&output)
+    );
+    assert!(stderr(&output).contains("--local"), "{}", stderr(&output));
+    std::fs::remove_file(p.dir.join("goodflows.toml")).unwrap();
+    let output = run(&p, &mock, &["change", "validate", "add-login"]);
+    assert_eq!(code(&output), 2);
+    assert!(stderr(&output).contains("--local"), "{}", stderr(&output));
+    success(&p.run(&["change", "validate", "add-login", "--local"]));
+    assert_eq!(mock.requests().len(), before);
+    std::fs::write(p.dir.join("goodflows.toml"), &config).unwrap();
+
+    // --local refuses --config and --no-fetch.
+    for args in [
+        &[
+            "--config",
+            "goodflows.toml",
+            "change",
+            "validate",
+            "--local",
+        ][..],
+        &["change", "validate", "--local", "--no-fetch"],
+    ] {
+        assert_eq!(code(&p.run(args)), 2, "{args:?}");
+    }
+}
+
+// add-change-state-commands QA scenario 9
+#[test]
+fn validating_fifty_changes_sends_at_most_four_at_once_in_id_order() {
+    let p = checkout();
+    let ids: Vec<String> = (0..50).map(|i| format!("c{i:02}")).collect();
+    for id in &ids {
+        write_change(&p, id);
+    }
+    let flight = Arc::new(Mutex::new((0usize, 0usize)));
+    let shared = flight.clone();
+    let mock = Mock::start(move |r: &Request, _| {
+        if r.method != "POST" || r.path != format!("{PREFIX}/changes/validate") {
+            return not_found();
+        }
+        let files = r.json()["files"].clone();
+        let text = files["change.md"].as_str().unwrap().to_owned();
+        let n: u64 = text.split("\nid: c").nth(1).unwrap()[..2].parse().unwrap();
+        {
+            let mut f = shared.lock().unwrap();
+            f.0 += 1;
+            f.1 = f.1.max(f.0);
+        }
+        // Earlier ids answer later, so the answers arrive out of order.
+        std::thread::sleep(std::time::Duration::from_millis((50 - n) * 4 + 20));
+        shared.lock().unwrap().0 -= 1;
+        reply(200, json!({"data": validate_files(&files)}))
+    });
+    let started = std::time::Instant::now();
+    let output = run(&p, &mock, &["--json", "change", "validate", "--no-fetch"]);
+    let elapsed = started.elapsed();
+    success(&output);
+    let listed: Vec<String> = event(&output)["files"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|f| {
+            f["file"]
+                .as_str()
+                .unwrap()
+                .trim_start_matches("goodflows/changes/")
+                .to_owned()
+        })
+        .collect();
+    assert_eq!(listed, ids);
+    assert_eq!(mock.requests().len(), 50);
+    assert_eq!(flight.lock().unwrap().1, 4);
+    assert!(elapsed < std::time::Duration::from_secs(15), "{elapsed:?}");
 }

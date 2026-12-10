@@ -518,6 +518,93 @@ fn the_agent_guide_documents_change_links() {
     }
 }
 
+// add-change-state-commands QA scenario 8 (D17): the guide lists the board
+// states, splits the moves between a person and the change requests, makes
+// ready_for_agent the approval under scenarios.approver, describes every new
+// command, and rewrites the new refusals.
+#[test]
+fn the_agent_guide_documents_the_board_and_its_commands() {
+    let output = Project::new("").run(&["agents"]);
+    success(&output);
+    let guide = stdout(&output);
+    let guide = guide.split_whitespace().collect::<Vec<_>>().join(" ");
+    let start = guide
+        .find("## Goodflows changes: `goodflows-change/2`")
+        .unwrap();
+    let section = &guide[start..];
+    let section = &section[..section[3..].find(" ## ").map_or(section.len(), |i| i + 3)];
+    for part in [
+        // The seven states, in order.
+        "`backlog`, `ready_for_human`, `ready_for_agent`, `in_progress`, `in_review`, `done` and `abandoned`",
+        // A person's moves and the change requests' moves.
+        "`goodflows change move <id> <state> [--note <text>]`",
+        "change requests that link a change drive it into `in_review` and `done`",
+        "`state_derived`",
+        // The approval.
+        "Moving a change to `ready_for_agent` is the approval",
+        "`scenarios.approver`",
+        "the version the local copy is synced to",
+        "--version <N>",
+        // After the start move.
+        "the start move",
+        "only an abandon or its change requests move it",
+        "refuses an ordinary push",
+        // The other new commands.
+        "`goodflows change set <id>`",
+        "--assignee <email>|none",
+        "--before <id>",
+        "`goodflows change tags list`",
+        "`change tags delete <name> --yes`",
+        "`goodflows change moves <id>`",
+        "`goodflows change specs push`",
+        "`refs/remotes/origin/<default_branch>`",
+        "`--no-fetch`",
+        "`change validate --local`",
+        "at most 4 changes at once",
+        "`{path, message}`",
+        "`errors_total`",
+        // Archive validates through the server.
+        "validates it through the server as `change validate` does",
+        "not archived in this checkout",
+        // The intent set's approval.
+        "`approval: \"change\"`",
+        "`change_approval`",
+        "`recorded` false",
+        "`goodflows cr scenarios approve`",
+        "`cr open --change <id>` needs the change in `ready_for_agent` or later",
+    ] {
+        assert!(section.contains(part), "{part}: {section}");
+    }
+    for stale in [
+        "`change list [--state <a,b>]`",
+        "that validates, has no active dependency",
+        "as `change validate` and `change verified` do",
+    ] {
+        assert!(!section.contains(stale), "{stale}: {section}");
+    }
+    // The errors section: the new rewrites and which commands read no config.
+    for part in [
+        "`change validate --local`, `change verified` and `change archive --local` read no config",
+        "| `change_not_approved` | `cr open --change` |",
+        "| `change_done` | `cr open --change` |",
+        "| `change_not_found` (`404`) | `cr open --change` |",
+        "| `change_not_approved` | `cr reopen` |",
+        "| `transition_not_allowed` | `change move` |",
+        "| `state_derived` | `change move` |",
+        "| `change_request_active` | `change move` |",
+        "| `approver_forbidden` (`403`) | `change move` |",
+        "| `change_invalid` | `change move` |",
+        "| `version_conflict` | `change move` |",
+        "`change_move`, `change_set`, `change_tags`, `change_tag`, `change_tag_delete`, `change_moves`, `change_specs_push` and `change_validation`",
+    ] {
+        assert!(guide.contains(part), "{part}");
+    }
+    assert!(
+        !guide.contains("`cr validate`, `features validate`, `change validate`, `change verified`"),
+        "the guide still says change validate reads no config"
+    );
+}
+
 // add-change-links QA scenarios 8, 9 and 10 (D11): the shipped skill states
 // each rule from D5, D7, D8, D12 and D14.
 #[test]

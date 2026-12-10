@@ -319,6 +319,14 @@ fn render(
                 | "change_status"
                 | "change_new"
                 | "change_archive"
+                | "change_move"
+                | "change_set"
+                | "change_tags"
+                | "change_tag"
+                | "change_tag_delete"
+                | "change_moves"
+                | "change_specs_push"
+                | "change_validation"
         )
     );
     event["schema_version"] = json!(if stored { 2 } else { 1 });

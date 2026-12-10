@@ -7,6 +7,7 @@
 //! `[reporting]` project, URL and key, like `history`.
 
 mod api;
+mod board;
 mod changes;
 mod git;
 pub(crate) mod markdown;
@@ -436,6 +437,10 @@ pub enum ScenariosCommand {
 approval. Each scenario's section digest covers its heading under ## Scenarios (### 3. Name, or
 #### 3. Name under a group heading) up to the next heading at its level or higher. A diff set
 whose revision ends +dirty is refused. Results never go into the set: upload them with cr runs upload.
+
+An intent set uploaded to a change request linked to a change asks for the change's approval: the set is
+approved when the change's approved version holds the same bytes. The upload succeeds either way; the
+output names the server's reason when the approval was not recorded.
 
 Examples:
   goodflows cr scenarios upload               # the default diff set (goodflows cr path --json)
@@ -936,9 +941,23 @@ impl<'a> Ctx<'a> {
         if let Some(number) = pick.number {
             return Ok(number);
         }
+        number_of(&self.live_of_branch().await?)
+    }
+
+    /// `pick`'s change request as the server shows it, or the one draft or
+    /// open change request of the current branch as the listing has it.
+    async fn picked(&self, pick: Pick) -> Result<Value> {
+        match pick.number {
+            Some(number) => self.show(number).await,
+            None => self.live_of_branch().await,
+        }
+    }
+
+    /// The one draft or open change request of the current branch.
+    async fn live_of_branch(&self) -> Result<Value> {
         let branch = self.current_branch().await?;
         match self.on_current_branch().await? {
-            Some(cr) => number_of(&cr),
+            Some(cr) => Ok(cr),
             None => bail!(
                 "branch {} has no draft or open change request; open one with goodflows cr open, or pass --number",
                 crate::output::visible(&branch)
@@ -1334,13 +1353,41 @@ pub async fn cr(
             } else {
                 ctx.number(*pick).await?
             };
-            let body = ctx
+            let sent = ctx
                 .api
                 .post(
                     &["change-requests", &number.to_string(), action],
                     Body::None,
                 )
-                .await?;
+                .await;
+            let body = match sent {
+                Err(error) if action == "reopen" => {
+                    let Some(state) = HttpError::of(&error, 409)
+                        .filter(|e| e.body["errors"]["error"] == "change_not_approved")
+                        .map(|e| e.body["errors"]["state"].clone())
+                    else {
+                        return Err(error);
+                    };
+                    // The refusal does not name the change; the change request does.
+                    let change = ctx.show(number).await.ok().and_then(|cr| {
+                        cr["change_id"]
+                            .as_str()
+                            .map(|id| crate::output::visible(id).into_owned())
+                    });
+                    let Some(id) = change else {
+                        bail!(
+                            "cr reopen failed: the change linked to change request #{number} is {}, so no one has approved it and the change request stays closed; approve the change first, then run cr reopen again",
+                            quoted(&state)
+                        );
+                    };
+                    bail!(
+                        "cr reopen failed: change request #{number} links change {id}, which is {}, so no one has approved it and the change request stays closed; {}, then run cr reopen again",
+                        quoted(&state),
+                        approve_first(&id, state.as_str().unwrap_or_default())
+                    );
+                }
+                sent => sent?,
+            };
             let cr = data(body, action)?;
             ctx.emit(json!({"type": "change_request", "action": action, "change_request": cr}))
                 .await?;
@@ -2006,6 +2053,40 @@ fn refused_items(command: &str, errors: &Value, ids: &[String]) -> Option<String
     ))
 }
 
+/// The step that approves stored change `id`, which is in `state`.
+fn approve_first(id: &str, state: &str) -> String {
+    let approve = format!("goodflows change move {id} ready_for_agent");
+    if state == "abandoned" {
+        format!("approve the change first: move it back with goodflows change move {id} backlog, then {approve}")
+    } else {
+        format!("approve the change first with {approve}")
+    }
+}
+
+/// Replaces the server's refusal of `cr open --change` for its stored
+/// change with what to do next; any other failure stays as it is.
+fn refused_link(error: anyhow::Error, change: Option<&str>) -> anyhow::Error {
+    let (Some(id), Some(http)) = (change, error.downcast_ref::<HttpError>()) else {
+        return error;
+    };
+    let errors = &http.body["errors"];
+    let message = match (http.status, errors["error"].as_str()) {
+        (409, Some("change_not_approved")) => format!(
+            "cr open failed: change {id} is {}, so no one has approved it and no change request was opened; {}, then run cr open again",
+            quoted(&errors["state"]),
+            approve_first(id, errors["state"].as_str().unwrap_or_default())
+        ),
+        (409, Some("change_done")) => format!(
+            "cr open failed: change {id} is done, which is final, so no change request was opened; for further work create a new change with a new id (goodflows change new <id>)"
+        ),
+        (404, Some("change_not_found")) => format!(
+            "cr open failed: the project has no stored change {id}, so no change request was opened; push it with goodflows change push {id}, approve it with goodflows change move {id} ready_for_agent, then run cr open again"
+        ),
+        _ => return error,
+    };
+    anyhow!(message)
+}
+
 async fn open(
     ctx: &Ctx<'_>,
     claims_file: Option<&Path>,
@@ -2088,7 +2169,11 @@ async fn open(
             if let Some(target) = target {
                 body["target_branch"] = json!(target);
             }
-            let response = ctx.api.post(&["change-requests"], Body::Json(body)).await?;
+            let response = ctx
+                .api
+                .post(&["change-requests"], Body::Json(body))
+                .await
+                .map_err(|error| refused_link(error, change_id))?;
             (data(response, "open")?, true)
         }
     };
@@ -2260,14 +2345,25 @@ async fn scenarios(ctx: &Ctx<'_>, command: &ScenariosCommand) -> Result<u8> {
             }
             let sections = markdown::sections(&text, &set.ids, &shown)?;
             let digest = markdown::sha256_hex(text.as_bytes());
-            let number = ctx.number(*pick).await?;
+            // An intent set asks for the change's approval when the change
+            // request links a change (D10); a diff set never does.
+            let (number, approval) = if set.source == "intent" {
+                let cr = ctx.picked(*pick).await?;
+                (number_of(&cr)?, cr["change_id"].is_string())
+            } else {
+                (ctx.number(*pick).await?, false)
+            };
+            let mut request = json!({"content": text, "sections": sections});
+            if approval {
+                request["approval"] = json!("change");
+            }
             let (status, body) = ctx
                 .api
                 .send(
                     Method::POST,
                     &["change-requests", &number.to_string(), "scenario-sets"],
                     &[],
-                    Body::Json(json!({"content": text, "sections": sections})),
+                    Body::Json(request),
                 )
                 .await?;
             let version = data(body, "scenarios upload")?;
@@ -2277,7 +2373,7 @@ async fn scenarios(ctx: &Ctx<'_>, command: &ScenariosCommand) -> Result<u8> {
                     version["digest"]
                 );
             }
-            ctx.emit(json!({
+            let mut event = json!({
                 "type": "scenario_set",
                 "number": number,
                 "file": shown,
@@ -2287,8 +2383,11 @@ async fn scenarios(ctx: &Ctx<'_>, command: &ScenariosCommand) -> Result<u8> {
                 "version": version["version"],
                 "duplicate": status == 200,
                 "stored": version,
-            }))
-            .await?;
+            });
+            if approval {
+                event["change_approval"] = version["change_approval"].clone();
+            }
+            ctx.emit(event).await?;
             Ok(0)
         }
         ScenariosCommand::List { pick, source } => {

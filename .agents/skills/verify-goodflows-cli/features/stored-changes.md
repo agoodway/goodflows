@@ -16,8 +16,8 @@ An agent shares a planned goodflows change before anyone opens a branch for it: 
 
 ## Sub-features
 
-- `change-push` refuses a stray file or an invalid change, finds an archived directory, sends commit, branch and dirty, keeps an identical push as `unchanged`, and names the `replaced_version`.
-- `change-list` follows every page past the server's 200-row page, filters with `--status`, and shows each row's linked change request numbers, `-` when the row has none.
+- `change-push` refuses a stray file or a change.md that is not `goodflows-change/2` for its id (other validation errors no longer stop it), finds an archived directory, sends commit, branch and dirty, keeps an identical push as `unchanged`, and names the `replaced_version`.
+- `change-list` follows every page past the server's 200-row page, filters with `--state`, `--assignee`, `--tag` and `--priority`, sorts with `--sort`, and shows each row's linked change request numbers, `-` when the row has none.
 - `change-show` prints the latest version, `--version N`, one `--file`, and the linked change requests.
 - `change-versions` lists the history newest first and marks the latest.
 - `change-pull` writes a version into a fresh directory, refuses over differing local files, replaces them with `--force`, takes `--version`, refuses an archived change, and leaves the directory as it was when the write fails.
@@ -33,7 +33,7 @@ An agent shares a planned goodflows change before anyone opens a branch for it: 
 
 Preconditions: the baseline, on a goodflows_web that has the stored-changes routes: `$C api openapi GET /api/v1/openapi` lists `/api/v1/projects/{project}/changes` under `.paths`. Let `A=$GF_CHECKOUT/goodflows/changes/add-login` and `snap() { (cd $A && find . -type f | sort | xargs sha256sum); }`.
 
-- **Write the change.** Write `$A/change.md`, `$A/specs/auth/spec.md` and `$A/qa-scenarios.md` below, then `$C git add goodflows && $C git commit -qm 'plan add-login'`. `$C cli validate change validate add-login` exits `0`.
+- **Write the change.** Write `$A/change.md`, `$A/specs/auth/spec.md` and `$A/qa-scenarios.md` below, then `$C git add goodflows && $C git commit -qm 'plan add-login'`. `$C cli validate change validate add-login --local` exits `0`.
 
   ```markdown
   ---

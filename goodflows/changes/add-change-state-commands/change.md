@@ -198,6 +198,30 @@ decisions:
     by: agent
     why: "Counting code points would refuse notes with emoji or combining marks that the server accepts"
     rejected: ["code points", "bytes"]
+  - id: D31
+    question: How does cr reopen name the change when the server refuses it with change_not_approved?
+    answer: "The reopen refusal carries the change's state but not its id, so cr reopen reads the change request once (GET .../change-requests/<n>) after the refusal and names the change_id it links; when that read fails, the message names the state without the id. Nothing else is sent"
+    by: agent
+    why: "Found while building: the requirement says the rewrite names the change, and goodflows_web's ChangeRequestLinkConflictResponse has only error, state and detail"
+    rejected: ["parse the id out of the server's detail text"]
+  - id: D32
+    question: How does cr scenarios upload learn whether the change request links a change?
+    answer: "For an intent set it reads the change request's change_id: from the listing of the current branch's draft or open change requests when the change request is picked from the branch, which adds no request, else with one GET .../change-requests/<n> before the upload. A diff set reads nothing more. The scenario_set event carries change_approval exactly when approval was sent, null when the server's answer has none; the text adds one line, naming the reason and a next step, only when recorded is false"
+    by: agent
+    why: "Found while building: the requirement sends approval only when the change request has a change_id, and the upload route's request and answer do not carry it, so with --number the CLI must read the change request first"
+    rejected: ["send approval on every intent upload and let the server refuse it", "read the change request even when the branch listing already has it"]
+  - id: D33
+    question: What else does the agents guide say about this change's commands?
+    answer: "Besides the board, its moves and the new commands, the guide documents the rewritten refusals in its conflicts table (change_not_approved, change_done and change_not_found on cr open --change, change_not_approved on cr reopen, and the move refusals of D11 plus version_conflict), that cr open --change needs the change in ready_for_agent or later, that an intent upload to a linked change request sends approval change and that change_approval with recorded false means the set still needs approval, that change validate without --local and change archive without --local validate through the server, and that only change validate --local reads no config"
+    by: agent
+    why: "Found while building: the requirement names the board and the commands but not the refusals, the intent set's approval or the archive and validate corrections, and the guide said change validate read no config and described archive's old offline checks, which this change made false"
+    rejected: ["leave the conflicts table and the archive text as they were"]
+  - id: D34
+    question: Which requirements name the local checks change validate runs before it asks the server?
+    answer: "change push reads one change directory and push refuses files with conflict markers. A change file with a conflict marker is that change's error, reported as --local reports it, and validate sends nothing for that change"
+    by: agent
+    why: "Found while building: validate reads each change the way push does, and push refuses conflict markers under its own requirement, so the text named only part of the checks D27 lists"
+    rejected: ["send files with conflict markers to the server"]
 links:
   threads: ["https://ampcode.com/threads/T-01a247d3-57a7-72de-aed3-6517c67221e3"]
 left_to_builder:
