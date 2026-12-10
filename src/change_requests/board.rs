@@ -464,7 +464,7 @@ async fn snapshot(api: &Api, git: &Git, commit: &str) -> Result<Value> {
         let text = String::from_utf8(bytes).ok().filter(|t| !t.contains('\0'));
         let Some(text) = text else {
             bail!(
-                "{command} failed: {} at {} is not UTF-8 text or holds U+0000, which the server cannot store, so nothing was sent; fix the file on the default branch, or pass --no-fetch to use the server's current snapshot",
+                "{command} failed: {} at {} is not UTF-8 text or holds U+0000, which the server cannot store, so nothing was sent; fix the file on the default branch",
                 visible(path),
                 &commit[..commit.len().min(12)]
             );
@@ -660,7 +660,7 @@ async fn validate_one(api: &Api, top: &std::path::Path, id: &str) -> Result<(Val
                     changes::validation(id, refused_files(http, &sent), Vec::new()),
                     true,
                 )),
-                Some(http) if http.status != 503 => Err(error),
+                Some(http) if http.status < 500 => Err(error),
                 _ if api.cancel().borrow().is_some() => Err(error),
                 _ => Ok((
                     only(format!(

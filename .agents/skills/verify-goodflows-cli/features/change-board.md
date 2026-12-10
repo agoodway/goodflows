@@ -39,7 +39,7 @@ Preconditions:
 - **Moves.** `$C cli moves change moves add-login --json` exits `0` with `.moves` newest first: the start, the approval with `version` `1` and note `Looks right`, the move to `ready_for_human`, and the creation from null to `backlog`.
 - **Specs push.** `$C cli specs change specs push --json` exits `0` with `.unchanged` true. `git remote set-url origin /nonexistent`; `$C cli specs-fail change specs push` exits `1` naming the fetch and `--no-fetch`; restore `origin`.
 - **Validate through the server.** `$C cli validate change validate add-login --json` exits `0` with `.type` `change_validation`, `.schema_version` `2` and `.files[0].errors` `[]`; the server log shows one `POST …/changes/validate`. `$C cli validate-local change validate add-login --local --json` exits `0` with no request in the server log.
-- **Archive through the server.** `$C cli verified change verified add-login`, then `$C cli archive change archive add-login` exits `0`; the server log shows `POST …/changes/validate` before the directory moves to `goodflows/changes/archive/`.
+- **Archive through the server.** The launch's scratch checkout has no `origin/HEAD`, which `change verified` takes as its default `--base`, so run `$C git remote set-head origin main` first. Then `$C cli verified change verified add-login`, then `$C cli archive change archive add-login` exits `0`; the server log shows `POST …/changes/validate` before the directory moves to `goodflows/changes/archive/`.
 
 ## Gotchas
 

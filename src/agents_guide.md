@@ -206,9 +206,11 @@ to the server, at most 4 changes at once, reporting them in id order. It
 reads the config's `[reporting]` project, URL and key. Without a config it
 exits `2`, and without `[reporting]`, the URL or the key it exits `1`;
 both errors name `--local`. A `503` still answered after its retries,
-or a request that failed, reports that change as not validated, with one
-error naming `--local`, and keeps the other results. It never falls back
-to the offline checks by itself. `--no-fetch` skips the upload and
+any other `5xx`, or a request that failed in transport reports that
+change as not validated, with one error naming `--local`, and keeps the
+other results. A `401`, `403` or `404` stops the command with exit `1`
+and no `change_validation` event. It never falls back to the offline
+checks by itself. `--no-fetch` skips the upload and
 validates against the server's current snapshot. `change validate
 --local` runs the offline checks against this checkout's
 `goodflows/specs/`, sends no request, and needs no config or key. With

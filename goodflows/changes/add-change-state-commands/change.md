@@ -182,15 +182,15 @@ decisions:
     rejected: ["only the format and links checks"]
   - id: D28
     question: What if one change of many cannot be validated?
-    answer: "A change still answered 503 after its retries, or whose request failed in transport, is reported in change_validation as not validated, with one error with path null saying so and naming --local; the other results are kept and the command exits 1"
+    answer: "A change still answered 503 after its retries, answered any other 5xx, or whose request failed in transport, is reported in change_validation as not validated, with one error with path null saying so and naming --local; the other results are kept and the command exits 1. A 401, 403 or 404 stops the command with exit 1 and no change_validation event"
     by: agent
-    why: "One failed request must not throw away 49 finished results or change the event type"
+    why: "One failed request must not throw away 49 finished results or change the event type. Changed by D38: the answer first named only 503 and transport failures, so a 500, 502 or 504 stopped the whole run"
     rejected: ["one error event for the whole run"]
   - id: D29
     question: What does the CLI do with a spec file the server could not store?
-    answer: "A spec file at the commit that is not UTF-8 or holds U+0000 exits 1 naming the file and saying --no-fetch uses the server's current snapshot, sending nothing. Every other refusal is the server's 422, as D15 says"
+    answer: "A spec file at the commit that is not UTF-8 or holds U+0000 exits 1 naming the file, sending nothing. change specs push says to fix the file on the default branch; the automatic upload before validate, move and archive also says --no-fetch uses the server's current snapshot. Every other refusal is the server's 422, as D15 says"
     by: agent
-    why: "Such a file cannot be sent as JSON text at all, and the error must point past the block"
+    why: "Such a file cannot be sent as JSON text at all, and the error must point past the block. Changed by D36: the answer first gave the --no-fetch advice to change specs push too, where --no-fetch reads this checkout's copy of the default branch and never uses the server's snapshot"
     rejected: []
   - id: D30
     question: How is a note's 4,000-character limit counted?
@@ -222,6 +222,36 @@ decisions:
     by: agent
     why: "Found while building: validate reads each change the way push does, and push refuses conflict markers under its own requirement, so the text named only part of the checks D27 lists"
     rejected: ["send files with conflict markers to the server"]
+  - id: D35
+    question: Does the approving move's sync check send anything?
+    answer: "When the sync check fails, the move sends no move or upload. It reads the change once (GET .../changes/<id>) to learn its latest version, which tells behind or diverged from synced"
+    by: user
+    why: "tbrewer accepted the recommendation (build question 1)"
+    rejected: []
+  - id: D36
+    question: What else does change specs push say about the default branch and the files it reads?
+    answer: "A project whose default_branch the server does not name, or that is not a valid branch name, exits 1 and sends nothing, saying to correct it on the server. The snapshot skips goodflows/specs/<capability>/spec.md paths whose capability is not a name change validate accepts. For a spec file that is not UTF-8 or holds U+0000, change specs push says to fix the file on the default branch and does not name --no-fetch; validate, move and archive keep the --no-fetch advice"
+    by: user
+    why: "tbrewer accepted the recommendation (build question 2)"
+    rejected: []
+  - id: D37
+    question: How does change set read --tags?
+    answer: "It trims each name and drops empty names"
+    by: user
+    why: "tbrewer accepted the recommendation (build question 3)"
+    rejected: []
+  - id: D38
+    question: Which failed validations keep the other changes' results?
+    answer: "Any 5xx from POST .../changes/validate for one change, after the 503 retries for a 503, reports that change as not validated, with one error with path null naming --local, keeps the other results and exits 1. A 401, 403 or 404 stops the command with exit 1 and no change_validation event"
+    by: user
+    why: "tbrewer accepted the recommendation (build question 5)"
+    rejected: []
+  - id: D39
+    question: What does --no-fetch together with --local do?
+    answer: "It exits 2 and sends nothing. The automatic upload stays last-writer-wins, and the next command the server checks against the specs uploads the newest tip again"
+    by: user
+    why: "tbrewer accepted the recommendation (build question 6)"
+    rejected: []
 links:
   threads: ["https://ampcode.com/threads/T-01a247d3-57a7-72de-aed3-6517c67221e3"]
 left_to_builder:

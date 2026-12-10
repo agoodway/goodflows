@@ -255,6 +255,8 @@ struct State {
     validate_replies: VecDeque<(u16, Option<String>, Value)>,
     /// Change ids whose every validation answers `503` with `retry-after: 0`.
     validate_busy: BTreeSet<String>,
+    /// Change ids whose every validation answers the given status.
+    validate_status: BTreeMap<String, u16>,
 }
 
 type Shared = Arc<Mutex<State>>;
@@ -1142,6 +1144,15 @@ fn store(state: Shared, page: usize) -> Mock {
                     let headers = vec![("retry-after".into(), "0".into())];
                     let body = json!({"errors": {"detail": "busy"}}).to_string();
                     return Reply::Status(503, headers, body);
+                }
+                if let Some(status) = state
+                    .validate_status
+                    .iter()
+                    .find(|(id, _)| text.contains(&format!("\nid: {id}\n")))
+                    .map(|(_, status)| *status)
+                {
+                    let body = json!({"errors": {"detail": "refused"}}).to_string();
+                    return Reply::Status(status, Vec::new(), body);
                 }
                 if let Some((status, retry, body)) = state.validate_replies.pop_front() {
                     let headers = retry
@@ -7567,6 +7578,24 @@ fn specs_push_uploads_the_default_branchs_specs() {
             stderr(&output)
         );
         assert!(
+            stderr(&output).contains("fix the file on the default branch"),
+            "{}",
+            stderr(&output)
+        );
+        assert!(
+            !stderr(&output).contains("--no-fetch"),
+            "{}",
+            stderr(&output)
+        );
+        // The automatic upload still points past the block with --no-fetch.
+        let output = run(&p, &mock, &["change", "validate", "ghost"]);
+        assert_eq!(code(&output), 1, "{name}");
+        assert!(
+            stderr(&output).contains(&format!("goodflows/specs/{name}/spec.md")),
+            "{}",
+            stderr(&output)
+        );
+        assert!(
             stderr(&output).contains("--no-fetch"),
             "{}",
             stderr(&output)
@@ -8156,8 +8185,76 @@ fn validate_asks_the_server_and_local_works_offline() {
             "--local",
         ][..],
         &["change", "validate", "--local", "--no-fetch"],
+        &["change", "archive", "add-login", "--local", "--no-fetch"],
     ] {
         assert_eq!(code(&p.run(args)), 2, "{args:?}");
+    }
+}
+
+#[test]
+fn validate_reports_a_5xx_change_as_not_validated_and_stops_on_401() {
+    let p = checkout();
+    let _origin = with_origin(&p, &[]);
+    for id in ["add-login", "broken", "pics"] {
+        write_change(&p, id);
+    }
+    let state = fresh();
+    let mock = store(state.clone(), 50);
+
+    // A 502 for one change reports it as not validated, naming --local,
+    // without retrying it, and keeps the others' results.
+    state
+        .lock()
+        .unwrap()
+        .validate_status
+        .insert("broken".into(), 502);
+    let before = mock.requests().len();
+    let output = run(
+        &p,
+        &mock,
+        &[
+            "--json",
+            "change",
+            "validate",
+            "add-login",
+            "broken",
+            "pics",
+        ],
+    );
+    assert_eq!(code(&output), 1, "{}", stderr(&output));
+    let e = event(&output);
+    assert_eq!(e["type"], "change_validation", "{e}");
+    let files = e["files"].as_array().unwrap();
+    assert_eq!(files.len(), 3, "{e}");
+    assert_eq!(files[0]["ok"], true, "{e}");
+    assert_eq!(files[2]["ok"], true, "{e}");
+    let errors = files[1]["errors"].as_array().unwrap();
+    assert_eq!(errors.len(), 1, "{e}");
+    assert_eq!(errors[0]["path"], Value::Null);
+    let message = errors[0]["message"].as_str().unwrap();
+    assert!(message.contains("could not validate"), "{message}");
+    assert!(message.contains("--local"), "{message}");
+    assert_eq!(validations(&mock, before).len(), 3);
+
+    // A 401, 403 or 404 stops the command with exit 1 and no
+    // change_validation event.
+    for status in [401, 403, 404] {
+        state.lock().unwrap().validate_status = BTreeMap::from([("broken".into(), status)]);
+        let output = run(
+            &p,
+            &mock,
+            &[
+                "--json",
+                "change",
+                "validate",
+                "add-login",
+                "broken",
+                "pics",
+            ],
+        );
+        assert_eq!(code(&output), 1, "{status}: {}", stderr(&output));
+        let e = event(&output);
+        assert_eq!(e["type"], "error", "{status}: {e}");
     }
 }
 

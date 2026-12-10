@@ -193,7 +193,7 @@ Run these with the verify-goodflows-cli skill against a goodflows_web checkout w
 
 1. Create `draft-only` and run `cr open --change draft-only --title Draft`.
    - Expect: exit 1 naming `draft-only` and its state `backlog` and saying to approve the change first; no change request exists.
-2. On a branch for `add-login`, run `cr open --change add-login --title "Sign in"`, then `cr scenarios upload goodflows/changes/add-login/qa-scenarios.md --json`.
+2. Set the project policy's `scenarios.require_approved_intent` to true through `api` as setup. On a branch for `add-login`, run `cr open --change add-login --title "Sign in"`, then `cr scenarios upload goodflows/changes/add-login/qa-scenarios.md --json`.
    - Expect: the upload request carried `approval` `"change"`; exit 0 with `change_approval.recorded` true; `cr scenarios list` marks the version approved.
 3. Edit a scenario step in the file and upload it again.
    - Expect: exit 0 with `change_approval.recorded` false and `reason` `content_differs`, which the text output names.
@@ -216,5 +216,5 @@ Run these with the verify-goodflows-cli skill against a goodflows_web checkout w
 
 1. With `add-login` in `in_progress` from scenario 1, run `change verified add-login`, then `change archive add-login`.
    - Expect: exit 0; the server log shows a validation request for `add-login` before the directory moves to `goodflows/changes/archive/`.
-2. Write a valid, verified change `offline` by hand, remove the config's `[reporting]` block, and run `change archive offline --local`.
+2. Remove the config's `[reporting]` block, then write a valid change `offline` by hand, run `change verified offline`, and run `change archive offline --local`.
    - Expect: exit 0 with no request in the server log. Restore the config.
