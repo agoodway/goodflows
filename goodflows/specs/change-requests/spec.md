@@ -7,7 +7,7 @@ Defines the rules every change request, policy, feature index and events command
 ## Requirements
 
 ### Requirement: Commands use the reporting project, URL and key
-Every `cr`, `policy`, `features` and `events` command that talks to the server, and `change push`, `change list`, `change show`, `change pull`, `change versions`, `change delete`, `change status`, `change new` and `change archive` without `--local`, SHALL use the config's top-level `[reporting]` block, as `history` does: its `project`, the URL in the variable named by `url_env` and the key in the variable named by `token_env` (`GOODFLOWS_URL` and `GOODFLOWS_API_KEY` by default). Each request SHALL go to `/api/v1/projects/<project>/...` with each path segment escaped and the key sent as `Authorization: Bearer <key>`.
+Every `cr`, `policy`, `features` and `events` command that talks to the server, and `change push`, `change list`, `change show`, `change pull`, `change versions`, `change delete`, `change status`, `change new`, `change move`, `change set`, `change tags`, `change moves`, `change specs push`, and `change archive` and `change validate` without `--local`, SHALL use the config's top-level `[reporting]` block, as `history` does: its `project`, the URL in the variable named by `url_env` and the key in the variable named by `token_env` (`GOODFLOWS_URL` and `GOODFLOWS_API_KEY` by default). Each request SHALL go to `/api/v1/projects/<project>/...` with each path segment escaped and the key sent as `Authorization: Bearer <key>`.
 
 #### Scenario: Key and path
 - **WHEN** `[reporting]` names project `goodcases`, `GOODFLOWS_API_KEY` is `sk_test` and `goodflows cr ready -n 4` runs
@@ -101,7 +101,7 @@ A command MUST fail with exit code 1 and `<command> failed: timed out` after 3 s
 - **THEN** it exits 1 with `cr status failed: could not reach the server`
 
 ### Requirement: Known 409 conflicts are rewritten into next steps
-A `409` whose body's `errors` the command recognizes SHALL replace the generic message with one saying what to do; any other `409` SHALL keep the generic message. Git facts with `errors.detail` `Different Git facts are stored for this head and target` and claims with `Different claims are stored for this head` SHALL be rewritten, naming the first 12 characters of HEAD.
+A `409` whose body's `errors` the command recognizes SHALL replace the generic message with one saying what to do; any other `409` SHALL keep the generic message. Git facts with `errors.detail` `Different Git facts are stored for this head and target` and claims with `Different claims are stored for this head` SHALL be rewritten, naming the first 12 characters of HEAD. `cr open --change` or `cr reopen` answered with `errors.error` `change_not_approved` SHALL be rewritten to name the change and its state and say to approve the change first (for `cr reopen`, whose refusal names no change, after one read of the change request to learn the change it links), and `cr open --change` answered `change_done` SHALL be rewritten too. `cr open --change` answered `404` with `errors.error` `change_not_found` SHALL exit 1 with a message of its own.
 
 #### Scenario: Moved merge base
 - **WHEN** `cr claims --no-fetch` posts Git facts and gets `409` with `{"errors":{"detail":"Different Git facts are stored for this head and target"}}`
