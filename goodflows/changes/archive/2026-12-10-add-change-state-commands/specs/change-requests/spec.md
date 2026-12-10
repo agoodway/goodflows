@@ -13,8 +13,8 @@ Every `cr`, `policy`, `features` and `events` command that talks to the server, 
 - **THEN** the query string carries `source_branch=feat%2Flogin`
 
 ### Requirement: Known 409 conflicts are rewritten into next steps
-Refs: D11, D23
-A `409` whose body's `errors` the command recognizes SHALL replace the generic message with one saying what to do; any other `409` SHALL keep the generic message. Git facts with `errors.detail` `Different Git facts are stored for this head and target` and claims with `Different claims are stored for this head` SHALL be rewritten, naming the first 12 characters of HEAD. `cr open --change` or `cr reopen` answered with `errors.error` `change_not_approved` SHALL be rewritten to name the change and its state and say to approve the change first, and `cr open --change` answered `change_done` SHALL be rewritten too. `cr open --change` answered `404` with `errors.error` `change_not_found` SHALL exit 1 with a message of its own.
+Refs: D11, D23, D31
+A `409` whose body's `errors` the command recognizes SHALL replace the generic message with one saying what to do; any other `409` SHALL keep the generic message. Git facts with `errors.detail` `Different Git facts are stored for this head and target` and claims with `Different claims are stored for this head` SHALL be rewritten, naming the first 12 characters of HEAD. `cr open --change` or `cr reopen` answered with `errors.error` `change_not_approved` SHALL be rewritten to name the change and its state and say to approve the change first (for `cr reopen`, whose refusal names no change, after one read of the change request to learn the change it links), and `cr open --change` answered `change_done` SHALL be rewritten too. `cr open --change` answered `404` with `errors.error` `change_not_found` SHALL exit 1 with a message of its own.
 
 #### Scenario: Moved merge base
 - **WHEN** `cr claims --no-fetch` posts Git facts and gets `409` with `{"errors":{"detail":"Different Git facts are stored for this head and target"}}`

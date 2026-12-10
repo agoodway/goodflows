@@ -103,6 +103,11 @@ impl Api {
         &self.url_env
     }
 
+    /// The `[reporting]` project's slug.
+    pub fn project(&self) -> &str {
+        self.target.project()
+    }
+
     /// The command named in failures.
     pub fn command(&self) -> &str {
         &self.command

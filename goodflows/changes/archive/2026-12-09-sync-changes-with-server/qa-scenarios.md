@@ -197,7 +197,9 @@ Run these with the verify-goodflows-cli skill against a goodflows_web checkout w
 6. Run `change pull add-login --version 8` with a local edit.
    - Expect: exit 1 listing the edited file; nothing on disk changes.
 7. Undo the edit, commit the copy of version 9 on branch `old`, and switch back to the scenario's branch. Have the other writer push version 10 with base 9 changing the goals, run `change pull add-login`, then switch to `old` and run `change push add-login`.
-   - Expect: the push on `old` sends `base_version` 9 although the record names 10, gets `version_conflict` and exits 1 with `status` `merged`; `change.md` on `old` has version 10's goals; the server's latest stays version 10. Switch back to the scenario's branch.
+   - Expect: the push on `old` sends `base_version` 9 although the record names 10, gets `version_conflict` and exits 1 with `status` `merged`; `change.md` on `old` has version 10's goals; the server's latest stays version 10.
+8. Switch back to the scenario's branch and run `change pull add-login`.
+   - Expect: exit 0; the sync record names version 10 and was written on the scenario's branch.
 
 ### 5. Reads show state, title and approval (Must)
 
@@ -210,7 +212,7 @@ Run these with the verify-goodflows-cli skill against a goodflows_web checkout w
 4. Run `goodflows agents`.
    - Expect: the change section describes `goodflows-change/2`, says it has no `status`, and keeps the `links` rules.
 5. Unset `GOODFLOWS_API_KEY` and run `change status --json`.
-   - Expect: exit 2 with one `error` event, `schema_version` 1, naming the missing key; the server log shows no request.
+   - Expect: exit 1 with one `error` event, `schema_version` 1, naming the missing key; the server log shows no request.
 
 ### 6. Archive asks the server, delete removes the record (Must)
 
@@ -238,7 +240,7 @@ Run these with the verify-goodflows-cli skill against a goodflows_web checkout w
 
 ### 8. status stays fast over 50 changes (Must)
 
-1. Create and push 50 changes with `change new` and `change push`, then time `change status` with no id five times.
+1. Remove `goodflows/changes/local-only/` and `goodflows/changes/drop-me/`, the directories from scenarios 5 and 6 that the server does not list. Create and push 50 changes with `change new` and `change push`, then time `change status` with no id five times.
    - Expect: the median is under 2 seconds, and the server log shows one list request and no read of a single change per run.
 
 ### 9. An interrupted merge changes nothing (Should)

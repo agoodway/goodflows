@@ -7,7 +7,7 @@ Defines the rules every change request, policy, feature index and events command
 ## Requirements
 
 ### Requirement: Commands use the reporting project, URL and key
-Every `cr`, `policy`, `features` and `events` command that talks to the server, and `change push`, `change list`, `change show`, `change pull`, `change versions` and `change delete`, SHALL use the config's top-level `[reporting]` block, as `history` does: its `project`, the URL in the variable named by `url_env` and the key in the variable named by `token_env` (`GOODFLOWS_URL` and `GOODFLOWS_API_KEY` by default). Each request SHALL go to `/api/v1/projects/<project>/...` with each path segment escaped and the key sent as `Authorization: Bearer <key>`.
+Every `cr`, `policy`, `features` and `events` command that talks to the server, and `change push`, `change list`, `change show`, `change pull`, `change versions`, `change delete`, `change status`, `change new`, `change move`, `change set`, `change tags`, `change moves`, `change specs push`, and `change archive` and `change validate` without `--local`, SHALL use the config's top-level `[reporting]` block, as `history` does: its `project`, the URL in the variable named by `url_env` and the key in the variable named by `token_env` (`GOODFLOWS_URL` and `GOODFLOWS_API_KEY` by default). Each request SHALL go to `/api/v1/projects/<project>/...` with each path segment escaped and the key sent as `Authorization: Bearer <key>`.
 
 #### Scenario: Key and path
 - **WHEN** `[reporting]` names project `goodcases`, `GOODFLOWS_API_KEY` is `sk_test` and `goodflows cr ready -n 4` runs
@@ -65,7 +65,7 @@ Without `--number`, a command MUST exit 1 with `branch <b> has no draft or open 
 - **THEN** it exits 1 and the message contains `(#3, #5)`
 
 ### Requirement: JSON output is one event
-With `--json`, a command SHALL print exactly one JSON object on one stdout line: its result event with `type` and `schema_version` `1`, or on failure an `error` event with `code` and `message`. Text output SHALL go to stdout for results and to stderr, prefixed `Error: `, for failures. Values from the server or a file SHALL be printed with control characters escaped.
+With `--json`, a command SHALL print exactly one JSON object on one stdout line: its result event with `type` and `schema_version` `1`, or the version a command's own capability gives, or on failure an `error` event with `code` and `message` and `schema_version` `1`. Text output SHALL go to stdout for results and to stderr, prefixed `Error: `, for failures. Values from the server or a file SHALL be printed with control characters escaped.
 
 #### Scenario: Failure as JSON
 - **WHEN** `goodflows --json cr status -n 3` cannot reach the server
@@ -101,7 +101,7 @@ A command MUST fail with exit code 1 and `<command> failed: timed out` after 3 s
 - **THEN** it exits 1 with `cr status failed: could not reach the server`
 
 ### Requirement: Known 409 conflicts are rewritten into next steps
-A `409` whose body's `errors` the command recognizes SHALL replace the generic message with one saying what to do; any other `409` SHALL keep the generic message. Git facts with `errors.detail` `Different Git facts are stored for this head and target` and claims with `Different claims are stored for this head` SHALL be rewritten, naming the first 12 characters of HEAD.
+A `409` whose body's `errors` the command recognizes SHALL replace the generic message with one saying what to do; any other `409` SHALL keep the generic message. Git facts with `errors.detail` `Different Git facts are stored for this head and target` and claims with `Different claims are stored for this head` SHALL be rewritten, naming the first 12 characters of HEAD. `cr open --change` or `cr reopen` answered with `errors.error` `change_not_approved` SHALL be rewritten to name the change and its state and say to approve the change first (for `cr reopen`, whose refusal names no change, after one read of the change request to learn the change it links), and `cr open --change` answered `change_done` SHALL be rewritten too. `cr open --change` answered `404` with `errors.error` `change_not_found` SHALL exit 1 with a message of its own.
 
 #### Scenario: Moved merge base
 - **WHEN** `cr claims --no-fetch` posts Git facts and gets `409` with `{"errors":{"detail":"Different Git facts are stored for this head and target"}}`
@@ -367,18 +367,18 @@ With `--timeout <secs>`, `cr wait` SHALL never sleep past the deadline, and when
 - **THEN** it sends `PUT .../change-requests/42/parent` with body `{"number": 41}`
 
 ### Requirement: cr validate checks files without a server or config
-`cr validate [<path>...]` SHALL send no request and need neither an API key nor `goodflows.toml`. It SHALL print `cr_validation` with `ok` and one entry per path: `file`, `kind` (`claims`, `scenario_set`, `verify_run` or `unknown`), `ok`, `errors` and `warnings`, and exit 1 when any file has errors, else 0.
+`cr validate [<path>...]` SHALL send no request and need neither an API key nor `goodflows.toml`. It SHALL print `cr_validation` with `ok` and one entry per path: `file`, `kind` (`claims`, `scenario_set`, `verify_run`, `change_summary` or `unknown`), `ok`, `errors` and `warnings`, and exit 1 when any file has errors, else 0.
 
 #### Scenario: Text summary
 - **WHEN** `cr validate n.txt` checks a file without front matter
-- **THEN** it prints `failed n.txt (unknown)`, `  error: n.txt: the front matter's format must be change-claims/2, qa-scenarios/2 or verify-run-notes/1`, `1 checked: 0 ok, 1 failed` and exits 1
+- **THEN** it prints `failed n.txt (unknown)`, `  error: n.txt: the front matter's format must be change-claims/2, qa-scenarios/2, verify-run-notes/1 or goodflows-change-summary/1`, `1 checked: 0 ok, 1 failed` and exits 1
 
 ### Requirement: cr validate finds the checkout's files
-Without paths, `cr validate` SHALL check the branch's claims file and diff set when they exist, each `openspec/changes/<change>/qa-scenarios.md` except under `archive`, and each `.verify/<app>/<run-id>/` folder holding `run.md`, in that order with sorted directories, shown relative to the working directory. With none found it MUST exit 1 with `found no change request files (...); pass the files to check`.
+Without paths, `cr validate` SHALL check the branch's claims file and diff set when they exist, each `goodflows/changes/<change>/qa-scenarios.md` except under `archive`, each `.verify/<app>/<run-id>/` folder holding `run.md`, and each `goodflows/changes/archive/<date>-<id>.md` summary file, in that order with sorted directories, shown relative to the working directory. With none found it MUST exit 1 with `found no change request files (...); pass the files to check`.
 
 #### Scenario: Default discovery
-- **WHEN** the branch `feat/login` has a claims file and `openspec/changes/add-login/qa-scenarios.md` exists
-- **THEN** `files[0].file` is `.goodflows/change-requests/feat/login/cr.md` and `files[1].file` is `openspec/changes/add-login/qa-scenarios.md`
+- **WHEN** the branch `feat/login` has a claims file and `goodflows/changes/add-login/qa-scenarios.md` exists
+- **THEN** `files[0].file` is `.goodflows/change-requests/feat/login/cr.md` and `files[1].file` is `goodflows/changes/add-login/qa-scenarios.md`
 
 ### Requirement: cr validate picks each file's kind
 A directory SHALL be a run folder when it holds `run.md`, else an error `<dir> is a directory without run.md; ...`. A file's kind SHALL come from its front matter `format`, else its name (`cr.md`, a name ending `scenarios.md`, `run.md`). A file in a `verify-*/features` directory SHALL fail with `<file> is a feature file; check it with goodflows features validate`. An unreadable file SHALL report `could not read <file>: ...`.
@@ -414,3 +414,6 @@ When a command that uses the change request API client gets `401` from the GoodF
 
 ### Requirement: Older servers that refuse blob
 When the server answers `422` and every error in `errors` is `has an unknown field` on a file entry key, which the server writes as `diff.files[<i>]` or `commits[<i>].changed_files[<j>]` with decimal indexes, or on `diff` while the document has `diff.patch_id`, and at least one is on a file entry key, the CLI SHALL remove `blob` from every file entry, and `diff.patch_id` when `diff` was named, and send the same body once more with nothing else changed, printing nothing about `blob`. The `diff.patch_id` fallback SHALL still apply to the next answer, so one report SHALL send at most three requests to the git-facts route. A `422` whose `errors` hold any error other than these SHALL NOT get this retry; the `diff.patch_id` fallback still applies to it as "Git facts describe HEAD against the target" says. A `413` SHALL NOT be retried.
+
+### Requirement: Change request dependencies leave out changes archived as summaries
+When `cr open` and `cr push` set a change request's dependencies from its change's `depends_on`, they SHALL leave out every change archived at the head, reading each entry of `goodflows/changes/archive/` named `YYYY-MM-DD-<change id>` as a directory or with `.md` as that change id, and counting an id once.

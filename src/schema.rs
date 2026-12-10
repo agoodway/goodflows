@@ -4,7 +4,7 @@
 //! comes from the constants its parsers use; rules only the server checks
 //! are stated as prose.
 
-use crate::change_requests::{markdown, verify_run, POLICY_FORMAT};
+use crate::change_requests::{markdown, summary, verify_run, POLICY_FORMAT};
 use crate::output::Output;
 use anyhow::Result;
 use serde_json::json;
@@ -59,7 +59,7 @@ struct Format {
     syntax: &'static str,
 }
 
-const FORMATS: [Format; 5] = [
+const FORMATS: [Format; 6] = [
     Format {
         format: markdown::SET_FORMAT,
         file: "a QA scenario set: goodflows/changes/<id>/qa-scenarios.md (intent) or .goodflows/change-requests/<branch>/qa-scenarios.md (diff)",
@@ -94,6 +94,13 @@ const FORMATS: [Format; 5] = [
         validate: "goodflows policy set <file> (the server checks it and stores a version only when it passes)",
         sources: &[],
         syntax: "toml",
+    },
+    Format {
+        format: summary::FORMAT,
+        file: "an archived change's summary, goodflows/changes/archive/<date>-<id>.md",
+        validate: "goodflows cr validate <file>",
+        sources: &[],
+        syntax: "markdown",
     },
 ];
 
@@ -201,6 +208,7 @@ fn schema(format: &str, source: Option<Source>) -> Schema {
         (verify_run::NOTES_FORMAT, _) => run_notes(),
         (markdown::CLAIMS_FORMAT, _) => claims(),
         (POLICY_FORMAT, _) => review_policy(),
+        (summary::FORMAT, _) => change_summary(),
         _ => feature_file(),
     }
 }
@@ -586,6 +594,57 @@ Left open: [each remaining risk, or None found.]
         "Commit first: the claims describe a clean working tree at head. After every new commit, set head again and recheck every claim.",
         "While cr is null, goodflows cr open --claims <file> creates the change request and fills in cr. Once cr holds a number, goodflows cr claims <file> updates it.",
         "goodflows cr validate fails on format, cr, head and the question and decision ids, and warns about missing or unknown keys, door, proof, ran facts without evidence and recommendations outside their options. Fix every warning too. The server checks the rest on upload, such as head and decision paths against the change request, so a file that validates can still be refused.",
+    ]);
+    Schema {
+        template,
+        fields,
+        body,
+        handling,
+    }
+}
+
+fn change_summary() -> Schema {
+    let format = summary::FORMAT;
+    let template = format!(
+        r#"---
+format: {format}
+id: "[change id]"
+title: "[the change's title on the server]"
+project: "[reporting project]"
+version: 1
+archived_at: "[RFC 3339 UTC time the archived version was pushed]"
+capabilities: ["[capability]"]
+---
+
+Read the archived change with goodflows change show [change id] --version 1.
+"#
+    );
+    let fields = vec![
+        format!(
+            "Write exactly these keys: {}, and optionally links. Any other key is an error. Key order is not checked.",
+            summary::KEYS.join(", ")
+        ),
+        QUOTING.to_owned(),
+        format!("format: {format}."),
+        "id: the change id, 1 to 64 characters of a-z, 0-9 and -, starting with a letter or digit.".to_owned(),
+        format!(
+            "title: the change's title on the server, 1 to {} characters.",
+            summary::MAX_TITLE_CHARS
+        ),
+        "project: the [reporting] project the server holds the change in, 1 to 64 bytes matching [a-z0-9][a-z0-9_-]*.".to_owned(),
+        "version: the archived version the server stored, a whole number of at least 1, written bare.".to_owned(),
+        "archived_at: when the archived version was pushed, an RFC 3339 UTC time ending in Z, such as 2026-11-19T14:30:00Z.".to_owned(),
+        "capabilities: the capabilities the change's spec deltas touched, each a name such as change-requests or area/name (a-z, 0-9 and -); [] for none.".to_owned(),
+        "links: optional; copied from the change's change.md, under the rules goodflows change validate applies there: tickets, threads or both, each a nonempty list.".to_owned(),
+    ];
+    let body = vec![
+        FRONT_MATTER.to_owned(),
+        "The body is one line naming goodflows change show <id> --version <version>, with the same version as the front matter. Do not copy the change's text into it.".to_owned(),
+    ];
+    let handling = lines(&[
+        "goodflows change archive writes it at goodflows/changes/archive/<date>-<id>.md, <date> being the UTC date of archived_at, and deletes the change's directory; commit the summary.",
+        "goodflows cr validate reports an error for a summary under goodflows/changes/archive/ whose name is not <the date of archived_at>-<id>.md.",
+        "The server holds the archived change; read it with goodflows change show <id> --version <version>. Never edit a summary to change what was archived.",
     ]);
     Schema {
         template,

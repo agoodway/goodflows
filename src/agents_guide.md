@@ -43,7 +43,7 @@ match for a misspelled job.
 
 `goodflows list` and `goodflows list --workflows` show the names that exist.
 
-## Errors from `cr`, `features`, `policy` and `events`
+## Errors from `cr`, `features`, `policy`, `events` and stored `change` commands
 
 These commands have no codes of their own. Their `error` event has one of
 these codes:
@@ -51,7 +51,7 @@ these codes:
 | `code` | Exit | Meaning |
 |---|---|---|
 | `usage` | `2` | The arguments did not parse or do not go together, such as `--env cannot be used with cr commands`, `--state cannot be used with cr tasks done`, `--base` with `--no-fetch`, a `cr answer` value other than `approve`, `reject`, `request_change` or `choose`, `cr reapply` with no item id and no `--untouched`, with both, with more than 200 ids or with an id named twice, or `cr webhooks add` with stdin that is a terminal, empty, more than one non-empty line, not UTF-8, or longer than 64 KiB |
-| `missing_config`, `config_parse`, `config_invalid` | `2` | The config, as for a run. `cr validate` and `features validate` read no config |
+| `missing_config`, `config_parse`, `config_invalid` | `2` | The config, as for a run. `cr validate`, `features validate`, `change validate --local`, `change verified` and `change archive --local` read no config |
 | `runtime` | `1` | Everything else: no `[reporting]` block, `GOODFLOWS_URL` or `GOODFLOWS_API_KEY` unset, a file that fails its checks, a git failure, or an error from the server |
 
 `cr wait` exits `75` when `--timeout` passes before the verdict reaches a
@@ -61,11 +61,16 @@ such as `130`.
 A server error reads `<command> failed: <reason> (HTTP <status>): <body>`,
 such as `cr ready failed: forbidden (HTTP 403)` for a key without write
 access. In the errors of `cr webhooks add`, the webhook URL read from stdin
-reads `<webhook URL>` wherever the server's body quotes it. Nothing is retried, except the commit of `cr runs upload`, which
-retries a `503` five times. The CLI rewrites the server's conflicts below
-into a message that says what to do. Each one still has `code` `runtime`
-and exits `1`, so match the conflict in `message`, not `code`. Any other
-`409` keeps the generic message.
+reads `<webhook URL>` wherever the server's body quotes it. Nothing is
+retried, except two kinds of request. The commit of `cr runs upload`
+retries a `503` five times. A `change move`, each change's validation
+in `change validate`, and the archive push of `change archive` are sent again on a `503` with
+`retry-after`, up to 3 times, waiting the seconds it names and at most 10.
+The CLI rewrites the server's conflicts below, and the `404` and `403`
+the table names, into a message that says what to do. Each one still has
+`code` `runtime` and exits `1`, so match the conflict in `message`, not
+`code`. Any other `409`, and any other `404` or `403` of those commands,
+keeps the generic message.
 
 | Server conflict | Command | Next step |
 |---|---|---|
@@ -83,6 +88,16 @@ and exits `1`, so match the conflict in `message`, not `code`. Any other
 | The change request moved to another head | `cr answer` | Read `goodflows cr review` again and answer at the new head |
 | The change request moved to another head | `cr reapply` | Nothing was re-applied; read `goodflows cr review` again and re-apply or answer the items at the new head |
 | `previous_version` is not current | `policy set` | Another write landed first; read `goodflows policy get`, make the change again, and set it |
+| `change_not_approved` | `cr open --change` | The change is not `ready_for_agent` or later, so no one has approved it and nothing was opened; approve it with `goodflows change move <id> ready_for_agent` (from `abandoned`, move it to `backlog` first), then run `cr open` again |
+| `change_done` | `cr open --change` | The change is `done`, which is final, and nothing was opened; for more work, create a new change with a new id |
+| `change_not_found` (`404`) | `cr open --change` | The project has no stored change with that id, and nothing was opened; push it, approve it with `goodflows change move <id> ready_for_agent`, then run `cr open` again |
+| `change_not_approved` | `cr reopen` | The linked change is no longer approved, for example because a push sent it back to `ready_for_human`, so the change request stays closed; approve the change with `goodflows change move <id> ready_for_agent`, then reopen |
+| `transition_not_allowed` | `change move` | No one makes that move from the change's state, and nothing moved; the message names both states and what to do from there. A `done` change stays `done` |
+| `state_derived` | `change move` | Only the change requests make that move (into `in_review` or `done`, or from `in_review` back to `in_progress`); open, ready, merge or close the change request with `goodflows cr` instead |
+| `change_request_active` | `change move` | Draft or open change requests, named in the message, link the change, so it was not abandoned; close them with `goodflows cr close -n <number>` first |
+| `approver_forbidden` (`403`) | `change move` | The project's `scenarios.approver` does not let this key's member approve the change, so it was not moved; ask a member the policy allows to run `goodflows change move <id> ready_for_agent` |
+| `change_invalid` | `change move` | The server validated the latest version against the project's specs snapshot and found errors, which the message lists with their files; the change stays where it was; fix them, push, and move it again |
+| `version_conflict` | `change move` | A newer version exists, and the message names it; nothing was approved; read it with `goodflows change pull <id>`, then approve it |
 
 `cr reapply` is all or nothing. A `422` that refuses some items fails
 with exit `1`, says nothing was re-applied and names each refused id
@@ -124,8 +139,9 @@ or read without `-n` and keep only change request N's events.
 goodflows owns the formats of the files it reads: scenario sets
 (`qa-scenarios/2`, intent or diff), a verify run's `run.md`
 (`verify-run-notes/1`), a change request's claims file (`change-claims/2`)
-a verify skill's feature files (`feature-file/1`), and a project's review
-policy (`review-policy/1`, TOML, checked by the server on `policy set`).
+a verify skill's feature files (`feature-file/1`), a project's review
+policy (`review-policy/1`, TOML, checked by the server on `policy set`), and
+an archived change's summary (`goodflows-change-summary/1`).
 `goodflows schema list` names them, with the file each applies to and its
 validator. Before writing one, run `goodflows schema show <format>`
 (`--source intent` or `--source diff` for a scenario set) and follow it
@@ -136,15 +152,15 @@ the same as one `schema` event with `template`, `fields`, `body`,
 `goodflows skills install` writes a block pointing at it into the
 project's `AGENTS.md`, and into `CLAUDE.md` for Claude Code.
 
-## Goodflows changes: `goodflows-change/1`
+## Goodflows changes: `goodflows-change/2`
 
 A change is planned before code in `goodflows/changes/<id>/` (`<id>` is
 1-64 characters of a-z, 0-9 and -) and linked with `cr open --change <id>`.
 It holds every decision the builder cannot make alone, and nothing else:
 
 - `change.md`: YAML front matter with these required keys, then prose (why,
-  context, the approaches considered). `format: goodflows-change/1`; `id`
-  (the directory name); `status` (`proposed`, `approved` or `archived`);
+  context, the approaches considered). `format: goodflows-change/2`; `id`
+  (the directory name);
   `size` (`small` or `project`); `door` (`one_way` or `two_way`);
   `capabilities` (the capability names it has deltas for); `depends_on`
   (change ids: this change is written against the specs as they leave
@@ -162,6 +178,14 @@ It holds every decision the builder cannot make alone, and nothing else:
   such as `007`, quoted or not. A thread is an `https` URL with no user
   name, query or fragment, already in normalized form (lowercase host, no
   default port, a path), listed once. `links` with no value is an error; leave the key out instead.
+  There is no `status` key: the GoodFlows server holds each change, and
+  the server's state is the change's status, such as `backlog`,
+  `ready_for_agent`, `in_progress` or `done`, along with the version a
+  person approved. `change status` and `change show` print both.
+  `change validate` and `change push` refuse a `status` key, and a
+  `format` other than `goodflows-change/2`, with `drop status and set
+  format: goodflows-change/2`. Archived directories
+  keep the format they were archived with.
 - `specs/<capability>/spec.md`: a delta with `## ADDED Requirements`,
   `## MODIFIED Requirements`, `## REMOVED Requirements` (each holding
   `### Requirement: <name>` blocks) and `## RENAMED Requirements` (pairs of
@@ -173,15 +197,41 @@ It holds every decision the builder cannot make alone, and nothing else:
   Each scenario's `covers` lists `{capability, requirement}` plus either
   `scenario: <spec scenario name>` or `implied: true`.
 
-`goodflows change validate [<id>...]` exits `1` when a change has an error:
-a wrong or unknown front matter field, an `id` that is not the directory
-name, a duplicate id, a requirement without `Refs:` or citing an unknown
+`goodflows change validate [<id>...]` exits `1` when a change has an
+error, and `0` when it has only warnings. It checks every active change
+when no id is given. Without `--local` it asks the server, whose gates
+give the same answer: it first uploads the project's specs snapshot, as
+`change specs push` does (below), then runs push's own checks on each
+change, sending nothing for a change that fails them, and sends the rest
+to the server, at most 4 changes at once, reporting them in id order. It
+reads the config's `[reporting]` project, URL and key. Without a config it
+exits `2`, and without `[reporting]`, the URL or the key it exits `1`;
+both errors name `--local`. A `503` still answered after its retries,
+any other `5xx`, or a request that failed in transport reports that
+change as not validated, with one error naming `--local`, and keeps the
+other results. A `401`, `403` or `404` stops the command with exit `1`
+and no `change_validation` event. It never falls back to the offline
+checks by itself. `--no-fetch` skips the upload and
+validates against the server's current snapshot. `change validate
+--local` runs the offline checks against this checkout's
+`goodflows/specs/`, sends no request, and needs no config or key. With
+`--json` both modes print `change_validation`, where each change's
+`errors` and `warnings` are `{path, message}` objects: `path` is the
+file relative to the change directory, or null for an error about no
+single file of the change. `errors_total` and `warnings_total` count them
+all, since the server lists at most 200 of each. The server checks the
+change against the project's specs snapshot, and its rules differ from
+the offline ones in places, such as `depends_on` and delta targets. The
+offline checks report a wrong or unknown front matter field, an `id`
+that is not the directory name, a duplicate id, a requirement without `Refs:` or citing an unknown
 id, a `by: user` decision no `Refs:` line cites, an added or modified
 requirement no Must scenario covers, a `covers` target that does not
 exist, a listed capability without a delta or a delta not listed, a
 MODIFIED, REMOVED or RENAMED target missing from
 `goodflows/specs/<capability>/spec.md`, an ADDED requirement it already
-has, a `depends_on` id that is neither an active change nor archived, a
+has, a `depends_on` id that is neither an active change nor archived (a
+`YYYY-MM-DD-<id>/` directory or `YYYY-MM-DD-<id>.md` summary under
+`goodflows/changes/archive/`), a
 `depends_on` cycle among active changes (named as a path, `a → b → a`),
 `TBD` or `TODO` anywhere outside `artifacts/`, an artifact path
 `change push` refuses, or a citation in the body of `qa-scenarios.md`
@@ -195,9 +245,34 @@ over-specification: more than 8 requirements in a `small` change or 20 in
 a `project`, more than 3 scenarios on one requirement, a `by: agent`
 decision or a goal no requirement cites, and an empty `left_to_builder`.
 
+`cr open --change <id>` needs the change in `ready_for_agent` or later:
+the server refuses an unapproved change with `change_not_approved`, a
+`done` one with `change_done` and an unknown id with `change_not_found`,
+and the CLI turns each into a next step (see the conflicts table).
+`cr reopen` of a change request whose change is no longer approved fails
+with `change_not_approved` the same way.
+
+`cr scenarios upload` of an intent set to a change request that links a
+change sends `approval: "change"`, which asks the server to credit the
+change's approval to the set: when the file is, byte for byte, the
+`qa-scenarios.md` of the version the approving move named, the set is
+approved with no second step. A diff set, or an upload to a change
+request with no linked change, never sends it. With `approval` sent, the
+`scenario_set` event carries `change_approval` as the server answers it
+(null when the answer has none). `change_approval` with `recorded` false
+means the server stored the set but did not approve it. The upload still
+exits `0`, and the text output names the `reason` with a next step:
+`content_differs` (the file is not that version's `qa-scenarios.md`;
+upload that file, or push the change and approve it again),
+`no_approved_change_version` (approve the change first),
+`digest_rejected` (upload a revised set) or `approver_forbidden`
+(`scenarios.approver` no longer allows the change's approver). In each
+case the set still needs approval: run `goodflows cr scenarios approve`,
+or fix the cause and upload again.
+
 `cr open --change <id>` and every `cr push` read `depends_on` from the
 linked change's `change.md` in the commit they report, leave out changes
-archived in that commit, and set the change request's dependencies with
+archived in that commit (as a dated directory or a summary), and set the change request's dependencies with
 `PUT .../dependencies` when the list differs from the stored one. The
 server keeps the change request `pending` (`dependency_not_merged`) until a
 change request linking each dependency merges. Nothing is sent when no
@@ -208,11 +283,11 @@ the text of requirements already in the delta where that text comes from
 `by: agent` decisions or `left_to_builder`, or says nothing about a
 behavior the code needs, without changing a goal or anti-goal; it records
 each edit as a `by: agent` decision whose `why` starts with "Found while
-building:" and keeps `status: approved`. Adding, removing or renaming a
+building:", and the change stays approved. Adding, removing or renaming a
 requirement, editing `qa-scenarios.md` (every added or modified
 requirement needs a Must scenario there), or changing what a `by: user`
-decision, a goal or an anti-goal says goes back to the user, and the
-change is `proposed` until they approve it again.
+decision, a goal or an anti-goal says goes back to the user, who approves
+the change again.
 
 `goodflows change verified <id> [--base <rev>]` runs once the code has been
 verified against the change. It writes
@@ -227,16 +302,203 @@ An existing file keeps its `open` list and its body, the verification
 summary; a new one starts with `open: []`. `change validate` checks the
 file's format when it exists.
 
-`goodflows change archive <id>` archives an `approved` change that
-validates, has no active dependency, and has a `verification.md` with
-nothing `open` whose delta hashes and changed files still match the
-checkout; otherwise it lists each mismatch. Archive in the change's
-branch, before it merges, so the merged code and `goodflows/specs/` agree.
-It applies RENAMED, REMOVED, MODIFIED and then ADDED
-requirements to `goodflows/specs/`, drops the `Refs:` lines, sets
-`status: archived` and moves the change to
-`goodflows/changes/archive/<UTC date>-<id>/`. On any problem it changes
-nothing. No `change` command needs an API key or `goodflows.toml`.
+`goodflows change archive <id>` archives a change that the server says is
+`in_progress` or `in_review`, or `done` with no archived version, that has
+no active dependency, and whose `verification.md` has nothing `open` and
+delta hashes and changed files that still match the checkout; otherwise
+it lists each mismatch. It first uploads the specs snapshot (unless
+`--no-fetch`). It also refuses when a delta does not merge into this
+checkout's `goodflows/specs/`, or a `depends_on` change is not archived
+in this checkout. It does not check whether the local copy is synced.
+Archive in the change's branch, before it merges, so the merged code and
+`goodflows/specs/` agree.
+
+It then sends `goodflows/changes/<id>/` as it is on disk, every file and
+artifact with `verification.md`, as an archive push based on the
+server's latest version, read just before sending. The server gates that
+push on its own validation; archive sends no separate validation
+request. The push is sent again on a `503` as a move is. A refusal exits
+`1`, names the reason and changes nothing: `version_conflict` (run
+archive again), `archive_not_allowed` with the change's state,
+`change_invalid` with each error and its file, or a `qa-scenarios.md`
+that is not the approved version's byte for byte. Only after the server
+stores the archived version does archive change the checkout. It applies
+RENAMED, REMOVED, MODIFIED and then ADDED requirements to
+`goodflows/specs/`, drops the `Refs:` lines, writes the summary
+`goodflows/changes/archive/<date>-<id>.md`, and deletes
+`goodflows/changes/<id>/` and `.goodflows/changes/<id>.json`. The
+summary is a `goodflows-change-summary/1` file (`goodflows schema show
+goodflows-change-summary/1`) whose front matter holds `format`, `id`,
+`title` (the server's), `project` (the `[reporting]` project), `version`
+(the archived version on the server), `archived_at` (that version's
+`pushed_at` in UTC, whose date is the file's `<date>`), `capabilities`
+(those the deltas touched) and `links` when `change.md` had them. Its
+body is one line naming `goodflows change show <id> --version <N>`. The
+repository keeps no other copy: read a summarized change's files with
+`goodflows change show <id> --version <N> [--file <path>]`. `cr validate`
+checks a summary, with kind `change_summary`, and with no paths checks
+every `<date>-<id>.md` under `goodflows/changes/archive/`; a summary
+there whose name is not `<archived_at date>-<id>.md` is an error.
+
+If archive stops after the server stored the archived version, run it
+again. When the directory matches the latest archived version, the rerun
+sends nothing and finishes the local step, counting a delta already
+merged as merged; an `abandoned` change exits `1`. When it differs and
+the change is `in_progress` or `in_review`, the rerun pushes a new
+archived version; in any other state it exits `1` naming the files that
+differ. Archive takes the change's sync lock and a checkout-wide archive
+lock, so a second archive of any change exits `1` until the first ends.
+An id that already has an archive entry, a summary or a dated directory,
+is refused in both modes, naming the entry, and nothing is sent.
+`--json` prints `change_archive` with `id`, `version`, `path` (the
+summary, or the directory with `--local`) and the merged `specs`.
+
+`change archive <id> --local` skips the server's state and runs the
+offline checks of `change validate --local` instead of the server's. It
+sends no request, needs no API key or `goodflows.toml`, as `change
+validate --local` and `change verified` do, writes no summary and moves
+the whole change to `goodflows/changes/archive/<UTC date>-<id>/`, with
+`version` null. On any problem it changes nothing.
+
+So an archived change has one of two shapes under
+`goodflows/changes/archive/`: a `<date>-<id>.md` summary from `change
+archive`, or a full `<date>-<id>/` directory from `change archive
+--local` and from archives made before summaries. Every reader counts
+both as the id `<id>`, once: the offline `depends_on` check, change
+request dependencies, the specs snapshot's archived ids, `change status`,
+and the refusals of `change pull` and `change new`.
+
+### Stored changes
+
+The GoodFlows server holds the authoritative copy of each change; the
+files in `goodflows/changes/<id>/` are a working copy. These commands use
+the config's `[reporting]` project, URL and key, as `cr` does:
+
+- `change new <id> --title <text>` creates the change on the server in
+  `backlog` and writes a template `change.md` and `qa-scenarios.md`, or,
+  when the directory already exists, leaves its files as they are.
+  `change_exists` exits `1` and writes nothing. An id archived in this
+  checkout is refused before any request.
+- `change push <id>` sends the files as a new version with the version
+  they came from. When someone else pushed a newer version, push merges
+  it into the local files three ways and exits `1` with `status` `merged`
+  or `conflicted`, pushing nothing; review the merge, resolve any
+  `<<<<<<< `, `=======` and `>>>>>>> ` lines, and push again. Push refuses
+  files that still hold those lines, and a change the server has not
+  created (run `change new`).
+- `change pull <id> [--version N] [--force]` writes a version into the
+  directory, merging local edits into a newer version; `--force` takes the
+  server's copy as it is. It refuses an id archived in this checkout,
+  even with `--force` or `--version`, before any request.
+- `change status [<id>]` prints each local change's sync state (`synced`,
+  `ahead`, `behind`, `diverged`, `untracked`, `unknown` or
+  `not_on_server`) with the server's state, title, assignee, validity
+  and approved version. An id with no directory and an archive entry
+  reports `archived`, with `local_version` null. It exits `0` whatever
+  the states are.
+- `change list` lists every stored change with its state, assignee,
+  priority and tags. `--state <a,b>`, `--assignee <email>|none`, `--tag
+  <a,b>` (every tag must match) and `--priority <a,b>` filter it, and
+  `--sort updated|rank|priority` orders it (default `updated`).
+- `change show <id>`, `change versions <id>` and `change delete <id>
+  --yes` read and delete stored changes. `change delete` exits `1` and
+  sends nothing when `goodflows/changes/archive/` holds a summary for the
+  id, since the summary would point at nothing.
+
+Push, pull and new keep `.goodflows/changes/<id>.json`, the version the
+copy came from and each file's SHA-256; do not edit it. A second command
+syncing the same change exits `1` until the first one ends. A merged or
+conflicted push and a conflicted pull print their result event, not an
+`error` event, and exit `1`; read `status` and `conflicted`.
+
+### The board
+
+A stored change is in one of seven states: `backlog`, `ready_for_human`,
+`ready_for_agent`, `in_progress`, `in_review`, `done` and `abandoned`. A
+person or agent makes these moves with `goodflows change move <id>
+<state> [--note <text>]`:
+
+| From | To |
+|---|---|
+| `backlog` | `ready_for_human` (once it has a version), `ready_for_agent`, `abandoned` |
+| `ready_for_human` | `backlog`, `ready_for_agent`, `abandoned` |
+| `ready_for_agent` | `backlog`, `ready_for_human`, `in_progress` (the start move), `abandoned` |
+| `in_progress`, `in_review` | `abandoned` |
+| `abandoned` | `backlog` |
+
+`change move` takes only `backlog`, `ready_for_human`, `ready_for_agent`,
+`in_progress` and `abandoned`; any other state exits `2`. Moving to the
+state the change is already in records nothing. The note is at most
+4,000 characters and holds no NUL, else the command exits `2` and sends
+nothing. The change requests that link a change drive it into
+`in_review` and `done`, and from `in_review` back to `in_progress`: the
+server sets `in_progress` while a draft or open change request needs an
+agent, `in_review` while one is open and waits on a person, `done` when
+one merges, and `ready_for_agent` again, keeping the approval, when they
+are all closed. A person's move to one of those states is refused with
+`state_derived`. `done` is final.
+
+Moving a change to `ready_for_agent` is the approval. The server records
+it only when the project's `scenarios.approver` policy (`any`,
+`other_member` or `admin`) allows the key's member, and under
+`other_member` the member who pushed the version may not approve it.
+The move names the version the local copy is synced to, so an agent
+never approves a version it has not read. It exits `1`, naming the sync
+state and sending no move, when the copy is `ahead`, `behind`,
+`diverged` or has no sync record; run `change pull` or `change push`
+first, or name the version with `--version <N>`. A `version_conflict`
+answer means a newer version exists. The server validates the latest
+version before the move from `backlog` to `ready_for_human` and before
+every approving move, and refuses one with errors as `change_invalid`.
+A push to a change in `ready_for_agent` sends it back to
+`ready_for_human` and clears the approval, so approve it again after
+the push.
+
+After the start move only an abandon or its change requests move it:
+the server refuses an ordinary push to a change in `in_progress`,
+`in_review`, `done` or `abandoned` (`change_locked`) and stores the
+build's final version when the change is archived. The server refuses to
+abandon a change while a draft or open change request links it
+(`change_request_active`). The conflicts table above lists every refusal
+with its next step. With `--json` the move prints `change_move` with the
+change's `state`, `title` and `approved_version`.
+
+The moves to `ready_for_human` and `ready_for_agent`, `change validate`
+and `change archive` (each without `--local`) first upload the project's
+specs snapshot, unless one read of the server's snapshot shows it
+already has the default branch's tip. A failed upload stops the command
+before it validates or moves, and its error names `--no-fetch`, which
+skips the upload and uses the server's current snapshot.
+
+- `goodflows change specs push` uploads that snapshot itself. It reads
+  the project's `default_branch` from the server, fetches it from
+  `origin` (unless `--no-fetch`), and uploads every
+  `goodflows/specs/<capability>/spec.md` at the tip of
+  `refs/remotes/origin/<default_branch>`, never the local branch or the
+  current branch, with the ids of the changes archived there. It exits
+  `1` and sends nothing without an `origin` remote, when the fetch fails,
+  or when a spec file is not UTF-8 or holds a NUL. `--json` prints
+  `change_specs_push` with `commit`, `files` and `unchanged`.
+- `goodflows change set <id>` edits work fields in one request, with one
+  or more of `--title <text>`, `--assignee <email>|none`, `--priority
+  none|low|medium|high|urgent`, `--tags a,b` (the full list; `--tags ""`
+  clears it) and `--before <id>` or `--after <id>` (its place in the
+  board order). It needs no move and leaves the approval as it is. An
+  unknown assignee, tag or neighbor exits `1` naming it. `--json` prints
+  `change_set`.
+- `goodflows change tags list`, `change tags create <name> [--color
+  <c>]`, `change tags edit <name> [--name <new>] [--color <c>]` and
+  `change tags delete <name> --yes` manage the project's tags, which
+  only label changes; create a tag before `change set --tags` uses it.
+  `--json` prints `change_tags`, `change_tag` and `change_tag_delete`.
+- `goodflows change moves <id>` lists every recorded move, newest first,
+  with its from and to states, cause, version, note, who made it and
+  when; a move a change request made names that change request. `--json`
+  prints `change_moves`.
+
+A move, and each change's validation, is sent again on a `503` with
+`retry-after`; field edits, tag commands and the snapshot upload are
+never retried.
 
 ## Read a failure
 
@@ -317,7 +579,14 @@ run keeps the newest 10 finished runs of that config and removes older ones.
 
 ## JSON
 
-`--json` prints JSON Lines on stdout; every event has `schema_version` 1.
+`--json` prints JSON Lines on stdout; every event has `schema_version` 1,
+except the stored change events (`change_push`, `change_list`,
+`change_show`, `change_pull`, `change_versions`, `change_delete`,
+`change_status`, `change_new`, `change_archive`, `change_move`,
+`change_set`, `change_tags`, `change_tag`, `change_tag_delete`,
+`change_moves`, `change_specs_push` and `change_validation`), which have
+2. An
+`error` event always has 1.
 `--json=summary` on a run prints only `run_started`, any `error`,
 `sprite_unresolved` when a Sprite run cannot report, the cache events, and
 the `summary`, which is last. A run that called workflows prints each called workflow's `summary`,

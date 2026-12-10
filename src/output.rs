@@ -305,7 +305,31 @@ fn render(
     out: &mut impl Write,
     err: &mut impl Write,
 ) -> Result<()> {
-    event["schema_version"] = json!(1);
+    // Stored change events moved to version 2 when the server took over
+    // each change's state; error events stay at 1.
+    let stored = matches!(
+        event["type"].as_str(),
+        Some(
+            "change_push"
+                | "change_list"
+                | "change_show"
+                | "change_pull"
+                | "change_versions"
+                | "change_delete"
+                | "change_status"
+                | "change_new"
+                | "change_archive"
+                | "change_move"
+                | "change_set"
+                | "change_tags"
+                | "change_tag"
+                | "change_tag_delete"
+                | "change_moves"
+                | "change_specs_push"
+                | "change_validation"
+        )
+    );
+    event["schema_version"] = json!(if stored { 2 } else { 1 });
     if json {
         serde_json::to_writer(&mut *out, &event)?;
         writeln!(out)?;

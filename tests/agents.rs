@@ -1905,3 +1905,42 @@ fn installed_gf_change_merge_reports_a_resolution_before_grading_it() {
         ],
     );
 }
+
+// archive-changes-to-summary QA scenario 8
+#[test]
+fn agents_guide_describes_both_shapes_of_an_archived_change() {
+    let output = Project::new("").run(&["agents"]);
+    success(&output);
+    let guide = stdout(&output);
+    let start = guide
+        .find("## Goodflows changes: `goodflows-change/2`")
+        .unwrap();
+    let end = start + guide[start..].find("\n## Read a failure").unwrap();
+    let changes = &guide[start..end];
+    for part in [
+        "goodflows/changes/archive/<date>-<id>.md",
+        "`goodflows-change-summary/1`",
+        "`change archive <id> --local`",
+        "`goodflows/changes/archive/<UTC date>-<id>/`",
+        "`goodflows change show <id> --version <N>`",
+    ] {
+        assert!(
+            changes.contains(part),
+            "{part} is not in the change section"
+        );
+    }
+    let fields = &changes[changes.find("`goodflows-change-summary/1` file").unwrap()..];
+    let fields = &fields[..fields.find("\n\n").unwrap()];
+    for key in [
+        "format",
+        "id",
+        "title",
+        "project",
+        "version",
+        "archived_at",
+        "capabilities",
+        "links",
+    ] {
+        assert!(fields.contains(&format!("`{key}`")), "{key}: {fields}");
+    }
+}

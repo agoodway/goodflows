@@ -471,7 +471,7 @@ fn time(value: &Value, key: &str, file: &str) -> Result<Value> {
 
 /// The server's shape: `YYYY-MM-DDTHH:MM:SS`, up to 9 fraction digits,
 /// then `Z` or `±HH:MM`.
-fn rfc3339(t: &str) -> bool {
+pub(super) fn rfc3339(t: &str) -> bool {
     fn digits(s: &[u8]) -> bool {
         s.iter().all(u8::is_ascii_digit)
     }
