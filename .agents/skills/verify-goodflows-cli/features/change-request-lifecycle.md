@@ -29,8 +29,9 @@ An agent opens a change request for its branch, before code or from a `change-cl
 
 ## Driving it with control-goodflows-cli
 
-Preconditions: the baseline.
+Preconditions: the baseline, on a goodflows_web with the change-state routes (main c8a39a7 or later), since `cr open --change` needs the change stored and approved.
 
+- **Store and approve the change.** Write the three files of [Stored changes](./stored-changes.md) **Write the change** into `$GF_CHECKOUT/goodflows/changes/add-login/` without committing them. Run `$C cli change-new change new add-login --title "Add login"`, `$C cli change-push change push add-login` (exit `0`, version `1`) and `$C cli change-approve change move add-login ready_for_agent --json` (exit `0`, `.approved_version` `1`). Then `rm -rf $GF_CHECKOUT/goodflows/changes/add-login $GF_CHECKOUT/.goodflows/changes`, so the checkout is back at the baseline and the Git facts below count only `lib/login.ex`.
 - **Path.** Run `$C cli path cr path --json`. Exit `0`; `.path` is `.goodflows/change-requests/feat/verify/cr.md`, `.exists` is false, `.branch` is `feat/verify` and `.scenarios_path` is `.goodflows/change-requests/feat/verify/qa-scenarios.md`. The text form prints only the absolute path.
 - **Open before code.** Run `$C cli open-before-code cr open --change add-login --title "Add login" --json`. Exit `0`; `.created` is true, `.change_request.number` is `1`, `.state` `draft`, `.change_id` `add-login`, `.claims.status` `missing`, `.dependencies` null, and `.change_request.url` a string. There is no `.verdict`, since no facts were reported. Second view: `$C api cr-1 GET /api/v1/projects/{project}/change-requests/1` returns `head` null and verdict `pending` with a `git_facts_missing` reason.
 - **Write claims.** Write `$GF_CHECKOUT/.goodflows/change-requests/feat/verify/cr.md`:
