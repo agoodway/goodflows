@@ -1,7 +1,6 @@
 ---
-format: goodflows-change/1
+format: goodflows-change/2
 id: archive-changes-to-summary
-status: approved
 size: project
 door: one_way
 capabilities: [stored-changes, file-schemas, change-requests, goodflows-changes, change-validation]
