@@ -260,6 +260,8 @@ struct State {
     /// How many archive pushes answer `503` with `retry-after: 0`, as an
     /// archive gate whose validation cannot finish does.
     archive_busy: usize,
+    /// Every version's `pushed_at`, instead of the whole-second default.
+    pushed_at: Option<String>,
 }
 
 type Shared = Arc<Mutex<State>>;
@@ -288,7 +290,8 @@ fn data(state: &State, id: &str, v: &Version) -> Value {
     let approved = state.meta[id].approved_version == Some(v.number);
     json!({"change_id": id, "version": v.number, "archived": v.archived, "approved": approved,
            "size": "small", "door": "two_way", "capabilities": ["auth"], "depends_on": [],
-           "pushed_at": pushed_at(v), "source": v.source, "pushed_by": {"user_id": "u1"},
+           "pushed_at": state.pushed_at.clone().unwrap_or_else(|| pushed_at(v)),
+           "source": v.source, "pushed_by": {"user_id": "u1"},
            "validation": validation_result()})
 }
 
@@ -8541,6 +8544,47 @@ fn archive_pushes_the_archived_version_and_leaves_a_summary() {
     );
     success(&shown);
     assert!(stdout(&shown).contains("id: add-login"));
+}
+
+/// The summary's archived_at is whole UTC seconds of a pushed_at with
+/// fractional seconds and an offset, and a title over 200 characters is
+/// cut to its first 200 characters, never inside a multibyte character.
+#[test]
+fn archive_writes_whole_utc_seconds_and_cuts_a_long_title() {
+    let p = checkout();
+    let state = created(&["add-login"]);
+    let (mock, _objects) = stores(&state);
+    write_own_change(&p, "add-login");
+    let long = format!("{}{}", "ä".repeat(199), "日本語".repeat(20));
+    {
+        let mut state = state.lock().unwrap();
+        state.meta.get_mut("add-login").unwrap().title = long.clone();
+        state.pushed_at = Some("2026-11-22T01:30:05.987654+02:00".into());
+    }
+    start(&p, &state, &mock, "add-login");
+
+    let output = run(
+        &p,
+        &mock,
+        &["--json", "change", "archive", "add-login", "--no-fetch"],
+    );
+    success(&output);
+    let summary = "goodflows/changes/archive/2026-11-21-add-login.md";
+    assert_eq!(event(&output)["path"], summary);
+    let text = p.read(summary);
+    assert!(
+        text.contains("archived_at: 2026-11-21T23:30:05Z\n"),
+        "{text}"
+    );
+    let cut: String = long.chars().take(200).collect();
+    assert!(cut.ends_with("ä日"), "{cut}");
+    assert!(
+        text.contains(&format!("title: {}\n", Value::from(cut.as_str()))),
+        "{text}"
+    );
+    let validated = p.run(&["--json", "cr", "validate", summary]);
+    success(&validated);
+    assert_eq!(event(&validated)["files"][0]["ok"], true);
 }
 
 // archive-changes-to-summary QA scenario 2

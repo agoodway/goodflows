@@ -185,6 +185,18 @@ decisions:
     by: agent
     why: "Its validation gate answers 503 when validation cannot finish, the same cause moves retry"
     rejected: []
+  - id: D29
+    question: How precise is the summary's archived_at?
+    answer: "Whole UTC seconds, YYYY-MM-DDTHH:MM:SSZ; the fractional seconds of pushed_at are dropped"
+    by: agent
+    why: "Found while building: the requirement said only that archived_at comes from pushed_at in UTC, and archived_at is a stored field of a one_way change. tbrewer accepted whole seconds in his answer to the held question"
+    rejected: ["keep the server's fractional seconds"]
+  - id: D30
+    question: What if the server's title is longer than a summary allows?
+    answer: "The summary's title is the server's title cut to its first 200 characters, counting characters, not bytes"
+    by: agent
+    why: "Found while building: a title over 200 characters made an invalid summary, so archive exited 1 after the server stored the archived version and every rerun refused the same way. tbrewer accepted cutting it to 200 characters in his answer to the held question"
+    rejected: ["exit 1 and keep the title as the server has it"]
 links:
   threads: ["https://ampcode.com/threads/T-01a247d3-57a7-72de-aed3-6517c67221e3"]
 left_to_builder:

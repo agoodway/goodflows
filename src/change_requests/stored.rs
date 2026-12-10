@@ -2630,9 +2630,15 @@ fn leave_summary(
     let links = super::changes::front_matter(&text, "", &mut Vec::new())
         .and_then(|fields| fields.get("links").cloned())
         .filter(|links| !links.is_null());
+    let title: String = change["title"]
+        .as_str()
+        .unwrap_or(id)
+        .chars()
+        .take(super::summary::MAX_TITLE_CHARS)
+        .collect();
     let summary = super::summary::render(
         id,
-        change["title"].as_str().unwrap_or(id),
+        &title,
         api.project(),
         number,
         &archived_at,
