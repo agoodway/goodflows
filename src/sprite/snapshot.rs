@@ -135,6 +135,9 @@ pub struct Snapshot {
     pub config_path: String,
     /// The config file exactly as copied into the snapshot.
     pub config_text: String,
+    /// Its `X.repo.toml` layer as copied, when one exists beside it. The
+    /// local layer never ships.
+    pub repo_text: Option<String>,
     pub manifest: Vec<ManifestEntry>,
     pub excluded: Vec<(String, &'static str)>,
     pub archive: PathBuf,
@@ -534,16 +537,26 @@ pub fn take(
     }
     check_collisions(staged.keys())?;
     let excluded_set: HashMap<String, &'static str> = excluded.iter().cloned().collect();
-    let Some(config_entry) = staged.get(&decode_path(&config_path)?) else {
-        let reason = excluded_set
-            .get(&config_path)
-            .copied()
-            .unwrap_or("not listed by Git or ignored");
-        bail!("config {config_path} is not part of the snapshot ({reason})");
-    };
     // The remote run's config is the snapshot's copy, never a later re-read.
-    let config_text = String::from_utf8(std::fs::read(&config_entry.staged)?)
-        .with_context(|| format!("config {config_path} is not UTF-8"))?;
+    let staged_text = |path: &str, what: &str| -> Result<String> {
+        let Some(entry) = staged.get(&decode_path(path)?) else {
+            let reason = excluded_set
+                .get(path)
+                .copied()
+                .unwrap_or("not listed by Git or ignored");
+            bail!("{what} {path} is not part of the snapshot ({reason})");
+        };
+        String::from_utf8(std::fs::read(&entry.staged)?)
+            .with_context(|| format!("{what} {path} is not UTF-8"))
+    };
+    let config_text = staged_text(&config_path, "config")?;
+    let [_, (_, repo_layer), _] = crate::config_layers::layer_paths(config_file);
+    let repo_text = if repo_layer.exists() {
+        let path = relative(root, &repo_layer, "config layer")?;
+        Some(staged_text(&path, "config layer")?)
+    } else {
+        None
+    };
     // Path-based hook inputs must be delivered too.
     for (field, command) in hooks {
         for word in shell_words::split(command).unwrap_or_default() {
@@ -607,6 +620,7 @@ pub fn take(
     Ok(Snapshot {
         config_path,
         config_text,
+        repo_text,
         manifest,
         excluded,
         archive,

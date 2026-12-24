@@ -133,6 +133,9 @@ impl Fake {
             "GOODFLOWS_URL",
             "GOODFLOWS_API_KEY",
             "GOODFLOWS_SPRITE_STATE_DIR",
+            "GOODFLOWS_PROJECT",
+            "CI",
+            "GITHUB_ACTIONS",
         ]
         .into_iter()
         .chain(common::LINK_VARIABLES)
@@ -6538,4 +6541,123 @@ fn pass_env_cannot_forward_the_secrets_key() {
     );
     assert!(!fake.root.join("op.log").exists());
     assert!(!fake.invoked());
+}
+
+const LAYERED: &str = r#"
+[settings]
+sprite_prefix = "gft"
+[sprite]
+setup = "true"
+resume = "true"
+[[jobs]]
+name = "base"
+command = "printf base"
+"#;
+
+#[test]
+fn sprite_runs_apply_the_repo_layer_and_never_the_local_layer() {
+    let fake = Fake::new(LAYERED);
+    fake.write(
+        "goodflows.repo.toml",
+        "[[jobs]]\nname = \"base\"\ncommand = \"printf repo\"\n\n[[jobs]]\nname = \"added\"\ncommand = \"printf added\"\n",
+    );
+    fake.write(
+        "goodflows.local.toml",
+        "[[jobs]]\nname = \"mine\"\ncommand = \"printf mine\"\n",
+    );
+    // A local run applies all three layers.
+    let local = fake.run(&["--json"]);
+    assert_eq!(local.status.code(), Some(0), "{}", stderr(&local));
+    let names = |output: &Output| -> Vec<String> {
+        of_type(&events(output), "job_finished")
+            .iter()
+            .map(|e| e["result"]["name"].as_str().unwrap().to_owned())
+            .collect()
+    };
+    let mut seen = names(&local);
+    seen.sort();
+    assert_eq!(seen, ["added", "base", "mine"]);
+
+    let output = fake.run(&["run", "--sprite", "T-1", "--json"]);
+    assert_eq!(output.status.code(), Some(0), "{}", stderr(&output));
+    let mut remote = names(&output);
+    remote.sort();
+    assert_eq!(remote, ["added", "base"]);
+    let base_output: Vec<_> = of_type(&events(&output), "job_output")
+        .iter()
+        .filter(|e| e["name"] == "base")
+        .map(|e| e["data"].as_str().unwrap().to_owned())
+        .collect();
+    assert_eq!(base_output, ["repo"]);
+    let invocation = std::fs::read_to_string(
+        fake.run_dir(&run_id(&events(&output)))
+            .join("invocation.toml"),
+    )
+    .unwrap();
+    assert!(invocation.contains("added"), "{invocation}");
+    assert!(!invocation.contains("mine"), "{invocation}");
+
+    // The local layer's job does not exist for a Sprite run.
+    let only = fake.run(&["run", "--sprite", "T-1", "--jobs", "mine", "--json"]);
+    assert_eq!(only.status.code(), Some(2), "{}", stderr(&only));
+    assert_eq!(of_type(&events(&only), "error")[0]["code"], "unknown_job");
+}
+
+#[test]
+fn an_ignored_repo_layer_fails_like_an_untracked_config() {
+    let fake = Fake::new(LAYERED);
+    fake.write(".gitignore", "target/\n.goodflows/\ngoodflows.repo.toml\n");
+    fake.write("goodflows.repo.toml", "[settings]\nparallelism = 1\n");
+    let output = fake.run(&["run", "--sprite", "T-1", "--json"]);
+    assert_ne!(output.status.code(), Some(0));
+    let text = format!("{}{}", stdout(&output), stderr(&output));
+    assert!(
+        text.contains("goodflows.repo.toml is not part of the snapshot"),
+        "{text}"
+    );
+}
+
+#[test]
+fn the_controller_sends_the_project_it_resolved_from_project_env() {
+    let config = format!("{LAYERED}\n[reporting]\nproject_env = \"GOODFLOWS_PROJECT\"\n");
+    let fake = Fake::new(&config);
+    let set = fake
+        .command()
+        .args(["run", "--sprite", "T-1", "--json"])
+        .env("GOODFLOWS_PROJECT", "demo")
+        .output()
+        .unwrap();
+    assert_eq!(set.status.code(), Some(0), "{}", stderr(&set));
+    let invocation =
+        std::fs::read_to_string(fake.run_dir(&run_id(&events(&set))).join("invocation.toml"))
+            .unwrap();
+    let table: toml::Table = toml::from_str(&invocation).unwrap();
+    assert_eq!(table["reporting"]["project"].as_str(), Some("demo"));
+    assert!(
+        table["reporting"].get("project_env").is_none(),
+        "{invocation}"
+    );
+
+    // Unset: the run still passes and the Sprite gets no project.
+    let unset = fake.run(&["run", "--sprite", "T-1", "--json"]);
+    assert_eq!(unset.status.code(), Some(0), "{}", stderr(&unset));
+    let invocation = std::fs::read_to_string(
+        fake.run_dir(&run_id(&events(&unset)))
+            .join("invocation.toml"),
+    )
+    .unwrap();
+    let table: toml::Table = toml::from_str(&invocation).unwrap();
+    assert!(table["reporting"].get("project").is_none(), "{invocation}");
+
+    // pass_env may not forward the variable.
+    let forwarding = Fake::new(&format!(
+        "{}\n[reporting]\nproject_env = \"GOODFLOWS_PROJECT\"\n",
+        LAYERED.replace(
+            "resume = \"true\"",
+            "resume = \"true\"\npass_env = [\"GOODFLOWS_PROJECT\"]"
+        )
+    ));
+    let output = forwarding.run(&["run", "--sprite", "T-1", "--json"]);
+    assert_eq!(output.status.code(), Some(2), "{}", stderr(&output));
+    assert!(!forwarding.invoked());
 }
