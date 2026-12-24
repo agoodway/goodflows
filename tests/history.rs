@@ -1184,7 +1184,10 @@ fn history_commands_with_an_unset_project_env_send_nothing() {
     ));
     for (args, command) in [
         (&["history", "list"][..], "history list"),
-        (&["history", "show", "run-1"], "history show"),
+        (
+            &["history", "show", "0e54fb55-a115-4ac7-80fe-8fde26e76afb"],
+            "history show",
+        ),
     ] {
         let output = p
             .command()

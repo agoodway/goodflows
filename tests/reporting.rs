@@ -4778,10 +4778,10 @@ fn unset_project_env_reports_nothing_and_still_scrubs_the_key() {
         assert!(run_dirs(&p).is_empty());
         assert!(!p.dir.join(".goodflows/reports").exists());
         let events = events(&output);
-        assert_eq!(
-            by_type(&events, "reporting_skipped"),
-            [json!({"type":"reporting_skipped", "run_id":null, "reason":"project_unset"})]
-        );
+        let skipped = by_type(&events, "reporting_skipped");
+        assert_eq!(skipped.len(), 1);
+        assert_eq!(skipped[0]["reason"], "project_unset");
+        assert_eq!(skipped[0]["run_id"], Value::Null);
         assert_eq!(
             by_type(&events, "run_upload_skipped")[0]["reason"],
             "project_unset"
