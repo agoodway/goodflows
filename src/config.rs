@@ -1289,17 +1289,34 @@ impl Config {
                 .into_iter()
                 .map(PathBuf::from)
                 .find(|p| p.exists())
-                .ok_or_else(|| {
-                    ConfigError::new(
-                        "missing_config",
-                        "no config found (looked for goodflows.toml and .goodflows.toml)",
-                    )
-                    .with_hint(Some(
-                        "create one with `goodflows init`, or pass --config PATH".into(),
-                    ))
-                })?,
+                .ok_or_else(Self::missing_config)?,
         };
         path.canonicalize().with_context(|| unreadable(&path))
+    }
+
+    /// The `missing_config` error, with a hint naming a layer file found
+    /// without the base it belongs beside.
+    fn missing_config() -> ConfigError {
+        let orphan = [
+            ("goodflows.repo.toml", "goodflows.toml"),
+            ("goodflows.local.toml", "goodflows.toml"),
+            (".goodflows.repo.toml", ".goodflows.toml"),
+            (".goodflows.local.toml", ".goodflows.toml"),
+        ]
+        .into_iter()
+        .find(|(layer, _)| Path::new(layer).exists());
+        let hint = match orphan {
+            Some((layer, base)) => format!(
+                "found {layer}, but a layer only applies on top of {base} beside it; \
+                 create {base} with `goodflows init`, or pass --config PATH"
+            ),
+            None => "create one with `goodflows init`, or pass --config PATH".into(),
+        };
+        ConfigError::new(
+            "missing_config",
+            "no config found (looked for goodflows.toml and .goodflows.toml)",
+        )
+        .with_hint(Some(hint))
     }
 
     /// The layered config for `explicit` (or the discovered file), with the
@@ -1314,13 +1331,84 @@ impl Config {
         explicit: Option<&Path>,
         options: LoadOptions,
     ) -> Result<(Self, PathBuf, Merged)> {
-        let _ = options;
+        use crate::config_layers::{layer_paths, local_skip, merge, LayerFile, LayerState};
         let path = Self::locate(explicit)?;
-        let content = std::fs::read_to_string(&path).with_context(|| unreadable(&path))?;
-        let table: toml::Table = toml::from_str(&content).with_context(|| parse_error(&path))?;
-        let merged = crate::config_layers::merge(vec![(LayerRole::Base, path.clone(), table)])?;
-        let config = Self::from_text(&content, &path)?;
+        let (mut config, table) = Self::read_layer(&path)?;
+        let mut inputs = vec![(LayerRole::Base, path.clone(), table)];
+        let mut layers = vec![LayerFile {
+            role: LayerRole::Base,
+            path: path.clone(),
+            state: LayerState::Applied,
+        }];
+        let lookup = |name: &str| std::env::var(name).ok();
+        for (role, layer) in layer_paths(&path) {
+            if role == LayerRole::Base {
+                continue;
+            }
+            let state = if !layer.exists() {
+                LayerState::Absent
+            } else if role == LayerRole::Local && options.local == LocalLayer::Skip {
+                LayerState::SkippedSprite
+            } else if role == LayerRole::Local {
+                local_skip(&lookup).unwrap_or(LayerState::Applied)
+            } else {
+                LayerState::Applied
+            };
+            if state == LayerState::Applied {
+                let (_, table) = Self::read_layer(&layer)?;
+                inputs.push((role, layer.clone(), table));
+            }
+            layers.push(LayerFile {
+                role,
+                path: layer,
+                state,
+            });
+        }
+        let applied: Vec<String> = inputs
+            .iter()
+            .map(|(_, layer, _)| match layer.file_name() {
+                Some(name) => name.to_string_lossy().into_owned(),
+                None => layer.display().to_string(),
+            })
+            .collect();
+        let mut merged = merge(inputs)?;
+        merged.layers = layers;
+        if applied.len() > 1 {
+            config = toml::Value::Table(merged.table.clone())
+                .try_into()
+                .with_context(|| {
+                    ConfigError::new(
+                        "config_parse",
+                        format!(
+                            "failed to parse the config merged from {}",
+                            applied.join(", ")
+                        ),
+                    )
+                })?;
+        }
+        let config = Self::finish(config, &path).map_err(|mut error| {
+            if applied.len() > 1 {
+                if let Some(error) = error.downcast_mut::<ConfigError>() {
+                    if error.code == "config_invalid" && error.hint.is_none() {
+                        error.hint = Some(format!(
+                            "merged from {}; `goodflows config show --sources` shows where each value came from",
+                            applied.join(", ")
+                        ));
+                    }
+                }
+            }
+            error
+        })?;
         Ok((config, path, merged))
+    }
+
+    /// One layer file, parsed on its own as a typed config (so unknown keys
+    /// and wrong types name this file) and as a table for the merge.
+    fn read_layer(path: &Path) -> Result<(Self, toml::Table)> {
+        let content = std::fs::read_to_string(path).with_context(|| unreadable(path))?;
+        let config = Self::parse(&content, path)?;
+        let table = toml::from_str(&content).with_context(|| parse_error(path))?;
+        Ok((config, table))
     }
 
     /// Exactly the file at `path`, without layers, such as a Sprite's
@@ -1331,10 +1419,19 @@ impl Config {
         Self::from_text(&content, &path)
     }
 
-    /// Parse, resolve paths against `path`'s directory, resolve the
-    /// project, and validate.
+    /// Parse `content`, then `finish` it as the file at `path`.
     fn from_text(content: &str, path: &Path) -> Result<Self> {
-        let mut config: Self = toml::from_str(content).with_context(|| parse_error(path))?;
+        Self::finish(Self::parse(content, path)?, path)
+    }
+
+    /// `content` as a typed config, a `config_parse` error naming `path`.
+    fn parse(content: &str, path: &Path) -> Result<Self> {
+        toml::from_str(content).with_context(|| parse_error(path))
+    }
+
+    /// Resolve paths against `path`'s directory, resolve the project, and
+    /// validate.
+    fn finish(mut config: Self, path: &Path) -> Result<Self> {
         let base = path.parent().context("config has no parent directory")?;
         // Path problems join the validation problems, so one pass reports all.
         let mut problems = Vec::new();
