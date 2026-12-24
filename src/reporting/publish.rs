@@ -150,6 +150,8 @@ impl Target {
 
 pub enum Credentials {
     Ready(Target),
+    /// `[reporting] project_env` names a variable that is unset or empty.
+    ProjectUnset,
     Missing,
     InvalidUrl,
     InvalidProject,
@@ -160,6 +162,7 @@ impl Credentials {
     pub fn unavailable(&self) -> Option<&'static str> {
         match self {
             Self::Ready(_) => None,
+            Self::ProjectUnset => Some("project_unset"),
             Self::Missing => Some("credentials_unavailable"),
             Self::InvalidUrl => Some("invalid_url"),
             Self::InvalidProject => Some("invalid_project"),
@@ -168,7 +171,10 @@ impl Credentials {
 }
 
 /// Validate an origin-only base URL and the project slug the endpoints are scoped to.
-pub fn resolve(url: Option<&str>, key: Option<&str>, project: &str) -> Credentials {
+pub fn resolve(url: Option<&str>, key: Option<&str>, project: Option<&str>) -> Credentials {
+    let Some(project) = project else {
+        return Credentials::ProjectUnset;
+    };
     // Url::join would normalize `..`, `?` or `#` in the slug, so never trust callers.
     if !crate::config::valid_project_slug(project) {
         return Credentials::InvalidProject;
@@ -190,7 +196,7 @@ pub fn resolve(url: Option<&str>, key: Option<&str>, project: &str) -> Credentia
 /// The test-report endpoint `resolve` builds for this base URL and project.
 #[cfg(test)]
 fn endpoint(base: &str, project: &str) -> Option<(Url, bool)> {
-    match resolve(Some(base), Some("k"), project) {
+    match resolve(Some(base), Some("k"), Some(project)) {
         Credentials::Ready(target) => {
             Some((target.endpoint(DocumentKind::TestReport), target.loopback))
         }
@@ -600,15 +606,15 @@ mod tests {
             assert!(ok(invalid).is_none(), "{invalid}");
         }
         assert!(matches!(
-            resolve(None, Some("k"), "p"),
+            resolve(None, Some("k"), Some("p")),
             Credentials::Missing
         ));
         assert!(matches!(
-            resolve(Some("https://x.example"), None, "p"),
+            resolve(Some("https://x.example"), None, Some("p")),
             Credentials::Missing
         ));
         assert!(matches!(
-            resolve(Some("http://x.example"), Some("k"), "p"),
+            resolve(Some("http://x.example"), Some("k"), Some("p")),
             Credentials::InvalidUrl
         ));
     }
@@ -736,7 +742,8 @@ mod tests {
 
     async fn send(mock: &Mock, limits: Limits) -> (Outcome, Duration) {
         let (_tx, rx) = watch::channel(None);
-        let Credentials::Ready(target) = resolve(Some(&mock.url), Some("secret-key"), "goodcases")
+        let Credentials::Ready(target) =
+            resolve(Some(&mock.url), Some("secret-key"), Some("goodcases"))
         else {
             panic!("loopback url must be accepted")
         };
@@ -975,7 +982,7 @@ mod tests {
             }
         });
         let (_tx, rx) = watch::channel(None);
-        let Credentials::Ready(target) = resolve(Some(&url), Some("k"), "p") else {
+        let Credentials::Ready(target) = resolve(Some(&url), Some("k"), Some("p")) else {
             panic!("https loopback must be accepted")
         };
         let mut publisher = Publisher::new(target, fast(), rx).unwrap();
@@ -992,7 +999,7 @@ mod tests {
                 "{project}"
             );
             assert!(matches!(
-                resolve(Some("https://flows.example.com"), Some("k"), project),
+                resolve(Some("https://flows.example.com"), Some("k"), Some(project)),
                 Credentials::InvalidProject
             ));
         }
@@ -1006,7 +1013,7 @@ mod tests {
             ..fast()
         };
         let (_tx, rx) = watch::channel(None);
-        let Credentials::Ready(target) = resolve(Some(&mock.url), Some("k"), "p") else {
+        let Credentials::Ready(target) = resolve(Some(&mock.url), Some("k"), Some("p")) else {
             panic!()
         };
         let mut publisher = Publisher::new(target, limits, rx).unwrap();
@@ -1022,7 +1029,7 @@ mod tests {
     async fn cancellation_interrupts_requests_and_prevents_new_ones() {
         let mock = mock(vec![Reply::Hang]);
         let (tx, rx) = watch::channel(None);
-        let Credentials::Ready(target) = resolve(Some(&mock.url), Some("k"), "p") else {
+        let Credentials::Ready(target) = resolve(Some(&mock.url), Some("k"), Some("p")) else {
             panic!()
         };
         let limits = Limits {
@@ -1052,7 +1059,8 @@ mod tests {
 
     async fn send_run(mock: &Mock, limits: Limits) -> (Outcome<RunAck>, Duration) {
         let (_tx, rx) = watch::channel(None);
-        let Credentials::Ready(target) = resolve(Some(&mock.url), Some("secret-key"), "goodcases")
+        let Credentials::Ready(target) =
+            resolve(Some(&mock.url), Some("secret-key"), Some("goodcases"))
         else {
             panic!("loopback url must be accepted")
         };
@@ -1243,7 +1251,7 @@ mod tests {
             }
         });
         let (_tx, rx) = watch::channel(None);
-        let Credentials::Ready(target) = resolve(Some(&url), Some("k"), "p") else {
+        let Credentials::Ready(target) = resolve(Some(&url), Some("k"), Some("p")) else {
             panic!("https loopback must be accepted")
         };
         let mut publisher = Publisher::new(target, fast(), rx).unwrap();

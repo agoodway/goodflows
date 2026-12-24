@@ -46,6 +46,11 @@ impl Project {
             "GOODFLOWS_API_KEY",
             "GOODFLOWS_RUN_ID",
             "GOODFLOWS_REPORT_DIR",
+            // A project from the caller, and CI variables that decide whether
+            // goodflows.local.toml applies, must not leak into tests.
+            "GOODFLOWS_PROJECT",
+            "CI",
+            "GITHUB_ACTIONS",
         ]
         .into_iter()
         .chain(LINK_VARIABLES)
@@ -57,6 +62,23 @@ impl Project {
 
     pub fn run(&self, args: &[&str]) -> Output {
         self.command().args(args).output().unwrap()
+    }
+
+    /// Write the repo and local config layers beside `goodflows.toml`;
+    /// `None` removes the layer.
+    pub fn write_layers(&self, repo: Option<&str>, local: Option<&str>) {
+        for (name, text) in [
+            ("goodflows.repo.toml", repo),
+            ("goodflows.local.toml", local),
+        ] {
+            let path = self.dir.join(name);
+            match text {
+                Some(text) => std::fs::write(path, text).unwrap(),
+                None => {
+                    let _ = std::fs::remove_file(path);
+                }
+            }
+        }
     }
 
     pub fn read(&self, path: &str) -> String {

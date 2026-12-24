@@ -58,7 +58,7 @@ impl Api {
         let target = match publish::resolve(
             read(&reporting.url_env).as_deref(),
             key.as_deref(),
-            &reporting.project,
+            reporting.project(),
         ) {
             Credentials::Ready(target) => target,
             Credentials::Missing => bail!(
@@ -71,6 +71,9 @@ impl Api {
                 reporting.url_env
             ),
             Credentials::InvalidProject => bail!("reporting project is not a valid slug"),
+            Credentials::ProjectUnset => {
+                return Err(reporting.require_project(command).unwrap_err())
+            }
         };
         let client = target
             .client(CONNECT_TIMEOUT)
@@ -600,9 +603,11 @@ mod tests {
 
     #[test]
     fn every_path_segment_is_escaped_under_the_project() {
-        let Credentials::Ready(target) =
-            publish::resolve(Some("http://127.0.0.1:1"), Some("sk_test"), "goodcases")
-        else {
+        let Credentials::Ready(target) = publish::resolve(
+            Some("http://127.0.0.1:1"),
+            Some("sk_test"),
+            Some("goodcases"),
+        ) else {
             panic!("loopback credentials resolve");
         };
         let api = Api {

@@ -405,7 +405,7 @@ impl Session {
         let read = |name: &str| std::env::var(name).ok().filter(|v| !v.is_empty());
         let mut session = Self {
             token_env: reporting.token_env.clone(),
-            project: reporting.project.clone(),
+            project: reporting.project().unwrap_or_default().to_owned(),
             url: read(&reporting.url_env),
             key: read(&reporting.token_env),
             limits: Limits::default(),
@@ -425,7 +425,7 @@ impl Session {
             let credentials = publish::resolve(
                 session.url.as_deref(),
                 session.key.as_deref(),
-                &reporting.project,
+                reporting.project(),
             );
             session.run_record = match credentials.unavailable() {
                 Some(reason) if !origin.remote() => RunRecord::Skipped(reason),
@@ -586,8 +586,11 @@ impl Session {
         if items.is_empty() {
             return;
         }
-        let credentials =
-            publish::resolve(self.url.as_deref(), self.key.as_deref(), &manifest.project);
+        let credentials = publish::resolve(
+            self.url.as_deref(),
+            self.key.as_deref(),
+            Some(&manifest.project),
+        );
         deliver(
             &run_id,
             items,
@@ -643,7 +646,11 @@ impl Session {
         else {
             return emit(output, skipped("spool_unavailable")).await;
         };
-        let credentials = publish::resolve(self.url.as_deref(), self.key.as_deref(), &self.project);
+        let credentials = publish::resolve(
+            self.url.as_deref(),
+            self.key.as_deref(),
+            Some(&self.project),
+        );
         let outcome = send_run_record(
             &mut self.publisher,
             credentials,
@@ -930,7 +937,7 @@ fn create_run(
         version: manifest_version(&manifest_jobs, false),
         state: ManifestState::Running,
         workflow_run_id: id,
-        project: reporting.project.clone(),
+        project: reporting.project().unwrap_or_default().to_owned(),
         workflow: workflow.to_owned(),
         environment: environment.map(str::to_owned),
         url_env: reporting.url_env.clone(),
@@ -1584,7 +1591,7 @@ mod tests {
         let credentials = publish::resolve(
             session.url.as_deref(),
             session.key.as_deref(),
-            &session.project,
+            Some(&session.project),
         );
         let outcome = send_run_record(
             &mut session.publisher,

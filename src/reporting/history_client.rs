@@ -208,7 +208,7 @@ fn target(reporting: Option<&Reporting>) -> Result<publish::Target> {
     match publish::resolve(
         read(&reporting.url_env).as_deref(),
         key.as_deref(),
-        &reporting.project,
+        reporting.project(),
     ) {
         Credentials::Ready(target) => Ok(target),
         Credentials::Missing => bail!(
@@ -221,6 +221,9 @@ fn target(reporting: Option<&Reporting>) -> Result<publish::Target> {
             reporting.url_env
         ),
         Credentials::InvalidProject => bail!("reporting project is not a valid slug"),
+        Credentials::ProjectUnset => {
+            Err(reporting.require_project("history commands").unwrap_err())
+        }
     }
 }
 

@@ -1882,7 +1882,7 @@ fn execute(worker: &mut Worker, header: &Header) -> Result<(Phase, Terminal)> {
         }
     };
     write_durable(&invocation, text.as_bytes())?;
-    let workdir = match crate::config::Config::load(Some(&invocation)).and_then(|(doc, _)| {
+    let workdir = match crate::config::Config::load_exact(&invocation).and_then(|doc| {
         let (_, config) = doc.workflow(
             header.request.workflow.as_deref(),
             header.request.environment.as_deref(),
@@ -2264,7 +2264,7 @@ async fn exec_workflow(args: &[String]) -> Result<u8> {
     let results = run.join("results");
     let request = &header.request;
     let invoke = async {
-        let (document, _) = crate::config::Config::load(Some(&run.join("invocation.toml")))?;
+        let document = crate::config::Config::load_exact(&run.join("invocation.toml"))?;
         document.environment(request.environment.as_deref())?;
         let legacy_default = !document.jobs.is_empty();
         let profile = request.environment.as_deref();

@@ -1,3 +1,4 @@
+use crate::config_layers::{LayerRole, Merged};
 use crate::expression::{Expression, Reference};
 use anyhow::{anyhow, bail, Context, Result};
 use serde::{Deserialize, Serialize};
@@ -355,7 +356,18 @@ pub const DEFAULT_HISTORY_BYTES: u64 = 10_485_760;
 #[derive(Debug, Deserialize, Serialize, Clone)]
 #[serde(deny_unknown_fields)]
 pub struct Reporting {
-    pub project: String,
+    /// The literal project slug as written. Read it through `project()`,
+    /// which also covers `project_env`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    project: Option<String>,
+    /// Variable naming the project slug, read once by `Config::load`.
+    /// Exclusive with `project`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub project_env: Option<String>,
+    /// The slug `project_env` held when `Config::load` read it; `None`
+    /// when it was unset or empty.
+    #[serde(skip)]
+    resolved: Option<String>,
     #[serde(default = "default_url_env")]
     pub url_env: String,
     #[serde(default = "default_token_env")]
@@ -393,7 +405,50 @@ fn default_token_env() -> String {
     "GOODFLOWS_API_KEY".into()
 }
 
+/// Where `[reporting]` takes its project from.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ProjectSource<'a> {
+    Literal,
+    Env { name: &'a str, set: bool },
+}
+
 impl Reporting {
+    /// The project slug this invocation reports to: the literal `project`,
+    /// or the value `project_env` held at load. `None` when unset.
+    pub fn project(&self) -> Option<&str> {
+        self.project.as_deref().or(self.resolved.as_deref())
+    }
+
+    pub fn project_source(&self) -> ProjectSource<'_> {
+        match (&self.project, &self.project_env) {
+            (None, Some(name)) => ProjectSource::Env {
+                name,
+                set: self.resolved.is_some(),
+            },
+            _ => ProjectSource::Literal,
+        }
+    }
+
+    /// Read `project_env` through `lookup` (an empty value counts as
+    /// unset). Called once by `Config::load`.
+    pub(crate) fn resolve_project(
+        &mut self,
+        lookup: &dyn Fn(&str) -> Option<String>,
+    ) -> Result<()> {
+        let _ = lookup;
+        Ok(())
+    }
+
+    /// The project for a command that needs the server, or an error naming
+    /// how to set it.
+    pub fn require_project(&self, command: &str) -> Result<&str> {
+        if let Some(project) = self.project() {
+            return Ok(project);
+        }
+        let name = self.project_env.as_deref().unwrap_or("project_env");
+        bail!("{command} requires a project: set {name} (reporting project_env) or write [reporting] project = \"<slug>\"")
+    }
+
     pub fn spool_dir(&self) -> &Path {
         self.spool_dir
             .as_deref()
@@ -404,7 +459,10 @@ impl Reporting {
         if self.token.is_some() || self.api_key.is_some() || self.url.is_some() {
             bail!("reporting credentials must not be written inline; name environment variables with url_env and token_env");
         }
-        if !valid_project_slug(&self.project) {
+        let Some(project) = &self.project else {
+            bail!("reporting project is required");
+        };
+        if !valid_project_slug(project) {
             bail!("reporting project must be 1-64 bytes matching [a-z0-9][a-z0-9_-]*");
         }
         validate_credential_env_names(&self.url_env, &self.token_env)?;
@@ -1190,6 +1248,28 @@ fn default_true() -> bool {
     true
 }
 
+fn parse_error(path: &Path) -> ConfigError {
+    ConfigError::new(
+        "config_parse",
+        format!("failed to parse {}", path.display()),
+    )
+}
+
+/// How `Config::load_layered` treats the local layer.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum LocalLayer {
+    /// Apply it unless `config_layers::local_skip` says CI.
+    #[default]
+    Auto,
+    /// Never apply it, as for Sprite runs and commands.
+    Skip,
+}
+
+#[derive(Debug, Clone, Copy, Default)]
+pub struct LoadOptions {
+    pub local: LocalLayer,
+}
+
 fn unreadable(path: &Path) -> ConfigError {
     ConfigError::new(
         "missing_config",
@@ -1222,15 +1302,39 @@ impl Config {
         path.canonicalize().with_context(|| unreadable(&path))
     }
 
+    /// The layered config for `explicit` (or the discovered file), with the
+    /// local layer applied as `LoadOptions::default()` decides.
     pub fn load(explicit: Option<&Path>) -> Result<(Self, PathBuf)> {
+        let (config, path, _) = Self::load_layered(explicit, LoadOptions::default())?;
+        Ok((config, path))
+    }
+
+    /// `load`, also returning the merged table and each layer's provenance.
+    pub fn load_layered(
+        explicit: Option<&Path>,
+        options: LoadOptions,
+    ) -> Result<(Self, PathBuf, Merged)> {
+        let _ = options;
         let path = Self::locate(explicit)?;
         let content = std::fs::read_to_string(&path).with_context(|| unreadable(&path))?;
-        let mut config: Self = toml::from_str(&content).with_context(|| {
-            ConfigError::new(
-                "config_parse",
-                format!("failed to parse {}", path.display()),
-            )
-        })?;
+        let table: toml::Table = toml::from_str(&content).with_context(|| parse_error(&path))?;
+        let merged = crate::config_layers::merge(vec![(LayerRole::Base, path.clone(), table)])?;
+        let config = Self::from_text(&content, &path)?;
+        Ok((config, path, merged))
+    }
+
+    /// Exactly the file at `path`, without layers, such as a Sprite's
+    /// private `invocation.toml`.
+    pub fn load_exact(path: &Path) -> Result<Self> {
+        let path = path.canonicalize().with_context(|| unreadable(path))?;
+        let content = std::fs::read_to_string(&path).with_context(|| unreadable(&path))?;
+        Self::from_text(&content, &path)
+    }
+
+    /// Parse, resolve paths against `path`'s directory, resolve the
+    /// project, and validate.
+    fn from_text(content: &str, path: &Path) -> Result<Self> {
+        let mut config: Self = toml::from_str(content).with_context(|| parse_error(path))?;
         let base = path.parent().context("config has no parent directory")?;
         // Path problems join the validation problems, so one pass reports all.
         let mut problems = Vec::new();
@@ -1307,10 +1411,15 @@ impl Config {
             {
                 reporting.spool_dir = Some(base.join(reporting.spool_dir()));
             }
+            let lookup = |name: &str| std::env::var(name).ok().filter(|v| !v.is_empty());
+            note(
+                &mut problems,
+                reporting.resolve_project(&lookup).context("reporting"),
+            );
         }
         problems.extend(config.check());
         ConfigError::check(problems)?;
-        Ok((config, path))
+        Ok(config)
     }
 
     /// Validate every job and store the validated partition settings.

@@ -276,7 +276,7 @@ pub async fn upload_with(
         publish::resolve(
             read(&manifest.url_env).as_deref(),
             key.as_deref(),
-            &manifest.project,
+            Some(&manifest.project),
         )
     };
     // Shared by the reports and the run record, so one budget covers both.

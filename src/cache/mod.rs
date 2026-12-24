@@ -388,7 +388,7 @@ fn remote_from_controller(forwarded: &Forwarded, reporting: &Reporting) -> Optio
     match crate::reporting::publish::resolve(
         Some(&forwarded.url),
         Some(&forwarded.token),
-        &reporting.project,
+        reporting.project(),
     ) {
         crate::reporting::publish::Credentials::Ready(target) => {
             remote::Remote::new(target, forwarded.scope.clone()).ok()
@@ -409,7 +409,7 @@ async fn local_remote(
         crate::reporting::protect_process();
     }
     use crate::reporting::publish::{resolve, Credentials};
-    let target = match resolve(url.as_deref(), key.as_deref(), &reporting.project) {
+    let target = match resolve(url.as_deref(), key.as_deref(), reporting.project()) {
         Credentials::Ready(target) => target,
         other => {
             let reason = other.unavailable().unwrap_or("credentials_unavailable");

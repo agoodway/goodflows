@@ -941,7 +941,7 @@ fn controller_target(document: &Config) -> Option<crate::reporting::publish::Tar
     match crate::reporting::publish::resolve(
         read(&reporting.url_env).as_deref(),
         read(&reporting.token_env).as_deref(),
-        &reporting.project,
+        reporting.project(),
     ) {
         crate::reporting::publish::Credentials::Ready(target) => Some(target),
         _ => None,
@@ -968,7 +968,7 @@ async fn mint_cache_key(
     if key.is_some() {
         crate::reporting::protect_process();
     }
-    let target = match resolve(url.as_deref(), key.as_deref(), &reporting.project) {
+    let target = match resolve(url.as_deref(), key.as_deref(), reporting.project()) {
         Credentials::Ready(target) => target,
         other => {
             let _ = unavailable(other.unavailable().unwrap_or("credentials_unavailable")).await;
@@ -1807,7 +1807,7 @@ pub fn trusted_spool(
     if manifest.workflow_run_id != run_id {
         bail!("spool belongs to a different run");
     }
-    if manifest.project != reporting.project
+    if Some(manifest.project.as_str()) != reporting.project()
         || manifest.workflow != workflow
         || manifest.environment.as_deref() != environment
     {
