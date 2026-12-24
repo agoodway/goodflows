@@ -49,7 +49,7 @@ fn a_repo_layer_job_is_listed_and_runs() {
     let names = job_names(&p.run(&["list", "--json"]));
     assert!(names.contains(&"a".to_owned()), "{names:?}");
     assert!(names.contains(&"extra".to_owned()), "{names:?}");
-    let run = p.run(&["run", "extra"]);
+    let run = p.run(&["run", "--jobs", "extra"]);
     success(&run);
     assert!(p.dir.join("extra-ran").exists());
 }
