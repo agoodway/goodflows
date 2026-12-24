@@ -1705,3 +1705,23 @@ fn parts_start_at_four_whole_parts() {
         }
     }
 }
+
+#[test]
+fn an_unset_project_env_uses_the_local_store() {
+    let fake = Fake::start();
+    let config = config("", ONE).replace(
+        &format!("project = '{PROJECT}'"),
+        "project_env = 'GOODFLOWS_PROJECT'",
+    );
+    let p = checkout(&config, "main", "v1");
+    let output = Machine::new().run(&p, &fake.mock.url, &["--json"], &[]);
+    success(&output);
+    let unavailable = of_type(&output, "cache_remote_unavailable");
+    assert_eq!(unavailable.len(), 1);
+    assert_eq!(unavailable[0]["reason"], "project_unset");
+    assert!(fake.requests().is_empty());
+    assert_eq!(
+        of_type(&output, "cache_saved")[0]["tiers"],
+        json!(["local"])
+    );
+}

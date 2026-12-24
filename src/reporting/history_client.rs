@@ -157,7 +157,7 @@ pub async fn list(
     output: &Output,
     cancel: watch::Receiver<Option<i32>>,
 ) -> Result<u8> {
-    let target = target(reporting)?;
+    let target = target(reporting, "history list")?;
     let mut url = target.endpoint(DocumentKind::WorkflowRun);
     let query = filters.query();
     if !query.is_empty() {
@@ -180,7 +180,7 @@ pub async fn show(
     output: &Output,
     cancel: watch::Receiver<Option<i32>>,
 ) -> Result<u8> {
-    let target = target(reporting)?;
+    let target = target(reporting, "history show")?;
     let mut url = target.endpoint(DocumentKind::WorkflowRun);
     url.path_segments_mut()
         .expect("an https or loopback http URL has path segments")
@@ -196,7 +196,7 @@ pub async fn show(
 }
 
 /// The publisher's target, resolved from the same `[reporting]` variables.
-fn target(reporting: Option<&Reporting>) -> Result<publish::Target> {
+fn target(reporting: Option<&Reporting>, command: &str) -> Result<publish::Target> {
     let Some(reporting) = reporting else {
         bail!("history commands require a top-level [reporting] block; add [reporting] with project = \"<slug>\" to the config");
     };
@@ -221,9 +221,7 @@ fn target(reporting: Option<&Reporting>) -> Result<publish::Target> {
             reporting.url_env
         ),
         Credentials::InvalidProject => bail!("reporting project is not a valid slug"),
-        Credentials::ProjectUnset => {
-            Err(reporting.require_project("history commands").unwrap_err())
-        }
+        Credentials::ProjectUnset => Err(reporting.require_project(command).unwrap_err()),
     }
 }
 

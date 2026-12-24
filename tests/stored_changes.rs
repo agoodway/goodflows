@@ -9120,3 +9120,18 @@ fn validate_and_archive_local_count_a_dependency_archived_as_a_summary() {
     assert!(!dir.exists());
     assert!(p.read(summary).contains("id: add-login"));
 }
+
+#[test]
+fn an_unset_project_env_fails_before_any_request() {
+    let p =
+        Project::new(&CONFIG.replace("project = 'goodcases'", "project_env = 'GOODFLOWS_PROJECT'"));
+    let mock = Mock::start(|_, _| reply(200, json!({"data": []})));
+    let output = run(&p, &mock, &["change", "list"]);
+    assert_eq!(code(&output), 1, "{}", stderr(&output));
+    assert!(
+        stderr(&output).contains("change list requires a project: set GOODFLOWS_PROJECT (reporting project_env) or write [reporting] project = \"<slug>\""),
+        "{}",
+        stderr(&output)
+    );
+    assert!(mock.requests().is_empty());
+}

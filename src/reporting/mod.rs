@@ -367,7 +367,9 @@ enum RunRecord {
 /// Reporting state for one `run` invocation.
 pub struct Session {
     token_env: String,
-    project: String,
+    /// `None` when `[reporting] project_env` is unset: nothing is spooled or
+    /// sent, but the API key is still scrubbed from every job.
+    project: Option<String>,
     url: Option<String>,
     key: Option<String>,
     limits: Limits,
@@ -405,7 +407,7 @@ impl Session {
         let read = |name: &str| std::env::var(name).ok().filter(|v| !v.is_empty());
         let mut session = Self {
             token_env: reporting.token_env.clone(),
-            project: reporting.project().unwrap_or_default().to_owned(),
+            project: reporting.project().map(str::to_owned),
             url: read(&reporting.url_env),
             key: read(&reporting.token_env),
             limits: Limits::default(),
@@ -433,12 +435,24 @@ impl Session {
             };
         }
         let reporting_jobs: Vec<_> = jobs.iter().filter(|j| !j.reports.is_empty()).collect();
+        let Some(project) = session.project.clone() else {
+            // Without a project there is nowhere to send anything, so nothing
+            // is spooled; report jobs run without a report directory.
+            if reporting.history {
+                session.run_record = RunRecord::Skipped("project_unset");
+            }
+            if !reporting_jobs.is_empty() {
+                session.skipped = Some("project_unset");
+            }
+            return session;
+        };
         if reporting_jobs.is_empty() && session.run_record != RunRecord::Upload {
             return session;
         }
         session.source = origin.source(Some(&reporting.token_env)).await;
         match create_run(
             reporting,
+            &project,
             run_id,
             workflow,
             environment,
@@ -649,7 +663,7 @@ impl Session {
         let credentials = publish::resolve(
             self.url.as_deref(),
             self.key.as_deref(),
-            Some(&self.project),
+            self.project.as_deref(),
         );
         let outcome = send_run_record(
             &mut self.publisher,
@@ -881,6 +895,7 @@ fn grouped_in_index_order(jobs: &[ManifestJob]) -> bool {
 
 fn create_run(
     reporting: &Reporting,
+    project: &str,
     id: &str,
     workflow: &str,
     environment: Option<&str>,
@@ -937,7 +952,7 @@ fn create_run(
         version: manifest_version(&manifest_jobs, false),
         state: ManifestState::Running,
         workflow_run_id: id,
-        project: reporting.project().unwrap_or_default().to_owned(),
+        project: project.to_owned(),
         workflow: workflow.to_owned(),
         environment: environment.map(str::to_owned),
         url_env: reporting.url_env.clone(),
@@ -1591,7 +1606,7 @@ mod tests {
         let credentials = publish::resolve(
             session.url.as_deref(),
             session.key.as_deref(),
-            Some(&session.project),
+            session.project.as_deref(),
         );
         let outcome = send_run_record(
             &mut session.publisher,

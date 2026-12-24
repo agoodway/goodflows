@@ -4230,3 +4230,18 @@ fn lease_heartbeat_refused_for_review_says_the_server_released_the_lease() {
         "cr lease heartbeat failed: the verdict of lease 7c0e's change request needs review (needs_review), so the server released the lease; answer the review (goodflows cr review), then acquire again with goodflows cr lease acquire"
     );
 }
+
+#[test]
+fn an_unset_project_env_fails_before_any_request() {
+    let p =
+        Project::new(&CONFIG.replace("project = 'goodcases'", "project_env = 'GOODFLOWS_PROJECT'"));
+    let mock = Mock::start(|_, _| ok(json!({"data": []})));
+    let output = run(&p, &mock, &["cr", "verdict", "-n", "42"]);
+    assert_eq!(output.status.code(), Some(1), "{}", stderr(&output));
+    assert!(
+        stderr(&output).contains("cr verdict requires a project: set GOODFLOWS_PROJECT (reporting project_env) or write [reporting] project = \"<slug>\""),
+        "{}",
+        stderr(&output)
+    );
+    assert!(mock.requests().is_empty());
+}

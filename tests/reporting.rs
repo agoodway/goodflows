@@ -4755,3 +4755,88 @@ fn history_help_hides_run_only_flags() {
         "{help}"
     );
 }
+
+#[test]
+fn unset_project_env_reports_nothing_and_still_scrubs_the_key() {
+    let mock = Mock::store();
+    let p = project_with(
+        "[reporting]\nproject_env = \"GOODFLOWS_PROJECT\"\nhistory = true\n",
+        "[[jobs]]\nname = \"test\"\ncommand = 'env > job-env.txt; printf %s \"${GOODFLOWS_REPORT_DIR-unset}\" > seen; [ -z \"${GOODFLOWS_REPORT_DIR-}\" ] || cp fixtures/r1.jsonl \"$GOODFLOWS_REPORT_DIR/r1.jsonl\"'\nreports = [\"test-timings\"]\n",
+    );
+    for project in [None, Some("")] {
+        let mut command = history_command(&p, &["--json"], Some(&mock.url));
+        if let Some(project) = project {
+            command.env("GOODFLOWS_PROJECT", project);
+        }
+        let output = command.output().unwrap();
+        success(&output);
+        assert!(mock.requests().is_empty(), "{:?}", mock.requests());
+        let env = p.read("job-env.txt");
+        assert!(!env.contains("GOODFLOWS_API_KEY="), "{env}");
+        assert!(!env.contains(SECRET));
+        assert_eq!(p.read("seen"), "unset");
+        assert!(run_dirs(&p).is_empty());
+        assert!(!p.dir.join(".goodflows/reports").exists());
+        let events = events(&output);
+        assert_eq!(
+            by_type(&events, "reporting_skipped"),
+            [json!({"type":"reporting_skipped", "run_id":null, "reason":"project_unset"})]
+        );
+        assert_eq!(
+            by_type(&events, "run_upload_skipped")[0]["reason"],
+            "project_unset"
+        );
+        assert!(by_type(&events, "reports_collected").is_empty());
+        assert_eq!(events.last().unwrap()["type"], "summary");
+        assert_no_secret(&p, &output);
+    }
+
+    // The same config with the variable set uploads under that project.
+    let output = history_command(&p, &["--json"], Some(&mock.url))
+        .env("GOODFLOWS_PROJECT", "demo")
+        .output()
+        .unwrap();
+    success(&output);
+    let paths: Vec<_> = mock.requests().into_iter().map(|r| r.path).collect();
+    assert_eq!(
+        paths,
+        [
+            "/api/v1/projects/demo/test-reports",
+            "/api/v1/projects/demo/workflow-runs"
+        ]
+    );
+    let env = p.read("job-env.txt");
+    assert!(!env.contains("GOODFLOWS_API_KEY="), "{env}");
+    let dirs = run_dirs(&p);
+    assert_eq!(dirs.len(), 1);
+    assert_eq!(manifest(&dirs[0])["project"], "demo");
+    let events = events(&output);
+    assert_eq!(by_type(&events, "report_uploaded").len(), 1);
+    assert_eq!(by_type(&events, "run_uploaded").len(), 1);
+
+    // Replay uses the manifest's project, whatever the variable says now.
+    let offline = history_command(&p, &["--json"], None)
+        .env("GOODFLOWS_PROJECT", "spooled")
+        .output()
+        .unwrap();
+    success(&offline);
+    let dir = run_dirs(&p)
+        .into_iter()
+        .find(|d| manifest(d)["project"] == "spooled")
+        .unwrap();
+    let mut replay = std::process::Command::new(env!("CARGO_BIN_EXE_goodflows"));
+    let replay = replay
+        .current_dir(&p.dir)
+        .env("NO_COLOR", "1")
+        .env("GOODFLOWS_URL", &mock.url)
+        .env("GOODFLOWS_API_KEY", SECRET)
+        .env("GOODFLOWS_PROJECT", "other")
+        .args(["reports", "upload", "--json"])
+        .arg(&dir)
+        .output()
+        .unwrap();
+    success(&replay);
+    let requests = mock.requests();
+    assert_eq!(requests.len(), 3);
+    assert_eq!(requests[2].path, "/api/v1/projects/spooled/test-reports");
+}
