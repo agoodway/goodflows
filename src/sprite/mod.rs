@@ -934,6 +934,43 @@ pub async fn run(
     result
 }
 
+/// The config text the Sprite runs: the snapshot's base file, merged with
+/// its repo layer when there is one, and with a `project_env` the controller
+/// resolved written as the literal project, so the Sprite never reads the
+/// variable. Without either, the snapshot's text ships unchanged.
+fn shipped_config(
+    snap: &snapshot::Snapshot,
+    reporting: Option<&config::Reporting>,
+) -> Result<String> {
+    let resolved = reporting.and_then(|r| match r.project_source() {
+        config::ProjectSource::Env { set: true, .. } => r.project(),
+        _ => None,
+    });
+    if snap.repo_text.is_none() && resolved.is_none() {
+        return Ok(snap.config_text.clone());
+    }
+    use crate::config_layers::{merge, LayerRole};
+    let parse = |text: &str| -> Result<toml::Table> {
+        toml::from_str(text).context("parse the snapshot's config")
+    };
+    let mut layers = vec![(
+        LayerRole::Base,
+        PathBuf::from(&snap.config_path),
+        parse(&snap.config_text)?,
+    )];
+    if let Some(text) = &snap.repo_text {
+        layers.push((LayerRole::Repo, PathBuf::new(), parse(text)?));
+    }
+    let mut table = merge(layers)?.table;
+    if let (Some(project), Some(toml::Value::Table(reporting))) =
+        (resolved, table.get_mut("reporting"))
+    {
+        reporting.remove("project_env");
+        reporting.insert("project".into(), toml::Value::String(project.to_owned()));
+    }
+    Ok(toml::to_string(&table)?)
+}
+
 /// The controller's reporting target, from its own environment.
 fn controller_target(document: &Config) -> Option<crate::reporting::publish::Target> {
     let reporting = document.reporting.as_ref()?;
@@ -1277,7 +1314,7 @@ async fn run_inner(
         run_id: run_id.clone(),
         scope_digest: scope.digest(),
         runner_version: env!("CARGO_PKG_VERSION").into(),
-        config_text: snap.config_text.clone(),
+        config_text: shipped_config(&snap, document.reporting.as_ref())?,
         config_path: snap.config_path.clone(),
         workdirs: snap.workdirs.clone(),
         manifest_sha256: Header::manifest_digest(&snap.manifest),
@@ -1901,8 +1938,14 @@ async fn command_inner(
         | Command::Cancel { identity, .. }
         | Command::Destroy { identity, .. } => identity.clone(),
     };
-    // Recovery needs only the project prefix: no source, hooks or run-only values.
-    let (document, _) = Config::load(cli.config.as_deref())?;
+    // Recovery needs only the project prefix: no source, hooks or run-only
+    // values. Like `run --sprite`, it never applies the local layer.
+    let (document, _, _) = Config::load_layered(
+        cli.config.as_deref(),
+        config::LoadOptions {
+            local: config::LocalLayer::Skip,
+        },
+    )?;
     let prefix = prefix_of(&document)?;
     if let Command::Destroy { yes: false, .. } = command {
         // A detached thread: an interrupted prompt must not keep the
