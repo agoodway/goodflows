@@ -255,6 +255,9 @@ impl CacheConfig {
         if reporting.is_some_and(|r| r.url_env == self.token_env) {
             bail!("token_env must not name the reporting url_env");
         }
+        if reporting.is_some_and(|r| r.project_env.as_deref() == Some(self.token_env.as_str())) {
+            bail!("token_env must not name the reporting project_env");
+        }
         if let Some(scope) = &self.scope {
             let expression = Expression::parse(scope).context("invalid scope expression")?;
             if expression
@@ -435,7 +438,21 @@ impl Reporting {
         &mut self,
         lookup: &dyn Fn(&str) -> Option<String>,
     ) -> Result<()> {
-        let _ = lookup;
+        if self.project.is_some() {
+            return Ok(());
+        }
+        let Some(name) = &self.project_env else {
+            return Ok(());
+        };
+        let Some(value) = lookup(name) else {
+            self.resolved = None;
+            return Ok(());
+        };
+        // The value never enters the message: the variable may hold anything.
+        if !valid_project_slug(&value) {
+            bail!("{name} must hold a project slug: 1-64 bytes matching [a-z0-9][a-z0-9_-]*");
+        }
+        self.resolved = Some(value);
         Ok(())
     }
 
@@ -459,13 +476,29 @@ impl Reporting {
         if self.token.is_some() || self.api_key.is_some() || self.url.is_some() {
             bail!("reporting credentials must not be written inline; name environment variables with url_env and token_env");
         }
-        let Some(project) = &self.project else {
-            bail!("reporting project is required");
-        };
-        if !valid_project_slug(project) {
-            bail!("reporting project must be 1-64 bytes matching [a-z0-9][a-z0-9_-]*");
+        match (&self.project, &self.project_env) {
+            (Some(_), Some(_)) => {
+                bail!("reporting sets both project and project_env; keep one")
+            }
+            (None, None) => bail!("reporting needs project or project_env"),
+            (Some(project), None) => {
+                if !valid_project_slug(project) {
+                    bail!("reporting project must be 1-64 bytes matching [a-z0-9][a-z0-9_-]*");
+                }
+            }
+            (None, Some(name)) => {
+                validate_credential_env_name("reporting", "project_env", name)?;
+            }
         }
         validate_credential_env_names(&self.url_env, &self.token_env)?;
+        if let Some(name) = &self.project_env {
+            if *name == self.url_env {
+                bail!("reporting project_env and url_env must name different variables");
+            }
+            if *name == self.token_env {
+                bail!("reporting project_env and token_env must name different variables");
+            }
+        }
         if self
             .spool_dir
             .as_ref()
@@ -1555,6 +1588,10 @@ impl Config {
         }
         if let Some(sprite) = &self.sprite {
             note(&mut problems, sprite.validate().context("sprite"));
+            let project_env = self.reporting.as_ref().and_then(|r| r.project_env.as_ref());
+            if let Some(name) = project_env.filter(|name| sprite.pass_env.contains(name)) {
+                problems.push(anyhow!("sprite pass_env must not list {name}: it is the reporting project_env, which goodflows reads from its own environment"));
+            }
         }
         if let Some(cache) = &self.cache {
             note(
@@ -2200,6 +2237,9 @@ fn validate_env<'a>(
         if reporting.is_some_and(|r| r.token_env == *key) {
             // The token is removed from every command, so an explicit value would be silently dropped.
             bail!("env must not set {key}: it is the reporting token_env, which goodflows removes from every command");
+        }
+        if reporting.is_some_and(|r| r.project_env.as_deref() == Some(key.as_str())) {
+            bail!("env must not set {key}: it is the reporting project_env, which goodflows reads from its own environment");
         }
     }
     Ok(())
@@ -3870,5 +3910,223 @@ mod tests {
              [environments.ci.settings.secrets]\nX = 'op://ci/i/f'\n",
         )
         .unwrap();
+    }
+
+    const ENV_REPORTING: &str = "[reporting]\nproject_env = 'DOWNSTREAM_PROJECT'\n";
+
+    fn env_reporting(project_env: &str) -> Reporting {
+        let source = format!("[reporting]\nproject_env = '{project_env}'\n{JOB}");
+        parse(&source).unwrap().reporting.unwrap()
+    }
+
+    #[test]
+    fn reporting_takes_exactly_one_of_project_and_project_env() {
+        let config = validate(&format!("{ENV_REPORTING}{JOB}")).unwrap();
+        let reporting = config.reporting.unwrap();
+        assert_eq!(reporting.project_env.as_deref(), Some("DOWNSTREAM_PROJECT"));
+        assert_eq!(reporting.project(), None);
+        let error = validate(&format!(
+            "[reporting]\nproject = 'demo'\nproject_env = 'DOWNSTREAM_PROJECT'\n{JOB}"
+        ))
+        .unwrap_err();
+        assert!(
+            error.contains("reporting sets both project and project_env; keep one"),
+            "{error}"
+        );
+        let error = validate(&format!("[reporting]\nurl_env = 'URL'\n{JOB}")).unwrap_err();
+        assert!(
+            error.contains("reporting needs project or project_env"),
+            "{error}"
+        );
+        // A literal project keeps its slug check.
+        let error = validate(&format!("[reporting]\nproject = 'Demo'\n{JOB}")).unwrap_err();
+        assert!(
+            error.contains("reporting project must be 1-64 bytes"),
+            "{error}"
+        );
+    }
+
+    #[test]
+    fn project_env_must_be_a_free_variable_name() {
+        for (block, expected) in [
+            (
+                "[reporting]\nproject_env = '1BAD'\n",
+                "reporting project_env must be an environment variable name",
+            ),
+            (
+                "[reporting]\nproject_env = 'GOODFLOWS_RUN_ID'\n",
+                "reporting project_env must not name a reserved goodflows variable",
+            ),
+            (
+                "[reporting]\nproject_env = 'GOODFLOWS_URL'\n",
+                "reporting project_env and url_env must name different variables",
+            ),
+            (
+                "[reporting]\nproject_env = 'P'\nurl_env = 'P'\n",
+                "reporting project_env and url_env must name different variables",
+            ),
+            (
+                "[reporting]\nproject_env = 'GOODFLOWS_API_KEY'\n",
+                "reporting project_env and token_env must name different variables",
+            ),
+            (
+                "[reporting]\nproject_env = 'P'\ntoken_env = 'P'\n",
+                "reporting project_env and token_env must name different variables",
+            ),
+            (
+                "[reporting]\nproject_env = 'GOODFLOWS_CACHE_KEY'\n[cache]\n",
+                "cache: token_env must not name the reporting project_env",
+            ),
+            (
+                "[reporting]\nproject_env = 'P'\n[cache]\ntoken_env = 'P'\n",
+                "cache: token_env must not name the reporting project_env",
+            ),
+        ] {
+            let error = validate(&format!("{block}{JOB}")).unwrap_err();
+            assert!(error.contains(expected), "{block}: {error}");
+        }
+        // The same names are fine once they no longer collide.
+        validate(&format!(
+            "[reporting]\nproject_env = 'P'\ntoken_env = 'T'\n[cache]\ntoken_env = 'C'\n{JOB}"
+        ))
+        .unwrap();
+    }
+
+    #[test]
+    fn no_env_table_or_pass_env_may_set_project_env() {
+        let message = "env must not set DOWNSTREAM_PROJECT: it is the reporting project_env, which goodflows reads from its own environment";
+        let job = "[[jobs]]\nname = 'j'\ncommand = 'true'\n";
+        for (table, context) in [
+            (format!("{JOB}[settings.env]\nDOWNSTREAM_PROJECT = 'x'\n"), "settings env"),
+            (
+                format!("{JOB}[workflows.other.settings.env]\nDOWNSTREAM_PROJECT = 'x'\n"),
+                "workflow 'other' settings env",
+            ),
+            (
+                format!("{JOB}[environments.unused.settings.env]\nDOWNSTREAM_PROJECT = 'x'\n"),
+                "environment 'unused' settings env",
+            ),
+            (
+                format!("{JOB}[settings.secrets]\nDOWNSTREAM_PROJECT = 'op://v/i/f'\n"),
+                "settings secrets",
+            ),
+            (
+                format!("{JOB}[environments.e.settings.secrets]\nDOWNSTREAM_PROJECT = 'op://v/i/f'\n"),
+                "environment 'e' settings secrets",
+            ),
+            (format!("{job}env = {{ DOWNSTREAM_PROJECT = 'x' }}\n"), "j"),
+            (
+                "[[jobs]]\nname = 'j'\n[[jobs.steps]]\nid = 's'\ncommand = 'true'\nenv = { DOWNSTREAM_PROJECT = 'x' }\n"
+                    .to_string(),
+                "j",
+            ),
+        ] {
+            let error = validate(&format!("{ENV_REPORTING}{table}")).unwrap_err();
+            assert!(error.contains(message), "{table}: {error}");
+            assert!(error.contains(context), "{table}: {error}");
+            // Without project_env the same name is an ordinary variable.
+            let literal = format!("[reporting]\nproject = 'demo'\n{table}");
+            if let Err(error) = validate(&literal) {
+                assert!(!error.contains("project_env"), "{table}: {error}");
+            }
+        }
+        let error = validate(&format!(
+            "{ENV_REPORTING}{JOB}[sprite]\npass_env = ['A', 'DOWNSTREAM_PROJECT']\n"
+        ))
+        .unwrap_err();
+        assert!(
+            error.contains(
+                "sprite pass_env must not list DOWNSTREAM_PROJECT: it is the reporting project_env"
+            ),
+            "{error}"
+        );
+        validate(&format!("{ENV_REPORTING}{JOB}[sprite]\npass_env = ['A']\n")).unwrap();
+        validate(&format!(
+            "[reporting]\nproject = 'demo'\n{JOB}[sprite]\npass_env = ['DOWNSTREAM_PROJECT']\n"
+        ))
+        .unwrap();
+    }
+
+    #[test]
+    fn resolve_project_reads_project_env_once() {
+        let lookup_for = |expected: &'static str, value: Option<&'static str>| {
+            move |name: &str| {
+                assert_eq!(name, expected);
+                value.map(str::to_string)
+            }
+        };
+        // Unset (callers map an empty value to None too): no project.
+        let mut reporting = env_reporting("DOWNSTREAM_PROJECT");
+        reporting
+            .resolve_project(&lookup_for("DOWNSTREAM_PROJECT", None))
+            .unwrap();
+        assert_eq!(reporting.project(), None);
+        assert_eq!(
+            reporting.project_source(),
+            ProjectSource::Env {
+                name: "DOWNSTREAM_PROJECT",
+                set: false
+            }
+        );
+        let error = format!("{:#}", reporting.require_project("cr push").unwrap_err());
+        assert!(error.contains("set DOWNSTREAM_PROJECT"), "{error}");
+
+        let mut reporting = env_reporting("DOWNSTREAM_PROJECT");
+        reporting
+            .resolve_project(&lookup_for("DOWNSTREAM_PROJECT", Some("down-stream_1")))
+            .unwrap();
+        assert_eq!(reporting.project(), Some("down-stream_1"));
+        assert_eq!(
+            reporting.project_source(),
+            ProjectSource::Env {
+                name: "DOWNSTREAM_PROJECT",
+                set: true
+            }
+        );
+
+        for value in ["Not_A_Slug", "-leading", "has space"] {
+            let mut reporting = env_reporting("DOWNSTREAM_PROJECT");
+            let error = format!(
+                "{:#}",
+                reporting
+                    .resolve_project(&lookup_for("DOWNSTREAM_PROJECT", Some(value)))
+                    .unwrap_err()
+            );
+            assert_eq!(
+                error,
+                "DOWNSTREAM_PROJECT must hold a project slug: 1-64 bytes matching [a-z0-9][a-z0-9_-]*"
+            );
+            assert!(!error.contains(value), "{error}");
+            assert_eq!(reporting.project(), None);
+        }
+
+        // A literal project never consults the environment.
+        let mut reporting = parse(&format!("[reporting]\nproject = 'demo'\n{JOB}"))
+            .unwrap()
+            .reporting
+            .unwrap();
+        reporting
+            .resolve_project(&|_: &str| -> Option<String> { panic!("lookup called") })
+            .unwrap();
+        assert_eq!(reporting.project(), Some("demo"));
+        assert_eq!(reporting.project_source(), ProjectSource::Literal);
+    }
+
+    #[test]
+    fn load_rejects_an_invalid_project_env_value_as_config_invalid() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("goodflows.toml");
+        // PATH is always set and never a slug, so no test mutates the environment.
+        std::fs::write(&path, format!("[reporting]\nproject_env = 'PATH'\n{JOB}")).unwrap();
+        let path_value = std::env::var("PATH").unwrap();
+        assert!(!valid_project_slug(&path_value));
+        let error = Config::load(Some(&path)).unwrap_err();
+        let message = format!("{error:#}");
+        assert!(
+            message.contains("PATH must hold a project slug"),
+            "{message}"
+        );
+        assert!(!message.contains(&path_value), "{message}");
+        assert!(error.downcast_ref::<ConfigError>().is_some(), "{message}");
     }
 }
