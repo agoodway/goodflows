@@ -1173,3 +1173,35 @@ fn a_scan_past_its_timeout_adds_no_git_links_and_keeps_the_source() {
     assert_eq!(stalled["source"], scanned["source"]);
     assert!(scanned["source"]["commit"].is_string(), "{scanned}");
 }
+
+#[test]
+fn history_commands_with_an_unset_project_env_send_nothing() {
+    let mock = common::mock::Mock::start(|_, _| {
+        common::mock::Reply::Status(200, vec![], r#"{"data":[]}"#.into())
+    });
+    let p = Project::new(&format!(
+        "[reporting]\nproject_env = \"GOODFLOWS_PROJECT\"\n{CI}"
+    ));
+    for (args, command) in [
+        (&["history", "list"][..], "history list"),
+        (
+            &["history", "show", "0e54fb55-a115-4ac7-80fe-8fde26e76afb"],
+            "history show",
+        ),
+    ] {
+        let output = p
+            .command()
+            .env("GOODFLOWS_URL", &mock.url)
+            .env("GOODFLOWS_API_KEY", "sk_test")
+            .args(args)
+            .output()
+            .unwrap();
+        assert_eq!(output.status.code(), Some(1), "{}", stderr(&output));
+        assert!(
+            stderr(&output).contains(&format!("{command} requires a project: set GOODFLOWS_PROJECT (reporting project_env) or write [reporting] project = \"<slug>\"")),
+            "{}",
+            stderr(&output)
+        );
+    }
+    assert!(mock.requests().is_empty());
+}
