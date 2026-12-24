@@ -236,6 +236,17 @@ script that is not in the snapshot, any declared workdir outside the Git root
 (including unselected workflows and profiles), and non-Git directories. It
 delivers internal symlinks as copies of the in-root file they name.
 
+The remote run uses the config the controller merged from the snapshot's
+copies of the config and its `goodflows.repo.toml`, when there is one (see
+[Per-repo overrides](../README.md#per-repo-overrides)). A repo layer on disk
+that is not in the snapshot fails the run like an untracked config. Sprite runs
+and `sprite` commands never apply `goodflows.local.toml`, so a developer's local
+layer cannot make the controller and the remote run disagree. When `[reporting]`
+names its project through `project_env`, the controller resolves it and sends
+the literal slug; with the variable unset, the remote run reports nothing and
+the controller mints no cache key. `pass_env` cannot name the `project_env`
+variable.
+
 Workflows that need `.git` (for example `git describe`) or absolute controller
 paths in command text do not work remotely. GoodFlows does not rewrite your
 commands.

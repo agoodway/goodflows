@@ -1,6 +1,11 @@
 This guide ships in the binary, so it describes the goodflows that printed
 it. Pass `--config PATH` to every command below when the run used it.
 
+The config can be layered: `goodflows.repo.toml` and `goodflows.local.toml`
+beside it override parts of it, and CI skips the local one. When a job or
+setting is not what the file says, `goodflows config show --sources` prints the
+merged config and which file set each key.
+
 ## Exit codes
 
 | Exit | Meaning | Next step |
@@ -26,7 +31,7 @@ match for a misspelled job.
 |---|---|---|
 | `usage` | `2` | The arguments did not parse, or combine flags that do not go together |
 | `missing_config` | `2` | No `goodflows.toml` or `.goodflows.toml`, or the `--config` file cannot be read |
-| `config_parse` | `2` | The file is not valid TOML, or has an unknown key or a wrong type |
+| `config_parse` | `2` | The file, or one of its layers, is not valid TOML, or has an unknown key or a wrong type |
 | `config_invalid` | `2` | The file parsed but failed validation; `problems` lists every problem |
 | `no_default_workflow` | `2` | The file has no default workflow and the command named none |
 | `unknown_workflow` | `2` | The workflow name is not in the file; the message lists the names that exist |

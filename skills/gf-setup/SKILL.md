@@ -24,7 +24,7 @@ Report each check as passed or failed, with the fix for a failure:
 
 - `goodflows --version` works. Otherwise point to the install docs.
 - `goodflows.toml` or `.goodflows.toml` exists at the root. Otherwise: `goodflows init`.
-- Its `[reporting]` block names a `project`, and the variable its `token_env` names (default `GOODFLOWS_API_KEY`) holds an `sk_` key. Writing the policy also needs that key to belong to an account owner or admin; a plain member gets `403` from `policy set`. Say this now, so the user does not find out at the end.
+- `goodflows config show --sources` shows a `[reporting]` project: a literal `project`, or a `project_env` variable that is set. An unset `project_env` means nothing reaches the server; tell the user to set that variable. The variable its `token_env` names (default `GOODFLOWS_API_KEY`) holds an `sk_` key. Writing the policy also needs that key to belong to an account owner or admin; a plain member gets `403` from `policy set`. Say this now, so the user does not find out at the end.
 - `git check-ignore -q .goodflows/ .verify/` succeeds. The change request skills write reports and run folders there, and a tracked file there dirties the tree they describe.
 - `goodflows skills install` has run: the gf-change-* skills are in the harness's skills directory and `AGENTS.md` has the `<!-- goodflows:formats -->` block. A `run-ci-<app>` skill exists, or suggest create-ci-skill.
 

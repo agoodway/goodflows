@@ -105,7 +105,7 @@ goodflows --jobs test
 
 `--jobs` runs the named jobs and every job they depend on. Names are separated by commas. `--config PATH` reads or writes that file instead of `goodflows.toml`. `--workflow NAME` on `init` puts the generated jobs under `[[workflows.NAME.jobs]]`. `--force` overwrites an existing file. Without `--force`, `init` asks on a terminal and keeps the file when the answer is not `y` or `yes`.
 
-goodflows loads `goodflows.toml`, then `.goodflows.toml`, from the current directory.
+goodflows loads `goodflows.toml`, then `.goodflows.toml`, from the current directory. A `goodflows.repo.toml` and a `goodflows.local.toml` beside it override parts of it; see [Per-repo overrides](#per-repo-overrides).
 
 ## Feature reference
 
@@ -193,6 +193,54 @@ With `--json`, a run or other command that cannot do what it was asked ends with
 
 ```json
 {"type":"error","code":"unknown_job","message":"unknown job 'tset' (available: fmt, test)","hint":"did you mean 'test'?","workflow":"default","schema_version":1}
+```
+
+### Per-repo overrides
+
+A product can ship one `goodflows.toml` that many repositories copy and upgrade unchanged. Each repository puts its own changes in layers beside it, and goodflows merges them before it validates anything:
+
+1. `goodflows.toml`, the shared file.
+2. `goodflows.repo.toml`, optional and committed: this repository's changes.
+3. `goodflows.local.toml`, optional and gitignored: one developer's changes. goodflows skips it when `CI` is set to anything other than empty, `0` or `false`, when `GITHUB_ACTIONS` is `true`, and for [Sprite](#sprites) runs and `sprite` commands.
+
+With `--config PATH`, the layers are the files beside it with the same name: `ci.toml` pairs with `ci.repo.toml` and `ci.local.toml`, and `.goodflows.toml` with `.goodflows.repo.toml`. Relative paths in any layer resolve from the shared file's directory.
+
+```toml
+# goodflows.toml, shipped by the product
+[reporting]
+project_env = "GOODFLOWS_PROJECT"
+history = true
+
+[[jobs]]
+name = "test"
+command = "make test"
+timeout_secs = 600
+```
+
+```toml
+# goodflows.repo.toml, in one repository
+[settings.env]
+RUST_LOG = "warn"
+
+[[jobs]]
+name = "test"
+command = "make test-all"      # replaces only the command; timeout_secs stays 600
+
+[[jobs]]
+name = "e2e"                   # a new name appends a job
+command = "make e2e"
+depends_on = ["test"]
+```
+
+A later layer wins key by key. Tables merge by key: `[settings]`, `[reporting]`, `[cache]`, `[sprite]`, every `env` and `secrets` table, workflows, and profiles, including their `partitions` counts. Jobs, at the top level and in each workflow, merge by `name`: a job keeps its place and merges like a table, and a new name is added after the existing jobs. Everything else replaces the earlier value, including lists such as `depends_on`, `pass_env`, `steps`, and `caches`. Setting one of a job's `command`, `steps`, or `workflow` removes the other two from earlier layers, and so does setting one of `[reporting]` `project` or `project_env`. A layer cannot remove a job or a key.
+
+Each layer must parse on its own, so an unknown key or a wrong type fails with that file's name. The merged result is then validated like a single file, so a dependency on a job from another layer works, and a cycle across layers is a config error.
+
+`goodflows config show` prints the merged config. `--sources` adds each layer's state (`applied`, `absent`, `skipped_ci`, or `skipped_sprite`), the layer that set each key, and where the reporting project comes from. It prints the names of the URL and key variables and whether they are set, never their values. `--json` prints one `config` event.
+
+```bash
+goodflows config show --sources
+CI=true goodflows config show --sources   # what CI runs, without goodflows.local.toml
 ```
 
 ### Named workflows
@@ -760,7 +808,13 @@ command = "mix test"
 reports = ["test-timings"]
 ```
 
-`project` is an existing project slug. `url_env` and `token_env` default to `GOODFLOWS_URL` and `GOODFLOWS_API_KEY`. Put the server origin and the API key in those variables. Do not write the URL or the key into the file. Jobs never receive the API key. They write `*.jsonl` files in `GOODFLOWS_REPORT_DIR`.
+`project` is an existing project slug.
+
+A shared config can write `project_env = "GOODFLOWS_PROJECT"` instead, so each repository that copies it reports to the project its own environment names; write one of the two, not both. goodflows reads the variable once at start. A value that is not a project slug is a config error. Only goodflows' own environment sets it: no `env` table, `secrets` name or `[sprite] pass_env` may name it, and profiles cannot change the project.
+
+When it is unset or empty, runs keep scrubbing the key from commands but write no spool and upload nothing: jobs that list `reports` run without `GOODFLOWS_REPORT_DIR`, `--json` shows `reporting_skipped` with reason `project_unset`, a remote cache reports `cache_remote_unavailable` with the same reason, and `history`, `cr`, `policy`, `features`, `events`, and the stored `change` commands exit 1 naming the variable.
+
+`url_env` and `token_env` default to `GOODFLOWS_URL` and `GOODFLOWS_API_KEY`. Put the server origin and the API key in those variables. Do not write the URL or the key into the file. Jobs never receive the API key. They write `*.jsonl` files in `GOODFLOWS_REPORT_DIR`.
 
 ```bash
 GOODFLOWS_URL=https://flows.example.com GOODFLOWS_API_KEY=secret goodflows
