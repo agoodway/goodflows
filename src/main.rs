@@ -2,6 +2,7 @@ mod cache;
 mod change_requests;
 mod config;
 mod config_layers;
+mod config_show;
 mod detach;
 mod expression;
 mod fsutil;
@@ -230,6 +231,12 @@ enum Commands {
         #[command(subcommand)]
         command: HistoryCommand,
     },
+    /// Show the merged config from goodflows.toml, goodflows.repo.toml and goodflows.local.toml, and where each value came from
+    #[command(after_help = CONFIG_EXAMPLES)]
+    Config {
+        #[command(subcommand)]
+        command: ConfigCommand,
+    },
     /// Change requests: create one from a claims file (cr open), update it (cr claims), and report facts, scenario sets and verify runs
     #[command(after_help = change_requests::CR_EXAMPLES)]
     Cr {
@@ -355,6 +362,22 @@ enum SkillsCommand {
     Update,
 }
 
+const CONFIG_EXAMPLES: &str = "Examples:
+  goodflows config show                      # the merged config as TOML
+  goodflows config show --sources            # also each layer, the layer that set each key, and [reporting]'s variables
+  goodflows config show --config ci.toml --sources --json  # ci.toml's layers as one JSON event";
+
+#[derive(Subcommand)]
+enum ConfigCommand {
+    /// Print the merged config; the local layer is skipped under CI, and --env profiles are not applied
+    #[command(after_help = CONFIG_EXAMPLES)]
+    Show {
+        /// Also list the layers, the layer that set each key, and where [reporting] takes its project and credentials from (variable names only)
+        #[arg(long)]
+        sources: bool,
+    },
+}
+
 #[derive(Subcommand)]
 enum HistoryCommand {
     /// List stored runs, newest first
@@ -474,6 +497,7 @@ impl Cli {
                 every(cr, &single).mut_subcommand("defect", own_links)
             })
             .mut_subcommand("policy", |policy| every(policy, &single))
+            .mut_subcommand("config", |config| every(config, &single))
             .mut_subcommand("features", |features| every(features, &single))
             .mut_subcommand("events", |events| {
                 // `--follow` prints one event per page.
@@ -637,6 +661,7 @@ impl Cli {
             Some(
                 Commands::Reports { .. }
                 | Commands::History { .. }
+                | Commands::Config { .. }
                 | Commands::Cr { .. }
                 | Commands::Policy { .. }
                 | Commands::Features { .. }
@@ -861,6 +886,16 @@ async fn run(cli: &Cli, output: &mut Output, cancel: watch::Receiver<Option<i32>
                 reporting::history_client::show(reporting, run_id, output, cancel).await
             }
         };
+    }
+    if let Some(Commands::Config {
+        command: ConfigCommand::Show { sources },
+    }) = &cli.command
+    {
+        if let Some(flag) = cli.run_only_flag() {
+            return Err(usage(format!("{flag} cannot be used with config show")));
+        }
+        return config_show::show(cli.config.as_deref(), *sources, cli.json.is_some(), output)
+            .await;
     }
     if let Some(
         command @ (Commands::Cr { .. }
