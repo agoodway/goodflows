@@ -3,23 +3,39 @@
 use crate::config::{Config, LoadOptions, ProjectSource, Reporting};
 use crate::config_layers::{LayerRole, Merged};
 use crate::output::Output;
+use crate::requirements::ConfigMode;
 use anyhow::Result;
 use serde_json::{json, Value};
+use std::collections::BTreeMap;
 use std::fmt::Write as _;
 use std::path::{Path, PathBuf};
 
+/// `mode` is the caller's `--base-only` or `--reject-overrides`, applied as
+/// a run would apply it.
 pub async fn show(
     explicit: Option<&Path>,
+    mode: ConfigMode,
     sources: bool,
     json: bool,
     output: &Output,
 ) -> Result<u8> {
-    let (config, _, merged) = Config::load_layered(explicit, LoadOptions::default())?;
+    let options = LoadOptions {
+        mode,
+        ..LoadOptions::default()
+    };
+    let (config, _, merged) = Config::load_layered(explicit, options)?;
+    // Each workflow's effective floor, as a run of it resolves the list.
+    let mut required = BTreeMap::new();
+    for name in config.workflow_names() {
+        let (_, workflow) = config.workflow(Some(&name), None)?;
+        required.insert(name, workflow.require_passed);
+    }
     let set = |name: &str| std::env::var_os(name).is_some_and(|value| !value.is_empty());
     let reporting = config.reporting.as_ref();
     if json {
         let mut event = json!({
             "type": "config",
+            "config_mode": mode.as_str(),
             "layers": merged.layers.iter().map(|layer| json!({
                 "role": layer.role.as_str(),
                 "path": layer.path.to_string_lossy(),
@@ -27,6 +43,7 @@ pub async fn show(
             })).collect::<Vec<_>>(),
             "config": serde_json::to_value(&merged.table)?,
             "reporting": reporting.map(|r| reporting_json(r, &set)),
+            "require_passed": required,
         });
         if sources {
             event["sources"] = merged
@@ -38,7 +55,10 @@ pub async fn show(
         }
         output.emit(event).await?;
     } else {
-        print!("{}", text(&merged, reporting, sources, &set)?);
+        print!(
+            "{}",
+            text(&merged, mode, &required, reporting, sources, &set)?
+        );
     }
     Ok(0)
 }
@@ -60,6 +80,8 @@ fn reporting_json(reporting: &Reporting, set: &dyn Fn(&str) -> bool) -> Value {
 
 fn text(
     merged: &Merged,
+    mode: ConfigMode,
+    required: &BTreeMap<String, Vec<String>>,
     reporting: Option<&Reporting>,
     sources: bool,
     set: &dyn Fn(&str) -> bool,
@@ -78,6 +100,7 @@ fn text(
     if !out.is_empty() && !out.ends_with("\n\n") {
         out.push('\n');
     }
+    writeln!(out, "Mode: {}\n", mode.as_str())?;
     out.push_str("Layers:\n");
     for layer in &merged.layers {
         writeln!(
@@ -105,6 +128,15 @@ fn text(
     }
     for (key, role) in &merged.sources {
         writeln!(out, "  {key} → {}", file(*role))?;
+    }
+    out.push_str("\nRequired:\n");
+    for (workflow, names) in required {
+        let names = if names.is_empty() {
+            "(none)".to_owned()
+        } else {
+            names.join(", ")
+        };
+        writeln!(out, "  {workflow}: {names}")?;
     }
     if let Some(reporting) = reporting {
         let state = |name: &str| if set(name) { "set" } else { "unset" };

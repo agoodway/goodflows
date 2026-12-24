@@ -17,6 +17,7 @@ pub mod transport;
 
 use crate::config::{self, Config, SpriteConfig};
 use crate::output::Output;
+use crate::requirements::ConfigMode;
 use anyhow::{bail, Context, Result};
 use control::{Header, Phase, Provenance, Record, Request, PROTOCOL};
 use naming::{Owner, Scope};
@@ -154,6 +155,8 @@ pub struct RunInput {
     /// `--ticket` and `--thread-url`.
     pub link_flags: crate::links::Links,
     pub rerun_config: Option<String>,
+    /// The caller's enforcement choices, which the remote run must honour.
+    pub enforcement: crate::requirements::Context,
 }
 
 // ---------------------------------------------------------------------------
@@ -712,10 +715,7 @@ async fn install_runner(
         }
         let first = again;
         if first.success {
-            return Err(refusal(format!(
-                "the installed runner does not match this goodflows (version/protocol/architecture): {}",
-                String::from_utf8_lossy(&first.stdout).trim()
-            )));
+            return Err(mismatch(&first));
         }
         return Ok(Err(sprite.diagnostic(&first)));
     }
@@ -749,15 +749,31 @@ async fn install_runner(
     }
     let check = sprite.agent(&id, &["hello"]).await?;
     if check.success && !hello(&check) {
-        return Err(refusal(format!(
-            "the installed runner does not match this goodflows (version/protocol/architecture): {}",
-            String::from_utf8_lossy(&check.stdout).trim()
-        )));
+        return Err(mismatch(&check));
     }
     if !hello(&check) {
         return Ok(Err(sprite.diagnostic(&check)));
     }
     Ok(Ok(id))
+}
+
+/// The refusal for an installed runner that answered `hello` for another
+/// build; a different protocol names the upgrade that fixes it.
+fn mismatch(reply: &transport::Captured) -> anyhow::Error {
+    let text = String::from_utf8_lossy(&reply.stdout).trim().to_owned();
+    let mut message = format!(
+        "the installed runner does not match this goodflows (version/protocol/architecture): {text}"
+    );
+    let protocol = serde_json::from_str::<Value>(&text)
+        .ok()
+        .map(|v| v["protocol"].as_u64());
+    if let Some(protocol) = protocol.filter(|p| *p != Some(u64::from(PROTOCOL))) {
+        message = format!(
+            "{message}; {}",
+            control::upgrade_guidance("Sprite runner", protocol)
+        );
+    }
+    refusal(message)
 }
 
 /// Listings (one second apart) that a new Sprite gets to appear with its id.
@@ -932,6 +948,31 @@ pub async fn run(
         }
     }
     result
+}
+
+/// The snapshot must match the layer states the controller resolved, which
+/// the remote run reports as its own: under `--reject-overrides` a repo
+/// layer in the snapshot refuses the run (exit 2) before anything ships, and
+/// a repo layer that appeared or vanished since the config was loaded fails
+/// like any other change during preparation.
+fn check_layers(
+    enforcement: &crate::requirements::Context,
+    snap: &snapshot::Snapshot,
+) -> Result<()> {
+    let shipped = snap.repo_text.is_some();
+    if enforcement.config_mode == ConfigMode::RejectOverrides && shipped {
+        let mut error = config::ConfigError::new(
+            "overrides_rejected",
+            "--reject-overrides: the repo layer would apply in the Sprite snapshot",
+        );
+        error.hint = Some("remove the override file, or run with --base-only to ignore it".into());
+        return Err(error.into());
+    }
+    let resolved = enforcement.layers.repo == "applied";
+    if shipped != resolved || enforcement.layers.local == "applied" {
+        bail!("config layers changed while preparing the Sprite snapshot; retry the run");
+    }
+    Ok(())
 }
 
 /// The config text the Sprite runs: the snapshot's base file, merged with
@@ -1131,6 +1172,7 @@ async fn run_inner(
         request,
         link_flags,
         rerun_config,
+        enforcement,
     } = input;
     let started = Instant::now();
     // Local preflight: nothing below contacts a Sprite until it all passes.
@@ -1143,6 +1185,17 @@ async fn run_inner(
         "Sprite runs require [sprite] resume (use `true` for a deliberate no-op); resume scripts are never discovered",
     )?;
     check_remote_env(&document, &sprite_config)?;
+    if enforcement.require_reporting {
+        // The Sprite holds no reporting credentials and the controller's
+        // replay does not yet count acknowledgements toward the exit, so the
+        // guarantee could not be kept.
+        let mut error = config::ConfigError::new(
+            "reporting_unavailable",
+            "--require-reporting is not supported with run --sprite yet",
+        );
+        error.hint = Some("run locally to require reporting, or drop --require-reporting".into());
+        return Err(error.into());
+    }
     let mut forwarded = resolve_pass_env(&sprite_config.pass_env)?;
     let cli = sprite_cli()?;
     let config_dir = config_file
@@ -1198,9 +1251,11 @@ async fn run_inner(
             &[("setup", &setup), ("resume", &resume)],
             &hook_workdir,
             &sensitive,
+            enforcement.config_mode != ConfigMode::BaseOnly,
         )
     })?;
     drop(sensitive);
+    check_layers(&enforcement, &snap)?;
     let config_text = shipped_config(&snap, document.reporting.as_ref())?;
     let snapshot_ms = started.elapsed().as_millis() as u64;
     // The run's links come from the controller's checkout and environment,
@@ -1348,6 +1403,7 @@ async fn run_inner(
             links,
         },
         upload_timeout_secs: UPLOAD_TIMEOUT_SECS,
+        enforcement: control::Enforcement::from(&enforcement),
     };
     // Header frame, then the environment as a separate private frame, then
     // the archive: nothing secret is ever placed in argv.
@@ -1702,6 +1758,7 @@ async fn run_inner(
             let code = terminal.and_then(|t| t.exit_code).unwrap_or(1);
             if let Some(summary) = summary {
                 output
+                    .with_guarantees(enforcement.require_complete, enforcement.require_reporting)
                     .emit_summary(
                         summary,
                         rerun_config.as_deref(),
@@ -1715,6 +1772,7 @@ async fn run_inner(
         Phase::Cancelled => {
             if let Some(summary) = summary {
                 output
+                    .with_guarantees(enforcement.require_complete, enforcement.require_reporting)
                     .emit_summary(summary, rerun_config.as_deref(), Some(&identity), true)
                     .await?;
             }
@@ -1958,6 +2016,7 @@ async fn command_inner(
         cli.config.as_deref(),
         config::LoadOptions {
             local: config::LocalLayer::Skip,
+            ..Default::default()
         },
     )?;
     let prefix = prefix_of(&document)?;

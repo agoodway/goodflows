@@ -209,3 +209,177 @@ fn status_sees_a_detached_run_started_with_layers() {
     }
     assert_eq!(p.read("out").trim(), "local");
 }
+
+/// The `error` event of a refused `--reject-overrides` run: exit 2,
+/// `overrides_rejected`, naming the layer by role and file name only.
+fn rejected(p: &Project, output: &std::process::Output, role: &str, file: &str) {
+    assert_eq!(output.status.code(), Some(2), "{}", stdout(output));
+    let event = last_event(output);
+    assert_eq!(event["type"], "error", "{event}");
+    assert_eq!(event["code"], "overrides_rejected", "{event}");
+    let message = event["message"].as_str().unwrap();
+    assert!(
+        message.contains(&format!("{role} layer {file}")),
+        "{message}"
+    );
+    assert!(
+        !message.contains(p.dir.to_str().unwrap()),
+        "a machine path leaked: {message}"
+    );
+}
+
+#[test]
+fn base_only_runs_the_base_command_a_repo_layer_replaces_with_true() {
+    // E17: the overlay would make the check vacuous.
+    let p = Project::new(BASE);
+    p.write_layers(Some("[[jobs]]\nname = 'a'\ncommand = 'true'\n"), None);
+    success(&p.run(&["run"]));
+    assert!(
+        !p.dir.join("out").exists(),
+        "the repo layer applies by default"
+    );
+    success(&p.run(&["run", "--base-only"]));
+    assert_eq!(p.read("out").trim(), "base");
+}
+
+#[test]
+fn reject_overrides_ignores_a_local_layer_skipped_in_ci() {
+    // E18: a local layer that CI skips would not apply, so it is not refused.
+    let p = Project::new(BASE);
+    p.write_layers(
+        None,
+        Some("[[jobs]]\nname = 'a'\ncommand = 'echo local > out'\n"),
+    );
+    let output = p
+        .command()
+        .args(["run", "--reject-overrides"])
+        .env("CI", "true")
+        .output()
+        .unwrap();
+    success(&output);
+    assert_eq!(p.read("out").trim(), "base");
+    let output = p.run(&["run", "--reject-overrides", "--json"]);
+    rejected(&p, &output, "local", "goodflows.local.toml");
+}
+
+#[test]
+fn reject_overrides_refuses_an_untracked_repo_layer_on_a_clean_git_status() {
+    // E19: existence decides; an ignored, untracked overlay still applies.
+    let p = Project::new(BASE);
+    p.write_layers(Some("[[jobs]]\nname = 'a'\ncommand = 'true'\n"), None);
+    std::fs::write(p.dir.join(".gitignore"), "goodflows.repo.toml\nout\n").unwrap();
+    let git = |args: &[&str]| {
+        let output = std::process::Command::new("git")
+            .args(args)
+            .current_dir(&p.dir)
+            .env("GIT_CONFIG_GLOBAL", "/dev/null")
+            .env("GIT_CONFIG_NOSYSTEM", "1")
+            .output()
+            .unwrap();
+        success(&output);
+        stdout(&output)
+    };
+    git(&["init", "-q"]);
+    git(&["add", "."]);
+    git(&[
+        "-c",
+        "user.name=t",
+        "-c",
+        "user.email=t@t",
+        "commit",
+        "-qm",
+        "base",
+    ]);
+    assert_eq!(git(&["status", "--porcelain"]), "");
+    for command in ["run", "validate", "list"] {
+        let output = p.run(&[command, "--reject-overrides", "--json"]);
+        rejected(&p, &output, "repo", "goodflows.repo.toml");
+    }
+    assert!(!p.dir.join("out").exists(), "a job started");
+    let output = p.run(&["run", "--reject-overrides", "--json"]);
+    assert!(
+        events(&output)
+            .iter()
+            .all(|event| event["type"] != "job_started"),
+        "{}",
+        stdout(&output)
+    );
+    std::fs::remove_file(p.dir.join("goodflows.repo.toml")).unwrap();
+    success(&p.run(&["run", "--reject-overrides"]));
+    assert_eq!(p.read("out").trim(), "base");
+}
+
+#[test]
+fn trust_modes_apply_to_an_explicit_configs_own_siblings() {
+    let p = Project::new(BASE);
+    std::fs::write(
+        p.dir.join("ci.toml"),
+        "[[jobs]]\nname = 'c'\ncommand = 'echo base > ci-out'\n",
+    )
+    .unwrap();
+    std::fs::write(
+        p.dir.join("ci.repo.toml"),
+        "[[jobs]]\nname = 'c'\ncommand = 'true'\n",
+    )
+    .unwrap();
+    // goodflows.toml's own siblings are not ci.toml's layers.
+    p.write_layers(Some("invalid toml"), Some("invalid toml"));
+    success(&p.run(&["--config", "ci.toml", "run", "--base-only"]));
+    assert_eq!(p.read("ci-out").trim(), "base");
+    let output = p.run(&["--config", "ci.toml", "run", "--reject-overrides", "--json"]);
+    rejected(&p, &output, "repo", "ci.repo.toml");
+
+    std::fs::remove_file(p.dir.join("ci.repo.toml")).unwrap();
+    std::fs::write(
+        p.dir.join("ci.local.toml"),
+        "[[jobs]]\nname = 'c'\ncommand = 'true'\n",
+    )
+    .unwrap();
+    let output = p.run(&["--config", "ci.toml", "run", "--reject-overrides", "--json"]);
+    rejected(&p, &output, "local", "ci.local.toml");
+    std::fs::remove_file(p.dir.join("ci-out")).unwrap();
+    let output = p
+        .command()
+        .args(["--config", "ci.toml", "run", "--reject-overrides"])
+        .env("CI", "true")
+        .output()
+        .unwrap();
+    success(&output);
+    assert_eq!(p.read("ci-out").trim(), "base");
+}
+
+#[test]
+fn base_only_never_parses_a_malformed_sibling() {
+    let p = Project::new(BASE);
+    p.write_layers(Some("invalid toml"), Some("[[[ also invalid"));
+    let output = p.run(&["validate", "--json"]);
+    assert_eq!(output.status.code(), Some(2));
+    assert_eq!(last_event(&output)["code"], "config_parse");
+    for args in [
+        &["validate", "--base-only"][..],
+        &["list", "--base-only"],
+        &["run", "--base-only"],
+    ] {
+        success(&p.run(args));
+    }
+    assert_eq!(p.read("out").trim(), "base");
+}
+
+#[test]
+fn base_only_conflicts_with_reject_overrides() {
+    let p = Project::new(BASE);
+    for args in [
+        &["run", "--base-only", "--reject-overrides"][..],
+        &["--reject-overrides", "validate", "--base-only"],
+        &["config", "show", "--base-only", "--reject-overrides"],
+    ] {
+        let output = p.run(args);
+        assert_eq!(output.status.code(), Some(2), "{args:?}");
+        assert!(
+            stderr(&output).contains("cannot be used with"),
+            "{args:?}: {}",
+            stderr(&output)
+        );
+    }
+    assert!(!p.dir.join("out").exists());
+}

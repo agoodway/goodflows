@@ -10,7 +10,8 @@ use std::io::Write;
 use std::path::{Path, PathBuf};
 
 /// Internal controller/agent protocol. A mismatch fails before any mutation.
-pub const PROTOCOL: u32 = 1;
+/// Protocol 2 adds the caller's enforcement context to the header.
+pub const PROTOCOL: u32 = 2;
 pub const RECORD_SCHEMA: u32 = 1;
 /// The Sprite-managed service that owns accepted runs.
 pub const SERVICE_NAME: &str = "goodflows-supervisor";
@@ -144,6 +145,104 @@ pub struct Header {
     pub request: Request,
     pub provenance: Provenance,
     pub upload_timeout_secs: u64,
+    pub enforcement: Enforcement,
+}
+
+/// What an incompatible peer is told, before anything is accepted or run.
+/// `theirs` is the peer's protocol, when it gave one.
+pub fn upgrade_guidance(peer: &str, theirs: Option<u64>) -> String {
+    let version = env!("CARGO_PKG_VERSION");
+    let theirs = theirs.map_or("an unknown protocol".into(), |p| format!("protocol {p}"));
+    format!(
+        "the {peer} speaks Sprite {theirs}, but this goodflows v{version} needs protocol {PROTOCOL}; \
+         nothing was run. Upgrade so the controller and the Sprite runner are the same goodflows \
+         release (install goodflows v{version} or newer where `goodflows run --sprite` runs; the \
+         controller then installs its own runner on the Sprite), and retry"
+    )
+}
+
+/// The caller's resolved enforcement choices (`requirements::Context`) as
+/// the controller ships them; the remote run uses exactly these.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Enforcement {
+    pub diagnostic: bool,
+    pub retry: bool,
+    pub selected: bool,
+    pub config_mode: crate::requirements::ConfigMode,
+    /// The layer states the controller resolved for the shipped config.
+    pub config_layers: crate::requirements::Layers,
+    /// The root's CLI names, in first-seen order.
+    pub cli_required: Vec<String>,
+    pub require_complete: bool,
+    pub require_reporting: bool,
+}
+
+impl From<&crate::requirements::Context> for Enforcement {
+    fn from(context: &crate::requirements::Context) -> Self {
+        Enforcement {
+            diagnostic: context.diagnostic,
+            retry: context.retry,
+            selected: context.selected,
+            config_mode: context.config_mode,
+            config_layers: context.layers.clone(),
+            cli_required: context.cli.clone(),
+            require_complete: context.require_complete,
+            require_reporting: context.require_reporting,
+        }
+    }
+}
+
+impl Enforcement {
+    pub fn context(&self) -> crate::requirements::Context {
+        crate::requirements::Context {
+            diagnostic: self.diagnostic,
+            retry: self.retry,
+            selected: self.selected,
+            config_mode: self.config_mode,
+            layers: self.config_layers.clone(),
+            cli: self.cli_required.clone(),
+            require_complete: self.require_complete,
+            require_reporting: self.require_reporting,
+        }
+    }
+
+    /// Refuse a context no controller resolves for a Sprite: unknown layer
+    /// states, a local layer that applied, states the mode forbids, blank or
+    /// repeated names, or flags that exclude each other.
+    pub fn validate(&self) -> Result<()> {
+        use crate::requirements::ConfigMode;
+        let layers = &self.config_layers;
+        let (repo, local) = match self.config_mode {
+            ConfigMode::BaseOnly => (&["skipped_base_only"][..], &["skipped_base_only"][..]),
+            ConfigMode::Layered => (
+                &["applied", "absent"][..],
+                &["absent", "skipped_sprite"][..],
+            ),
+            ConfigMode::RejectOverrides => (&["absent"][..], &["absent", "skipped_sprite"][..]),
+        };
+        if layers.base != "applied"
+            || !repo.contains(&layers.repo.as_str())
+            || !local.contains(&layers.local.as_str())
+        {
+            bail!(
+                "config layers {}/{}/{} are not valid for config mode {}",
+                layers.base,
+                layers.repo,
+                layers.local,
+                self.config_mode.as_str()
+            );
+        }
+        for (i, name) in self.cli_required.iter().enumerate() {
+            if name.trim().is_empty() || self.cli_required[..i].contains(name) {
+                bail!("invalid required job list");
+            }
+        }
+        if self.require_complete && (self.diagnostic || self.selected || self.retry) {
+            bail!("--require-complete needs a full, enforced run");
+        }
+        Ok(())
+    }
 }
 
 impl Header {

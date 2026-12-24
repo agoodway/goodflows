@@ -387,7 +387,9 @@ fn write_staged(dest: &Path, bytes: &[u8], executable: bool) -> Result<()> {
     Ok(())
 }
 
-/// Take the snapshot and build its gzip tar archive.
+/// Take the snapshot and build its gzip tar archive. Without `read_repo_layer`
+/// (`--base-only`) the config's repo layer is neither read nor required to
+/// be part of the snapshot, so it cannot apply.
 pub fn take(
     root: &Path,
     config_file: &Path,
@@ -395,7 +397,9 @@ pub fn take(
     hooks: &[(&str, &str)],
     hook_workdir: &Path,
     sensitive: &Sensitive,
+    read_repo_layer: bool,
 ) -> Result<Snapshot> {
+    super::testhook::pause("snapshot-start");
     let config_path = relative(root, config_file, "config")?;
     // Submodule gitlinks are not file content.
     let stage = git(root, &["ls-files", "-z", "--stage"])?;
@@ -556,7 +560,9 @@ pub fn take(
     };
     let config_text = staged_text(&config_path, "config")?;
     let repo_path = relative(root, &repo_layer, "config layer")?;
-    let repo_text = if staged.contains_key(&decode_path(&repo_path)?) || repo_layer.try_exists()? {
+    let repo_text = if !read_repo_layer {
+        None
+    } else if staged.contains_key(&decode_path(&repo_path)?) || repo_layer.try_exists()? {
         Some(staged_text(&repo_path, "config layer")?)
     } else {
         None
@@ -940,6 +946,7 @@ mod provenance_tests {
             &[],
             root,
             &Sensitive { values: Vec::new() },
+            true,
         )
         .unwrap()
     }

@@ -1,3 +1,4 @@
+use crate::requirements::SkipReason;
 use crate::tail::{Excerpt, SharedTails, Tails};
 use crate::{
     cache,
@@ -89,6 +90,10 @@ pub struct JobResult {
     /// `FAIL_FAST_SKIP` as its error. Never serialized.
     #[serde(skip)]
     pub fail_fast_skip: bool,
+    /// Why a skipped result did not run; set wherever a result becomes
+    /// skipped, so the evaluator never reads `error`. Never serialized.
+    #[serde(skip)]
+    pub skip_reason: Option<SkipReason>,
     /// Each cache's restore and save result, once its save finished.
     /// Summary and history only.
     #[serde(skip)]
@@ -123,6 +128,9 @@ pub struct CommandCost {
 #[derive(Serialize)]
 pub struct Scheduling<'a> {
     pub started: bool,
+    /// A non-condition command ran, here or (for a call) in a descendant:
+    /// the minimum execution evidence of a passed result.
+    pub executed: bool,
     pub blocked_ms: u64,
     pub queued_ms: u64,
     #[serde(skip_serializing_if = "<[_]>::is_empty")]
@@ -144,6 +152,7 @@ impl JobResult {
     pub fn scheduling(&self) -> Scheduling<'_> {
         Scheduling {
             started: self.started,
+            executed: self.executed,
             blocked_ms: self.blocked_ms,
             queued_ms: self.queued_ms,
             commands: &self.commands,
@@ -198,11 +207,30 @@ impl JobResult {
             queued_ms: 0,
             commands: Vec::new(),
             fail_fast_skip: false,
+            skip_reason: None,
             caches: Vec::new(),
         }
     }
 
+    /// A result for unit tests: a command job that ran with `status`.
+    #[cfg(test)]
+    pub(crate) fn fixture(name: &str, status: Status) -> Self {
+        let job: Job = toml::from_str(&format!("name = \"{name}\"\ncommand = \"true\"")).unwrap();
+        let mut result = Self::new(&job, None, status, None);
+        result.started = true;
+        result.executed = !matches!(status, Status::Skipped | Status::Cancelled);
+        if status == Status::Skipped {
+            result.skip_reason = Some(SkipReason::Condition);
+        }
+        result
+    }
+
+    /// End the job with `outcome`. Only a condition skips a whole job this
+    /// way; fail-fast callers override the reason afterwards.
     fn finish(&mut self, outcome: CommandResult) {
+        if outcome.status == Status::Skipped {
+            self.skip_reason = Some(SkipReason::Condition);
+        }
         self.status = outcome.status;
         self.exit_code = outcome.exit_code;
         self.error = outcome.error;
@@ -349,6 +377,10 @@ pub struct ChildEnd {
     /// The call is skipped because a fail-fast stop prevented or cut short
     /// the child.
     pub fail_fast_skip: bool,
+    /// Why the call is skipped, when `status` is skipped.
+    pub skip_reason: Option<SkipReason>,
+    /// Some descendant leaf passed after running a non-condition command.
+    pub evidence: bool,
 }
 
 /// Runs a child invocation to completion, including its reporting and summary.
@@ -567,6 +599,7 @@ impl Drop for Inside {
 /// The reason a unit, or a call, is skipped because an enabled fail-fast
 /// policy stopped new work.
 pub const FAIL_FAST_SKIP: &str = "fail_fast: previous job failed";
+const DEPENDENCY_SKIP: &str = "dependency did not pass";
 
 fn failed(result: &JobResult) -> bool {
     matches!(result.status, Status::Failed | Status::TimedOut)
@@ -805,7 +838,7 @@ pub async fn execute(
                     let reason = if cancelled {
                         Some((Status::Cancelled, "cancelled by signal", false))
                     } else if blocked {
-                        Some((Status::Skipped, "dependency did not pass", false))
+                        Some((Status::Skipped, DEPENDENCY_SKIP, false))
                     } else if settling || calling[unit.job] {
                         None
                     // Only call-reaching jobs are deferred. Other jobs keep the
@@ -820,6 +853,13 @@ pub async fn execute(
                         let mut result =
                             JobResult::new(job, unit.partition, status, Some(error.into()));
                         result.fail_fast_skip = fail_fast_skip;
+                        if status == Status::Skipped {
+                            result.skip_reason = Some(if fail_fast_skip {
+                                SkipReason::FailFast
+                            } else {
+                                SkipReason::Dependency
+                            });
+                        }
                         (result.blocked_ms, result.queued_ms) =
                             waits(run_start, ready_at[index], Instant::now());
                         record(&mut results, index, result, &options.output).await?;
@@ -1199,6 +1239,7 @@ async fn run_call(
                 Some(FAIL_FAST_SKIP.into()),
             ));
             result.fail_fast_skip = true;
+            result.skip_reason = Some(SkipReason::FailFast);
         }
         Ok(_) => {
             let activate = calls.expect("call jobs run only when the root selection has calls");
@@ -1215,6 +1256,9 @@ async fn run_call(
             result.status = end.status;
             result.error = end.error;
             result.fail_fast_skip = end.fail_fast_skip;
+            result.skip_reason = end.skip_reason;
+            // A call carries its child's evidence: a passing descendant leaf.
+            result.executed = end.evidence;
         }
     }
     result.duration_ms = start.elapsed().as_millis();

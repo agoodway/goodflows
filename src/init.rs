@@ -94,6 +94,7 @@ pub async fn generate(
         .with_context(|| format!("failed to create {}", parent.display()))?;
     let parent = parent.canonicalize()?;
     let mut config = Config {
+        require_passed: Vec::new(),
         settings: Settings {
             workdir: Some(relative_path(&parent, &root)),
             env: settings_env(template),
@@ -110,6 +111,7 @@ pub async fn generate(
         config.workflows.insert(
             name.into(),
             Workflow {
+                require_passed: Vec::new(),
                 settings: SettingsOverrides::default(),
                 cache: Default::default(),
                 jobs: std::mem::take(&mut config.jobs),

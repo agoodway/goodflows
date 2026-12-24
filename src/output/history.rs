@@ -4,7 +4,7 @@
 //! through [`visible`], and a missing or null value prints as `-`.
 
 use super::report::duration;
-use super::{instance, visible};
+use super::{instance, instance_of, visible};
 use anyhow::Result;
 use serde_json::Value;
 use std::io::Write;
@@ -78,16 +78,50 @@ fn table(out: &mut impl Write, indent: &str, head: &[&str], rows: &[Vec<String>]
     Ok(())
 }
 
+/// Whether requirements were enforced and met, and whether the run was
+/// complete: `met, complete`, `not met, incomplete` or `not enforced`.
+fn verdict(requirements: &Value) -> String {
+    if requirements["enforced"] != true {
+        return "not enforced".to_owned();
+    }
+    let met = match requirements["met"].as_bool() {
+        Some(true) => "met",
+        Some(false) => "not met",
+        None => ABSENT,
+    };
+    let complete = match requirements["complete"].as_bool() {
+        Some(true) => "complete",
+        Some(false) => "incomplete",
+        None => ABSENT,
+    };
+    format!("{met}, {complete}")
+}
+
+/// The unmet job names, each once, in order.
+fn unmet_names(requirements: &Value) -> Vec<String> {
+    let mut names: Vec<String> = Vec::new();
+    for entry in requirements["unmet"].as_array().into_iter().flatten() {
+        let name = field(&entry["job"]);
+        if !names.contains(&name) {
+            names.push(name);
+        }
+    }
+    names
+}
+
 /// `history list`: one row per run, then the next page's cursor if any.
+/// Scope, config mode and requirements get columns only when a run on the
+/// page reports `execution`; older records report none of them.
 pub(super) fn runs(event: &Value, out: &mut impl Write) -> Result<()> {
     let runs: &[Value] = event["runs"].as_array().map_or(&[], Vec::as_slice);
+    let enforcement = runs.iter().any(|run| run["execution"].is_object());
     if runs.is_empty() {
         writeln!(out, "No stored runs.")?;
     } else {
         let rows: Vec<Vec<String>> = runs
             .iter()
             .map(|run| {
-                vec![
+                let mut row = vec![
                     field(&run["started_at"]),
                     field(&run["outcome"]),
                     field(&run["workflow"]),
@@ -96,19 +130,33 @@ pub(super) fn runs(event: &Value, out: &mut impl Write) -> Result<()> {
                     field(&run["source"]["branch"]),
                     field(&run["ci"]["event"]),
                     millis(&run["duration_ms"]),
-                    field(&run["run_id"]),
-                ]
+                ];
+                if enforcement {
+                    let requirements = &run["requirements"];
+                    row.push(field(&run["execution"]["scope"]));
+                    row.push(field(&run["execution"]["config_mode"]));
+                    row.push(if !requirements.is_object() {
+                        ABSENT.to_owned()
+                    } else if requirements["enforced"] != true {
+                        "not_enforced".to_owned()
+                    } else if requirements["met"] == true {
+                        "met".to_owned()
+                    } else {
+                        format!("unmet:{}", unmet_names(requirements).join(","))
+                    });
+                }
+                row.push(field(&run["run_id"]));
+                row
             })
             .collect();
-        table(
-            out,
-            "",
-            &[
-                "STARTED", "OUTCOME", "WORKFLOW", "ENV", "COMMIT", "BRANCH", "EVENT", "DURATION",
-                "RUN ID",
-            ],
-            &rows,
-        )?;
+        let mut head = vec![
+            "STARTED", "OUTCOME", "WORKFLOW", "ENV", "COMMIT", "BRANCH", "EVENT", "DURATION",
+        ];
+        if enforcement {
+            head.extend(["SCOPE", "CONFIG", "REQUIRED"]);
+        }
+        head.push("RUN ID");
+        table(out, "", &head, &rows)?;
     }
     if let Some(cursor) = event["next_cursor"].as_str() {
         writeln!(out, "next: --cursor {}", visible(cursor))?;
@@ -151,6 +199,58 @@ pub(super) fn run(event: &Value, out: &mut impl Write) -> Result<()> {
                 field(&doc["parent_run_id"])
             ),
         ));
+    }
+    let execution = &doc["execution"];
+    if execution.is_object() {
+        header.push(("scope", field(&execution["scope"])));
+        let layers = &execution["config_layers"];
+        header.push((
+            "config",
+            format!(
+                "{} (base {}, repo {}, local {})",
+                field(&execution["config_mode"]),
+                field(&layers["base"]),
+                field(&layers["repo"]),
+                field(&layers["local"])
+            ),
+        ));
+    }
+    let requirements = &doc["requirements"];
+    if requirements.is_object() {
+        header.push(("requirements", verdict(requirements)));
+        let names = |key: &str| -> Vec<String> {
+            requirements[key]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .map(field)
+                .collect()
+        };
+        header.push(("required", names("required").join(", ")));
+        let unmet: Vec<String> = requirements["unmet"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .map(|entry| {
+                format!(
+                    "{} {}",
+                    visible(&instance_of(entry, "job")),
+                    field(&entry["reason"])
+                )
+            })
+            .collect();
+        if !unmet.is_empty() {
+            header.push(("unmet", unmet.join(", ")));
+        }
+        let out_of_scope: Vec<String> = requirements["out_of_scope"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .map(|entry| field(&entry["job"]))
+            .collect();
+        if !out_of_scope.is_empty() {
+            header.push(("not selected", out_of_scope.join(", ")));
+        }
     }
     let source = &doc["source"];
     header.push((
@@ -369,4 +469,111 @@ fn graph_line(out: &mut impl Write, indent: &str, name: &str, item: &Value) -> R
     }
     writeln!(out)?;
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    /// E07's stored run: partition 2/3 of required `test` failed and 3/3
+    /// was skipped by fail-fast.
+    fn enforced() -> Value {
+        let case: Value = serde_json::from_str(include_str!(
+            "../../tests/fixtures/enforcement/cases/E07.json"
+        ))
+        .unwrap();
+        case["web"]["documents"]["run"].clone()
+    }
+
+    fn legacy() -> Value {
+        serde_json::from_str(include_str!("../../tests/fixtures/workflow-runs/full.json")).unwrap()
+    }
+
+    fn show(document: Value) -> String {
+        let event = json!({"run": {"run_id": document["run_id"], "document": document,
+            "test_reports": []}});
+        let mut out = Vec::new();
+        run(&event, &mut out).unwrap();
+        String::from_utf8(out).unwrap()
+    }
+
+    fn list(runs: Vec<Value>) -> String {
+        let mut out = Vec::new();
+        self::runs(&json!({"runs": runs, "next_cursor": null}), &mut out).unwrap();
+        String::from_utf8(out).unwrap()
+    }
+
+    #[test]
+    fn show_prints_the_scope_config_mode_and_requirements() {
+        let text = show(enforced());
+        for expected in [
+            "  scope: full\n",
+            "  config: base_only (base applied, repo skipped_base_only, local skipped_base_only)\n",
+            "  requirements: not met, complete\n",
+            "  required: test\n",
+            "  unmet: test (2/3) failed, test (3/3) skipped_fail_fast\n",
+        ] {
+            assert!(text.contains(expected), "missing {expected:?} in\n{text}");
+        }
+        assert!(!text.contains("not selected"), "{text}");
+
+        let mut diagnostic = enforced();
+        diagnostic["execution"]["scope"] = json!("selected");
+        diagnostic["requirements"] = json!({"enforced": false, "complete": false, "met": null,
+            "sources": {"config": ["test"], "cli": []}, "required": ["test", "lint"],
+            "passed": [], "out_of_scope": [{"job": "lint", "reason": "not_selected"}],
+            "unmet": []});
+        let text = show(diagnostic);
+        for expected in [
+            "  scope: selected\n",
+            "  requirements: not enforced\n",
+            "  required: test, lint\n",
+            "  not selected: lint\n",
+        ] {
+            assert!(text.contains(expected), "missing {expected:?} in\n{text}");
+        }
+        assert!(!text.contains("  unmet:"), "{text}");
+    }
+
+    #[test]
+    fn legacy_records_show_and_list_nothing_new() {
+        let text = show(legacy());
+        for absent in ["scope:", "config:", "requirements:", "required:", "unmet:"] {
+            assert!(!text.contains(absent), "{absent} in\n{text}");
+        }
+        let text = list(vec![legacy()]);
+        let head = text.lines().next().unwrap();
+        assert!(head.ends_with("DURATION  RUN ID"), "{text}");
+        assert!(!head.contains("SCOPE"), "{text}");
+    }
+
+    #[test]
+    fn list_adds_scope_config_and_requirements_when_a_run_reports_them() {
+        let mut met = enforced();
+        met["run_id"] = json!("e0700002-0000-4000-8000-000000000002");
+        met["requirements"]["met"] = json!(true);
+        met["requirements"]["unmet"] = json!([]);
+        let mut unenforced = enforced();
+        unenforced["requirements"]["enforced"] = json!(false);
+        let mut floorless = enforced();
+        floorless.as_object_mut().unwrap().remove("requirements");
+        let text = list(vec![enforced(), met, unenforced, floorless, legacy()]);
+        let rows: Vec<Vec<&str>> = text
+            .lines()
+            .map(|l| l.split_whitespace().collect())
+            .collect();
+        assert_eq!(
+            rows[0][8..],
+            ["SCOPE", "CONFIG", "REQUIRED", "RUN", "ID"],
+            "{text}"
+        );
+        let cells = |row: &[&str]| row[8..11].join(" ");
+        assert_eq!(cells(&rows[1]), "full base_only unmet:test", "{text}");
+        assert_eq!(cells(&rows[2]), "full base_only met", "{text}");
+        assert_eq!(cells(&rows[3]), "full base_only not_enforced", "{text}");
+        assert_eq!(cells(&rows[4]), "full base_only -", "{text}");
+        // A legacy run on the same page reports nothing.
+        assert_eq!(cells(&rows[5]), "- - -", "{text}");
+    }
 }

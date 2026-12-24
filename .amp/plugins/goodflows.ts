@@ -130,6 +130,52 @@ function check(result: Execution): void {
   }
 }
 
+// The handoff's first line, as the MCP server's `run` result writes it: overall
+// success needs exit code 0, a passed execution with another exit says what
+// failed instead, and unmet, partial and diagnostic results are labelled.
+function verdict(summary: Event, result: Execution, passed: boolean): string {
+  const text = (value: unknown) => String(scalar(value) ?? '')
+  let line = 'GoodFlows checks failed.'
+  if (passed) {
+    line = 'GoodFlows checks passed.'
+  } else if (summary.success === true && !result.error && result.exitCode !== null && result.exitCode > 0 && result.exitCode < 128) {
+    const delivery = typeof summary.delivery === 'string' ? summary.delivery : 'disabled'
+    const reasons: string[] = []
+    if (delivery !== 'acknowledged' && delivery !== 'disabled') {
+      reasons.push(`the server did not acknowledge every run record (delivery: ${text(delivery)})`)
+    }
+    const requirements = summary.requirements as Event | undefined
+    if (requirements?.complete === false) reasons.push('the execution is incomplete (--require-complete)')
+    if (!reasons.length) reasons.push('the run did not succeed')
+    line = `GoodFlows checks did not pass (exit code ${result.exitCode}): the jobs passed, but ${reasons.join(' and ')}.`
+  }
+  const requirements = summary.requirements
+  if (!requirements || typeof requirements !== 'object') return line
+  const { enforced, unmet, out_of_scope: outOfScope } = requirements as Event
+  if (enforced === false) {
+    return `${line} Requirements were not enforced (--no-require-passed), so this run proves nothing about them.`
+  }
+  const entries = (value: unknown) => (Array.isArray(value) ? value : []).slice(0, calledLimit) as Event[]
+  const missing = entries(unmet).map((entry) => {
+    const partition = entry.partition as Event | undefined
+    const job = typeof partition?.index === 'number' && typeof partition?.count === 'number'
+      ? `${text(entry.job)} ${partition.index}/${partition.count}`
+      : text(entry.job)
+    return `${job} (${text(entry.reason)})`
+  })
+  if (missing.length) line += ` Required jobs not met: ${missing.join(', ')}.`
+  const scope = (summary.execution as Event | undefined)?.scope
+  if (scope === 'selected' || scope === 'retry') {
+    const excluded = entries(outOfScope).map((entry) => text(entry.job))
+    line += ` Partial run (scope: ${scope})`
+    if (excluded.length) {
+      line += `: ${excluded.length} required ${excluded.length === 1 ? 'job' : 'jobs'} not selected (${excluded.join(', ')})`
+    }
+    line += '; it does not clear a full run\'s failure.'
+  }
+  return line
+}
+
 function diagnostics(summary: Event, result: Execution): string {
   const { results, ...counts } = summary
   // Non-passing jobs of the root run, then of each called workflow run, labelled
@@ -167,7 +213,8 @@ function diagnostics(summary: Event, result: Execution): string {
   })
   return [
     bounded(JSON.stringify({
-      ...counts, exit_code: result.exitCode, error: result.error,
+      // The execution's own result, apart from delivery and the final exit.
+      ...counts, execution_passed: summary.success === true, exit_code: result.exitCode, error: result.error,
       ...(result.calledOmitted ? { called_failures_omitted: result.calledOmitted } : {}),
       results: metadata,
     }, null, 2), 30_000),
@@ -860,7 +907,7 @@ export default function (amp: PluginAPI) {
         passed = result.exitCode === 0 && !result.error && summary.success === true &&
           summary.results.every((entry) => entry.status === 'passed' || entry.status === 'skipped')
         message = [
-          passed ? 'GoodFlows checks passed.' : 'GoodFlows checks failed.',
+          verdict(summary, result, passed),
           `Config: ${config}\nWorkflow: ${workflow}`,
           passed ? 'Report the successful verification; no repair is needed.' : repair(),
           'Diagnostic data (JSON):',

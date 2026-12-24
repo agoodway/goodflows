@@ -12,6 +12,17 @@ pub(super) const CONFIG: &str = "rerun_config";
 pub(super) const SPRITE: &str = "rerun_sprite";
 /// Text-only summary key: true when a signal arrived before the summary.
 pub(super) const INTERRUPTED: &str = "interrupted";
+/// Text-only summary key: the root's [`Guarantees`], when known.
+pub(super) const GUARANTEES: &str = "rerun_guarantees";
+
+/// The delivery and completeness guarantees a root run was given, which the
+/// summary itself does not carry: a full rerun hint keeps them, and they
+/// explain an exit that differs from the outcome.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct Guarantees {
+    pub require_complete: bool,
+    pub require_reporting: bool,
+}
 
 /// The runner's skip reason for a job whose dependency did not pass.
 const DEPENDENCY_SKIP: &str = "dependency did not pass";
@@ -140,6 +151,11 @@ pub(super) fn report(event: &Value, out: &mut impl Write) -> Result<()> {
         ("PASSED".green(), false)
     };
     write!(out, "\n{}  {}", invocation_label(event), outcome.bold())?;
+    // A passed execution whose process exit is not 0 is not a success.
+    let differing_exit = differing_exit(event);
+    if let Some(code) = differing_exit {
+        write!(out, "  {}", format!("EXIT {code}").red().bold())?;
+    }
     if let Some(ms) = event["duration_ms"].as_u64() {
         write!(out, "  in {}", duration(ms))?;
     }
@@ -218,8 +234,22 @@ pub(super) fn report(event: &Value, out: &mut impl Write) -> Result<()> {
         }
     )?;
 
+    let guarantees = serde_json::from_value::<Guarantees>(event[GUARANTEES].clone()).ok();
+    requirement_lines(event, out)?;
+    if let Some(delivery) = event["delivery"].as_str().filter(|d| *d != "disabled") {
+        writeln!(out, "delivery: {}", visible(delivery))?;
+    }
+    if let Some(code) = differing_exit {
+        writeln!(
+            out,
+            "exit {code}: the jobs passed, but {}",
+            exit_reason(event, guarantees)
+        )?;
+    }
+
     let log_dir = event["log_dir"].as_str();
-    if failed {
+    // A run that failed only on an unmet requirement has no failed result.
+    if failed && (has("failed") || has("timed_out")) {
         writeln!(out, "\nFailures")?;
         let logs = log_dir.map(|dir| log_paths(results, dir));
         let mut first = true;
@@ -248,7 +278,12 @@ pub(super) fn report(event: &Value, out: &mut impl Write) -> Result<()> {
         writeln!(out, "History: {}", visible(file))?;
     }
     if !rerun_jobs.is_empty() {
-        let context = Rerun::of(event, event[CONFIG].as_str(), event[SPRITE].as_str());
+        let context = Rerun::of(
+            event,
+            event[CONFIG].as_str(),
+            event[SPRITE].as_str(),
+            guarantees.unwrap_or_default(),
+        );
         match rerun_jobs.iter().find(|name| name.contains(',')) {
             Some(name) => {
                 writeln!(
@@ -258,23 +293,152 @@ pub(super) fn report(event: &Value, out: &mut impl Write) -> Result<()> {
                 )?;
                 writeln!(out, "Rerun workflow: {}", context.command(None))?;
             }
-            None => writeln!(out, "Rerun failed: {}", context.command(Some(&rerun_jobs)))?,
+            None => {
+                writeln!(out, "Rerun failed: {}", context.command(Some(&rerun_jobs)))?;
+                // A partial rerun cannot be complete; only the whole
+                // workflow can prove it.
+                if context.guarantees.require_complete {
+                    writeln!(out, "Rerun workflow: {}", context.command(None))?;
+                }
+            }
         }
     }
     Ok(())
 }
 
-/// The jobs a root report's rerun selects: failed jobs plus dependents
-/// skipped because a dependency did not pass; `--jobs` adds each selected
-/// job's prerequisites. Only the root report offers a rerun: rerunning a
-/// child directly would skip the preparation its caller runs first.
+/// The root's process exit when it is not 0 although the execution passed:
+/// a required delivery or a complete execution was missing. A signal's exit
+/// is not one; the header already says cancelled.
+fn differing_exit(event: &Value) -> Option<u64> {
+    let code = event["exit_code"].as_u64()?;
+    (event["outcome"] == "passed" && event[INTERRUPTED] != true && code != 0 && code < 128)
+        .then_some(code)
+}
+
+/// Why a passed execution exited nonzero. With the run's [`Guarantees`]
+/// unknown, every guarantee the summary shows unmet is named.
+fn exit_reason(event: &Value, guarantees: Option<Guarantees>) -> String {
+    let delivery = event["delivery"].as_str().unwrap_or("disabled");
+    let mut reasons = Vec::new();
+    if guarantees.map_or(delivery != "acknowledged" && delivery != "disabled", |g| {
+        g.require_reporting && delivery != "acknowledged"
+    }) {
+        reasons.push(format!(
+            "--require-reporting: the server did not acknowledge every run record (delivery: {})",
+            visible(delivery)
+        ));
+    }
+    if guarantees.map_or(event["requirements"]["complete"] == false, |g| {
+        g.require_complete && event["requirements"]["complete"] != true
+    }) {
+        reasons.push("--require-complete: the execution is incomplete".into());
+    }
+    if reasons.is_empty() {
+        "the run did not succeed".into()
+    } else {
+        reasons.join("; ")
+    }
+}
+
+/// The required jobs this invocation did not meet, with why, and whether it
+/// was partial or a diagnostic run.
+fn requirement_lines(event: &Value, out: &mut impl Write) -> Result<()> {
+    let requirements = &event["requirements"];
+    if !requirements.is_object() {
+        return Ok(());
+    }
+    if requirements["enforced"] == false {
+        writeln!(
+            out,
+            "requirements not enforced (--no-require-passed): {}",
+            visible(&names(&requirements["required"]).join(", "))
+        )?;
+        return Ok(());
+    }
+    let unmet: Vec<_> = requirements["unmet"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .map(|unmet| {
+            let mut job = text(unmet, "job").to_owned();
+            if let (Some(index), Some(count)) = (
+                unmet["partition"]["index"].as_u64(),
+                unmet["partition"]["count"].as_u64(),
+            ) {
+                job = format!("{job} {index}/{count}");
+            }
+            format!("{} ({})", visible(&job), visible(text(unmet, "reason")))
+        })
+        .collect();
+    if !unmet.is_empty() {
+        writeln!(out, "{} {}", "Required not met:".red(), unmet.join(", "))?;
+    }
+    if let Some(scope) = event["execution"]["scope"]
+        .as_str()
+        .filter(|scope| matches!(*scope, "selected" | "retry"))
+    {
+        let excluded: Vec<_> = requirements["out_of_scope"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .map(|entry| text(entry, "job"))
+            .collect();
+        let mut line = format!("scope: {scope}");
+        if !excluded.is_empty() {
+            let jobs = if excluded.len() == 1 { "job" } else { "jobs" };
+            line += &format!(
+                "  partial: {} required {jobs} not selected ({})",
+                excluded.len(),
+                visible(&excluded.join(", "))
+            );
+        }
+        writeln!(out, "{line}")?;
+    }
+    Ok(())
+}
+
+fn names(value: &Value) -> Vec<&str> {
+    value
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(Value::as_str)
+        .collect()
+}
+
+/// The jobs a root summary's rerun selects, as `run --failed` reruns them.
+pub(crate) fn rerun_names(event: &Value) -> Vec<String> {
+    let results: &[Value] = event["results"].as_array().map_or(&[], Vec::as_slice);
+    rerun_jobs(event, &rows(results))
+        .into_iter()
+        .map(str::to_owned)
+        .collect()
+}
+
+/// The jobs a root report's rerun selects: failed and timed-out jobs, jobs
+/// with an unmet requirement (such as a required job skipped by its
+/// condition), and dependents skipped because a dependency did not pass;
+/// `--jobs` adds each selected job's prerequisites. Only the root report
+/// offers a rerun: rerunning a child directly would skip the preparation its
+/// caller runs first. A cancelled run offers none.
 fn rerun_jobs<'a>(event: &Value, rows: &[Row<'a>]) -> Vec<&'a str> {
     let failed = |row: &Row| matches!(row.status, "failed" | "timed_out");
-    if !event["parent_run_id"].is_null() || !rows.iter().any(failed) {
+    let unmet: Vec<&str> =
+        if event["outcome"] == "failed" && event["requirements"]["enforced"] == true {
+            event["requirements"]["unmet"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .map(|unmet| text(unmet, "job"))
+                .collect()
+        } else {
+            Vec::new()
+        };
+    if !event["parent_run_id"].is_null() || (!rows.iter().any(failed) && unmet.is_empty()) {
         return Vec::new();
     }
     rows.iter()
-        .filter(|row| failed(row) || row.dependency_skipped)
+        .filter(|row| failed(row) || row.dependency_skipped || unmet.contains(&row.name))
         .map(|row| row.name)
         .collect()
 }
@@ -283,18 +447,27 @@ fn rerun_jobs<'a>(event: &Value, rows: &[Row<'a>]) -> Vec<&'a str> {
 /// each started command job's `stdout_log` and `stderr_log` under `log_dir`,
 /// and for a failed root run the `rerun_command` that the `Rerun failed:`
 /// line prints, or the `Rerun workflow:` line when a job name contains a
-/// comma.
-pub(super) fn add_report_fields(event: &mut Value, config: Option<&str>, sprite: Option<&str>) {
+/// comma, and the `rerun_workflow_command` a `--require-complete` run adds.
+pub(super) fn add_report_fields(
+    event: &mut Value,
+    config: Option<&str>,
+    sprite: Option<&str>,
+    guarantees: Guarantees,
+) {
     let results: &[Value] = event["results"].as_array().map_or(&[], Vec::as_slice);
     let rows = rows(results);
     let jobs = rerun_jobs(event, &rows);
-    let command = (!jobs.is_empty()).then(|| {
-        let selective = !jobs.iter().any(|name| name.contains(','));
-        Rerun::of(event, config, sprite).command(selective.then_some(&jobs[..]))
-    });
+    let rerun = Rerun::of(event, config, sprite, guarantees);
+    let selective = !jobs.iter().any(|name| name.contains(','));
+    let command = (!jobs.is_empty()).then(|| rerun.command(selective.then_some(&jobs[..])));
+    let workflow_command =
+        (!jobs.is_empty() && selective && guarantees.require_complete).then(|| rerun.command(None));
     let logs = event["log_dir"].as_str().map(|dir| log_paths(results, dir));
     if let Some(command) = command {
         event["rerun_command"] = command.into();
+    }
+    if let Some(command) = workflow_command {
+        event["rerun_workflow_command"] = command.into();
     }
     let results = event["results"].as_array_mut().into_iter().flatten();
     for (result, paths) in results.zip(logs.into_iter().flatten()) {
@@ -429,23 +602,47 @@ struct Rerun<'a> {
     config: Option<&'a str>,
     /// Only for a remote run: its original caller-supplied identity.
     sprite: Option<&'a str>,
+    /// `--base-only` or `--reject-overrides`, from the run's config mode.
+    trust: Option<&'static str>,
+    /// `--no-require-passed`: the run was a diagnostic.
+    diagnostic: bool,
+    /// The root's CLI requirement names, new and inherited.
+    cli: Vec<&'a str>,
+    guarantees: Guarantees,
 }
 
 impl<'a> Rerun<'a> {
     /// The rerun context of the `summary` event with the explicit `--config`
-    /// path and Sprite identity, if any.
-    fn of(event: &'a Value, config: Option<&'a str>, sprite: Option<&'a str>) -> Self {
+    /// path, Sprite identity and guarantees, if any.
+    fn of(
+        event: &'a Value,
+        config: Option<&'a str>,
+        sprite: Option<&'a str>,
+        guarantees: Guarantees,
+    ) -> Self {
         Self {
             workflow: text(event, "workflow"),
             environment: event["environment"].as_str(),
             config,
             sprite,
+            trust: match event["execution"]["config_mode"].as_str() {
+                Some("base_only") => Some("--base-only"),
+                Some("reject_overrides") => Some("--reject-overrides"),
+                _ => None,
+            },
+            diagnostic: event["execution"]["scope"] == "diagnostic",
+            cli: names(&event["requirements"]["sources"]["cli"]),
+            guarantees,
         }
     }
 
-    /// `goodflows run` with the workflow, any config and environment and
-    /// (optionally) jobs. Option values use equals form so a leading hyphen is
-    /// never read as a flag; a workflow beginning with `-` goes last, after `--`.
+    /// `goodflows run` with the workflow, any config and environment,
+    /// (optionally) jobs, and the run's enforcement flags. A partial rerun
+    /// (`jobs`) keeps only the CLI requirements it selects, since a new
+    /// explicit requirement outside the selection is an error, and never
+    /// `--require-complete`, which a partial run cannot satisfy. Option
+    /// values use equals form so a leading hyphen is never read as a flag; a
+    /// workflow beginning with `-` goes last, after `--`.
     fn command(&self, jobs: Option<&[&str]>) -> String {
         let mut words = vec!["goodflows".to_owned(), "run".to_owned()];
         let hyphen = self.workflow.starts_with('-');
@@ -463,6 +660,31 @@ impl<'a> Rerun<'a> {
         }
         if let Some(jobs) = jobs {
             words.push(format!("--jobs={}", shell_quote(&jobs.join(","))));
+        }
+        if self.diagnostic {
+            words.push("--no-require-passed".into());
+        } else {
+            let required: Vec<_> = self
+                .cli
+                .iter()
+                .filter(|name| jobs.is_none_or(|jobs| jobs.contains(name)))
+                .copied()
+                .collect();
+            if !required.is_empty() {
+                words.push(format!(
+                    "--require-passed={}",
+                    shell_quote(&required.join(","))
+                ));
+            }
+            if jobs.is_none() && self.guarantees.require_complete {
+                words.push("--require-complete".into());
+            }
+        }
+        if self.guarantees.require_reporting {
+            words.push("--require-reporting".into());
+        }
+        if let Some(trust) = self.trust {
+            words.push(trust.into());
         }
         if hyphen {
             words.push("--".into());
@@ -1211,6 +1433,10 @@ mod tests {
                 environment,
                 config,
                 sprite: None,
+                trust: None,
+                diagnostic: false,
+                cli: Vec::new(),
+                guarantees: Guarantees::default(),
             }
             .command(Some(jobs))
         };
@@ -1225,6 +1451,71 @@ mod tests {
         assert_eq!(
             rerun("ci", Some("prod"), Some("-my dir/it's.toml"), &["t"]),
             r#"goodflows run ci --config='-my dir/it'"'"'s.toml' --env=prod --jobs=t"#
+        );
+    }
+
+    #[test]
+    fn rerun_hints_keep_the_runs_enforcement_flags() {
+        colored::control::set_override(false);
+        let mut event = summary(vec![
+            result("lint", "passed", true, 1),
+            part(result("test", "failed", true, 1), 1, 2),
+            part(result("test", "passed", true, 1), 2, 2),
+        ]);
+        event["outcome"] = json!("failed");
+        event["execution"] = json!({"scope": "full", "config_mode": "reject_overrides"});
+        event["requirements"] = json!({"enforced": true, "complete": true, "met": false,
+            "sources": {"config": [], "cli": ["lint", "test"]}, "required": ["lint", "test"],
+            "passed": ["lint"], "out_of_scope": [],
+            "unmet": [{"job": "test", "partition": {"index": 1, "count": 2},
+                       "status": "failed", "reason": "failed"}]});
+        event[GUARANTEES] = json!({"require_complete": true, "require_reporting": true});
+        let report = rendered(event.clone());
+        assert!(
+            report.contains("\nRequired not met: test 1/2 (failed)\n"),
+            "{report}"
+        );
+        // The partial hint drops `lint`, which it does not select, and
+        // --require-complete; the full one keeps both.
+        assert!(
+            report.ends_with(
+                "Rerun failed: goodflows run ci --jobs=test --require-passed=test --require-reporting --reject-overrides\n\
+                 Rerun workflow: goodflows run ci --require-passed='lint,test' --require-complete --require-reporting --reject-overrides\n"
+            ),
+            "{report}"
+        );
+        // JSON carries both.
+        let mut json_event = event.clone();
+        add_report_fields(
+            &mut json_event,
+            None,
+            None,
+            Guarantees {
+                require_complete: true,
+                require_reporting: false,
+            },
+        );
+        assert_eq!(
+            json_event["rerun_command"],
+            "goodflows run ci --jobs=test --require-passed=test --reject-overrides"
+        );
+        assert_eq!(
+            json_event["rerun_workflow_command"],
+            "goodflows run ci --require-passed='lint,test' --require-complete --reject-overrides"
+        );
+
+        // A diagnostic run keeps --no-require-passed and adds no names.
+        event["execution"]["scope"] = json!("diagnostic");
+        event["requirements"]["enforced"] = json!(false);
+        event[GUARANTEES] = json!({"require_complete": false, "require_reporting": false});
+        let report = rendered(event);
+        assert!(
+            report.contains("\nrequirements not enforced (--no-require-passed): lint, test\n"),
+            "{report}"
+        );
+        assert!(
+            report.ends_with("Rerun failed: goodflows run ci --jobs=test --no-require-passed --reject-overrides\n"),
+            "{report}"
         );
     }
 

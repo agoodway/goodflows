@@ -12,9 +12,6 @@ use serde_json::{json, Value};
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 
-/// The runner's skip reason for a job whose dependency did not pass.
-const DEPENDENCY_SKIP: &str = "dependency did not pass";
-
 /// `.goodflows/last/<config file name>.json` beside the config file.
 pub fn path(config_file: &Path) -> PathBuf {
     let mut name = config_file.file_name().unwrap_or_default().to_os_string();
@@ -34,6 +31,10 @@ struct Record {
     /// The run's exit code. Records written before it was kept have none.
     #[serde(default)]
     exit_code: Option<u8>,
+    /// The caller's enforcement choices, which `run --failed` keeps.
+    /// Records written before enforcement have none.
+    #[serde(default)]
+    enforcement: Option<Enforcement>,
     /// Every invocation's summary in the order the run emitted them: called
     /// workflows first, the root last.
     summaries: Vec<Summary>,
@@ -51,6 +52,24 @@ struct Summary {
     interrupted: bool,
     /// The `summary` event before `Output` adds the context above.
     event: Value,
+}
+
+/// What `run --failed` must carry over from the run it retries.
+#[derive(Serialize, Deserialize, Default)]
+struct Enforcement {
+    #[serde(default)]
+    diagnostic: bool,
+    #[serde(default)]
+    config_mode: crate::requirements::ConfigMode,
+    /// The root's CLI requirement names, inherited by a retry.
+    #[serde(default)]
+    cli_required: Vec<String>,
+    #[serde(default)]
+    require_reporting: bool,
+    /// Not kept by a retry, which is always partial, but by the full rerun
+    /// hint `last` prints again.
+    #[serde(default)]
+    require_complete: bool,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -111,12 +130,25 @@ impl Recorder {
     /// Replace the record with the summaries kept so far and the run's
     /// `exit_code`. The root calls this after adding its own summary, which
     /// is last.
-    pub fn write(&self, config: Option<&str>, exit_code: u8) -> Result<()> {
+    pub fn write(
+        &self,
+        config: Option<&str>,
+        exit_code: u8,
+        enforcement: &crate::requirements::Context,
+    ) -> Result<()> {
         let summaries = self.summaries.lock().expect("last run mutex poisoned");
+        let enforcement = Enforcement {
+            diagnostic: enforcement.diagnostic,
+            config_mode: enforcement.config_mode,
+            cli_required: enforcement.cli.clone(),
+            require_reporting: enforcement.require_reporting,
+            require_complete: enforcement.require_complete,
+        };
         let mut bytes = serde_json::to_vec(&json!({
             "schema_version": 1,
             "config": config,
             "exit_code": exit_code,
+            "enforcement": enforcement,
             "summaries": &*summaries,
         }))?;
         bytes.push(b'\n');
@@ -171,7 +203,8 @@ fn parse(path: &Path, bytes: &[u8]) -> Result<Record> {
 
 /// `goodflows last`: emit the last run's summaries again, exactly as the run
 /// emitted them, so text mode prints the same reports and failure details,
-/// and exit with the run's exit code.
+/// and exit with the run's final exit code, which a required delivery or
+/// completeness can make nonzero although the jobs passed.
 pub async fn show(config_file: &Path, output: &Output) -> Result<u8> {
     let record = read(config_file)?;
     let root = record
@@ -182,6 +215,7 @@ pub async fn show(config_file: &Path, output: &Output) -> Result<u8> {
     // the signal number of an interrupted run is unknown.
     let code = record
         .exit_code
+        .or_else(|| root.event["exit_code"].as_u64().map(|code| code as u8))
         .unwrap_or(if root.event["success"] == true && !root.interrupted {
             0
         } else {
@@ -198,8 +232,23 @@ pub async fn replay(path: &Path, output: &Output) -> Result<()> {
     emit(parse(path, &bytes)?, output).await
 }
 
+/// The root `summary` event of the record a [`Recorder`] wrote at `path`.
+pub fn root_summary(path: &Path) -> Result<Value> {
+    let bytes = std::fs::read(path).with_context(|| format!("read {}", path.display()))?;
+    let mut record = parse(path, &bytes)?;
+    Ok(record
+        .summaries
+        .pop()
+        .expect("parse keeps the root summary")
+        .event)
+}
+
 async fn emit(record: Record, output: &Output) -> Result<()> {
     let root = record.summaries.len() - 1;
+    let guarantees = record
+        .enforcement
+        .as_ref()
+        .map(|e| (e.require_complete, e.require_reporting));
     for (index, summary) in record.summaries.into_iter().enumerate() {
         let mut output = output.with_workflow(&summary.workflow);
         if let Some(environment) = &summary.environment {
@@ -212,8 +261,12 @@ async fn emit(record: Record, output: &Output) -> Result<()> {
                 .map(|(run, job)| (run.as_str(), job.as_str()));
             output = output.with_invocation(&invocation.id, parent);
         }
-        // Only the root report offers a rerun, which keeps `--config`.
+        // Only the root report offers a rerun, which keeps `--config` and
+        // the run's guarantees.
         let config = record.config.as_deref().filter(|_| index == root);
+        if let Some((complete, reporting)) = guarantees.filter(|_| index == root) {
+            output = output.with_guarantees(complete, reporting);
+        }
         output
             .emit_summary(summary.event, config, None, summary.interrupted)
             .await?;
@@ -228,6 +281,47 @@ pub struct Failed {
     pub workflow: String,
     pub environment: Option<String>,
     pub jobs: Vec<String>,
+    /// The retried run's diagnostic mode, trust mode, CLI requirement names
+    /// and delivery guarantee, all kept by the retry.
+    pub diagnostic: bool,
+    pub config_mode: crate::requirements::ConfigMode,
+    pub cli_required: Vec<String>,
+    pub require_reporting: bool,
+    /// The configured requirement names the retried run evaluated, when it
+    /// recorded them.
+    config_required: Option<Vec<String>>,
+}
+
+impl Failed {
+    /// Refuse a retry when the workflow's configured `require_passed` is
+    /// not the one the retried run evaluated: the retry keeps the original
+    /// policy sources instead of silently dropping or adding names. A record
+    /// from before enforcement is not checked.
+    pub fn check_config_required(&self, now: &[String]) -> Result<()> {
+        match &self.config_required {
+            Some(before) if before != now => {
+                let list = |names: &[String]| {
+                    if names.is_empty() {
+                        "none".to_owned()
+                    } else {
+                        names.join(", ")
+                    }
+                };
+                let mut error = ConfigError::new(
+                    "required_jobs_changed",
+                    format!(
+                        "run --failed: workflow '{}' now requires [{}], but the last run required [{}]",
+                        self.workflow,
+                        list(now),
+                        list(before)
+                    ),
+                );
+                error.hint = Some("rerun the whole workflow".into());
+                Err(error.into())
+            }
+            _ => Ok(()),
+        }
+    }
 }
 
 /// The last run's failed selection. A `workflow` or `environment` the
@@ -253,7 +347,7 @@ pub fn failed(
         )
         .into());
     }
-    let jobs = rerun_jobs(&root.event);
+    let jobs = crate::output::rerun_names(&root.event);
     if jobs.is_empty() {
         let outcome = root.event["outcome"].as_str().unwrap_or("unknown");
         return Err(ConfigError::new(
@@ -262,10 +356,26 @@ pub fn failed(
         )
         .into());
     }
+    // Only a record that kept enforcement names its configured requirements;
+    // before it, a missing `requirements` meant nothing either way.
+    let config_required = record.enforcement.is_some().then(|| {
+        root.event["requirements"]["sources"]["config"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter_map(|name| name.as_str().map(str::to_owned))
+            .collect()
+    });
+    let enforcement = record.enforcement.unwrap_or_default();
     Ok(Failed {
         workflow: root.workflow.clone(),
         environment: root.environment.clone(),
         jobs,
+        diagnostic: enforcement.diagnostic,
+        config_mode: enforcement.config_mode,
+        cli_required: enforcement.cli_required,
+        require_reporting: enforcement.require_reporting,
+        config_required,
     })
 }
 
@@ -276,45 +386,18 @@ fn describe(workflow: &str, environment: Option<&str>) -> String {
     }
 }
 
-/// The jobs a root report's `Rerun failed:` hint names, in result order (the
-/// selection in `src/output/report.rs`): when any job failed or timed out,
-/// each such job, plus each job whose instances were all skipped and one of
-/// them because a dependency did not pass. `--jobs` adds their prerequisites.
-fn rerun_jobs(summary: &Value) -> Vec<String> {
-    let results = summary["results"].as_array().map_or(&[][..], Vec::as_slice);
-    let status = |result: &Value| result["status"].as_str().unwrap_or_default().to_owned();
-    // Results are in configured job order, then partition index, so runs of
-    // one name are one configured job.
-    let jobs: Vec<_> = results
-        .chunk_by(|a, b| a["name"] == b["name"])
-        .map(|group| {
-            let failed = group
-                .iter()
-                .any(|r| matches!(status(r).as_str(), "failed" | "timed_out"));
-            let dependency_skipped = group.iter().all(|r| status(r) == "skipped")
-                && group.iter().any(|r| r["error"] == DEPENDENCY_SKIP);
-            (
-                group[0]["name"].as_str().unwrap_or_default(),
-                failed,
-                dependency_skipped,
-            )
-        })
-        .collect();
-    if !jobs.iter().any(|(_, failed, _)| *failed) {
-        return Vec::new();
-    }
-    jobs.into_iter()
-        .filter(|(_, failed, skipped)| *failed || *skipped)
-        .map(|(name, _, _)| name.to_owned())
-        .collect()
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
 
+    const DEPENDENCY_SKIP: &str = "dependency did not pass";
+
     fn result(name: &str, status: &str, error: Option<&str>) -> Value {
         json!({"name": name, "status": status, "error": error})
+    }
+
+    fn rerun_jobs(summary: &Value) -> Vec<String> {
+        crate::output::rerun_names(summary)
     }
 
     #[test]
@@ -340,5 +423,46 @@ mod tests {
             result("b", "skipped", Some(DEPENDENCY_SKIP)),
         ]});
         assert!(rerun_jobs(&cancelled).is_empty());
+    }
+
+    #[test]
+    fn unmet_required_jobs_are_rerun_even_without_a_failed_job() {
+        // A required job skipped by its condition failed the run alone.
+        let unmet = json!([{"job": "cond", "status": "skipped", "reason": "skipped_condition"}]);
+        let summary = |outcome: &str, enforced: bool| {
+            json!({"outcome": outcome, "results": [
+                result("ok", "passed", None),
+                result("cond", "skipped", Some("condition is false")),
+            ], "requirements": {"enforced": enforced, "unmet": unmet}})
+        };
+        assert_eq!(rerun_jobs(&summary("failed", true)), ["cond"]);
+        // A diagnostic or cancelled run offers no rerun for it.
+        assert!(rerun_jobs(&summary("failed", false)).is_empty());
+        assert!(rerun_jobs(&summary("cancelled", true)).is_empty());
+    }
+
+    #[test]
+    fn a_retry_refuses_changed_configured_requirements() {
+        let failed = |config_required: Option<Vec<String>>| Failed {
+            workflow: "ci".into(),
+            environment: None,
+            jobs: vec!["test".into()],
+            diagnostic: false,
+            config_mode: Default::default(),
+            cli_required: Vec::new(),
+            require_reporting: false,
+            config_required,
+        };
+        let names = |names: &[&str]| names.iter().map(|n| n.to_string()).collect::<Vec<_>>();
+        let kept = failed(Some(names(&["lint", "test"])));
+        assert!(kept
+            .check_config_required(&names(&["lint", "test"]))
+            .is_ok());
+        let error = kept.check_config_required(&names(&["lint"])).unwrap_err();
+        let error = error.downcast_ref::<ConfigError>().unwrap();
+        assert_eq!(error.code, "required_jobs_changed");
+        assert!(kept.check_config_required(&[]).is_err());
+        // A record from before enforcement has nothing to compare.
+        assert!(failed(None).check_config_required(&names(&["x"])).is_ok());
     }
 }

@@ -1826,7 +1826,11 @@ fn run_signal_during_publish_stops_promptly() {
     assert_eq!(pending.len(), 1);
     assert_eq!(pending[0]["reason"], "cancelled");
     assert_eq!(events.last().unwrap()["type"], "summary");
-    assert_eq!(events.last().unwrap()["success"], true);
+    // The signal before the summary cancels the outcome, and `success`
+    // describes the outcome; the job's own result stays passed.
+    assert_eq!(events.last().unwrap()["outcome"], "cancelled");
+    assert_eq!(events.last().unwrap()["success"], false);
+    assert_eq!(events.last().unwrap()["results"][0]["status"], "passed");
     assert_eq!(mock.requests().len(), 1);
     let dir = &run_dirs(&p)[0];
     assert_eq!(manifest(dir)["state"], "finalized");
@@ -3860,6 +3864,69 @@ fn run_record_rejections_are_recorded_and_pending_responses_are_not() {
 }
 
 #[test]
+fn the_root_summary_reports_how_the_run_record_was_delivered() {
+    let jobs = "[[jobs]]\nname = \"a\"\ncommand = 'true'\n";
+    let delivery = |output: &std::process::Output| {
+        let events = events(output);
+        let summary = events.last().unwrap().clone();
+        assert_eq!(summary["type"], "summary");
+        // Delivery never changes the execution outcome.
+        assert_eq!(summary["outcome"], "passed");
+        summary["delivery"].clone()
+    };
+    // Acknowledged; a duplicate acknowledgement is covered by
+    // `a_lost_run_acknowledgement_is_completed_by_the_stored_duplicate`.
+    let store = Mock::store();
+    let p = project_with(HISTORY, jobs);
+    assert_eq!(
+        delivery(&run_history(&p, &["--json"], Some(&store.url))),
+        "acknowledged"
+    );
+
+    // An old server's 422 is a rejection, yet the frozen bytes stay
+    // spooled for replay; so is a changed payload's 409.
+    for status in [422, 409, 413, 403] {
+        let mock = Mock::start(move |_, _| Reply::Status(status, vec![], String::new()));
+        let p = project_with(HISTORY, jobs);
+        let output = run_history(&p, &["--json"], Some(&mock.url));
+        success(&output);
+        assert_eq!(delivery(&output), "rejected", "{status}");
+        let frozen = std::fs::read(run_dirs(&p)[0].join("run-record.json")).unwrap();
+        assert_eq!(run_requests(&mock)[0].body, frozen, "{status}");
+    }
+
+    // Throttled past the budget is still pending; no HTTP answer at all is
+    // an error.
+    let throttled = Mock::start(|_, _| {
+        Reply::Status(
+            429,
+            vec![("Retry-After".into(), "3600".into())],
+            String::new(),
+        )
+    });
+    let output = run_history(&p, &["--json"], Some(&throttled.url));
+    assert_eq!(delivery(&output), "pending");
+    let offline = Mock::start(|_, _| Reply::Close);
+    let output = run_history(&p, &["--json"], Some(&offline.url));
+    assert_eq!(
+        by_type(&events(&output), "run_upload_pending")[0]["reason"],
+        "transport_error"
+    );
+    assert_eq!(delivery(&output), "error");
+
+    // Without credentials nothing is sent: an error, while a project with
+    // history off has no delivery to make.
+    let output = run_history(&p, &["--json"], None);
+    assert_eq!(by_type(&events(&output), "run_upload_skipped").len(), 1);
+    assert_eq!(delivery(&output), "error");
+    let off = project_with(&HISTORY.replace("history = true", "history = false"), jobs);
+    assert_eq!(
+        delivery(&run_history(&off, &["--json"], Some(&store.url))),
+        "disabled"
+    );
+}
+
+#[test]
 fn run_upload_is_independent_of_the_local_history_file() {
     let mock = Mock::store();
     let config = "[[jobs]]\nname = \"a\"\ncommand = 'true'\n";
@@ -4100,6 +4167,7 @@ fn a_lost_run_acknowledgement_is_completed_by_the_stored_duplicate() {
         uploaded[0]["server_id"],
         "00000000-0000-4000-8000-000000000001"
     );
+    assert_eq!(events(&output).last().unwrap()["delivery"], "acknowledged");
 }
 
 // ---- 5.1 replay of run records ----

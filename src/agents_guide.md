@@ -10,9 +10,9 @@ merged config and which file set each key.
 
 | Exit | Meaning | Next step |
 |---|---|---|
-| `0` | Every selected job passed or was skipped | Green |
-| `1` | A job failed or timed out, or goodflows hit a runtime error after it accepted the command and config | Read the `Failures` section; the command is right |
-| `2` | A usage or config error: bad arguments, no config, a config that does not parse or validate, an unknown workflow, job, environment or run id, or no record for `last` or `run --failed` | Fix the command or the config, then run it again |
+| `0` | Every selected job passed or was skipped, and every required job passed | Green |
+| `1` | A job failed or timed out, a required job did not pass (even with no failed job), a `--require-complete` run was incomplete, a `--require-reporting` record was not acknowledged, or goodflows hit a runtime error after it accepted the command and config | Read the `Failures` section and `requirements.unmet`; the command is right |
+| `2` | A usage or config error: bad arguments, no config, a config that does not parse or validate, an unknown workflow, job, environment or run id, enforcement flags that cannot be honoured, or no record for `last` or `run --failed` | Fix the command or the config, then run it again |
 | `75` | Only from `wait` and `cancel`: the run is still going; from `cr wait`: the verdict is not there yet. Neither a pass nor a fail | Run the same command again |
 | `130`, `143` | Interrupted by SIGINT or SIGTERM; `cancel` makes a detached run exit `143` | Rerun when nothing interrupts it |
 
@@ -39,6 +39,9 @@ match for a misspelled job.
 | `unknown_environment` | `2` | The `--env` name is not in the file |
 | `no_last_run` | `2` | `last` or `run --failed` found no recorded local run of that config, or `run --failed` named a different workflow or `--env` |
 | `no_failed_jobs` | `2` | `run --failed` found nothing to rerun |
+| `unknown_required_job` | `2` | A `--require-passed` name is not a job of the root workflow |
+| `overrides_rejected` | `2` | `--reject-overrides` found a `.repo.toml` or `.local.toml` layer that would apply |
+| `reporting_unavailable` | `2` | `--require-reporting` found no `[reporting]` block with `history = true` and a project, or an unset URL or key variable |
 | `unknown_run` | `2` | `status`, `wait` or `cancel` found no detached run with that id beside that config |
 | `config_exists` | `2` | `init` would overwrite an existing config; pass `--force` |
 | `ambiguous_harness` | `2` | `skills install` detected harnesses that load different directories; pass `--harness` |
@@ -532,6 +535,47 @@ terminal or a coding agent runs it: one status line per job, no job output,
 then the report. `--output=stream` also prints every output chunk after
 `[job stdout]` or `[job stderr]` (`[job/step stdout]` for a step).
 
+## Required jobs: read `requirements.unmet`
+
+A workflow's `require_passed` (or the caller's `--require-passed`) names jobs
+that must pass. A required job that was skipped, or that ran no command, fails
+the run with exit `1` even when no job failed, so the `Failures` section can
+be empty. Read the root `summary`'s `requirements` instead:
+
+- `unmet` lists each required instance that did not pass: `job`, `status`,
+  `reason`, and `partition` (`index`, `count`) for one partition of a
+  partitioned job.
+- `reason` says what to fix. `failed`, `timed_out`: fix the job, as in
+  `Failures`. `skipped_condition`: its condition was false; the check never
+  ran. `skipped_dependency`: a job it depends on did not pass; fix that one
+  first. `skipped_fail_fast`: another failure stopped it; fix that failure.
+  `cancelled`: the run was interrupted. `no_command_executed`: every step was
+  skipped by its condition, so nothing was checked. `call_no_evidence`: the
+  called workflow passed but none of its jobs ran a command; look at the
+  called workflow's own `summary`.
+- `met: true` with `outcome: failed` means a job nobody requires failed;
+  `met: false` with `failed: 0` means a required job was skipped or ran
+  nothing.
+- `complete: false` means the run was partial (`--jobs`, `run --failed`, or a
+  diagnostic run), and `out_of_scope` names the required jobs it did not run.
+  A partial pass is never a full pass, and no number of partial passes adds
+  up to one: rerun the whole workflow before you report it green.
+- `execution.scope` is `full`, `selected`, `retry` or `diagnostic`. Do not
+  pass `--no-require-passed`, `--base-only` or `--reject-overrides` to make a
+  run pass, and do not edit `require_passed` to drop a check that fails.
+- A called workflow's unmet requirement fails its call job; its own
+  `summary` has its `requirements`.
+
+`success` is true when `outcome` is `passed`. The root's `exit_code` is the
+process exit and `delivery` says whether reporting succeeded (`disabled`,
+`acknowledged`, `pending`, `rejected` or `error`). A passing run is not
+permission to merge: the change request's verdict decides that.
+
+`goodflows list --json` shows a workflow's required jobs as `require_passed`
+on the `jobs` event, and `goodflows validate --json` shows `requirements`
+(`enforced`, `sources`, `required`, `scope`) on `config_valid`, both with the
+command's `--require-passed` names added.
+
 ## Show the last run again: `goodflows last`
 
 `goodflows last` prints the last local run's report again, `Failures` section
@@ -549,6 +593,11 @@ name or `--env`: one that differs exits `2` with `no_last_run`. `--failed`
 rejects `--jobs` and `--sprite`. Other run flags, such as `--log-dir` or
 `--no-fail-fast`, are not kept, so pass them again when they matter. It exits
 `2` with `no_failed_jobs` when the last run has nothing to rerun.
+It also reruns the jobs listed in `requirements.unmet`, and keeps the last
+run's required jobs, `--require-reporting`, diagnostics and `--base-only` or
+`--reject-overrides`. Its `execution.scope` is `retry` and its
+`requirements.complete` is false even when it reruns every job: report the
+workflow green only after a full run passes.
 
 A `--sprite` run writes no record, so `last` and `--failed` see the local run
 before it. Read that run's own report, and rerun it with its `Rerun failed:`
@@ -599,12 +648,16 @@ with `parent_run_id` and `caller_job`, before the root's.
 
 The `summary` event:
 
-- `success`: true only when every selected job passed or was skipped.
-  `outcome` is `passed`, `failed` or `cancelled`.
+- `success`: true only when `outcome` is `passed`. `outcome` is `passed`,
+  `failed` or `cancelled`.
+- `execution`: `scope`, `root_run_id`, `config_mode` and `config_layers`.
+  `requirements`, when the workflow requires jobs or the run is a
+  diagnostic: see [Required jobs](#required-jobs-read-requirementsunmet).
+- The root's `delivery` and `exit_code`.
 - `passed`, `failed`, `timed_out`, `skipped`, `cancelled`: job counts.
 - `results`: each job instance with `name`, `status`, `command`, `exit_code`
-  and `error`, `partition` for a partitioned job, and `steps` for a job with
-  steps.
+  and `error`, `executed` (a command other than a condition ran),
+  `partition` for a partitioned job, and `steps` for a job with steps.
 - A failed or timed-out result has `output_head` and `output_tail`, the first
   and last 4 KiB of its stdout and stderr together in the order goodflows read
   them; `output_truncated` is true when output between them was left out, and

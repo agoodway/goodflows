@@ -73,6 +73,7 @@ fn default_history_file_records_the_run() {
         "graph_sha256",
         "max_in_flight",
         "host",
+        "execution",
         "results",
     ];
     expected.sort();
@@ -80,6 +81,12 @@ fn default_history_file_records_the_run() {
     assert_eq!(record["schema_version"], 1);
     assert_eq!(record["workflow"], "ci");
     assert_eq!(record["outcome"], "passed");
+    // Every new record carries its scope; a root is its own root. No
+    // requirement floor means no `requirements`.
+    assert_eq!(record["execution"]["scope"], "full");
+    assert_eq!(record["execution"]["root_run_id"], record["run_id"]);
+    assert_eq!(record["execution"]["config_mode"], "layered");
+    assert_eq!(record["execution"]["config_layers"]["base"], "applied");
     for field in [
         "run_id",
         "started_at",
@@ -125,6 +132,7 @@ fn default_history_file_records_the_run() {
             "partition",
             "status",
             "started",
+            "executed",
             "exit_code",
             "command",
             "error",
@@ -139,6 +147,7 @@ fn default_history_file_records_the_run() {
         expected.sort();
         assert_eq!(keys, expected, "{result}");
         assert_eq!(result["commands"][0]["kind"], "command");
+        assert_eq!(result["executed"], true);
     }
     // Text mode shows the history file after the log directory.
     let output = p.run(&["run", "ci", "--history", "--log-dir", "logs"]);
@@ -736,11 +745,16 @@ fn child_history_links_its_parent_and_caller_only() {
         "graph_sha256",
         "max_in_flight",
         "host",
+        "execution",
         "results",
     ];
     expected.sort();
     assert_eq!(keys, expected);
     assert_eq!(child["schema_version"], 1);
+    // A child inherits the root's scope and id, even running all its jobs.
+    assert_eq!(child["execution"]["scope"], "selected");
+    assert_ne!(child["execution"]["root_run_id"], child["run_id"]);
+    assert_eq!(child["execution"]["root_run_id"], child["parent_run_id"]);
     // Child command measurements stay in the child record.
     for result in child["results"].as_array().unwrap() {
         assert_eq!(result["commands"][0]["kind"], "command");
@@ -780,6 +794,7 @@ fn call_instances_record_their_target_child_and_no_synthetic_cost() {
         "child_run_id",
         "status",
         "started",
+        "executed",
         "exit_code",
         "command",
         "error",
@@ -790,6 +805,8 @@ fn call_instances_record_their_target_child_and_no_synthetic_cost() {
     expected.sort();
     assert_eq!(keys, expected, "{call}");
     assert_eq!(call["workflow"], "suite");
+    // The call inherits execution evidence from its child's passing leaves.
+    assert_eq!(call["executed"], true);
     assert!(call["duration_ms"].is_u64() && call["command"].is_null());
     let child = record(&history_files(&p.dir.join("goodflows/history/suite"))[0]);
     assert_eq!(call["child_run_id"], child["run_id"]);

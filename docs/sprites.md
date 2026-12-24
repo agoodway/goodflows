@@ -259,6 +259,38 @@ against the manifest (inventory, hashes, sizes, modes), and only then renames
 it to `source/`. An interrupted or mismatched transfer leaves no runnable tree
 and never touches earlier runs.
 
+## Required jobs and trust flags
+
+`run --sprite` takes the [required-jobs](../README.md#required-jobs) flags
+(`--require-passed`, `--no-require-passed`, `--require-complete`,
+`--base-only`, `--reject-overrides`) and applies them on the controller. The
+controller checks them like a local run, so an invalid combination exits 2
+before anything remote. It resolves the config mode and each layer's state,
+then checks the snapshot against them before it ships anything: under
+`--reject-overrides`, a repo layer in the snapshot exits 2 with
+`overrides_rejected`, and a repo layer that appeared or vanished since the
+config was loaded fails the run with a request to retry. `--base-only` ships
+the base config alone. The local layer never applies on a Sprite, so the
+remote run's `execution.config_layers` reports it as `skipped_sprite`, or
+`skipped_base_only` under `--base-only`.
+
+The controller ships its resolved choices, the sources and the scope with the
+run, and the remote runner uses exactly those: nothing in the snapshot can
+relax them. The remote summaries and history files carry the same
+`execution` and `requirements` as a local run, and the exit code follows the
+same rules.
+
+`--require-reporting` is not supported with `--sprite` yet. It exits 2 with
+`reporting_unavailable` before anything remote, because the Sprite holds no
+reporting key and the controller's publication does not count
+acknowledgements toward the exit. Run the trusted invocation locally.
+
+The controller and the runner speak Sprite protocol 2, which adds these
+choices to the run's header. A peer of another protocol, such as a runner or
+controller from an older goodflows, is refused before any hook or job runs,
+and the message says which side to upgrade. The controller installs its own
+runner, so upgrading the controller is enough.
+
 ## Preparation, state and environment
 
 After source activation, exactly one hook runs (`sh -c`, null stdin) in the

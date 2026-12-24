@@ -1833,3 +1833,85 @@ command = "echo $$ > pid.$$; touch started.$$; i=0; while [ $i -lt 300 ] && [ $(
         "condition\n"
     );
 }
+
+/// The `config_invalid` problems `validate --json` reports for `config`.
+fn invalid_problems(config: &str) -> Vec<String> {
+    let p = Project::new(config);
+    let output = p.run(&["validate", "--json"]);
+    assert_eq!(output.status.code(), Some(2), "{}", stdout(&output));
+    let text = stdout(&output);
+    let event: serde_json::Value = serde_json::from_str(text.lines().last().unwrap()).unwrap();
+    assert_eq!(event["code"], "config_invalid", "{event}");
+    event["problems"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|problem| problem.as_str().unwrap().to_owned())
+        .collect()
+}
+
+#[test]
+fn require_passed_names_must_be_jobs_of_their_own_workflow() {
+    // E11 (config side): an unknown configured name is config_invalid, exit 2.
+    let problems = invalid_problems(
+        r#"
+[workflows.backend]
+require_passed = ["chek-all", "", "lint", "lint", "deploy"]
+[[workflows.backend.jobs]]
+name = "check-all"
+command = "true"
+[[workflows.backend.jobs]]
+name = "lint"
+command = "true"
+[[workflows.release.jobs]]
+name = "deploy"
+command = "true"
+"#,
+    );
+    assert_eq!(
+        problems,
+        [
+            "workflow 'backend': require_passed names unknown job 'chek-all'; did you mean 'check-all'?",
+            "workflow 'backend': require_passed has a blank entry",
+            "workflow 'backend': require_passed lists 'lint' more than once",
+            "workflow 'backend': require_passed names unknown job 'deploy'",
+        ]
+    );
+    let problems =
+        invalid_problems("require_passed = ['tset']\n[[jobs]]\nname = 'test'\ncommand = 'true'\n");
+    assert_eq!(
+        problems,
+        ["require_passed names unknown job 'tset'; did you mean 'test'?"]
+    );
+}
+
+#[test]
+fn top_level_require_passed_needs_top_level_jobs() {
+    let problems = invalid_problems(
+        "require_passed = ['test']\n[[workflows.default.jobs]]\nname = 'test'\ncommand = 'true'\n",
+    );
+    assert_eq!(problems.len(), 1, "{problems:?}");
+    assert!(
+        problems[0].contains("[workflows.default] require_passed"),
+        "{problems:?}"
+    );
+}
+
+#[test]
+fn an_unselected_workflows_bad_require_passed_fails_before_any_job_runs() {
+    let p = Project::new(
+        r#"
+[[workflows.ci.jobs]]
+name = "test"
+command = "touch ran"
+[workflows.release]
+require_passed = ["missing"]
+[[workflows.release.jobs]]
+name = "deploy"
+command = "true"
+"#,
+    );
+    let output = p.run(&["run", "ci"]);
+    assert_eq!(output.status.code(), Some(2), "{}", stdout(&output));
+    assert!(!p.dir.join("ran").exists());
+}

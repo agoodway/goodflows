@@ -447,6 +447,11 @@ async fn report(
         .ok()
         .and_then(|bytes| serde_json::from_slice(&bytes).ok());
     let (total, jobs) = progress(dir, run_id)?;
+    // A finished run's root summary, which the run recorded before its exit
+    // code; a run that stopped before its summary has none.
+    let root = matches!(state, State::Finished(_))
+        .then(|| crate::last::root_summary(&last_record(dir)).ok())
+        .flatten();
     // A finished run's time ends when it wrote its exit code.
     let end_ms = std::fs::metadata(dir.join("exit_code"))
         .and_then(|meta| meta.modified())
@@ -466,6 +471,15 @@ async fn report(
         }
         if let State::Finished(code) = state {
             event["exit_code"] = json!(code);
+            // The execution's own result and its delivery, apart from the
+            // exit, which a required delivery or completeness can fail.
+            if let Some(root) = &root {
+                for key in ["success", "outcome", "delivery"] {
+                    if let Some(value) = root.get(key) {
+                        event[key] = value.clone();
+                    }
+                }
+            }
         }
         // Not `cancelled`, which lists the cancelled jobs.
         if let Some(was_running) = was_running {
@@ -484,6 +498,17 @@ async fn report(
     text += &format!("Run {run_id}: {}", state.name());
     if let State::Finished(code) = state {
         text += &format!(" (exit {code})");
+        if let Some(root) = &root {
+            if let Some(outcome) = root["outcome"].as_str() {
+                text += &format!("\noutcome: {}", output::visible(outcome));
+            }
+            if let Some(delivery) = root["delivery"].as_str() {
+                text += &format!("  delivery: {}", output::visible(delivery));
+            }
+            if root["success"] == true && *code != 0 {
+                text += &format!("\nThe jobs passed, but the run exited {code}.");
+            }
+        }
     }
     if let Some(meta) = &meta {
         text += &format!("\nworkflow: {}", meta.workflow);

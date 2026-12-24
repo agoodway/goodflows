@@ -294,11 +294,12 @@ command = """printf 'EARLY'; head -c 10000 /dev/zero | tr '\\000' x; printf 'OUT
         "goodflows run default --jobs=fail"
     );
     let finished = events.iter().find(|e| e["type"] == "job_finished").unwrap();
-    // The summary result adds only `started`, the optimizer fields and the
-    // log paths; the live event never carries them.
+    // The summary result adds only `started`, `executed`, the optimizer
+    // fields and the log paths; the live event never carries them.
     let mut projected = result.clone();
     let projected_fields = projected.as_object_mut().unwrap();
     assert_eq!(projected_fields.remove("started"), Some(true.into()));
+    assert_eq!(projected_fields.remove("executed"), Some(true.into()));
     for field in [
         "blocked_ms",
         "queued_ms",

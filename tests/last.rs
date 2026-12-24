@@ -248,3 +248,191 @@ fn last_exits_with_the_recorded_runs_exit_code() {
     std::fs::write(&path, record.to_string()).unwrap();
     assert_eq!(p.run(&["last"]).status.code(), Some(1));
 }
+
+/// The shared acceptance case `id`, read as-is from the Web-owned corpus.
+fn case(id: &str) -> Value {
+    let path = format!(
+        "{}/tests/fixtures/enforcement/cases/{id}.json",
+        env!("CARGO_MANIFEST_DIR")
+    );
+    serde_json::from_slice(&std::fs::read(path).unwrap()).unwrap()
+}
+
+/// Check a root summary against a case step's `expect`.
+fn expect_step(output: &std::process::Output, expect: &Value) {
+    assert_eq!(
+        output.status.code().map(i64::from),
+        expect["exit"].as_i64(),
+        "{}",
+        stderr(output)
+    );
+    let summary = summaries(output).pop().expect("a root summary");
+    let record = &expect["record"];
+    assert_eq!(summary["outcome"], record["outcome"]);
+    assert_eq!(summary["execution"]["scope"], record["scope"]);
+    assert_eq!(summary["requirements"], record["requirements"]);
+    let statuses: serde_json::Map<_, _> = summary["results"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|r| (r["name"].as_str().unwrap().to_owned(), r["status"].clone()))
+        .collect();
+    assert_eq!(Value::Object(statuses), record["statuses"]);
+    assert_eq!(summary["delivery"], expect["delivery"]);
+    assert_eq!(summary["exit_code"], expect["exit"]);
+}
+
+#[test]
+fn e14_a_retry_of_the_failed_cli_requirement_is_partial() {
+    let case = case("E14");
+    let p = Project::new(case["cli"]["config"].as_str().unwrap());
+    for step in case["cli"]["sequence"].as_array().unwrap() {
+        if let Some(before) = step["before"].as_str() {
+            let status = std::process::Command::new("sh")
+                .args(["-c", before])
+                .current_dir(&p.dir)
+                .status()
+                .unwrap();
+            assert!(status.success(), "{before}");
+        }
+        // `--require-passed lint,test` is comma-separated in the case.
+        let argv: Vec<&str> = step["argv"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|a| a.as_str().unwrap())
+            .chain(["--json"])
+            .collect();
+        expect_step(&p.run(&argv), &step["expect"]);
+    }
+    // `last` shows the retry as partial, and exits with its exit code.
+    let last = p.run(&["last"]);
+    success(&last);
+    let text = stdout(&last);
+    assert!(
+        text.contains("\nscope: retry  partial: 1 required job not selected (lint)\n"),
+        "{text}"
+    );
+}
+
+#[test]
+fn e14_the_failed_runs_hints_never_reassert_a_passed_cli_name() {
+    let case = case("E14");
+    let p = Project::new(case["cli"]["config"].as_str().unwrap());
+    let run = p.run(&["run", "backend", "--require-passed", "lint,test"]);
+    assert_eq!(run.status.code(), Some(1));
+    let text = stdout(&run);
+    assert!(text.contains("Required not met: test (failed)"), "{text}");
+    // `lint` passed: a partial rerun requiring it again would exit 2.
+    let hint = "goodflows run backend --jobs=test --require-passed=test";
+    assert!(text.ends_with(&format!("Rerun failed: {hint}\n")), "{text}");
+    std::fs::write(p.dir.join("fixed"), "").unwrap();
+    let words: Vec<&str> = hint.split(' ').skip(1).collect();
+    success(&p.run(&words));
+}
+
+/// E01's config: `test`, required by the workflow, is skipped by its condition.
+#[test]
+fn last_after_a_skip_only_failure_offers_a_retry_of_the_required_job() {
+    let case = case("E01");
+    let p = Project::new(case["cli"]["config"].as_str().unwrap());
+    let run = p.run(&["run", "backend", "--base-only"]);
+    assert_eq!(run.status.code(), Some(1));
+    let last = p.run(&["last"]);
+    assert_eq!(last.status.code(), Some(1));
+    let text = stdout(&last);
+    assert!(text.contains("backend  FAILED"), "{text}");
+    assert!(
+        text.contains("\nRequired not met: test (skipped_condition)\n"),
+        "{text}"
+    );
+    // No job failed, so there is no Failures section, but a retry is offered.
+    assert!(!text.contains("Failures"), "{text}");
+    assert!(
+        text.ends_with("Rerun failed: goodflows run backend --jobs=test --base-only\n"),
+        "{text}"
+    );
+    let json = summaries(&p.run(&["last", "--json"])).pop().unwrap();
+    assert_eq!(
+        json["rerun_command"],
+        "goodflows run backend --jobs=test --base-only"
+    );
+
+    // The retry reruns only the required job, in the original trust mode.
+    let retry = p.run(&["run", "--failed", "--json"]);
+    assert_eq!(retry.status.code(), Some(1));
+    let summary = summaries(&retry).pop().unwrap();
+    assert_eq!(summary["execution"]["scope"], "retry");
+    assert_eq!(summary["execution"]["config_mode"], "base_only");
+    assert_eq!(summary["results"].as_array().unwrap().len(), 1);
+    assert_eq!(summary["results"][0]["name"], "test");
+    assert_eq!(
+        summary["requirements"]["out_of_scope"],
+        serde_json::json!([{"job":"lint", "reason":"not_selected"}])
+    );
+}
+
+#[test]
+fn run_failed_refuses_a_required_job_removed_from_the_config() {
+    let config = |test: bool| {
+        let mut config = "[workflows.ci]\nrequire_passed = ['lint'".to_owned();
+        if test {
+            config += ", 'test'";
+        }
+        config += "]\n[[workflows.ci.jobs]]\nname = 'lint'\ncommand = 'true'\n";
+        if test {
+            config += "[[workflows.ci.jobs]]\nname = 'test'\ncommand = 'false'\n";
+        }
+        config
+    };
+    for cli in [&[][..], &["--require-passed", "lint,test"]] {
+        let p = Project::new(&config(true));
+        let run = p.run(&[&["run", "ci"], cli].concat());
+        assert_eq!(run.status.code(), Some(1), "{cli:?}");
+        std::fs::write(p.dir.join("goodflows.toml"), config(false)).unwrap();
+        let retry = p.run(&["run", "--failed", "--json"]);
+        assert_eq!(retry.status.code(), Some(2), "{cli:?}: {}", stdout(&retry));
+        assert_eq!(events(&retry).last().unwrap()["type"], "error");
+        assert!(summaries(&retry).is_empty(), "{cli:?}");
+    }
+}
+
+#[test]
+fn last_exits_nonzero_when_only_the_required_delivery_failed() {
+    let p = Project::new(
+        "[reporting]\nproject = 'p'\nhistory = true\n\
+         [[jobs]]\nname = 'a'\ncommand = 'true'\n",
+    );
+    // Nothing listens on the discard port: the upload cannot be acknowledged.
+    let run = p
+        .command()
+        .args(["run", "--require-reporting"])
+        .env("GOODFLOWS_URL", "http://127.0.0.1:9")
+        .env("GOODFLOWS_API_KEY", "test-key")
+        .output()
+        .unwrap();
+    assert_eq!(run.status.code(), Some(1), "{}", stderr(&run));
+    let last = p.run(&["last", "--json"]);
+    assert_eq!(last.status.code(), Some(1));
+    let summary = summaries(&last).pop().unwrap();
+    assert_eq!(
+        (&summary["success"], &summary["exit_code"]),
+        (&true.into(), &1.into())
+    );
+    let delivery = summary["delivery"].as_str().unwrap();
+    assert!(
+        !matches!(delivery, "acknowledged" | "disabled"),
+        "{delivery}"
+    );
+    // The text report never presents the run as an overall success.
+    let text = stdout(&p.run(&["last"]));
+    assert!(text.contains("PASSED  EXIT 1"), "{text}");
+    assert!(
+        text.contains(&format!("\ndelivery: {delivery}\n")),
+        "{text}"
+    );
+    assert!(
+        text.contains("exit 1: the jobs passed, but --require-reporting: the server did not acknowledge every run record"),
+        "{text}"
+    );
+}

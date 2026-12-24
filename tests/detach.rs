@@ -43,6 +43,11 @@ fn stable(summary: &Value) -> Value {
     ] {
         summary.as_object_mut().unwrap().remove(key);
     }
+    // Each run is its own root.
+    summary["execution"]
+        .as_object_mut()
+        .unwrap()
+        .remove("root_run_id");
     for result in summary["results"].as_array_mut().unwrap() {
         for key in ["duration_ms", "blocked_ms", "queued_ms", "commands"] {
             result.as_object_mut().unwrap().remove(key);
@@ -152,6 +157,7 @@ fn polling_wait_gives_the_foreground_summary_and_exit_code() {
     assert_eq!(done.status.code(), foreground.status.code());
     let summary = only(&done, "summary");
     assert_eq!(summary["run_id"], id.as_str());
+    assert_eq!(summary["execution"]["root_run_id"], id.as_str());
     assert_eq!(summary["outcome"], "failed");
     assert_eq!(stable(&summary), stable(&foreground_summary));
 
@@ -170,8 +176,64 @@ fn polling_wait_gives_the_foreground_summary_and_exit_code() {
     let status = only(&status, "run_status");
     assert_eq!(status["state"], "finished");
     assert_eq!(status["exit_code"], 1);
+    // The execution's result and delivery, apart from the exit code.
+    assert_eq!(
+        (&status["success"], &status["outcome"], &status["delivery"]),
+        (&json!(false), &json!("failed"), &json!("disabled"))
+    );
     assert_eq!(status["failed"], json!(["slow"]));
     assert_eq!(status["skipped"], json!(["after"]));
+}
+
+#[test]
+fn a_detached_run_honors_the_enforcement_flags() {
+    // Every job passes or is optional, so only the CLI requirement on the
+    // skipped job can fail the run.
+    let p = Project::new(
+        "[[workflows.ci.jobs]]\nname = 'lint'\ncommand = 'true'\n\
+         [[workflows.ci.jobs]]\nname = 'docs'\ncommand = 'true'\ncondition = { expression = 'false' }\n",
+    );
+    let id = detach(&p, &["ci", "--require-passed", "lint,docs", "--base-only"]);
+    let done = p.run(&["wait", &id, "--timeout", "60", "--json"]);
+    assert_eq!(done.status.code(), Some(1), "{}", stderr(&done));
+    let summary = only(&done, "summary");
+    assert_eq!(summary["outcome"], "failed");
+    assert_eq!(summary["exit_code"], 1);
+    assert_eq!(summary["execution"]["config_mode"], "base_only");
+    let requirements = &summary["requirements"];
+    assert_eq!(requirements["sources"]["cli"], json!(["lint", "docs"]));
+    assert_eq!(
+        requirements["unmet"],
+        json!([{"job":"docs", "status":"skipped", "reason":"skipped_condition"}])
+    );
+
+    // Text `wait` names the unmet job, and the rerun keeps the trust flag.
+    let text = p.run(&["wait", &id]);
+    assert_eq!(text.status.code(), Some(1));
+    let text = stdout(&text);
+    assert!(
+        text.contains("Required not met: docs (skipped_condition)"),
+        "{text}"
+    );
+    assert!(
+        text.ends_with(
+            "Rerun failed: goodflows run ci --jobs=docs --require-passed=docs --base-only\n"
+        ),
+        "{text}"
+    );
+    let status = only(&p.run(&["status", &id, "--json"]), "run_status");
+    assert_eq!(
+        (
+            &status["exit_code"],
+            &status["success"],
+            &status["delivery"]
+        ),
+        (&json!(1), &json!(false), &json!("disabled"))
+    );
+
+    // A new detached run without the flag passes: the flag came from argv.
+    let id = detach(&p, &["ci"]);
+    success(&p.run(&["wait", &id, "--timeout", "60"]));
 }
 
 #[test]

@@ -17,19 +17,6 @@ use std::path::{Path, PathBuf};
 /// History records keep at most this many bytes of a command or error.
 const MAX_TEXT_BYTES: usize = 1024;
 
-/// The run outcome shared by the history file, `summary.outcome`, the report
-/// header and the exit code. `signalled` is the one signal snapshot.
-pub fn outcome(results: &[JobResult], signalled: bool) -> &'static str {
-    let has = |status: Status| results.iter().any(|r| r.status == status);
-    if has(Status::Failed) || has(Status::TimedOut) {
-        "failed"
-    } else if has(Status::Cancelled) || signalled {
-        "cancelled"
-    } else {
-        "passed"
-    }
-}
-
 /// The machine the run started on, sampled once before jobs run.
 #[derive(Debug, Clone, Serialize)]
 pub struct Host {
@@ -272,6 +259,9 @@ pub struct Record<'a> {
     ci: Option<&'a crate::reporting::ci::Ci>,
     #[serde(skip_serializing_if = "Option::is_none")]
     links: Option<&'a Links>,
+    execution: &'a crate::requirements::Execution,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    requirements: Option<&'a crate::requirements::Assessment>,
     results: Vec<Instance<'a>>,
     /// Last, because it is the largest key.
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -446,6 +436,10 @@ pub struct HistoryTarget<'a> {
     pub bytes: u64,
     pub workdir: &'a Path,
     pub log_dir: Option<&'a Path>,
+    /// The invocation's scope, root and trust mode: on every new record.
+    pub execution: &'a crate::requirements::Execution,
+    /// The evaluator's assessment; `None` for a normal run without a floor.
+    pub requirements: Option<&'a crate::requirements::Assessment>,
 }
 
 /// A written history file, and the error of the prune that followed, if any.
@@ -483,6 +477,8 @@ pub fn record<'a>(
         source: RecordSource::of(target.source, upload.branch),
         ci: upload.ci,
         links: target.links.filter(|links| !links.is_empty()),
+        execution: target.execution,
+        requirements: target.requirements,
         results: results
             .iter()
             .map(|result| Instance {
@@ -798,6 +794,7 @@ mod tests {
             queued_ms: 0,
             commands: Vec::new(),
             fail_fast_skip: false,
+            skip_reason: None,
             caches: Vec::new(),
         }
     }
@@ -884,6 +881,13 @@ mod tests {
             bytes: 1 << 20,
             workdir: Path::new("/w"),
             log_dir: Some(Path::new("/w/logs/run")),
+            execution: Box::leak(Box::new(crate::requirements::Execution {
+                scope: crate::requirements::Scope::Full,
+                root_run_id: "0f0f0f0f-0000-4000-8000-000000000000".into(),
+                config_mode: crate::requirements::ConfigMode::Layered,
+                config_layers: Default::default(),
+            })),
+            requirements: None,
         }
     }
 
@@ -892,15 +896,33 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let (results, source) = (fixed_results(), fixed_source());
         let requested = ["test".to_owned()];
-        let target = fixed_target(dir.path(), &source, &requested);
+        let requirements = crate::requirements::Assessment {
+            enforced: true,
+            complete: true,
+            met: Some(true),
+            sources: crate::requirements::Sources {
+                config: vec!["call".into()],
+                cli: Vec::new(),
+            },
+            required: vec!["call".into()],
+            passed: vec!["call".into()],
+            out_of_scope: Vec::new(),
+            unmet: Vec::new(),
+        };
+        let target = HistoryTarget {
+            requirements: Some(&requirements),
+            ..fixed_target(dir.path(), &source, &requested)
+        };
         let written = write(&target, &fixed_fields(), 1500, &results, false).unwrap();
-        // Pinned from `write` before the record builder was extracted. The
-        // source's branch never reaches a local file.
+        // Pinned from `write` before the record builder was extracted, plus
+        // `execution`, `requirements` and each result's `executed` from
+        // enforcement contract v1. The source's branch never reaches a
+        // local file.
         let command = format!("make {}", "x".repeat(1019));
         assert_eq!(
             std::fs::read_to_string(written.path).unwrap(),
             format!(
-                r#"{{"schema_version":1,"workflow":"ci","environment":"local","requested_jobs":["test"],"run_id":"fb7d2711-6b67-4f5a-9104-492032a9e1e5","parent_run_id":"0f0f0f0f-0000-4000-8000-000000000000","caller_job":"call-ci","started_at":"2026-11-09T12:00:00Z","outcome":"failed","duration_ms":1500,"parallelism":4,"graph_sha256":"abababababababababababababababababababababababababababababababab","max_in_flight":2,"host":{{"os":"linux","arch":"x86_64","logical_cpus":8,"mem_total_bytes":17179869184,"mem_available_bytes":8589934592}},"source":{{"commit":"cccccccccccccccccccccccccccccccccccccccc","dirty":true}},"results":[{{"name":"test","partition":{{"index":2,"count":3}},"status":"failed","exit_code":1,"command":"{command}","error":"failed in <workdir>/sub; log <log>","duration_ms":1200,"started":true,"blocked_ms":5,"queued_ms":7,"commands":[{{"kind":"command","step":"s","wall_ms":1100,"cpu_user_ms":900,"cpu_system_ms":80,"peak_rss_bytes":4096}}]}},{{"name":"call","workflow":"suite","child_run_id":"0e54fb55-a115-4ac7-80fe-8fde26e76afb","status":"passed","exit_code":null,"command":null,"error":null,"duration_ms":30,"started":true,"blocked_ms":0,"queued_ms":0}},{{"name":"later","status":"cancelled","exit_code":null,"command":"true","error":null,"duration_ms":0,"started":false,"blocked_ms":0,"queued_ms":0}}]}}
+                r#"{{"schema_version":1,"workflow":"ci","environment":"local","requested_jobs":["test"],"run_id":"fb7d2711-6b67-4f5a-9104-492032a9e1e5","parent_run_id":"0f0f0f0f-0000-4000-8000-000000000000","caller_job":"call-ci","started_at":"2026-11-09T12:00:00Z","outcome":"failed","duration_ms":1500,"parallelism":4,"graph_sha256":"abababababababababababababababababababababababababababababababab","max_in_flight":2,"host":{{"os":"linux","arch":"x86_64","logical_cpus":8,"mem_total_bytes":17179869184,"mem_available_bytes":8589934592}},"source":{{"commit":"cccccccccccccccccccccccccccccccccccccccc","dirty":true}},"execution":{{"scope":"full","root_run_id":"0f0f0f0f-0000-4000-8000-000000000000","config_mode":"layered","config_layers":{{"base":"applied","repo":"absent","local":"absent"}}}},"requirements":{{"enforced":true,"complete":true,"met":true,"sources":{{"config":["call"],"cli":[]}},"required":["call"],"passed":["call"],"out_of_scope":[],"unmet":[]}},"results":[{{"name":"test","partition":{{"index":2,"count":3}},"status":"failed","exit_code":1,"command":"{command}","error":"failed in <workdir>/sub; log <log>","duration_ms":1200,"started":true,"executed":true,"blocked_ms":5,"queued_ms":7,"commands":[{{"kind":"command","step":"s","wall_ms":1100,"cpu_user_ms":900,"cpu_system_ms":80,"peak_rss_bytes":4096}}]}},{{"name":"call","workflow":"suite","child_run_id":"0e54fb55-a115-4ac7-80fe-8fde26e76afb","status":"passed","exit_code":null,"command":null,"error":null,"duration_ms":30,"started":true,"executed":true,"blocked_ms":0,"queued_ms":0}},{{"name":"later","status":"cancelled","exit_code":null,"command":"true","error":null,"duration_ms":0,"started":false,"executed":false,"blocked_ms":0,"queued_ms":0}}]}}
 "#
             )
         );

@@ -20,6 +20,8 @@ use std::sync::Arc;
 use tokio::io::{AsyncRead, AsyncReadExt};
 use tokio::sync::watch;
 
+use crate::requirements::ConfigMode;
+
 const DIAGNOSTIC_LIMIT: usize = 60_000;
 const LINE_LIMIT: usize = 1_048_576;
 /// Called-run failures retained, and the characters kept of each field, so
@@ -34,14 +36,18 @@ const STILL_RUNNING: i32 = crate::detach::STILL_RUNNING as i32;
 
 /// Serve until the client closes stdin or a signal arrives. Tool calls still
 /// running then stop their goodflows process, which cancels its jobs, and
-/// the server exits once every one has.
+/// the server exits once every one has. A host that started the server with
+/// a trust flag (`trust`) binds every `run`, `validate` and `list` to it, and
+/// a tool call cannot relax it.
 pub async fn serve(
     config: Option<PathBuf>,
+    trust: Option<ConfigMode>,
     mut cancel: watch::Receiver<Option<i32>>,
 ) -> Result<u8> {
     let running = Arc::new(watch::Sender::new(0));
     let server = Server {
         config,
+        trust,
         running: running.clone(),
         tool_router: Server::tool_router(),
     };
@@ -69,6 +75,8 @@ pub async fn serve(
 struct Server {
     /// `goodflows mcp --config`, for calls that pass no config.
     config: Option<PathBuf>,
+    /// The host's trust flag, which every call that loads config keeps.
+    trust: Option<ConfigMode>,
     /// goodflows processes the tools are running.
     running: Arc<watch::Sender<usize>>,
     tool_router: ToolRouter<Self>,
@@ -112,6 +120,24 @@ struct RunParams {
     /// Start the run in the background and return its run id at once; follow it with `wait`, `status` and `cancel` (--detach)
     #[serde(default)]
     detach: bool,
+    /// Also require these jobs to pass, on top of the workflow's require_passed (--require-passed; root workflow only)
+    #[serde(default)]
+    require_passed: Vec<String>,
+    /// Diagnostics: report required jobs without enforcing them (--no-require-passed; conflicts with require_passed and require_complete)
+    #[serde(default)]
+    no_require_passed: bool,
+    /// Fail unless this is a full, enforced run with required jobs, and never pass an incomplete one (--require-complete)
+    #[serde(default)]
+    require_complete: bool,
+    /// Fail unless the server acknowledges every run record (--require-reporting)
+    #[serde(default)]
+    require_reporting: bool,
+    /// Ignore the config's .repo.toml and .local.toml layers (--base-only)
+    #[serde(default)]
+    base_only: bool,
+    /// Fail before running if a .repo.toml or .local.toml layer would apply (--reject-overrides)
+    #[serde(default)]
+    reject_overrides: bool,
 }
 
 #[derive(Deserialize, schemars::JsonSchema)]
@@ -172,35 +198,17 @@ struct LastParams {
 #[tool_router]
 impl Server {
     #[tool(
-        description = "Run the project's goodflows checks and wait for them. Returns whether they passed, the exit code, the run summary counts and, for each job that did not pass (including jobs of called workflows), its command, error and bounded stdout and stderr tails. Never returns full job output."
+        description = "Run the project's goodflows checks and wait for them. Returns whether they passed (only with exit code 0), the exit code, whether the execution itself passed, the run record delivery, any unmet required jobs and partial scope, the run summary counts and, for each job that did not pass (including jobs of called workflows), its command, error and bounded stdout and stderr tails. Never returns full job output."
     )]
     async fn run(
         &self,
         Parameters(p): Parameters<RunParams>,
         context: RequestContext<RoleServer>,
     ) -> CallToolResult {
-        let mut args = self.command(&["run", "--json=summary"], p.config);
-        if p.detach {
-            args.push("--detach".into());
-        }
-        option(&mut args, "--env", p.env);
-        jobs(&mut args, &p.jobs);
-        if p.failed {
-            args.push("--failed".into());
-        }
-        option(
-            &mut args,
-            "--parallelism",
-            p.parallelism.map(|n| n.to_string()),
-        );
-        match p.fail_fast {
-            Some(true) => args.push("--fail-fast".into()),
-            Some(false) => args.push("--no-fail-fast".into()),
-            None => {}
-        }
-        workflow(&mut args, p.workflow);
+        let detach = p.detach;
+        let args = self.run_args(p);
         let execution = self.execute(args, context.ct.cancelled()).await;
-        if p.detach {
+        if detach {
             return detached(execution);
         }
         checks(execution, true)
@@ -271,6 +279,7 @@ impl Server {
         context: RequestContext<RoleServer>,
     ) -> CallToolResult {
         let mut args = self.command(&["validate", "--json"], p.config);
+        self.trust(&mut args, false, false);
         option(&mut args, "--env", p.env);
         jobs(&mut args, &p.jobs);
         workflow(&mut args, p.workflow);
@@ -286,6 +295,7 @@ impl Server {
         context: RequestContext<RoleServer>,
     ) -> CallToolResult {
         let mut args = self.command(&["list", "--json"], p.config);
+        self.trust(&mut args, false, false);
         option(&mut args, "--env", p.env);
         if p.workflows {
             args.push("--workflows".into());
@@ -301,7 +311,7 @@ impl ServerHandler for Server {
         ServerConfig::new(ServerCapabilities::builder().enable_tools().build())
             .with_server_info(Implementation::new("goodflows", env!("CARGO_PKG_VERSION")))
             .with_instructions(
-                "Runs this project's goodflows checks. Use `run` to check your work and fix what it reports until `passed` is true; `last` shows the previous run again. For a run that may take more than a minute or two, call `run` with detach=true, then call `wait` with its run_id and a short timeout until it returns the run's result instead of \"still running\"; `status` shows progress and `cancel` stops it.",
+                "Runs this project's goodflows checks. Use `run` to check your work and fix what it reports until `passed` is true (`execution_passed` alone is not enough: a nonzero exit, such as an unacknowledged delivery, is not a pass, and a partial run never clears a full one's failure); `last` shows the previous run again. For a run that may take more than a minute or two, call `run` with detach=true, then call `wait` with its run_id and a short timeout until it returns the run's result instead of \"still running\"; `status` shows progress and `cancel` stops it.",
             )
     }
 }
@@ -326,6 +336,67 @@ fn workflow(args: &mut Vec<OsString>, workflow: Option<String>) {
 }
 
 impl Server {
+    /// `goodflows run` with every option the call gave, the CLI's own
+    /// spelling, so the CLI rejects conflicting combinations itself.
+    fn run_args(&self, p: RunParams) -> Vec<OsString> {
+        let mut args = self.command(&["run", "--json=summary"], p.config);
+        if p.detach {
+            args.push("--detach".into());
+        }
+        option(&mut args, "--env", p.env);
+        jobs(&mut args, &p.jobs);
+        if p.failed {
+            args.push("--failed".into());
+        }
+        option(
+            &mut args,
+            "--parallelism",
+            p.parallelism.map(|n| n.to_string()),
+        );
+        match p.fail_fast {
+            Some(true) => args.push("--fail-fast".into()),
+            Some(false) => args.push("--no-fail-fast".into()),
+            None => {}
+        }
+        // One option per name: the CLI splits each on commas.
+        for name in &p.require_passed {
+            args.push(format!("--require-passed={name}").into());
+        }
+        for (set, flag) in [
+            (p.no_require_passed, "--no-require-passed"),
+            (p.require_complete, "--require-complete"),
+            (p.require_reporting, "--require-reporting"),
+        ] {
+            if set {
+                args.push(flag.into());
+            }
+        }
+        self.trust(&mut args, p.base_only, p.reject_overrides);
+        workflow(&mut args, p.workflow);
+        args
+    }
+
+    /// The host's trust flag, then a call's own when it differs: the CLI
+    /// rejects the two together, so a call cannot relax the host's.
+    fn trust(&self, args: &mut Vec<OsString>, base_only: bool, reject_overrides: bool) {
+        let host = match self.trust {
+            Some(ConfigMode::BaseOnly) => Some("--base-only"),
+            Some(ConfigMode::RejectOverrides) => Some("--reject-overrides"),
+            Some(ConfigMode::Layered) | None => None,
+        };
+        let asked = [
+            (base_only, "--base-only"),
+            (reject_overrides, "--reject-overrides"),
+        ];
+        let asked = asked.iter().filter(|(set, _)| *set).map(|(_, flag)| *flag);
+        for flag in host
+            .into_iter()
+            .chain(asked.filter(|flag| Some(*flag) != host))
+        {
+            args.push(flag.into());
+        }
+    }
+
     fn command(&self, words: &[&str], config: Option<String>) -> Vec<OsString> {
         let mut args: Vec<OsString> = words.iter().map(OsString::from).collect();
         if let Some(config) = config
@@ -683,6 +754,8 @@ fn checks(execution: std::result::Result<Execution, String>, exit_code: bool) ->
     let mut diagnostics = summary.as_object().expect("a summary object").clone();
     diagnostics.remove("results");
     diagnostics.insert("passed".into(), json!(passed));
+    // The execution's own result, apart from delivery and the final exit.
+    diagnostics.insert("execution_passed".into(), json!(summary["success"] == true));
     if exit_code {
         diagnostics.insert("exit_code".into(), json!(execution.exit_code));
     }
@@ -694,15 +767,7 @@ fn checks(execution: std::result::Result<Execution, String>, exit_code: bool) ->
         );
     }
     diagnostics.insert("results".into(), json!(metadata));
-    let status = match (passed, exit_code) {
-        (true, true) => "GoodFlows checks passed.".to_owned(),
-        (false, true) => format!(
-            "GoodFlows checks failed (exit code {}).",
-            code(execution.exit_code)
-        ),
-        (true, false) => "The last GoodFlows run passed.".to_owned(),
-        (false, false) => "The last GoodFlows run failed.".to_owned(),
-    };
+    let status = verdict(summary, &execution, passed, exit_code);
     let mut content = vec![
         ContentBlock::text(status),
         ContentBlock::text(bounded(&Value::Object(diagnostics).to_string(), 30_000)),
@@ -714,6 +779,92 @@ fn checks(execution: std::result::Result<Execution, String>, exit_code: bool) ->
         )));
     }
     CallToolResult::success(content)
+}
+
+/// The first line of a `run` (`run` true) or `last` result. Overall success
+/// needs exit code 0; a passed execution with another exit says what failed
+/// instead, and unmet, partial and diagnostic results are labelled.
+fn verdict(summary: &Value, execution: &Execution, passed: bool, run: bool) -> String {
+    let subject = if run {
+        "GoodFlows checks"
+    } else {
+        "The last GoodFlows run"
+    };
+    let exit = execution.exit_code;
+    let mut line = if passed {
+        format!("{subject} passed.")
+    } else if summary["success"] == true && !execution.failed && matches!(exit, Some(1..=127)) {
+        let delivery = summary["delivery"].as_str().unwrap_or("disabled");
+        let mut reasons = Vec::new();
+        if !matches!(delivery, "acknowledged" | "disabled") {
+            reasons.push(format!(
+                "the server did not acknowledge every run record (delivery: {})",
+                head(delivery)
+            ));
+        }
+        if summary["requirements"]["complete"] == false {
+            reasons.push("the execution is incomplete (--require-complete)".to_owned());
+        }
+        if reasons.is_empty() {
+            reasons.push("the run did not succeed".to_owned());
+        }
+        format!(
+            "{subject} did not pass (exit code {}): the jobs passed, but {}.",
+            code(exit),
+            reasons.join(" and ")
+        )
+    } else if run {
+        format!("GoodFlows checks failed (exit code {}).", code(exit))
+    } else {
+        "The last GoodFlows run failed.".to_owned()
+    };
+    let requirements = &summary["requirements"];
+    if !requirements.is_object() {
+        return line;
+    }
+    let list = |key: &str, label: fn(&Value) -> String| -> Vec<String> {
+        requirements[key]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .take(CALLED_LIMIT)
+            .map(label)
+            .collect()
+    };
+    if requirements["enforced"] == false {
+        line.push_str(" Requirements were not enforced (--no-require-passed), so this run proves nothing about them.");
+        return line;
+    }
+    let unmet = list("unmet", |unmet| {
+        let mut job = string(&unmet["job"]);
+        if let (Some(index), Some(count)) = (
+            unmet["partition"]["index"].as_u64(),
+            unmet["partition"]["count"].as_u64(),
+        ) {
+            job = format!("{job} {index}/{count}");
+        }
+        format!("{} ({})", head(&job), head(&string(&unmet["reason"])))
+    });
+    if !unmet.is_empty() {
+        line.push_str(&format!(" Required jobs not met: {}.", unmet.join(", ")));
+    }
+    if let Some(scope) = summary["execution"]["scope"]
+        .as_str()
+        .filter(|scope| matches!(*scope, "selected" | "retry"))
+    {
+        let excluded = list("out_of_scope", |entry| head(&string(&entry["job"])));
+        line.push_str(&format!(" Partial run (scope: {scope})"));
+        if !excluded.is_empty() {
+            let jobs = if excluded.len() == 1 { "job" } else { "jobs" };
+            line.push_str(&format!(
+                ": {} required {jobs} not selected ({})",
+                excluded.len(),
+                excluded.join(", ")
+            ));
+        }
+        line.push_str("; it does not clear a full run's failure.");
+    }
+    line
 }
 
 /// The result of `list` or `validate`: goodflows's own report event.
@@ -777,6 +928,11 @@ fn progress(execution: std::result::Result<Execution, String>) -> CallToolResult
             "The GoodFlows run is still running; call `wait` again.".to_owned()
         }
         Some("running") => "The GoodFlows run is still running.".to_owned(),
+        Some("finished") if status["success"] == true && status["exit_code"] != 0 => format!(
+            "The GoodFlows run finished (exit code {}): its jobs passed, but the run did not (delivery: {}).",
+            code(status["exit_code"].as_i64().map(|c| c as i32)),
+            head(status["delivery"].as_str().unwrap_or("unknown"))
+        ),
         Some("finished") => format!(
             "The GoodFlows run finished (exit code {}).",
             code(status["exit_code"].as_i64().map(|c| c as i32))
@@ -942,6 +1098,90 @@ mod tests {
         );
         let diagnostics: Value = serde_json::from_str(&texts(&result)[1]).unwrap();
         assert_eq!(diagnostics["passed"], false);
+    }
+
+    #[test]
+    fn a_host_trust_flag_is_kept_and_a_call_cannot_relax_it() {
+        let server = |trust| Server {
+            config: None,
+            trust,
+            running: Arc::new(watch::Sender::new(0)),
+            tool_router: Server::tool_router(),
+        };
+        let args = |server: &Server, call: Value| -> Vec<String> {
+            let params: RunParams = serde_json::from_value(call).unwrap();
+            let args = server.run_args(params);
+            args.iter()
+                .map(|a| a.to_string_lossy().into_owned())
+                .collect()
+        };
+        let host = server(Some(ConfigMode::BaseOnly));
+        assert_eq!(
+            args(
+                &host,
+                json!({"workflow":"ci", "require_passed":["a", "b,c"], "require_complete":true})
+            ),
+            [
+                "run",
+                "--json=summary",
+                "--require-passed=a",
+                "--require-passed=b,c",
+                "--require-complete",
+                "--base-only",
+                "--",
+                "ci"
+            ]
+        );
+        // Repeating the host's flag is harmless; the other one is passed on,
+        // so the CLI rejects the combination.
+        assert_eq!(
+            args(&host, json!({"base_only":true})),
+            ["run", "--json=summary", "--base-only"]
+        );
+        assert_eq!(
+            args(&host, json!({"reject_overrides":true})),
+            ["run", "--json=summary", "--base-only", "--reject-overrides"]
+        );
+        // Without a host flag, the call's own applies.
+        assert_eq!(
+            args(
+                &server(None),
+                json!({"reject_overrides":true, "no_require_passed":true})
+            ),
+            [
+                "run",
+                "--json=summary",
+                "--no-require-passed",
+                "--reject-overrides"
+            ]
+        );
+    }
+
+    #[test]
+    fn a_nonzero_exit_is_never_reported_as_success() {
+        let mut passing = summary(json!([{"name":"a", "status":"passed"}]), true);
+        passing["outcome"] = json!("passed");
+        passing["delivery"] = json!("pending");
+        for (run, line) in [
+            (true, "GoodFlows checks did not pass (exit code 1): the jobs passed, but the server did not acknowledge every run record (delivery: pending)."),
+            (false, "The last GoodFlows run did not pass (exit code 1): the jobs passed, but the server did not acknowledge every run record (delivery: pending)."),
+        ] {
+            let result = checks(Ok(execution(std::slice::from_ref(&passing), 1)), run);
+            assert_eq!(texts(&result)[0], line);
+            let diagnostics: Value = serde_json::from_str(&texts(&result)[1]).unwrap();
+            assert_eq!(
+                (&diagnostics["passed"], &diagnostics["execution_passed"], &diagnostics["delivery"]),
+                (&json!(false), &json!(true), &json!("pending"))
+            );
+        }
+        // An incomplete `--require-complete` execution, delivered.
+        passing["delivery"] = json!("acknowledged");
+        passing["requirements"] = json!({"enforced":true, "complete":false, "unmet":[]});
+        let result = checks(Ok(execution(&[passing], 1)), true);
+        assert_eq!(
+            texts(&result)[0],
+            "GoodFlows checks did not pass (exit code 1): the jobs passed, but the execution is incomplete (--require-complete)."
+        );
     }
 
     #[test]

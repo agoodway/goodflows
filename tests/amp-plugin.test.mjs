@@ -172,6 +172,28 @@ test('bounds retained called-run failures however many child summaries arrive', 
   assert.ok(message.length < 70000)
 })
 
+test('a required job skipped by its condition fails the checks and is named with its reason', async (t) => {
+  const h = await host(t, '[workflows.ci]\nrequire_passed = ["lint", "docs"]\n[[workflows.ci.jobs]]\nname = "lint"\ncommand = "true"\n[[workflows.ci.jobs]]\nname = "docs"\ncommand = "true"\ncondition = { expression = "false" }\n', { selection: 'ci' })
+  await h.run()
+  const message = h.messages[0].content
+  assert.match(message, /^GoodFlows checks failed\. Required jobs not met: docs \(skipped_condition\)\./)
+  assert.doesNotMatch(message, /no repair is needed/i)
+  assert.match(message, /"execution_passed": false/)
+  assert.match(message, /"delivery": "disabled"/)
+})
+
+test('a passed execution with a nonzero exit is not reported as passed', async (t) => {
+  const discovery = '{"schema_version":1,"type":"workflows","workflows":[{"name":"ci","jobs":1,"settings":{}}],"default_workflow":"ci"}'
+  const root = JSON.stringify({ schema_version: 1, type: 'summary', workflow: 'ci', run_id: 'root', success: true, outcome: 'passed', delivery: 'pending', exit_code: 1, execution: { scope: 'retry' }, requirements: { enforced: true, complete: false, unmet: [], out_of_scope: [{ job: 'lint', reason: 'not_selected' }] }, results: [{ name: 'test', status: 'passed' }] })
+  const h = await host(t, undefined, { fake: `case "$1" in list) printf '%s\\n' '${discovery}';; *) printf '%s\\n' '${root}'; exit 1;; esac` })
+  await h.run()
+  const message = h.messages[0].content
+  assert.match(message, /^GoodFlows checks did not pass \(exit code 1\): the jobs passed, but the server did not acknowledge every run record \(delivery: pending\) and the execution is incomplete \(--require-complete\)\. Partial run \(scope: retry\): 1 required job not selected \(lint\); it does not clear a full run's failure\./)
+  assert.doesNotMatch(message, /no repair is needed/i)
+  assert.match(message, /"execution_passed": true/)
+  assert.match(message, /"exit_code": 1/)
+})
+
 test('step failures identify the failed step and its command in the repair handoff', async (t) => {
   const h = await host(t, `[[jobs]]
 name = "checks"

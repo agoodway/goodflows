@@ -419,6 +419,33 @@ carry = "identical_diff"
 }
 
 #[test]
+fn the_policy_field_rules_describe_required_jobs_per_required_workflow() {
+    // The shape the enforcement corpus's strict policies use:
+    // [evidence.required_jobs] <workflow> = [<job>, ...].
+    let p = Project::new("");
+    let event = show(&p, &["review-policy"]);
+    let rule = event["fields"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(Value::as_str)
+        .find(|f| f.starts_with("evidence.required_jobs:"))
+        .expect("an evidence.required_jobs field rule");
+    for text in [
+        "one entry per required workflow",
+        "backend = [\"lint\", \"test\"]",
+        "full, enforced run",
+        "require_passed",
+        "selected, retry or diagnostic",
+        "partial pass never clears a full failure",
+    ] {
+        assert!(rule.contains(text), "{text}: {rule}");
+    }
+    // Version 0 sets none, so the template stays without it.
+    assert!(!template(&event).contains("required_jobs"));
+}
+
+#[test]
 fn the_policy_field_rules_refuse_review_carry_as_the_server_does() {
     // goodflows_web's Document.carry_errors/2 refuses any value but these
     // two on policy.review.carry with exactly this message.
@@ -560,6 +587,39 @@ fn the_agent_guide_points_at_schema_list() {
         let text = p.read(&format!(".agents/skills/{skill}/SKILL.md"));
         assert!(text.contains(command), "{skill}");
         assert!(!text.contains(template), "{skill}");
+    }
+}
+
+#[test]
+fn the_agent_guide_explains_every_unmet_reason() {
+    let output = Project::new("").run(&["agents"]);
+    success(&output);
+    let guide = stdout(&output);
+    let start = guide
+        .find("## Required jobs: read `requirements.unmet`")
+        .expect("a required jobs section");
+    let section = &guide[start..];
+    let section = &section[..section[3..].find("\n## ").map_or(section.len(), |i| i + 3)];
+    // The unmet reasons of enforcement contract v1.
+    for reason in [
+        "failed",
+        "timed_out",
+        "cancelled",
+        "skipped_condition",
+        "skipped_dependency",
+        "skipped_fail_fast",
+        "no_command_executed",
+        "call_no_evidence",
+    ] {
+        assert!(section.contains(&format!("`{reason}`")), "{reason}");
+    }
+    for field in [
+        "`complete: false`",
+        "`out_of_scope`",
+        "`delivery`",
+        "`exit_code`",
+    ] {
+        assert!(section.contains(field), "{field}");
     }
 }
 

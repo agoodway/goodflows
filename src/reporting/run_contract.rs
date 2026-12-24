@@ -85,8 +85,14 @@ pub fn validate(record: &Value, encoded_len: usize) -> Result<(), Violation> {
     if let Some(links) = doc.get("links") {
         self::links(links, &at("links"))?;
     }
+    if let Some(execution) = doc.get("execution") {
+        self::execution(execution, &at("execution"))?;
+    }
     let path = at("results");
     let results = list(&doc["results"], &path, 0, usize::MAX)?;
+    if let Some(requirements) = doc.get("requirements") {
+        self::requirements(requirements, &at("requirements"), results.len())?;
+    }
     for (i, result) in results.iter().enumerate() {
         self::result(result, &Path::Index(&path, i))?;
     }
@@ -110,11 +116,30 @@ pub fn validate(record: &Value, encoded_len: usize) -> Result<(), Violation> {
             return Err(Path::Key(&path, "child_run_id").fail("unpaired_field"));
         }
     }
+    if let Some(execution) = doc.get("execution") {
+        execution_consistency(doc, execution, results, &body)?;
+    } else {
+        // Absence means unreported: a legacy record makes no claim.
+        if doc.contains_key("requirements") {
+            return Err(at("requirements").fail("unpaired_field"));
+        }
+        for (i, result) in results.iter().enumerate() {
+            if result.get("executed").is_some() {
+                let path = Path::Index(&path, i);
+                return Err(Path::Key(&path, "executed").fail("unpaired_field"));
+            }
+        }
+    }
     let status = |s: &str| results.iter().any(|r| r["status"] == s);
     let failed = status("failed") || status("timed_out");
+    // An enforced unmet requirement fails a run no job failed, unless a
+    // cancellation came first.
+    let unmet = doc.get("requirements").is_some_and(|r| {
+        r["enforced"] == true && r["unmet"].as_array().is_some_and(|u| !u.is_empty())
+    });
     let consistent = match doc["outcome"].as_str() {
-        Some("failed") => failed,
-        Some("passed") => !failed && !status("cancelled"),
+        Some("failed") => failed || (unmet && !status("cancelled")),
+        Some("passed") => !failed && !status("cancelled") && !unmet,
         // A signal can cancel a run after its last job finished.
         _ => !failed,
     };
@@ -172,6 +197,8 @@ const DOCUMENT: Fields = &[
     ("source", Optional),
     ("ci", Optional),
     ("links", Optional),
+    ("execution", Optional),
+    ("requirements", Optional),
     ("results", Required),
     ("graph", Optional),
 ];
@@ -209,11 +236,47 @@ const RESULT: Fields = &[
     ("error", Nullable),
     ("duration_ms", Required),
     ("started", Required),
+    ("executed", Optional),
     ("blocked_ms", Required),
     ("queued_ms", Required),
     ("commands", Optional),
 ];
 const PARTITION: Fields = &[("index", Required), ("count", Required)];
+const EXECUTION: Fields = &[
+    ("scope", Required),
+    ("root_run_id", Required),
+    ("config_mode", Required),
+    ("config_layers", Required),
+];
+const LAYERS: Fields = &[("base", Required), ("repo", Required), ("local", Required)];
+const REQUIREMENTS: Fields = &[
+    ("enforced", Required),
+    ("complete", Required),
+    ("met", Nullable),
+    ("sources", Required),
+    ("required", Required),
+    ("passed", Required),
+    ("out_of_scope", Required),
+    ("unmet", Required),
+];
+const SOURCES: Fields = &[("config", Required), ("cli", Required)];
+const OUT_OF_SCOPE: Fields = &[("job", Required), ("reason", Required)];
+const UNMET: Fields = &[
+    ("job", Required),
+    ("partition", Optional),
+    ("status", Required),
+    ("reason", Required),
+];
+const REASONS: &[&str] = &[
+    "failed",
+    "timed_out",
+    "cancelled",
+    "skipped_condition",
+    "skipped_dependency",
+    "skipped_fail_fast",
+    "no_command_executed",
+    "call_no_evidence",
+];
 const COMMAND: Fields = &[
     ("kind", Required),
     ("step", Optional),
@@ -607,14 +670,8 @@ fn result(value: &Value, path: &Path) -> Check {
     let result = object(value, path, RESULT)?;
     let at = |key| Path::Key(path, key);
     name(&result["name"], &at("name"))?;
-    if let Some(partition) = result.get("partition") {
-        let path = at("partition");
-        let fields = object(partition, &path, PARTITION)?;
-        let index = at_least(&fields["index"], &Path::Key(&path, "index"), 1)?;
-        let count = at_least(&fields["count"], &Path::Key(&path, "count"), 1)?;
-        if index > count || count > MAX_PARTITIONS {
-            return Err(path.fail("invalid_field"));
-        }
+    if let Some(value) = result.get("partition") {
+        partition(value, &at("partition"))?;
     }
     if let Some(workflow) = result.get("workflow") {
         name(workflow, &at("workflow"))?;
@@ -638,6 +695,9 @@ fn result(value: &Value, path: &Path) -> Check {
         at_least(&result[key], &at(key), 0)?;
     }
     boolean(&result["started"], &at("started"))?;
+    if let Some(executed) = result.get("executed") {
+        boolean(executed, &at("executed"))?;
+    }
     if let Some(commands) = result.get("commands") {
         let path = at("commands");
         for (i, command) in list(commands, &path, 1, MAX_ENTRIES)?.iter().enumerate() {
@@ -660,6 +720,326 @@ fn result(value: &Value, path: &Path) -> Check {
         }
     }
     Ok(())
+}
+
+fn partition(value: &Value, path: &Path) -> Check {
+    let fields = object(value, path, PARTITION)?;
+    let index = at_least(&fields["index"], &Path::Key(path, "index"), 1)?;
+    let count = at_least(&fields["count"], &Path::Key(path, "count"), 1)?;
+    if index > count || count > MAX_PARTITIONS {
+        return Err(path.fail("invalid_field"));
+    }
+    Ok(())
+}
+
+fn execution(value: &Value, path: &Path) -> Check {
+    let execution = object(value, path, EXECUTION)?;
+    let at = |key| Path::Key(path, key);
+    one_of(
+        &execution["scope"],
+        &at("scope"),
+        &["diagnostic", "retry", "selected", "full"],
+    )?;
+    uuid(&execution["root_run_id"], &at("root_run_id"))?;
+    let mode = one_of(
+        &execution["config_mode"],
+        &at("config_mode"),
+        &["layered", "base_only", "reject_overrides"],
+    )?;
+    let path = at("config_layers");
+    let layers = object(&execution["config_layers"], &path, LAYERS)?;
+    let at = |key| Path::Key(&path, key);
+    one_of(&layers["base"], &at("base"), &["applied"])?;
+    let repo = one_of(
+        &layers["repo"],
+        &at("repo"),
+        &["applied", "absent", "skipped_base_only"],
+    )?;
+    let local = one_of(
+        &layers["local"],
+        &at("local"),
+        &[
+            "applied",
+            "absent",
+            "skipped_ci",
+            "skipped_sprite",
+            "skipped_base_only",
+        ],
+    )?;
+    for (key, state) in [("repo", repo), ("local", local)] {
+        let allowed = match mode {
+            "base_only" => matches!(state, "absent" | "skipped_base_only"),
+            "reject_overrides" => !matches!(state, "applied" | "skipped_base_only"),
+            _ => state != "skipped_base_only",
+        };
+        if !allowed {
+            return Err(at(key).fail("invalid_field"));
+        }
+    }
+    Ok(())
+}
+
+/// Each field of `requirements` alone; [`requirements_consistency`] checks
+/// them against each other and the results.
+fn requirements(value: &Value, path: &Path, results: usize) -> Check {
+    let requirements = object(value, path, REQUIREMENTS)?;
+    let at = |key| Path::Key(path, key);
+    boolean(&requirements["enforced"], &at("enforced"))?;
+    boolean(&requirements["complete"], &at("complete"))?;
+    if let Some(met) = present(&requirements["met"]) {
+        boolean(met, &at("met"))?;
+    }
+    let names = |value: &Value, path: &Path| -> Check {
+        for (i, job) in list(value, path, 0, MAX_ENTRIES)?.iter().enumerate() {
+            name(job, &Path::Index(path, i))?;
+        }
+        Ok(())
+    };
+    let sources_path = at("sources");
+    let sources = object(&requirements["sources"], &sources_path, SOURCES)?;
+    for key in ["config", "cli"] {
+        names(&sources[key], &Path::Key(&sources_path, key))?;
+    }
+    for key in ["required", "passed"] {
+        names(&requirements[key], &at(key))?;
+    }
+    let path = at("out_of_scope");
+    for (i, entry) in list(&requirements["out_of_scope"], &path, 0, MAX_ENTRIES)?
+        .iter()
+        .enumerate()
+    {
+        let path = Path::Index(&path, i);
+        let entry = object(entry, &path, OUT_OF_SCOPE)?;
+        name(&entry["job"], &Path::Key(&path, "job"))?;
+        one_of(
+            &entry["reason"],
+            &Path::Key(&path, "reason"),
+            &["not_selected"],
+        )?;
+    }
+    let path = at("unmet");
+    for (i, entry) in list(&requirements["unmet"], &path, 0, results)?
+        .iter()
+        .enumerate()
+    {
+        let path = Path::Index(&path, i);
+        let entry = object(entry, &path, UNMET)?;
+        let at = |key| Path::Key(&path, key);
+        name(&entry["job"], &at("job"))?;
+        if let Some(value) = entry.get("partition") {
+            partition(value, &at("partition"))?;
+        }
+        one_of(&entry["status"], &at("status"), STATUSES)?;
+        one_of(&entry["reason"], &at("reason"), REASONS)?;
+    }
+    Ok(())
+}
+
+/// The rules of a record that reports `execution`: its root, evidence on
+/// every result, and requirements that follow from the results.
+fn execution_consistency(
+    doc: &Map<String, Value>,
+    execution: &Value,
+    results: &[Value],
+    body: &Path,
+) -> Check {
+    let path = Path::Key(body, "execution");
+    let own = execution["root_run_id"] == doc["run_id"];
+    if own == doc.contains_key("parent_run_id") {
+        return Err(Path::Key(&path, "root_run_id").fail("invalid_field"));
+    }
+    let results_path = Path::Key(body, "results");
+    for (i, result) in results.iter().enumerate() {
+        let path = Path::Index(&results_path, i);
+        match result.get("executed") {
+            None => return Err(Path::Key(&path, "executed").fail("missing_field")),
+            Some(Value::Bool(true)) if result["status"] == "skipped" => {
+                return Err(Path::Key(&path, "executed").fail("invalid_field"))
+            }
+            _ => {}
+        }
+    }
+    let scope = execution["scope"].as_str().expect("checked by execution");
+    let path = Path::Key(body, "requirements");
+    match doc.get("requirements") {
+        Some(requirements) => requirements_consistency(requirements, scope, results, &path),
+        None if scope == "diagnostic" => Err(path.fail("missing_field")),
+        None => Ok(()),
+    }
+}
+
+/// The reasons an instance with `status` can be unmet; `call` for a
+/// workflow-call result.
+fn reason_fits(status: &str, reason: &str, call: bool) -> bool {
+    match status {
+        "skipped" => reason.starts_with("skipped_"),
+        "passed" if call => reason == "call_no_evidence",
+        "passed" => reason == "no_command_executed",
+        _ => reason == status,
+    }
+}
+
+/// `requirements` as the evaluator would have written it for these
+/// results in this scope. A contradiction between sets is reported on
+/// `requirements`, a fault in one unmet entry on that entry's field.
+fn requirements_consistency(
+    requirements: &Value,
+    scope: &str,
+    results: &[Value],
+    path: &Path,
+) -> Check {
+    let inconsistent = || Err(path.fail("inconsistent_requirements"));
+    let mut union: Vec<&str> = Vec::new();
+    let sources = &requirements["sources"];
+    for name in strings(&sources["config"])
+        .into_iter()
+        .chain(strings(&sources["cli"]))
+    {
+        if !union.contains(&name) {
+            union.push(name);
+        }
+    }
+    let required = strings(&requirements["required"]);
+    if required != union {
+        return inconsistent();
+    }
+    let passed = strings(&requirements["passed"]);
+    let out_of_scope: Vec<&str> = requirements["out_of_scope"]
+        .as_array()
+        .expect("checked")
+        .iter()
+        .map(|e| e["job"].as_str().expect("checked"))
+        .collect();
+    let unmet = requirements["unmet"].as_array().expect("checked");
+    let enforced = requirements["enforced"] == true;
+    let complete = requirements["complete"] == true;
+    if scope == "diagnostic" {
+        let empty = passed.is_empty() && out_of_scope.is_empty() && unmet.is_empty();
+        return if enforced || complete || !requirements["met"].is_null() || !empty {
+            inconsistent()
+        } else {
+            Ok(())
+        };
+    }
+    if !enforced || complete != (scope == "full") {
+        return inconsistent();
+    }
+    if scope == "full" && !out_of_scope.is_empty() {
+        return inconsistent();
+    }
+    // Each name in at most one set, once, and every one required.
+    let unmet_jobs: HashSet<&str> = unmet
+        .iter()
+        .map(|e| e["job"].as_str().expect("checked"))
+        .collect();
+    let mut seen = HashSet::new();
+    for name in passed.iter().chain(&out_of_scope).chain(&unmet_jobs) {
+        if !seen.insert(*name) || !required.contains(name) {
+            return inconsistent();
+        }
+    }
+    // Every in-scope required name has a full set of instances, and the
+    // instances that are not evidence are exactly the unmet entries.
+    let mut expected = Vec::new();
+    let mut expected_passed = Vec::new();
+    for name in &required {
+        let instances: Vec<&Value> = results.iter().filter(|r| r["name"] == *name).collect();
+        if out_of_scope.contains(name) {
+            if !instances.is_empty() {
+                return inconsistent();
+            }
+            continue;
+        }
+        if !continuous(&instances) {
+            return inconsistent();
+        }
+        let before = expected.len();
+        for result in instances {
+            if !(result["status"] == "passed" && result["executed"] == true) {
+                expected.push(result);
+            }
+        }
+        if expected.len() == before {
+            expected_passed.push(*name);
+        }
+    }
+    if requirements["met"] != Value::Bool(unmet.is_empty()) {
+        return inconsistent();
+    }
+    let unmet_path = Path::Key(path, "unmet");
+    let mut listed = vec![false; expected.len()];
+    for (i, entry) in unmet.iter().enumerate() {
+        let path = Path::Index(&unmet_path, i);
+        let at = |key| Path::Key(&path, key);
+        let partition = entry.get("partition");
+        let named: Vec<usize> = (0..expected.len())
+            .filter(|&n| expected[n]["name"] == entry["job"])
+            .collect();
+        let Some(&n) = named
+            .iter()
+            .find(|&&n| expected[n].get("partition") == partition)
+        else {
+            return Err(if named.is_empty() {
+                path.fail("inconsistent_requirements")
+            } else {
+                at("partition").fail("inconsistent_requirements")
+            });
+        };
+        if std::mem::replace(&mut listed[n], true) {
+            return inconsistent();
+        }
+        let result = expected[n];
+        if entry["status"] != result["status"] {
+            return Err(at("status").fail("inconsistent_requirements"));
+        }
+        let status = entry["status"].as_str().expect("checked");
+        let reason = entry["reason"].as_str().expect("checked");
+        if !reason_fits(status, reason, result.get("workflow").is_some()) {
+            return Err(at("reason").fail("inconsistent_requirements"));
+        }
+    }
+    if listed.contains(&false) {
+        return inconsistent();
+    }
+    let passed: HashSet<&str> = passed.into_iter().collect();
+    if passed != expected_passed.into_iter().collect() {
+        return inconsistent();
+    }
+    Ok(())
+}
+
+/// A list of names that `requirements` checked.
+fn strings(value: &Value) -> Vec<&str> {
+    value
+        .as_array()
+        .expect("checked by requirements")
+        .iter()
+        .map(|v| v.as_str().expect("checked by requirements"))
+        .collect()
+}
+
+/// One instance without a partition, or partitions `1..=count` of one
+/// count, each once.
+fn continuous(instances: &[&Value]) -> bool {
+    let Some(first) = instances.first() else {
+        return false;
+    };
+    let Some(count) = first.get("partition").map(|p| &p["count"]) else {
+        return instances.len() == 1;
+    };
+    let mut indices: Vec<i64> = Vec::new();
+    for instance in instances {
+        let Some(partition) = instance.get("partition") else {
+            return false;
+        };
+        if &partition["count"] != count {
+            return false;
+        }
+        indices.push(partition["index"].as_i64().expect("checked by result"));
+    }
+    indices.sort_unstable();
+    count.as_i64() == Some(indices.len() as i64)
+        && indices.iter().enumerate().all(|(i, &n)| n == i as i64 + 1)
 }
 
 fn condition(value: &Value, path: &Path) -> Check {
@@ -1632,5 +2012,422 @@ mod tests {
             "results[0].exit_code",
             "unsafe_integer",
         );
+    }
+
+    /// `FULL` as a new writer records it: `execution`, evidence on every
+    /// result, and `build` plus both `test` partitions required and met.
+    fn enforced() -> Value {
+        with(FULL, |r| {
+            r["execution"] = json!({
+                "scope": "full",
+                "root_run_id": r["run_id"],
+                "config_mode": "layered",
+                "config_layers": {"base": "applied", "repo": "applied", "local": "absent"},
+            });
+            r["requirements"] = json!({
+                "enforced": true, "complete": true, "met": true,
+                "sources": {"config": ["build", "test"], "cli": ["test", "integration"]},
+                "required": ["build", "test", "integration"],
+                "passed": ["build", "test", "integration"],
+                "out_of_scope": [],
+                "unmet": [],
+            });
+            for result in r["results"].as_array_mut().unwrap() {
+                result["executed"] = json!(true);
+            }
+        })
+    }
+
+    /// `enforced()` with `change` applied.
+    fn enforced_with(change: impl FnOnce(&mut Value)) -> Value {
+        let mut record = enforced();
+        change(&mut record);
+        record
+    }
+
+    #[test]
+    fn execution_is_well_formed_and_matches_the_trust_mode() {
+        assert_eq!(check(&enforced()), Ok(()));
+        let layers = |mode: &str, repo: &str, local: &str| {
+            enforced_with(|r| {
+                r["execution"]["config_mode"] = json!(mode);
+                r["execution"]["config_layers"]["repo"] = json!(repo);
+                r["execution"]["config_layers"]["local"] = json!(local);
+            })
+        };
+        for (mode, repo, local) in [
+            ("layered", "absent", "skipped_ci"),
+            ("layered", "applied", "skipped_sprite"),
+            ("base_only", "skipped_base_only", "skipped_base_only"),
+            ("base_only", "absent", "absent"),
+            ("reject_overrides", "absent", "skipped_ci"),
+        ] {
+            assert_eq!(check(&layers(mode, repo, local)), Ok(()), "{mode}");
+        }
+        let repo = "execution.config_layers.repo";
+        let local = "execution.config_layers.local";
+        for (mode, r, l, path) in [
+            ("layered", "skipped_base_only", "absent", repo),
+            ("layered", "absent", "skipped_base_only", local),
+            ("base_only", "absent", "applied", local),
+            ("base_only", "absent", "skipped_ci", local),
+            ("reject_overrides", "applied", "absent", repo),
+            ("reject_overrides", "absent", "applied", local),
+            ("layered", "skipped_ci", "absent", repo),
+        ] {
+            fails(&layers(mode, r, l), path, "invalid_field");
+        }
+        fails(
+            &enforced_with(|r| r["execution"]["config_layers"]["base"] = json!("absent")),
+            "execution.config_layers.base",
+            "invalid_field",
+        );
+        for (key, value) in [
+            ("scope", json!("partial")),
+            ("config_mode", json!("trusted")),
+            ("root_run_id", json!("FB7D2711-6B67-4F5A-9104-492032A9E1E5")),
+        ] {
+            fails(
+                &enforced_with(|r| r["execution"][key] = value),
+                &format!("execution.{key}"),
+                "invalid_field",
+            );
+        }
+        fails(
+            &enforced_with(|r| r["execution"]["config_layers"]["x"] = json!("applied")),
+            "execution.config_layers",
+            "unsupported_field",
+        );
+        fails(
+            &enforced_with(|r| remove(&mut r["execution"], "config_layers")),
+            "execution.config_layers",
+            "missing_field",
+        );
+    }
+
+    #[test]
+    fn evidence_and_requirements_need_execution() {
+        // Legacy records keep validating without either.
+        assert_eq!(check(&parse(FULL)), Ok(()));
+        fails(
+            &with(FULL, |r| r["results"][2]["executed"] = json!(true)),
+            "results[2].executed",
+            "unpaired_field",
+        );
+        fails(
+            &enforced_with(|r| remove(r, "execution")),
+            "requirements",
+            "unpaired_field",
+        );
+        fails(
+            &enforced_with(|r| remove(&mut r["results"][3], "executed")),
+            "results[3].executed",
+            "missing_field",
+        );
+        fails(
+            &enforced_with(|r| r["results"][0]["executed"] = json!("yes")),
+            "results[0].executed",
+            "invalid_field",
+        );
+        // A normal run without a floor has no requirements; a diagnostic
+        // always has them.
+        assert_eq!(check(&enforced_with(|r| remove(r, "requirements"))), Ok(()));
+        fails(
+            &enforced_with(|r| {
+                remove(r, "requirements");
+                r["execution"]["scope"] = json!("diagnostic");
+            }),
+            "requirements",
+            "missing_field",
+        );
+        let diagnostic = enforced_with(|r| {
+            r["execution"]["scope"] = json!("diagnostic");
+            let q = &mut r["requirements"];
+            q["enforced"] = json!(false);
+            q["complete"] = json!(false);
+            q["met"] = Value::Null;
+            q["passed"] = json!([]);
+        });
+        assert_eq!(check(&diagnostic), Ok(()));
+        for (key, value) in [
+            ("met", json!(true)),
+            ("complete", json!(true)),
+            ("enforced", json!(true)),
+            ("passed", json!(["build"])),
+            (
+                "out_of_scope",
+                json!([{"job": "build", "reason": "not_selected"}]),
+            ),
+        ] {
+            let mut record = diagnostic.clone();
+            record["requirements"][key] = value;
+            fails(&record, "requirements", "inconsistent_requirements");
+        }
+        // Outside a diagnostic, requirements are always enforced.
+        fails(
+            &enforced_with(|r| r["requirements"]["enforced"] = json!(false)),
+            "requirements",
+            "inconsistent_requirements",
+        );
+    }
+
+    #[test]
+    fn requirements_follow_from_the_results() {
+        let unmet = |status: &str, executed: bool, entry: Value| {
+            enforced_with(|r| {
+                r["outcome"] = json!(if status == "cancelled" {
+                    "cancelled"
+                } else {
+                    "failed"
+                });
+                r["results"][2]["status"] = json!(status);
+                r["results"][2]["executed"] = json!(executed);
+                let q = &mut r["requirements"];
+                q["met"] = json!(false);
+                q["passed"] = json!(["build", "integration"]);
+                q["unmet"] = json!([entry]);
+            })
+        };
+        let entry = |status: &str, reason: &str| {
+            json!({"job": "test", "partition": {"index": 2, "count": 2},
+                   "status": status, "reason": reason})
+        };
+        for (status, executed, reason) in [
+            ("failed", true, "failed"),
+            ("timed_out", true, "timed_out"),
+            ("cancelled", false, "cancelled"),
+            ("skipped", false, "skipped_dependency"),
+            ("skipped", false, "skipped_fail_fast"),
+            ("passed", false, "no_command_executed"),
+        ] {
+            let record = unmet(status, executed, entry(status, reason));
+            assert_eq!(check(&record), Ok(()), "{status} {reason}");
+        }
+        // A required call that passed without evidence.
+        let call = enforced_with(|r| {
+            r["outcome"] = json!("failed");
+            r["results"][3]["executed"] = json!(false);
+            let q = &mut r["requirements"];
+            q["met"] = json!(false);
+            q["passed"] = json!(["build", "test"]);
+            q["unmet"] = json!([{"job": "integration", "status": "passed",
+                                 "reason": "call_no_evidence"}]);
+        });
+        assert_eq!(check(&call), Ok(()));
+        let mut wrong = call.clone();
+        wrong["requirements"]["unmet"][0]["reason"] = json!("no_command_executed");
+        fails(
+            &wrong,
+            "requirements.unmet[0].reason",
+            "inconsistent_requirements",
+        );
+
+        let bad = "inconsistent_requirements";
+        fails(
+            &unmet("passed", false, entry("passed", "call_no_evidence")),
+            "requirements.unmet[0].reason",
+            bad,
+        );
+        fails(
+            &unmet("failed", true, entry("skipped", "skipped_condition")),
+            "requirements.unmet[0].status",
+            bad,
+        );
+        // The entry names partition 1, which passed.
+        let mut other = entry("failed", "failed");
+        other["partition"]["index"] = json!(1);
+        fails(
+            &unmet("failed", true, other),
+            "requirements.unmet[0].partition",
+            bad,
+        );
+        let mut whole = entry("failed", "failed");
+        remove(&mut whole, "partition");
+        fails(
+            &unmet("failed", true, whole),
+            "requirements.unmet[0].partition",
+            bad,
+        );
+        // A partitioned failure missing from `unmet`, or listed twice.
+        fails(
+            &enforced_with(|r| {
+                r["outcome"] = json!("failed");
+                r["results"][1]["status"] = json!("failed");
+            }),
+            "requirements",
+            bad,
+        );
+        fails(
+            &with(
+                &unmet("failed", true, entry("failed", "failed")).to_string(),
+                |r| {
+                    let first = r["requirements"]["unmet"][0].clone();
+                    r["requirements"]["unmet"]
+                        .as_array_mut()
+                        .unwrap()
+                        .push(first);
+                },
+            ),
+            "requirements",
+            bad,
+        );
+        // More unmet entries than results is never a decision.
+        let many = enforced_with(|r| {
+            r["requirements"]["unmet"] = json!(vec![entry("failed", "failed"); 5]);
+        });
+        fails(&many, "requirements.unmet", "too_many_entries");
+        for (key, value) in [
+            ("required", json!(["test", "build", "integration"])),
+            ("required", json!(["build", "test", "test", "integration"])),
+            ("passed", json!(["build", "test"])),
+            ("passed", json!(["build", "test", "integration", "build"])),
+            ("met", json!(false)),
+            ("met", Value::Null),
+            ("complete", json!(false)),
+        ] {
+            fails(
+                &enforced_with(|r| r["requirements"][key] = value),
+                "requirements",
+                bad,
+            );
+        }
+        // Out of scope only in a partial run, and only for names with no
+        // result; complete only in full scope.
+        let selected = enforced_with(|r| {
+            r["execution"]["scope"] = json!("selected");
+            r["results"].as_array_mut().unwrap().truncate(3);
+            let q = &mut r["requirements"];
+            q["complete"] = json!(false);
+            q["passed"] = json!(["build", "test"]);
+            q["out_of_scope"] = json!([{"job": "integration", "reason": "not_selected"}]);
+        });
+        assert_eq!(check(&selected), Ok(()));
+        let mut retry = selected.clone();
+        retry["execution"]["scope"] = json!("retry");
+        assert_eq!(check(&retry), Ok(()));
+        let mut complete = selected.clone();
+        complete["requirements"]["complete"] = json!(true);
+        fails(&complete, "requirements", bad);
+        let mut ran = selected.clone();
+        ran["requirements"]["out_of_scope"][0]["job"] = json!("build");
+        ran["requirements"]["passed"] = json!(["test", "integration"]);
+        fails(&ran, "requirements", bad);
+        let mut reason = selected.clone();
+        reason["requirements"]["out_of_scope"][0]["reason"] = json!("skipped");
+        fails(
+            &reason,
+            "requirements.out_of_scope[0].reason",
+            "invalid_field",
+        );
+        // A missing partition instance.
+        fails(
+            &enforced_with(|r| {
+                r["results"].as_array_mut().unwrap().remove(2);
+            }),
+            "requirements",
+            bad,
+        );
+        fails(
+            &enforced_with(|r| r["requirements"]["required"][0] = json!(" ")),
+            "requirements.required[0]",
+            "invalid_name",
+        );
+    }
+
+    #[test]
+    fn the_outcome_agrees_with_an_enforced_requirement() {
+        let skipped = enforced_with(|r| {
+            r["outcome"] = json!("failed");
+            r["results"][0]["status"] = json!("skipped");
+            r["results"][0]["executed"] = json!(false);
+            let q = &mut r["requirements"];
+            q["met"] = json!(false);
+            q["passed"] = json!(["test", "integration"]);
+            q["unmet"] = json!([{"job": "build", "status": "skipped",
+                                 "reason": "skipped_condition"}]);
+        });
+        // Failed although no job failed.
+        assert_eq!(check(&skipped), Ok(()));
+        let mut passed = skipped.clone();
+        passed["outcome"] = json!("passed");
+        fails(&passed, "outcome", "inconsistent_outcome");
+        let mut cancelled = skipped.clone();
+        cancelled["outcome"] = json!("cancelled");
+        assert_eq!(check(&cancelled), Ok(()));
+        // A cancellation takes precedence over the unmet requirement.
+        let mut both = skipped.clone();
+        both["results"][3]["status"] = json!("cancelled");
+        both["requirements"]["passed"] = json!(["test"]);
+        both["requirements"]["unmet"]
+            .as_array_mut()
+            .unwrap()
+            .push(json!({"job": "integration", "status": "cancelled", "reason": "cancelled"}));
+        fails(&both, "outcome", "inconsistent_outcome");
+        both["outcome"] = json!("cancelled");
+        assert_eq!(check(&both), Ok(()));
+        // Met, nothing failed: failed is a contradiction.
+        fails(
+            &enforced_with(|r| r["outcome"] = json!("failed")),
+            "outcome",
+            "inconsistent_outcome",
+        );
+    }
+
+    /// Every document in the shared enforcement corpus that the Web stores
+    /// passes, and every E20 document it refuses fails at the same path.
+    #[test]
+    fn the_shared_enforcement_documents_validate_as_the_web_does() {
+        fn steps<'v>(steps: &'v Value, out: &mut Vec<&'v Value>) {
+            for step in steps.as_array().into_iter().flatten() {
+                out.push(step);
+                steps_of(step, out);
+            }
+        }
+        fn steps_of<'v>(step: &'v Value, out: &mut Vec<&'v Value>) {
+            if let Some(nested) = step.get("concurrently") {
+                steps(nested, out);
+            }
+        }
+        let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("tests/fixtures/enforcement/cases");
+        let mut files: Vec<_> = std::fs::read_dir(&dir)
+            .unwrap()
+            .map(|entry| entry.unwrap().path())
+            .collect();
+        files.sort();
+        assert_eq!(files.len(), 36);
+        let (mut accepted, mut refused) = (0, 0);
+        for file in files {
+            let case = parse(&std::fs::read_to_string(&file).unwrap());
+            let id = case["id"].as_str().unwrap();
+            let mut all = Vec::new();
+            steps(&case["web"]["steps"], &mut all);
+            for step in all {
+                let Some(document) = step["upload"].as_str() else {
+                    continue;
+                };
+                let body = &case["web"]["documents"][document];
+                assert!(body.is_object(), "{id} {document}");
+                let expect = &step["expect"];
+                match expect["http_status"].as_u64() {
+                    Some(200 | 201) => {
+                        assert_eq!(check(body), Ok(()), "{id} {document}");
+                        accepted += 1;
+                    }
+                    Some(422) if id == "E20" => {
+                        let error = check(body).expect_err(&format!("{id} {document}"));
+                        assert_eq!(
+                            error.path,
+                            expect["error_path"].as_str().unwrap(),
+                            "{id} {document}: {error:?}"
+                        );
+                        refused += 1;
+                    }
+                    _ => {}
+                }
+            }
+        }
+        assert_eq!(refused, 16);
+        assert!(accepted > 40, "{accepted}");
     }
 }

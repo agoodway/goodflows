@@ -311,3 +311,154 @@ fn run_flags_are_usage_errors() {
         );
     }
 }
+
+#[test]
+fn require_passed_is_replaced_whole_and_attributed_to_its_layer() {
+    let project = Project::new(
+        r#"
+require_passed = ["test"]
+
+[[jobs]]
+name = "test"
+command = "true"
+
+[[jobs]]
+name = "lint"
+command = "true"
+
+[workflows.backend]
+require_passed = ["check-all", "unit"]
+
+[[workflows.backend.jobs]]
+name = "check-all"
+command = "true"
+
+[[workflows.backend.jobs]]
+name = "unit"
+command = "true"
+
+[[workflows.ops.jobs]]
+name = "deploy"
+command = "true"
+"#,
+    );
+    project.write_layers(
+        Some("require_passed = [\"lint\"]\n\n[workflows.backend]\nrequire_passed = [\"unit\"]\n"),
+        None,
+    );
+    let output = project.run(&["config", "show", "--sources"]);
+    success(&output);
+    let text = stdout(&output);
+    assert!(
+        text.contains("  require_passed → goodflows.repo.toml\n"),
+        "{text}"
+    );
+    assert!(
+        text.contains("  workflows.backend.require_passed → goodflows.repo.toml\n"),
+        "{text}"
+    );
+    assert!(text.contains("Mode: layered\n"), "{text}");
+    assert!(
+        text.contains("\nRequired:\n  backend: unit\n  default: lint\n  ops: (none)\n"),
+        "{text}"
+    );
+
+    let event = config_event(&project.run(&["config", "show", "--sources", "--json"]));
+    assert_eq!(
+        event["config"]["require_passed"],
+        serde_json::json!(["lint"])
+    );
+    assert_eq!(
+        event["config"]["workflows"]["backend"]["require_passed"],
+        serde_json::json!(["unit"])
+    );
+    assert_eq!(event["sources"]["require_passed"], "repo");
+    assert_eq!(event["sources"]["workflows.backend.require_passed"], "repo");
+    assert_eq!(event["config_mode"], "layered");
+    assert_eq!(
+        event["require_passed"],
+        serde_json::json!({"backend": ["unit"], "default": ["lint"], "ops": []})
+    );
+
+    // Under --base-only the base lists stand, attributed to the base file.
+    let event =
+        config_event(&project.run(&["config", "show", "--sources", "--json", "--base-only"]));
+    assert_eq!(event["sources"]["require_passed"], "base");
+    assert_eq!(
+        event["require_passed"],
+        serde_json::json!({"backend": ["check-all", "unit"], "default": ["test"], "ops": []})
+    );
+}
+
+#[test]
+fn a_named_default_workflow_shows_its_own_require_passed() {
+    let project = Project::new(
+        "[workflows.default]\nrequire_passed = [\"test\"]\n\n[[workflows.default.jobs]]\nname = \"test\"\ncommand = \"true\"\n",
+    );
+    let event = config_event(&project.run(&["config", "show", "--json"]));
+    assert_eq!(
+        event["require_passed"],
+        serde_json::json!({"default": ["test"]})
+    );
+}
+
+#[test]
+fn trust_modes_show_their_mode_and_each_layers_state() {
+    let project = Project::new(BASE);
+    // Base-only reports both siblings skipped, present or absent, and never
+    // reads the malformed one.
+    project.write_layers(Some("invalid toml"), None);
+    let output = project.run(&["config", "show", "--sources", "--base-only"]);
+    success(&output);
+    let text = stdout(&output);
+    assert!(text.contains("Mode: base_only\n"), "{text}");
+    assert!(
+        text.contains("  repo   goodflows.repo.toml  skipped_base_only\n"),
+        "{text}"
+    );
+    assert!(
+        text.contains("  local  goodflows.local.toml  skipped_base_only\n"),
+        "{text}"
+    );
+    let event = config_event(&project.run(&["config", "show", "--json", "--base-only"]));
+    assert_eq!(event["config_mode"], "base_only");
+    let states: Vec<_> = event["layers"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|layer| {
+            (
+                layer["role"].as_str().unwrap(),
+                layer["state"].as_str().unwrap(),
+            )
+        })
+        .collect();
+    assert_eq!(
+        states,
+        [
+            ("base", "applied"),
+            ("repo", "skipped_base_only"),
+            ("local", "skipped_base_only")
+        ]
+    );
+
+    let output = project.run(&["config", "show", "--reject-overrides", "--json"]);
+    assert_eq!(output.status.code(), Some(2), "{}", stdout(&output));
+    let event: Value = serde_json::from_str(stdout(&output).lines().last().unwrap()).unwrap();
+    assert_eq!(event["code"], "overrides_rejected", "{event}");
+
+    project.write_layers(
+        None,
+        Some("[[jobs]]\nname = \"test\"\ncommand = \"local\"\n"),
+    );
+    let output = project
+        .command()
+        .args(["config", "show", "--json", "--reject-overrides"])
+        .env("CI", "true")
+        .output()
+        .unwrap();
+    let event = config_event(&output);
+    assert_eq!(event["config_mode"], "reject_overrides");
+    assert_eq!(event["layers"][1]["state"], "absent");
+    assert_eq!(event["layers"][2]["state"], "skipped_ci");
+}

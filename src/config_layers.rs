@@ -33,6 +33,8 @@ pub enum LayerState {
     SkippedCi,
     /// The local layer for Sprite runs and commands.
     SkippedSprite,
+    /// Either sibling under `--base-only`.
+    SkippedBaseOnly,
 }
 
 impl LayerState {
@@ -42,6 +44,7 @@ impl LayerState {
             Self::Absent => "absent",
             Self::SkippedCi => "skipped_ci",
             Self::SkippedSprite => "skipped_sprite",
+            Self::SkippedBaseOnly => "skipped_base_only",
         }
     }
 }
@@ -62,6 +65,20 @@ pub struct Merged {
     /// Key path, such as `jobs.test.command` or `settings.env.RUST_LOG`, to
     /// the last layer that set it. A replaced array is recorded at its own path.
     pub sources: BTreeMap<String, LayerRole>,
+}
+
+/// Each layer's state for a run's `execution.config_layers`.
+pub fn states(layers: &[LayerFile]) -> crate::requirements::Layers {
+    let mut states = crate::requirements::Layers::default();
+    for layer in layers {
+        let state = layer.state.as_str().to_owned();
+        match layer.role {
+            LayerRole::Base => states.base = state,
+            LayerRole::Repo => states.repo = state,
+            LayerRole::Local => states.local = state,
+        }
+    }
+    states
 }
 
 /// The three layer paths for a base file: `X.toml` pairs with `X.repo.toml`

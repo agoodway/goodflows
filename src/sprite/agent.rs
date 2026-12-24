@@ -682,8 +682,23 @@ fn submit(root: &Root, scope: &Scope) -> Result<u8> {
     verify_owner(root, scope)?;
     root.ensure()?;
     let mut stdin = std::io::stdin().lock();
-    let header: Header =
+    // The protocol is read before the header's shape, so a controller of
+    // another protocol gets upgrade guidance rather than a parse error. A
+    // `refused` reply is one every controller since protocol 1 reports.
+    let frame: serde_json::Value =
         serde_json::from_slice(&read_frame(&mut stdin, 256 * 1024 * 1024)?).context("header")?;
+    let protocol = frame["protocol"].as_u64();
+    if protocol != Some(u64::from(PROTOCOL)) {
+        return print_json(
+            &json!({"status": "refused", "reason": super::control::upgrade_guidance("controller", protocol)}),
+        );
+    }
+    let header: Header = serde_json::from_value(frame).context("header")?;
+    if let Err(error) = header.enforcement.validate() {
+        return print_json(
+            &json!({"status": "refused", "reason": format!("invalid enforcement context: {error:#}")}),
+        );
+    }
     // Values stay in memory only; never written to disk or argv.
     let env: BTreeMap<String, String> =
         serde_json::from_slice(&read_frame(&mut stdin, 64 * 1024 * 1024)?).context("env")?;
@@ -695,12 +710,6 @@ fn submit(root: &Root, scope: &Scope) -> Result<u8> {
         crate::reporting::protect_process();
     }
     run_id(&header.run_id)?;
-    if header.protocol != PROTOCOL {
-        bail!(
-            "protocol mismatch: controller {} runner {PROTOCOL}",
-            header.protocol
-        );
-    }
     if header.scope_digest != scope.digest() {
         bail!("submission scope does not match this Sprite's ownership");
     }
@@ -2269,6 +2278,16 @@ async fn exec_workflow(args: &[String]) -> Result<u8> {
         let legacy_default = !document.jobs.is_empty();
         let profile = request.environment.as_deref();
         let (name, mut config) = document.workflow(request.workflow.as_deref(), profile)?;
+        // The controller checked its names against the config it shipped;
+        // a name this copy lacks would otherwise read as out of scope.
+        let enforcement = header.enforcement.context();
+        if let Some(unknown) = enforcement
+            .cli
+            .iter()
+            .find(|cli| !config.jobs.iter().any(|job| &job.name == *cli))
+        {
+            bail!("--require-passed: workflow '{name}' has no job '{unknown}'");
+        }
         config.select(&request.jobs)?;
         // Called workflows run their complete graphs, exactly as locally.
         let targets = document.called_workflows(&config.jobs, profile)?;
@@ -2312,6 +2331,11 @@ async fn exec_workflow(args: &[String]) -> Result<u8> {
             caches: Default::default(),
             cache_forwarded,
             secrets: std::sync::Arc::new(secrets),
+            // The controller's context, so scope, trust mode, layer states
+            // and requirements are exactly those of the local invocation.
+            enforcement,
+            root_run_id: String::new(),
+            delivery: Default::default(),
         };
         crate::execute(
             run,

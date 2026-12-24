@@ -1937,6 +1937,81 @@ fn mcp_run_returns_only_the_summary_and_failures_including_called_workflows() {
 }
 
 #[test]
+fn mcp_run_takes_the_clis_policy_options_and_labels_unmet_and_partial_results() {
+    let p = Project::new(
+        "[[workflows.ci.jobs]]\nname = 'lint'\ncommand = 'true'\n\
+         [[workflows.ci.jobs]]\nname = 'docs'\ncommand = 'true'\ncondition = { expression = 'false' }\n",
+    );
+    let cli = p.run(&[
+        "run",
+        "ci",
+        "--require-passed",
+        "lint,docs",
+        "--base-only",
+        "--json",
+    ]);
+    assert_eq!(cli.status.code(), Some(1));
+    let cli: Value = stdout(&cli)
+        .lines()
+        .map(|line| serde_json::from_str::<Value>(line).unwrap())
+        .find(|event| event["type"] == "summary")
+        .unwrap();
+
+    let mut client = Client::start(&p);
+    let (texts, error) = client.call(
+        "run",
+        json!({"workflow":"ci", "require_passed":["lint", "docs"], "base_only":true}),
+    );
+    assert!(!error, "{texts:?}");
+    assert_eq!(
+        texts[0],
+        "GoodFlows checks failed (exit code 1). Required jobs not met: docs (skipped_condition)."
+    );
+    let diagnostics: Value = serde_json::from_str(&texts[1]).unwrap();
+    assert_eq!(
+        (
+            &diagnostics["passed"],
+            &diagnostics["execution_passed"],
+            &diagnostics["exit_code"]
+        ),
+        (&json!(false), &json!(false), &json!(1))
+    );
+    assert_eq!(diagnostics["delivery"], "disabled");
+    // The same verdict as the CLI's.
+    assert_eq!(diagnostics["requirements"], cli["requirements"]);
+    assert_eq!(diagnostics["execution"]["config_mode"], "base_only");
+
+    // A retry is labelled partial; it reran only the unmet job.
+    let (texts, error) = client.call("run", json!({"failed":true}));
+    assert!(!error, "{texts:?}");
+    assert_eq!(
+        texts[0],
+        "GoodFlows checks failed (exit code 1). Required jobs not met: docs (skipped_condition). \
+         Partial run (scope: retry): 1 required job not selected (lint); it does not clear a full run's failure."
+    );
+
+    // Conflicting options get the CLI's own errors.
+    for arguments in [
+        json!({"workflow":"ci", "require_passed":["lint"], "no_require_passed":true}),
+        json!({"workflow":"ci", "base_only":true, "reject_overrides":true}),
+        json!({"workflow":"ci", "jobs":["lint"], "require_complete":true}),
+        json!({"workflow":"ci", "require_passed":["nope"]}),
+    ] {
+        let (texts, error) = client.call("run", arguments.clone());
+        assert!(error, "{arguments}: {texts:?}");
+        assert!(texts[0].contains("exit code 2"), "{arguments}: {texts:?}");
+    }
+
+    // Diagnostics enforce nothing and say so.
+    let (texts, error) = client.call("run", json!({"workflow":"ci", "no_require_passed":true}));
+    assert!(!error, "{texts:?}");
+    assert_eq!(
+        texts[0],
+        "GoodFlows checks passed. Requirements were not enforced (--no-require-passed), so this run proves nothing about them."
+    );
+}
+
+#[test]
 fn mcp_validate_and_list_report_and_config_errors_are_tool_errors() {
     let p = Project::new(CALLS);
     std::fs::write(
@@ -2011,6 +2086,11 @@ fn stable(texts: &[String]) -> Vec<Value> {
                     "host",
                 ] {
                     object.remove(key);
+                }
+                // Each run is its own root.
+                if let Some(execution) = object.get_mut("execution").and_then(Value::as_object_mut)
+                {
+                    execution.remove("root_run_id");
                 }
             }
             value

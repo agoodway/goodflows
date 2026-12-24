@@ -2,6 +2,8 @@ mod change_requests;
 mod history;
 mod report;
 
+pub(crate) use report::rerun_names;
+
 use anyhow::{Context, Result};
 use colored::Colorize;
 use serde_json::{json, Value};
@@ -105,6 +107,8 @@ pub struct Output {
     suppressed: Arc<AtomicBool>,
     /// Print only [`SUMMARY_EVENTS`].
     summary_only: bool,
+    /// The root run's guarantees, for its summary's rerun hint and exit.
+    guarantees: Option<report::Guarantees>,
 }
 
 impl Output {
@@ -152,6 +156,7 @@ impl Output {
             cancel,
             suppressed: Arc::new(AtomicBool::new(false)),
             summary_only: false,
+            guarantees: None,
         })
     }
 
@@ -159,6 +164,18 @@ impl Output {
     pub fn summary_only(mut self) -> Self {
         self.summary_only = true;
         self
+    }
+
+    /// The root run's `--require-complete` and `--require-reporting`, which
+    /// its summary's rerun hint keeps and which explain an exit that differs
+    /// from the outcome. Set only for the root summary.
+    pub fn with_guarantees(&self, require_complete: bool, require_reporting: bool) -> Self {
+        let mut output = self.clone();
+        output.guarantees = Some(report::Guarantees {
+            require_complete,
+            require_reporting,
+        });
+        output
     }
 
     pub fn with_workflow(&self, name: &str) -> Self {
@@ -209,7 +226,12 @@ impl Output {
         if self.json {
             // The rerun names the workflow and environment that `emit` adds.
             self.tag(&mut event);
-            report::add_report_fields(&mut event, config, sprite);
+            report::add_report_fields(
+                &mut event,
+                config,
+                sprite,
+                self.guarantees.unwrap_or_default(),
+            );
         } else {
             if let Some(config) = config {
                 event[report::CONFIG] = json!(config);
@@ -218,6 +240,9 @@ impl Output {
                 event[report::SPRITE] = json!(sprite);
             }
             event[report::INTERRUPTED] = json!(interrupted);
+            if let Some(guarantees) = self.guarantees {
+                event[report::GUARANTEES] = json!(guarantees);
+            }
         }
         self.emit(event).await
     }

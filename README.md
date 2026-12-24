@@ -161,9 +161,9 @@ goodflows --config ./goodflows.toml
 
 | Exit code | Meaning | What to do |
 |---|---|---|
-| 0 | Every selected job passed or was skipped | Nothing |
-| 1 | A job failed or timed out, or goodflows hit a runtime error after the command and config were accepted | Fix the code, or report the failure |
-| 2 | A usage or config error: bad arguments, no config, a config that does not parse or validate, or an unknown workflow, job, or environment | Fix the command or the config, then run it again |
+| 0 | Every selected job passed or was skipped, and every [required job](#required-jobs) passed | Nothing |
+| 1 | A job failed or timed out, a required job did not pass, a `--require-complete` run was incomplete, a `--require-reporting` record was not acknowledged, or goodflows hit a runtime error after the command and config were accepted | Fix the code, or report the failure |
+| 2 | A usage or config error: bad arguments, no config, a config that does not parse or validate, an unknown workflow, job, or environment, or enforcement flags that cannot be honoured | Fix the command or the config, then run it again |
 | 75 | Only from [`wait` or `cancel`](#detached-runs): the timeout passed and the run is still going; from [`cr wait`](#change-requests): the verdict did not reach a wanted state in time | Run the same command again |
 | 130 | Interrupted by SIGINT | |
 | 143 | Interrupted by SIGTERM | |
@@ -182,6 +182,9 @@ With `--json`, a run or other command that cannot do what it was asked ends with
 | `unknown_workflow` | 2 | The workflow name is not in the file |
 | `unknown_job` | 2 | A `--jobs` name is not in the selected workflow |
 | `unknown_environment` | 2 | The `--env` name is not in the file |
+| `unknown_required_job` | 2 | A `--require-passed` name is not a job of the root workflow |
+| `overrides_rejected` | 2 | `--reject-overrides` found a repo or local layer that would apply |
+| `reporting_unavailable` | 2 | `--require-reporting` found no `[reporting]` block, no `history = true`, no project, or an unset URL or key variable |
 | `no_last_run` | 2 | [`last` or `run --failed`](#last-run-and-rerunning-failures) found no previous local run, or `run --failed` named a different workflow or environment |
 | `no_failed_jobs` | 2 | `run --failed` found nothing to rerun: the last run had no failed or timed-out job |
 | `unknown_run` | 2 | [`status`, `wait`, or `cancel`](#detached-runs) found no detached run with that id for the config |
@@ -204,6 +207,8 @@ A product can ship one `goodflows.toml` that many repositories copy and upgrade 
 3. `goodflows.local.toml`, optional: one developer's changes. Add this filename to your `.gitignore`. goodflows skips it when `CI` is set to anything other than empty, `0` or `false` (case insensitive), when `GITHUB_ACTIONS` is `true`, and for [Sprite](#sprites) runs and `sprite` commands.
 
 With `--config PATH`, the layers are the files beside it with the same name: `ci.toml` pairs with `ci.repo.toml` and `ci.local.toml`, and `.goodflows.toml` with `.goodflows.repo.toml`. Relative paths in any layer resolve from the shared file's directory.
+
+A layer can change any command, so a caller that must run the reviewed file alone passes `--base-only`, which ignores both layers, or `--reject-overrides`, which exits 2 before anything runs when a layer would apply, tracked by Git or not. Only the caller chooses: no config key sets either. See [Required jobs](#required-jobs).
 
 ```toml
 # goodflows.toml, shipped by the product
@@ -326,6 +331,83 @@ The called workflow resolves settings the same way `goodflows run <workflow>` do
 When the run includes a call, live lines prefix the job with the workflow name and the first eight characters of that run's id. A called run's report names the call job and the parent run id. The root report is last. It is the only report with a rerun line.
 
 Call-aware JSON events carry `invocation_id`, `parent_run_id`, `caller_job`, and `child_run_id`. The tests in [`tests/workflows.rs`](tests/workflows.rs) pin fail-fast, cancellation, log paths, and history records for calls.
+
+### Required jobs
+
+A skipped job does not fail a workflow, so a check behind a false condition, a failed dependency or fail-fast can quietly not run. `require_passed` names the jobs that must pass. A required job that is skipped, or that ran no command, fails the workflow.
+
+```toml
+[workflows.backend]
+require_passed = ["check-all"]
+
+[[workflows.backend.jobs]]
+name = "check-all"
+command = "just check-all"
+```
+
+Each workflow owns its list. For top-level `[[jobs]]`, put `require_passed` at the top of the file, before any table. For a named default, use `[workflows.default]`. An absent or empty list sets no floor, and nothing changes. A [layer](#per-repo-overrides) that sets the list replaces it whole. goodflows checks the merged lists of every workflow before it selects anything: a blank entry, a duplicate or an unknown job is a config error (exit 2). There is no per-job shorthand.
+
+A required job needs every in-scope partition to pass, and a command to have actually run: a steps job needs at least one successful command that is not a condition, and a required call needs a passing job inside the called workflow that ran a command, and the called workflow's own `require_passed` met. A called workflow's unmet requirement fails its call even when nothing requires the call. Requirements never change scheduling, and goodflows invents no failed jobs: a run can fail with `failed_jobs` empty. Require each substantive check by name in the workflow that runs it, because one passing setup command proves nothing about a skipped test.
+
+The flags only strengthen the config, and only a caller can pass them:
+
+| Flag | Effect |
+|---|---|
+| `--require-passed JOB` | Also require these jobs in the root workflow, comma-separated or repeated. Names are added to the config's list, deduplicated in first-seen order. Called workflows keep their own lists. A name with a comma can be required only in TOML. An empty or unknown name, or one outside `--jobs`, exits 2 |
+| `--no-require-passed` | Diagnostics: report the required jobs without enforcing them anywhere in the run. Conflicts with `--require-passed` and `--require-complete` (exit 2) |
+| `--require-complete` | Exit 2 before running unless this is a full, enforced root run with a nonempty list: it rejects `--jobs`, `--failed`, `--no-require-passed` and an empty floor. A run that started and could not account for every required job never exits 0 |
+| `--require-reporting` | Exit 2 before running unless `[reporting]` has `history = true`, a project, and set URL and key variables. Exit 1 unless the server acknowledges the run record of the root and every called workflow (a duplicate acknowledgement counts). Values are never logged |
+| `--base-only` | Ignore `goodflows.repo.toml` and `goodflows.local.toml` (or the siblings of a `--config` file) |
+| `--reject-overrides` | Exit 2 before running when a repo or local layer would apply. Conflicts with `--base-only` |
+
+Without a trust flag, goodflows applies the base file, then the repo layer, then the local layer, and skips the local layer in CI and on Sprites. A trusted caller, such as a release job, pins its mandatory checks itself instead of trusting the checkout's config:
+
+```bash
+goodflows run backend --reject-overrides --require-complete --require-passed check-all --require-reporting
+```
+
+Names do not prove what a command does: the reviewed base file still matters.
+
+The workflow's outcome follows the first rule that matches:
+
+| Case | Outcome | Exit |
+|---|---|---|
+| Invalid invocation or config | No record | 2 |
+| A job failed or timed out | `failed` | 1 |
+| A signal or cancellation without a job failure | `cancelled` | 130 or 143 |
+| A required job did not pass (skipped, no command, or unmet in a call) | `failed` | 1, even when `failed_jobs` is empty |
+| Otherwise, including skipped jobs nobody requires | `passed` | 0, unless `--require-reporting` was not acknowledged |
+
+A signal keeps 130 or 143 even when a failure already decided the outcome.
+
+Every summary and history file has `execution`: `scope` (`diagnostic`, `retry`, `selected` or `full`, the first that applies), `root_run_id` (the root's own run id, inherited by every called workflow), `config_mode` (`layered`, `base_only` or `reject_overrides`) and `config_layers` (`applied`, `absent`, `skipped_ci`, `skipped_sprite` or `skipped_base_only` for each of `base`, `repo` and `local`). A called workflow inherits the root's scope, so a `--jobs` run of the root never counts as a full run of a workflow it calls. A run with a list, or a diagnostic run, also has `requirements`:
+
+```json
+"requirements": {
+  "enforced": true, "complete": true, "met": false,
+  "sources": {"config": ["check-all"], "cli": []},
+  "required": ["check-all"], "passed": [], "out_of_scope": [],
+  "unmet": [{"job": "check-all", "status": "skipped", "reason": "skipped_condition"}]
+}
+```
+
+`complete` means a full run that accounted for every required instance, not that they passed. `met` means no required instance in scope is unmet. `passed` lists the names whose instances all passed. `out_of_scope` lists `{"job", "reason": "not_selected"}` for required jobs outside `--jobs` or a retry. An unmet partition carries `partition` with `index` and `count`. `reason` is `failed`, `timed_out`, `cancelled`, `skipped_condition`, `skipped_dependency`, `skipped_fail_fast`, `no_command_executed` or `call_no_evidence`. A diagnostic run has `enforced: false`, `complete: false`, `met: null` and empty `passed`, `out_of_scope` and `unmet`. Each result also has `executed`, true when a command other than a condition ran, through a call included.
+
+`--jobs` runs the jobs and their dependencies; required jobs outside them are out of scope, so the run can pass with `complete: false`. `run --failed` keeps the last run's sources, profile and trust mode, and reruns the failed, timed-out, dependency-skipped and unmet jobs with their dependencies. A name the last run required from the command line that passed is out of scope there, not an error. A retry is always partial, even when it reruns every job: it never makes a full pass, and neither does any combination of partial runs. Rerun the whole workflow for that.
+
+The summary keeps three questions apart. `success` and `outcome` say whether the workflow passed. `delivery` on the root says whether reporting succeeded: `disabled`, `acknowledged`, `pending`, `rejected` or `error`. `exit_code` is the process exit, which also counts `--require-complete` and `--require-reporting`. None of them authorizes a merge: the server decides that from the uploaded records and the review policy. A reporting failure never changes `outcome` or the history file.
+
+A project whose [review policy](#change-requests) requires a workflow can require its jobs on the server too, with one list per required workflow:
+
+```toml
+[evidence]
+required_workflows = ["backend"]
+
+[evidence.required_jobs]
+backend = ["check-all"]
+```
+
+Under such a policy, only a full, enforced run of `backend` whose required list covers those names qualifies. A record from a goodflows without `requirements`, a selected, retry or diagnostic run, and a passing run with a weaker list do not. A partial pass never clears an earlier full failure.
 
 ### Conditional jobs
 
@@ -595,7 +677,7 @@ Text mode prints one line per cache, such as `dialyzer cache plts: restored (exa
 
 The run ends with a report: one row per job, then counts, then a `Failures` section when something failed or timed out. In both modes each `Failures` entry shows the instance's output and the paths of its log files when `--log-dir` is set. Short output is shown whole, in a `stdout:` and a `stderr:` block. Longer output is one `stdout and stderr:` block in the order goodflows read it: the first 4 KiB, a `… N bytes omitted …` line, then the last 4 KiB, with the log paths under it. The last line of a failed root run is `Rerun failed:` and a `goodflows run` command for the failed jobs and the jobs skipped because a dependency did not pass.
 
-`--json` prints JSON Lines on stdout. Every event has `schema_version` 1, except the stored change events of `goodflows change` (`change_push`, `change_list`, `change_show`, `change_pull`, `change_versions`, `change_delete`, `change_status`, `change_new` and `change_archive`), which have 2; `error` events always have 1. The last event of a finished run has `"type":"summary"`. Its `success` field is true when every selected job passed or was skipped. `--json=summary` leaves out the events in between, such as one `job_output` event per output chunk. A run then prints only `run_started`, any `error` event, the cache events (see [Caches](#caches)), and the `summary`, plus `sprite_unresolved` when a Sprite run cannot report one. Other commands print the same events as with `--json`. Commands that only report a result, such as `init`, `skills install`, `last`, and `status`, take a plain `--json` with no value.
+`--json` prints JSON Lines on stdout. Every event has `schema_version` 1, except the stored change events of `goodflows change` (`change_push`, `change_list`, `change_show`, `change_pull`, `change_versions`, `change_delete`, `change_status`, `change_new` and `change_archive`), which have 2; `error` events always have 1. The last event of a finished run has `"type":"summary"`. Its `success` field is true when `outcome` is `passed`; the root's `exit_code` and `delivery` say whether the process exits 0 and whether reporting succeeded (see [Required jobs](#required-jobs)). `--json=summary` leaves out the events in between, such as one `job_output` event per output chunk. A run then prints only `run_started`, any `error` event, the cache events (see [Caches](#caches)), and the `summary`, plus `sprite_unresolved` when a Sprite run cannot report one. Other commands print the same events as with `--json`. Commands that only report a result, such as `init`, `skills install`, `last`, and `status`, take a plain `--json` with no value.
 
 Each failed or timed-out job in the summary has:
 
@@ -722,7 +804,7 @@ The record holds the same fields the history file would hold: outcome, timings, 
 
 The key and URL variables must be set when the run starts. When either is unset, the run prints `run history for <workflow> upload skipped: credentials unavailable`, keeps nothing, and sends nothing. Leave the key unset on machines that should not upload, such as laptops. A URL that is not a valid endpoint gives `invalid url` instead. goodflows does not send a record that breaks the server's rules, such as a job with more than 1024 steps; names cannot break them, because config follows the same [name rule](#name-rule). The line then ends `upload skipped: invalid record at <path>`, where `<path>` is a field path such as `results[3].name`.
 
-The upload runs after the test reports, before the final report, and uses what is left of the same 30-second budget. It never changes the exit code. A record that was not stored stays in the spool, and [`reports upload`](#test-timing-reports) sends it again. That includes a record refused with HTTP 422 by a server that does not accept it yet.
+The upload runs after the test reports, before the final report, and uses what is left of the same 30-second budget. It never changes the run's outcome, and changes the exit code only under [`--require-reporting`](#required-jobs). A record that was not stored stays in the spool, and [`reports upload`](#test-timing-reports) sends it again. That includes a record refused with HTTP 422 by a server that does not accept it yet.
 
 `history list` and `history show` read stored runs with the same `[reporting]` project, URL, and key. Text the server redacts for a `pk_` key, such as commands and errors, prints as `-`. A `pk_` key also gets thread URLs redacted, so `show` prints one `thread -` row, while tickets stay visible.
 
@@ -1066,7 +1148,7 @@ A variable counts only when it is set and not empty. `--harness` skips detection
 
 ### Agent guide
 
-`goodflows agents` prints a guide for coding agents: the exit codes and error codes, how to read the report's `Failures` section, `last`, `run --failed`, detached runs, and the JSON events and fields. It is built into the binary, so it matches the goodflows that prints it. Generated `run-ci-<app>` skills point at it instead of copying those details.
+`goodflows agents` prints a guide for coding agents: the exit codes and error codes, how to read the report's `Failures` section and a run's unmet [required jobs](#required-jobs), `last`, `run --failed`, detached runs, and the JSON events and fields. It is built into the binary, so it matches the goodflows that prints it. Generated `run-ci-<app>` skills point at it instead of copying those details.
 
 ```bash
 goodflows agents

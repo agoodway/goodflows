@@ -29,7 +29,7 @@ impl ConfigError {
         }
     }
 
-    fn with_hint(mut self, hint: Option<String>) -> Self {
+    pub(crate) fn with_hint(mut self, hint: Option<String>) -> Self {
         self.hint = hint;
         self
     }
@@ -128,6 +128,11 @@ fn edit_distance(a: &str, b: &str) -> usize {
 #[derive(Debug, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct Config {
+    /// Jobs that must pass, with execution evidence, for the workflow to
+    /// pass. In the document, the top-level jobs' list; in a resolved
+    /// workflow copy, that workflow's. Arrays replace whole across layers.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub require_passed: Vec<String>,
     #[serde(default)]
     pub settings: Settings,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -1137,6 +1142,9 @@ pub struct Step {
 #[derive(Debug, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct Workflow {
+    /// `[workflows.NAME] require_passed`: this workflow's floor.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub require_passed: Vec<String>,
     #[serde(default, skip_serializing_if = "SettingsOverrides::is_empty")]
     pub settings: SettingsOverrides,
     /// `[workflows.NAME.cache]`: `write`, `local` and `local_bytes`.
@@ -1311,6 +1319,8 @@ pub enum LocalLayer {
 #[derive(Debug, Clone, Copy, Default)]
 pub struct LoadOptions {
     pub local: LocalLayer,
+    /// The caller's trust mode: which sibling layers may apply at all.
+    pub mode: crate::requirements::ConfigMode,
 }
 
 fn unreadable(path: &Path) -> ConfigError {
@@ -1388,6 +1398,7 @@ impl Config {
         options: LoadOptions,
     ) -> Result<(Self, PathBuf, Merged)> {
         use crate::config_layers::{layer_paths, local_skip, merge, LayerFile, LayerState};
+        use crate::requirements::ConfigMode;
         let path = Self::locate(explicit)?;
         let (mut config, table) = Self::read_layer(&path)?;
         let mut inputs = vec![(LayerRole::Base, path.clone(), table)];
@@ -1406,10 +1417,35 @@ impl Config {
                 (LayerRole::Local, LocalLayer::Auto) => local_skip(&lookup),
                 _ => None,
             };
-            let state = match layer.symlink_metadata() {
-                Err(e) if e.kind() == std::io::ErrorKind::NotFound => LayerState::Absent,
-                _ => skip.unwrap_or(LayerState::Applied),
+            // Base-only never looks at the siblings, so it never reveals
+            // whether they exist and a malformed one cannot fail the load.
+            // Otherwise existence alone decides; Git status is never asked.
+            let state = if options.mode == ConfigMode::BaseOnly {
+                LayerState::SkippedBaseOnly
+            } else {
+                match layer.symlink_metadata() {
+                    Err(e) if e.kind() == std::io::ErrorKind::NotFound => LayerState::Absent,
+                    _ => skip.unwrap_or(LayerState::Applied),
+                }
             };
+            // A skipped local layer would not apply, so it is not refused.
+            if state == LayerState::Applied && options.mode == ConfigMode::RejectOverrides {
+                return Err(ConfigError::new(
+                    "overrides_rejected",
+                    format!(
+                        "--reject-overrides: the {} layer {} would apply",
+                        role.as_str(),
+                        layer
+                            .file_name()
+                            .map(|n| n.to_string_lossy().into_owned())
+                            .unwrap_or_default()
+                    ),
+                )
+                .with_hint(Some(
+                    "remove the override file, or run with --base-only to ignore it".into(),
+                ))
+                .into());
+            }
             if state == LayerState::Applied {
                 let (_, table) = Self::read_layer(&layer)?;
                 inputs.push((role, layer.clone(), table));
@@ -1735,6 +1771,11 @@ impl Config {
             let (partitions, job_problems) = validate_jobs(&self.jobs, reporting, &secrets);
             problems.extend(job_problems);
             store_partitions(&mut self.jobs, partitions);
+            problems.extend(validate_require_passed(&self.require_passed, &self.jobs));
+        } else if !self.require_passed.is_empty() {
+            problems.push(anyhow!(
+                "top-level require_passed applies to top-level jobs, but there are none; set it in the workflow it belongs to, such as [workflows.default] require_passed"
+            ));
         }
         for (name, workflow) in &mut self.workflows {
             let label = name.escape_debug();
@@ -1756,6 +1797,11 @@ impl Config {
                     .map(|problem| problem.context(format!("workflow '{label}'"))),
             );
             store_partitions(&mut workflow.jobs, partitions);
+            problems.extend(
+                validate_require_passed(&workflow.require_passed, &workflow.jobs)
+                    .into_iter()
+                    .map(|problem| problem.context(format!("workflow '{label}'"))),
+            );
         }
         problems.extend(self.validate_calls());
         for name in self.environments.keys() {
@@ -1958,8 +2004,12 @@ impl Config {
             .as_ref()
             .map(|c| c.overrides.clone())
             .unwrap_or_default();
-        let (settings, mut jobs) = if name == "default" && !self.jobs.is_empty() {
-            (self.settings.clone(), self.jobs.clone())
+        let (settings, mut jobs, require_passed) = if name == "default" && !self.jobs.is_empty() {
+            (
+                self.settings.clone(),
+                self.jobs.clone(),
+                self.require_passed.clone(),
+            )
         } else {
             let workflow = self.workflows.get(name).ok_or_else(|| {
                 ConfigError::new(
@@ -1972,6 +2022,7 @@ impl Config {
             (
                 workflow.settings.apply(&self.settings),
                 workflow.jobs.clone(),
+                workflow.require_passed.clone(),
             )
         };
         // The environment exists exactly when a profile name was supplied.
@@ -2015,6 +2066,7 @@ impl Config {
         Ok((
             name.to_owned(),
             Config {
+                require_passed,
                 settings: match selected {
                     Some((_, environment)) => environment.settings.apply(&settings),
                     None => settings,
@@ -2222,6 +2274,28 @@ fn validate_jobs(
         ));
     }
     (partitions, problems)
+}
+
+/// A workflow's `require_passed`: every entry names one of its own `jobs`,
+/// once.
+fn validate_require_passed(required: &[String], jobs: &[Job]) -> Vec<anyhow::Error> {
+    let mut problems = Vec::new();
+    let mut seen = HashSet::new();
+    for name in required {
+        let label = name.escape_debug();
+        if name.trim().is_empty() {
+            problems.push(anyhow!("require_passed has a blank entry"));
+        } else if !seen.insert(name.as_str()) {
+            problems.push(anyhow!("require_passed lists '{label}' more than once"));
+        } else if !jobs.iter().any(|job| &job.name == name) {
+            let mut problem = format!("require_passed names unknown job '{label}'");
+            if let Some(hint) = did_you_mean(name, jobs.iter().map(|job| job.name.as_str())) {
+                problem = format!("{problem}; {hint}");
+            }
+            problems.push(anyhow!(problem));
+        }
+    }
+    problems
 }
 
 fn validate_command(command: &str, shell: bool) -> Result<()> {
@@ -4148,5 +4222,49 @@ mod tests {
         );
         assert!(!message.contains(&path_value), "{message}");
         assert!(error.downcast_ref::<ConfigError>().is_some(), "{message}");
+    }
+
+    #[test]
+    fn a_resolved_workflow_carries_its_own_require_passed() {
+        let required = |text: &str, name: &str| {
+            let mut config: Config = toml::from_str(text).unwrap();
+            config.validate().unwrap();
+            config.workflow(Some(name), None).unwrap().1.require_passed
+        };
+        let top = "require_passed = ['a']\n[[jobs]]\nname = 'a'\ncommand = 'true'\n";
+        assert_eq!(required(top, "default"), ["a"]);
+        let named = "[workflows.default]\nrequire_passed = ['b']\n[[workflows.default.jobs]]\nname = 'b'\ncommand = 'true'\n\
+                     [workflows.ci]\nrequire_passed = ['c']\n[[workflows.ci.jobs]]\nname = 'c'\ncommand = 'true'\n\
+                     [[workflows.ops.jobs]]\nname = 'd'\ncommand = 'true'\n";
+        assert_eq!(required(named, "default"), ["b"]);
+        assert_eq!(required(named, "ci"), ["c"]);
+        assert!(required(named, "ops").is_empty());
+        // A profile changes settings, never the floor.
+        let profiled = format!("{top}[environments.ci.settings]\nparallelism = 1\n");
+        let config: Config = toml::from_str(&profiled).unwrap();
+        assert_eq!(
+            config.workflow(None, Some("ci")).unwrap().1.require_passed,
+            ["a"]
+        );
+    }
+
+    #[test]
+    fn reject_overrides_does_not_refuse_a_local_layer_a_sprite_skips() {
+        use crate::config_layers::LayerState;
+        use crate::requirements::ConfigMode;
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("goodflows.toml");
+        std::fs::write(&path, JOB).unwrap();
+        std::fs::write(dir.path().join("goodflows.local.toml"), "not toml").unwrap();
+        let options = LoadOptions {
+            local: LocalLayer::Skip,
+            mode: ConfigMode::RejectOverrides,
+        };
+        let (_, _, merged) = Config::load_layered(Some(&path), options).unwrap();
+        assert_eq!(merged.layers[2].state, LayerState::SkippedSprite);
+        std::fs::write(dir.path().join("goodflows.repo.toml"), JOB).unwrap();
+        let error = Config::load_layered(Some(&path), options).unwrap_err();
+        let error = error.downcast_ref::<ConfigError>().unwrap();
+        assert_eq!(error.code, "overrides_rejected");
     }
 }

@@ -3145,19 +3145,23 @@ fn incompatible_or_unpublished_runners_fail_before_hooks_without_latest() {
     ));
     // Checksum mismatch.
     publish(
-        Some(runner(&hello(version, 1, arch))),
+        Some(runner(&hello(version, 2, arch))),
         Some(sha256(b"tampered")),
     );
     attempt("does not match its published checksum");
     // Version, protocol and architecture mismatches of the installed runner.
     for reply in [
-        hello("0.0.1", 1, arch),
+        hello("0.0.1", 2, arch),
         hello(version, 99, arch),
-        hello(version, 1, other_arch),
+        hello(version, 2, other_arch),
     ] {
         publish(Some(runner(&reply)), None);
         attempt("does not match this goodflows");
     }
+    // An older protocol's runner is refused with upgrade guidance before
+    // anything is submitted.
+    publish(Some(runner(&hello(version, 1, arch))), None);
+    attempt("the Sprite runner speaks Sprite protocol 1, but this goodflows");
     // A release archive without the executable.
     publish(Some(tar_gz(&[("README", b"no binary", 0o644)])), None);
     attempt("has no goodflows executable");
@@ -6710,4 +6714,287 @@ fn the_controller_sends_the_project_it_resolved_from_project_env() {
     let output = forwarding.run(&["run", "--sprite", "T-1", "--json"]);
     assert_eq!(output.status.code(), Some(2), "{}", stderr(&output));
     assert!(!forwarding.invoked());
+}
+
+const REQUIRED: &str = r#"
+require_passed = ["gated"]
+[settings]
+sprite_prefix = "gft"
+history = true
+[sprite]
+setup = "true"
+resume = "true"
+[[jobs]]
+name = "build"
+command = "printf base"
+[[jobs]]
+name = "gated"
+condition = { expression = "false" }
+command = "true"
+"#;
+
+/// Every history record collected into the run's controller-side bundle.
+fn collected_history(all: &[Value]) -> Vec<Value> {
+    let bundle = PathBuf::from(
+        of_type(all, "sprite_collected")[0]["bundle"]
+            .as_str()
+            .unwrap(),
+    );
+    let mut records = Vec::new();
+    let mut dirs = vec![bundle.join("results/history")];
+    while let Some(dir) = dirs.pop() {
+        for entry in std::fs::read_dir(&dir).unwrap().flatten() {
+            let path = entry.path();
+            if path.is_dir() {
+                dirs.push(path);
+            } else if path.extension().is_some_and(|e| e == "json") {
+                records.push(serde_json::from_slice(&std::fs::read(path).unwrap()).unwrap());
+            }
+        }
+    }
+    records
+}
+
+#[test]
+fn an_unmet_required_job_on_a_sprite_exits_1_with_the_remote_verdict_collected() {
+    let fake = Fake::new(REQUIRED);
+    let output = fake.run(&[
+        "run",
+        "--sprite",
+        "T-1",
+        "--json",
+        "--require-passed",
+        "build",
+    ]);
+    // No job failed, yet the skipped required job fails the run remotely and
+    // the controller exits with the remote run's final exit.
+    assert_eq!(output.status.code(), Some(1), "{}", text(&output));
+    let all = events(&output);
+    let run = run_id(&all);
+    assert_eq!(fake.record(&run)["terminal"]["exit_code"], 1);
+    let summary = all.last().unwrap();
+    assert_eq!(summary["type"], "summary");
+    assert_eq!(summary["failed"], 0);
+    assert_eq!(summary["outcome"], "failed");
+    assert_eq!(summary["success"], false);
+    assert_eq!(summary["exit_code"], 1);
+    assert_eq!(summary["delivery"], "disabled");
+    let requirements = serde_json::json!({
+        "enforced": true, "complete": true, "met": false,
+        "sources": {"config": ["gated"], "cli": ["build"]},
+        "required": ["gated", "build"], "passed": ["build"], "out_of_scope": [],
+        "unmet": [{"job": "gated", "status": "skipped", "reason": "skipped_condition"}],
+    });
+    assert_eq!(summary["requirements"], requirements, "{summary}");
+    let execution = serde_json::json!({
+        "scope": "full", "root_run_id": run, "config_mode": "layered",
+        "config_layers": {"base": "applied", "repo": "absent", "local": "absent"},
+    });
+    assert_eq!(summary["execution"], execution, "{summary}");
+    let executed: Vec<_> = summary["results"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|r| {
+            (
+                r["name"].as_str().unwrap(),
+                r["executed"].as_bool().unwrap(),
+            )
+        })
+        .collect();
+    assert_eq!(executed, [("build", true), ("gated", false)]);
+    // The collected history record carries the same verdict.
+    let history = collected_history(&all);
+    assert_eq!(history.len(), 1, "{history:?}");
+    assert_eq!(history[0]["outcome"], "failed");
+    assert_eq!(history[0]["execution"], execution);
+    assert_eq!(history[0]["requirements"], requirements);
+
+    // A diagnostic run reports the same names, enforces nothing, and passes.
+    let output = fake.run(&["run", "--sprite", "T-1", "--json", "--no-require-passed"]);
+    assert_eq!(output.status.code(), Some(0), "{}", text(&output));
+    let summary = events(&output).last().unwrap().clone();
+    assert_eq!(summary["execution"]["scope"], "diagnostic");
+    assert_eq!(summary["requirements"]["enforced"], false);
+    assert_eq!(summary["requirements"]["met"], Value::Null);
+    assert_eq!(summary["exit_code"], 0);
+
+    // A selection that leaves the required job out passes but is partial,
+    // so --require-complete would refuse it before contacting the Sprite.
+    let output = fake.run(&["run", "--sprite", "T-1", "--json", "--jobs", "build"]);
+    assert_eq!(output.status.code(), Some(0), "{}", text(&output));
+    let summary = events(&output).last().unwrap().clone();
+    assert_eq!(summary["execution"]["scope"], "selected");
+    assert_eq!(summary["requirements"]["complete"], false);
+    assert_eq!(
+        summary["requirements"]["out_of_scope"],
+        serde_json::json!([{"job": "gated", "reason": "not_selected"}])
+    );
+}
+
+#[test]
+fn trust_modes_decide_the_sprite_config_before_anything_ships() {
+    let fake = Fake::new(LAYERED);
+    fake.write(
+        "goodflows.repo.toml",
+        "[[jobs]]\nname = \"base\"\ncommand = \"printf repo\"\n",
+    );
+    fake.write(
+        "goodflows.local.toml",
+        "[[jobs]]\nname = \"mine\"\ncommand = \"printf mine\"\n",
+    );
+    git(&fake.project, &["add", "goodflows.repo.toml"]);
+    git(&fake.project, &["commit", "-qm", "repo layer"]);
+    // --reject-overrides refuses an applicable repo layer with exit 2 and
+    // no Sprite call, even on a clean Git status.
+    let output = fake.run(&["run", "--sprite", "T-1", "--json", "--reject-overrides"]);
+    assert_eq!(output.status.code(), Some(2), "{}", text(&output));
+    assert_eq!(
+        of_type(&events(&output), "error")[0]["code"],
+        "overrides_rejected"
+    );
+    assert!(!fake.invoked());
+
+    // --base-only runs the base command remotely and reports both siblings
+    // skipped; the snapshot stays the unmodified checkout.
+    let output = fake.run(&["run", "--sprite", "T-1", "--json", "--base-only"]);
+    assert_eq!(output.status.code(), Some(0), "{}", text(&output));
+    let all = events(&output);
+    let data: Vec<_> = of_type(&all, "job_output")
+        .iter()
+        .map(|e| e["data"].as_str().unwrap().to_owned())
+        .collect();
+    assert_eq!(data, ["base"]);
+    let execution = serde_json::json!({
+        "scope": "full", "root_run_id": run_id(&all), "config_mode": "base_only",
+        "config_layers": {"base": "applied", "repo": "skipped_base_only", "local": "skipped_base_only"},
+    });
+    assert_eq!(all.last().unwrap()["execution"], execution);
+    let record = fake.record(&run_id(&all));
+    assert_eq!(record["provenance"]["dirty"], false, "{record}");
+    let header: Value = serde_json::from_slice(
+        &std::fs::read(fake.run_dir(&run_id(&all)).join("header.json")).unwrap(),
+    )
+    .unwrap();
+    assert!(!header["config_text"].as_str().unwrap().contains("repo"));
+    assert_eq!(header["enforcement"]["config_mode"], "base_only");
+
+    // An ignored repo layer is never read under --base-only.
+    fake.write(".gitignore", "target/\n.goodflows/\ngoodflows.repo.toml\n");
+    git(
+        &fake.project,
+        &["rm", "-q", "--cached", "goodflows.repo.toml"],
+    );
+    let output = fake.run(&["run", "--sprite", "T-1", "--json", "--base-only"]);
+    assert_eq!(output.status.code(), Some(0), "{}", text(&output));
+
+    // The default mode applies it, and the remote reports what applied.
+    fake.write(".gitignore", "target/\n.goodflows/\n");
+    let output = fake.run(&["run", "--sprite", "T-1", "--json"]);
+    assert_eq!(output.status.code(), Some(0), "{}", text(&output));
+    let layers = events(&output).last().unwrap()["execution"]["config_layers"].clone();
+    assert_eq!(
+        layers,
+        serde_json::json!({"base": "applied", "repo": "applied", "local": "skipped_sprite"})
+    );
+}
+
+#[test]
+fn a_repo_layer_that_changes_during_the_snapshot_never_ships() {
+    let fake = Fake::new(LAYERED);
+    let racing = |args: &[&str], change: &dyn Fn()| {
+        fake.arm("snapshot-start");
+        let child = spawn_args(&fake, args, &[]);
+        fake.wait_reached("snapshot-start");
+        change();
+        fake.release("snapshot-start");
+        child.wait_with_output().unwrap()
+    };
+    let add = || {
+        fake.write(
+            "goodflows.repo.toml",
+            "[[jobs]]\nname = \"base\"\ncommand = \"printf repo\"\n",
+        )
+    };
+    // Under --reject-overrides it is the same usage error as on disk.
+    let output = racing(
+        &["run", "--sprite", "T-1", "--json", "--reject-overrides"],
+        &add,
+    );
+    assert_eq!(output.status.code(), Some(2), "{}", text(&output));
+    assert_eq!(
+        of_type(&events(&output), "error")[0]["code"],
+        "overrides_rejected"
+    );
+    // Otherwise the remote run could not report the states the controller
+    // resolved, so the run fails before anything ships.
+    let output = racing(&["run", "--sprite", "T-1", "--json"], &|| {
+        std::fs::remove_file(fake.project.join("goodflows.repo.toml")).unwrap()
+    });
+    assert_eq!(output.status.code(), Some(1), "{}", text(&output));
+    assert!(
+        text(&output).contains("config layers changed"),
+        "{}",
+        text(&output)
+    );
+    assert!(!fake.invoked());
+}
+
+#[test]
+fn incompatible_protocol_peers_fail_before_execution_with_upgrade_guidance() {
+    let fake = Fake::new(LAYERED);
+    let output = fake.run(&["run", "--sprite", "T-1", "--json"]);
+    assert_eq!(output.status.code(), Some(0), "{}", text(&output));
+    let home = fake.home();
+    let template: Value = serde_json::from_slice(
+        &std::fs::read(fake.run_dir(&run_id(&events(&output))).join("header.json")).unwrap(),
+    )
+    .unwrap();
+    assert_eq!(template["protocol"], 2);
+    // A protocol 1 controller sends no enforcement context: the new runner
+    // refuses it before accepting anything.
+    let run = "00000000-0000-4000-8000-0000000000a1";
+    let mut old = template.clone();
+    old["protocol"] = Value::from(1);
+    old["run_id"] = Value::from(run);
+    old.as_object_mut().unwrap().remove("enforcement");
+    let reply = agent_submit(&fake, &home, "T-1", &old, b"");
+    assert_eq!(reply["status"], "refused", "{reply}");
+    let reason = reply["reason"].as_str().unwrap();
+    assert!(
+        reason.contains("controller speaks Sprite protocol 1"),
+        "{reason}"
+    );
+    assert!(reason.contains("Upgrade"), "{reason}");
+    assert!(!fake.run_dir(run).exists());
+    // A context no controller resolves is refused the same way.
+    let mut forged = template.clone();
+    forged["run_id"] = Value::from(run);
+    forged["enforcement"]["config_layers"]["local"] = Value::from("applied");
+    let reply = agent_submit(&fake, &home, "T-1", &forged, b"");
+    assert_eq!(reply["status"], "refused", "{reply}");
+    assert!(!fake.run_dir(run).exists());
+}
+
+#[test]
+fn require_reporting_is_refused_before_any_sprite_call() {
+    let fake = Fake::new(&format!(
+        "{LAYERED}\n[reporting]\nproject = \"app\"\nhistory = true\n"
+    ));
+    let output = fake
+        .command()
+        .env("GOODFLOWS_URL", "http://127.0.0.1:9")
+        .env("GOODFLOWS_API_KEY", CONTROLLER_KEY)
+        .args(["run", "--sprite", "T-1", "--json", "--require-reporting"])
+        .output()
+        .unwrap();
+    assert_eq!(output.status.code(), Some(2), "{}", text(&output));
+    let error = of_type(&events(&output), "error")[0].clone();
+    assert_eq!(error["code"], "reporting_unavailable");
+    assert!(
+        error["message"].as_str().unwrap().contains("--sprite"),
+        "{error}"
+    );
+    assert!(!text(&output).contains(CONTROLLER_KEY));
+    assert!(!fake.invoked());
 }

@@ -18,6 +18,7 @@ mod source;
 use crate::config::{self, Job, Partition, Reporting};
 use crate::fsutil::{dir_builder, real_dir, write_atomic, Dir};
 use crate::output::Output;
+use crate::requirements;
 use crate::runner::{JobResult, ReportingEnv, ReportingKey, Status};
 use anyhow::Result;
 use collect::{Budget, Collection, Head, JobContext, Sink};
@@ -619,20 +620,24 @@ impl Session {
 
     /// Validate, freeze and send this invocation's run record, after `finish`
     /// and the outcome snapshot. Emits one
-    /// `run_uploaded`, `run_upload_pending` or `run_upload_skipped` event.
-    /// Never changes check results or the exit code.
+    /// `run_uploaded`, `run_upload_pending` or `run_upload_skipped` event and
+    /// returns how the record settled. Never changes check results; the
+    /// caller decides whether the delivery affects the exit code.
     pub async fn publish_run_record(
         &mut self,
         record: &impl Serialize,
         run_id: &str,
         cancel: watch::Receiver<Option<i32>>,
         output: &Output,
-    ) {
+    ) -> requirements::Delivery {
         let skipped =
             |reason: &str| json!({"type":"run_upload_skipped", "run_id":run_id, "reason":reason});
         match self.run_record {
-            RunRecord::Off => return,
-            RunRecord::Skipped(reason) => return emit(output, skipped(reason)).await,
+            RunRecord::Off => return requirements::Delivery::Disabled,
+            RunRecord::Skipped(reason) => {
+                emit(output, skipped(reason)).await;
+                return requirements::Delivery::Error;
+            }
             RunRecord::Upload => {}
         }
         // Validate the bytes that are frozen and sent, as a replay reads them back.
@@ -645,12 +650,14 @@ impl Session {
             Ok((Err(violation), _)) => {
                 let mut event = skipped("invalid_record");
                 event["path"] = json!(violation.path);
-                return emit(output, event).await;
+                emit(output, event).await;
+                return requirements::Delivery::Error;
             }
             Err(()) => {
                 let mut event = skipped("invalid_record");
                 event["path"] = json!("body");
-                return emit(output, event).await;
+                emit(output, event).await;
+                return requirements::Delivery::Error;
             }
         };
         let Some(dir) = self
@@ -658,7 +665,8 @@ impl Session {
             .as_mut()
             .and_then(|run| freeze_run_record(run, &body).ok())
         else {
-            return emit(output, skipped("spool_unavailable")).await;
+            emit(output, skipped("spool_unavailable")).await;
+            return requirements::Delivery::Error;
         };
         let credentials = publish::resolve(
             self.url.as_deref(),
@@ -674,7 +682,38 @@ impl Session {
             cancel,
         )
         .await;
+        let delivery = run_delivery(&outcome);
         settle_run_record(&dir, run_id, outcome, output).await;
+        delivery
+    }
+}
+
+/// How a sent run record settled. The server acknowledging it, also as a
+/// duplicate, is the only success. Any other HTTP refusal that is not a
+/// retry (an old server's 422 among them) is a rejection, though a pending
+/// one stays spooled for replay; no HTTP answer at all is an error, and a
+/// cancelled, throttled or out-of-budget send is still pending.
+fn run_delivery(outcome: &publish::Outcome<RunAck>) -> requirements::Delivery {
+    match outcome {
+        publish::Outcome::Uploaded(_) => requirements::Delivery::Acknowledged,
+        publish::Outcome::Rejected { .. } => requirements::Delivery::Rejected,
+        publish::Outcome::Pending {
+            http_status: Some(200 | 201),
+            ..
+        } => requirements::Delivery::Error,
+        publish::Outcome::Pending {
+            http_status: Some(408 | 429 | 500..),
+            ..
+        } => requirements::Delivery::Pending,
+        publish::Outcome::Pending {
+            http_status: Some(_),
+            ..
+        } => requirements::Delivery::Rejected,
+        publish::Outcome::Pending {
+            reason: "transport_error" | "timeout" | "tls_error" | "client_unavailable",
+            http_status: None,
+        } => requirements::Delivery::Error,
+        publish::Outcome::Pending { .. } => requirements::Delivery::Pending,
     }
 }
 
@@ -1590,6 +1629,7 @@ mod tests {
             queued_ms: 0,
             commands: Vec::new(),
             fail_fast_skip: false,
+            skip_reason: None,
             caches: Vec::new(),
         };
 

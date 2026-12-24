@@ -13,6 +13,7 @@ mod links;
 mod mcp;
 mod output;
 mod reporting;
+mod requirements;
 mod retention;
 mod runner;
 mod schema;
@@ -65,6 +66,34 @@ struct Cli {
     /// Run only these jobs, comma-separated or repeated, and the jobs they depend on (names from `goodflows list`)
     #[arg(long, global = true, value_delimiter = ',')]
     jobs: Vec<String>,
+    /// Also require these jobs to pass, comma-separated or repeated, on top of the workflow's require_passed (root workflow only)
+    #[arg(
+        long = "require-passed",
+        global = true,
+        value_name = "JOB",
+        value_delimiter = ',',
+        conflicts_with = "no_require_passed"
+    )]
+    require_passed: Vec<String>,
+    /// Diagnostics: report required jobs without enforcing them anywhere in the run (conflicts with --require-passed and --require-complete)
+    #[arg(
+        long = "no-require-passed",
+        global = true,
+        conflicts_with = "require_complete"
+    )]
+    no_require_passed: bool,
+    /// Exit 2 unless this is a full, enforced run with a nonempty required list; never exit 0 on an incomplete execution
+    #[arg(long = "require-complete", global = true)]
+    require_complete: bool,
+    /// Exit 2 without reporting credentials, and 1 unless the server acknowledges every invocation's run record
+    #[arg(long = "require-reporting", global = true)]
+    require_reporting: bool,
+    /// Ignore the config's .repo.toml and .local.toml layers (conflicts with --reject-overrides)
+    #[arg(long = "base-only", global = true, conflicts_with = "reject_overrides")]
+    base_only: bool,
+    /// Exit 2 before running if a .repo.toml or .local.toml layer would apply
+    #[arg(long = "reject-overrides", global = true)]
+    reject_overrides: bool,
     /// Emit versioned JSON Lines events to stdout; `--json=summary` (with `=`) prints only a run's start, errors and summary
     #[arg(long, global = true, value_enum, value_name = "EVENTS", num_args = 0..=1, require_equals = true, default_missing_value = "all")]
     json: Option<output::Json>,
@@ -402,7 +431,7 @@ enum HistoryCommand {
 /// `last`, `status`, `wait`, `cancel`, `sprite`, `skills install`, `agents` and `mcp` commands
 /// reject them. `validate`
 /// and `list` resolve all of them except `--log-dir` into their settings.
-const RUN_ONLY_FLAGS: [&str; 14] = [
+const RUN_ONLY_FLAGS: [&str; 20] = [
     "env",
     "parallelism",
     "fail_fast",
@@ -417,6 +446,12 @@ const RUN_ONLY_FLAGS: [&str; 14] = [
     "log_runs",
     "history_runs",
     "history_bytes",
+    "require_passed",
+    "no_require_passed",
+    "require_complete",
+    "require_reporting",
+    "base_only",
+    "reject_overrides",
 ];
 
 impl Cli {
@@ -520,11 +555,27 @@ impl Cli {
             // `agents` prints one fixed text.
             .mut_subcommand("agents", |agents| hide(configless(agents), &["json"]))
             // `mcp` speaks MCP on stdout; `--config` is its tools' default.
-            .mut_subcommand("mcp", |mcp| hide(run_only(mcp), &["json"]))
+            .mut_subcommand("mcp", |mcp| {
+                hide(run_only(mcp), &["json"]).mut_args(|arg| match arg.get_id().as_str() {
+                    "base_only" | "reject_overrides" => arg.hide(false),
+                    _ => arg,
+                })
+            })
     }
 
     /// The first run-only flag on the command line, as the user typed it, for
     /// commands that reject them all ([`RUN_ONLY_FLAGS`]).
+    /// The trust mode the caller typed, if any.
+    fn config_mode(&self) -> Option<requirements::ConfigMode> {
+        if self.base_only {
+            Some(requirements::ConfigMode::BaseOnly)
+        } else if self.reject_overrides {
+            Some(requirements::ConfigMode::RejectOverrides)
+        } else {
+            None
+        }
+    }
+
     fn run_only_flag(&self) -> Option<&'static str> {
         self.run_only_flag_besides(&[])
     }
@@ -547,6 +598,12 @@ impl Cli {
             (self.history_runs.is_some(), "--history-runs"),
             (self.history_bytes.is_some(), "--history-bytes"),
             (self.output.is_some(), "--output"),
+            (!self.require_passed.is_empty(), "--require-passed"),
+            (self.no_require_passed, "--no-require-passed"),
+            (self.require_complete, "--require-complete"),
+            (self.require_reporting, "--require-reporting"),
+            (self.base_only, "--base-only"),
+            (self.reject_overrides, "--reject-overrides"),
         ]
         .into_iter()
         .find_map(|(set, flag)| (set && !skip.contains(&flag)).then_some(flag))
@@ -566,6 +623,13 @@ impl Cli {
         let (tickets_typed, thread_urls_typed) = (typed("--ticket"), typed("--thread-url"));
         let matches = Self::parser().try_get_matches_from(args.iter())?;
         let cli = <Self as clap::FromArgMatches>::from_arg_matches(&matches)?;
+        // clap misses the conflict when the global flags sit on different levels.
+        if cli.base_only && cli.reject_overrides {
+            return Err(Self::parser().error(
+                clap::error::ErrorKind::ArgumentConflict,
+                "the argument '--base-only' cannot be used with '--reject-overrides'",
+            ));
+        }
         // `cr tasks -n` is global so it can follow `done` too, and clap keeps
         // only the last of a global flag given at both levels.
         if let Some(Commands::Cr {
@@ -891,11 +955,18 @@ async fn run(cli: &Cli, output: &mut Output, cancel: watch::Receiver<Option<i32>
         command: ConfigCommand::Show { sources },
     }) = &cli.command
     {
-        if let Some(flag) = cli.run_only_flag() {
+        // The trust flags decide which layers `config show` merges.
+        if let Some(flag) = cli.run_only_flag_besides(&["--base-only", "--reject-overrides"]) {
             return Err(usage(format!("{flag} cannot be used with config show")));
         }
-        return config_show::show(cli.config.as_deref(), *sources, cli.json.is_some(), output)
-            .await;
+        return config_show::show(
+            cli.config.as_deref(),
+            cli.config_mode().unwrap_or_default(),
+            *sources,
+            cli.json.is_some(),
+            output,
+        )
+        .await;
     }
     if let Some(
         command @ (Commands::Cr { .. }
@@ -1038,10 +1109,12 @@ async fn run(cli: &Cli, output: &mut Output, cancel: watch::Receiver<Option<i32>
     }
     if let Some(Commands::Mcp) = &cli.command {
         let json = cli.json.is_some().then_some("--json");
-        if let Some(flag) = json.or_else(|| cli.run_only_flag()) {
+        // The host's trust flag binds every tool call.
+        let trust = || cli.run_only_flag_besides(&["--base-only", "--reject-overrides"]);
+        if let Some(flag) = json.or_else(trust) {
             return Err(usage(format!("{flag} cannot be used with mcp")));
         }
-        return mcp::serve(cli.config.clone(), cancel).await;
+        return mcp::serve(cli.config.clone(), cli.config_mode(), cancel).await;
     }
     if let Some(Commands::Last) = &cli.command {
         if let Some(flag) = cli.run_only_flag() {
@@ -1126,12 +1199,40 @@ async fn run(cli: &Cli, output: &mut Output, cancel: watch::Receiver<Option<i32>
     } else {
         config::LocalLayer::Auto
     };
-    let (document, config_file, _) =
-        Config::load_layered(cli.config.as_deref(), config::LoadOptions { local })?;
+    let typed_mode = cli.config_mode();
+    if rerun_failed && cli.require_complete {
+        return Err(usage(
+            "--require-complete cannot be used with run --failed, which is always partial",
+        ));
+    }
+    let mode = typed_mode.unwrap_or_default();
+    let (mut document, mut config_file, mut merged) =
+        Config::load_layered(cli.config.as_deref(), config::LoadOptions { local, mode })?;
     // `run --failed` takes its workflow, environment and jobs from the last run.
     let failed = rerun_failed
         .then(|| last::failed(&config_file, cli.workflow(), cli.env.as_deref()))
         .transpose()?;
+    // A retry keeps the original trust mode; a diagnostic flag cannot relax it.
+    let mode = match &failed {
+        Some(failed) if typed_mode.is_some_and(|typed| typed != failed.config_mode) => {
+            return Err(usage(format!(
+                "run --failed keeps the last run's config mode ({}); drop the trust flag or rerun the whole workflow",
+                failed.config_mode.as_str()
+            )))
+        }
+        Some(failed) if failed.config_mode != mode => {
+            (document, config_file, merged) = Config::load_layered(
+                cli.config.as_deref(),
+                config::LoadOptions {
+                    local,
+                    mode: failed.config_mode,
+                },
+            )?;
+            failed.config_mode
+        }
+        _ => mode,
+    };
+    let layers = config_layers::states(&merged.layers);
     let (workflow, profile, jobs) = match &failed {
         Some(failed) => {
             if let Some(environment) = &failed.environment {
@@ -1210,7 +1311,21 @@ async fn run(cli: &Cli, output: &mut Output, cancel: watch::Receiver<Option<i32>
     let (name, mut config) = document.workflow(workflow, profile)?;
     *output = output.with_workflow(&name);
     let total_defined_jobs = config.jobs.len();
+    let defined: Vec<String> = config.jobs.iter().map(|job| job.name.clone()).collect();
+    if let Some(failed) = &failed {
+        failed.check_config_required(&config.require_passed)?;
+    }
     config.select(jobs)?;
+    let enforcement = enforcement(
+        cli,
+        &name,
+        &defined,
+        &config,
+        failed.as_ref(),
+        mode,
+        layers,
+        !jobs.is_empty(),
+    )?;
     // Called workflows run their complete graphs; the selected profile must
     // resolve for each one before anything runs.
     let targets = document.called_workflows(&config.jobs, profile)?;
@@ -1228,11 +1343,19 @@ async fn run(cli: &Cli, output: &mut Output, cancel: watch::Receiver<Option<i32>
             if !calls.is_empty() {
                 event["calls"] = json!(calls);
             }
+            let policy = enforcement.policy(&config.require_passed, true);
+            if policy.diagnostic || !policy.sources.required().is_empty() {
+                event["requirements"] = json!({"enforced":!policy.diagnostic, "sources":policy.sources, "required":policy.sources.required(), "scope":enforcement.scope()});
+            }
             output.emit(event).await?;
             return Ok(0);
         }
         Some(Commands::List { .. }) => {
             let mut event = json!({"type":"jobs", "jobs":config.jobs, "settings":settings});
+            let required = enforcement.policy(&config.require_passed, true).sources;
+            if !required.required().is_empty() {
+                event["require_passed"] = json!(required.required());
+            }
             if let Some(reporting) = &config.reporting {
                 // Only nonsecret configuration: env variable names, never their values.
                 event["reporting"] = json!(reporting);
@@ -1241,6 +1364,9 @@ async fn run(cli: &Cli, output: &mut Output, cancel: watch::Receiver<Option<i32>
             return Ok(0);
         }
         _ => {}
+    }
+    if enforcement.require_reporting {
+        requirements::reporting_ready(config.reporting.as_ref(), &|name| std::env::var(name).ok())?;
     }
     if let Some(Commands::Run {
         sprite: Some(identity),
@@ -1273,6 +1399,7 @@ async fn run(cli: &Cli, output: &mut Output, cancel: watch::Receiver<Option<i32>
                     .config
                     .as_ref()
                     .map(|p| p.to_string_lossy().into_owned()),
+                enforcement,
             },
             output,
             cancel,
@@ -1328,8 +1455,97 @@ async fn run(cli: &Cli, output: &mut Output, cancel: watch::Receiver<Option<i32>
         caches: Default::default(),
         cache_forwarded: None,
         secrets: Arc::new(secrets),
+        enforcement,
+        root_run_id: String::new(),
+        delivery: Default::default(),
     };
     execute(run, name, identity).await
+}
+
+/// Resolve the caller's enforcement choices for this run, before anything
+/// executes: the root's CLI names (comma-split, deduplicated, each a known
+/// job), and every combination that cannot be honoured exits 2.
+/// `defined` is the root workflow's jobs before selection, `config` after.
+#[allow(clippy::too_many_arguments)]
+fn enforcement(
+    cli: &Cli,
+    workflow: &str,
+    defined: &[String],
+    config: &Config,
+    failed: Option<&last::Failed>,
+    config_mode: requirements::ConfigMode,
+    layers: requirements::Layers,
+    selected: bool,
+) -> Result<requirements::Context> {
+    let mut names: Vec<String> = Vec::new();
+    let mut fresh: Vec<&str> = Vec::new();
+    let inherited = failed
+        .map(|f| f.cli_required.as_slice())
+        .unwrap_or_default();
+    for name in inherited.iter().map(String::as_str) {
+        if !names.iter().any(|n| n == name) {
+            names.push(name.to_owned());
+        }
+    }
+    for name in &cli.require_passed {
+        if name.trim().is_empty() {
+            return Err(usage("--require-passed needs a job name"));
+        }
+        fresh.push(name);
+        if !names.iter().any(|n| n == name) {
+            names.push(name.clone());
+        }
+    }
+    for name in &names {
+        if !defined.contains(name) {
+            return Err(ConfigError::new(
+                "unknown_required_job",
+                format!(
+                    "--require-passed: workflow '{workflow}' has no job '{name}' (available: {})",
+                    defined.join(", ")
+                ),
+            )
+            .into());
+        }
+    }
+    // A new explicit requirement must be in the selection; an inherited one
+    // that passed earlier is simply out of scope.
+    for name in fresh {
+        if !config.jobs.iter().any(|job| job.name == name) {
+            return Err(usage(format!(
+                "--require-passed {name}: job '{name}' is not selected; drop it or select it"
+            )));
+        }
+    }
+    let diagnostic = cli.no_require_passed || failed.is_some_and(|f| f.diagnostic);
+    let retry = failed.is_some();
+    let context = requirements::Context {
+        diagnostic,
+        retry,
+        selected,
+        config_mode,
+        layers,
+        cli: names,
+        require_complete: cli.require_complete,
+        require_reporting: cli.require_reporting || failed.is_some_and(|f| f.require_reporting),
+    };
+    if context.require_complete {
+        if selected {
+            return Err(usage(
+                "--require-complete cannot be used with --jobs; run the whole workflow",
+            ));
+        }
+        let required = context
+            .policy(&config.require_passed, true)
+            .sources
+            .required();
+        if required.is_empty() {
+            return Err(usage(format!(
+                "--require-complete needs required jobs: set require_passed for workflow '{workflow}' or pass --require-passed"
+            )));
+        }
+    }
+    Ok(context)
 }
 
 /// Run a whole invocation tree: the root workflow `name` with `identity`
@@ -1337,16 +1553,22 @@ async fn run(cli: &Cli, output: &mut Output, cancel: watch::Receiver<Option<i32>
 /// runner (which preallocates the root identity) share this path. Returns
 /// the root's exit code.
 pub(crate) async fn execute(
-    run: Run,
+    mut run: Run,
     name: String,
     identity: retention::RunIdentity,
 ) -> Result<u8> {
+    run.root_run_id = identity.id.clone();
     let (_, finished) = invoke(Arc::new(run), name, None, identity).await;
     let finished = finished?.expect("only a called run stops before it starts");
-    Ok(finished
-        .signal
+    Ok(finished.exit)
+}
+
+/// The process exit: a signal's 128+N first, then 1 for an execution that
+/// did not pass or a required delivery that was not acknowledged.
+fn exit_code(signal: Option<i32>, success: bool, delivered: bool) -> u8 {
+    signal
         .map(|s| (128 + s) as u8)
-        .unwrap_or(if finished.success { 0 } else { 1 }))
+        .unwrap_or(if success && delivered { 0 } else { 1 })
 }
 
 /// What every invocation of one `goodflows run` shares: the root selection,
@@ -1395,6 +1617,12 @@ pub(crate) struct Run {
     pub cache_forwarded: Option<cache::Forwarded>,
     /// The run's resolved secrets, read by every invocation.
     pub secrets: Arc<secrets::Secrets>,
+    /// The caller's enforcement choices, shared by every invocation.
+    pub enforcement: requirements::Context,
+    /// The root invocation's run id, set by [`execute`].
+    pub root_run_id: String,
+    /// Every invocation's run record delivery, combined.
+    pub delivery: std::sync::Mutex<Option<requirements::Delivery>>,
 }
 
 /// The invocation that activated a child, and the call job that did it.
@@ -1440,6 +1668,9 @@ struct Early {
     signal: Option<Option<i32>>,
     target: String,
     run_id: String,
+    /// The invocation's policy and the root's scope, for the one verdict.
+    policy: requirements::Policy,
+    scope: requirements::Scope,
 }
 
 impl Early {
@@ -1451,15 +1682,8 @@ impl Early {
         if let Some(fired) = &self.fired {
             fired.store(true, std::sync::atomic::Ordering::SeqCst);
         }
-        let outcome = history::outcome(results, signal.is_some());
-        let finished = Finished {
-            outcome,
-            success: results
-                .iter()
-                .all(|r| matches!(r.status, Status::Passed | Status::Skipped)),
-            signal,
-            interrupted: interrupted(outcome, results.iter().map(|r| r.fail_fast_skip)),
-        };
+        let verdict = requirements::evaluate(results, signal.is_some(), &self.policy, self.scope);
+        let finished = Finished::new(&verdict, results, 0);
         let _ = sender.send(child_end(
             &self.target,
             self.run_id.clone(),
@@ -1471,13 +1695,25 @@ impl Early {
 /// How one invocation ended, after its reporting, history and summary.
 struct Finished {
     outcome: &'static str,
-    success: bool,
-    /// The signal at the end of the invocation, which sets the exit code. It
-    /// may have arrived after the outcome snapshot.
-    signal: Option<i32>,
     /// The outcome is passed, but a local job or call was skipped by
     /// fail-fast: only an enclosing invocation's failure can do that.
     interrupted: bool,
+    /// Some result passed after a non-condition command ran, here or in a
+    /// descendant, for a calling job's evidence.
+    evidence: bool,
+    /// The root's process exit; unused for a child.
+    exit: u8,
+}
+
+impl Finished {
+    fn new(verdict: &requirements::Verdict, results: &[runner::JobResult], exit: u8) -> Self {
+        Self {
+            outcome: verdict.outcome,
+            interrupted: interrupted(verdict.outcome, results),
+            evidence: requirements::any_executed(results),
+            exit,
+        }
+    }
 }
 
 /// Run one invocation, the root (`parent` is `None`) or a called workflow,
@@ -1556,17 +1792,27 @@ fn activator(run: Arc<Run>, run_id: String, children: Children, late: Late) -> r
     })
 }
 
-/// Whether an invocation with `outcome`, whose local results carry the given
-/// `fail_fast_skip` flags, was cut short by an enclosing fail-fast: it passed
-/// by the existing rule, yet a job or call was skipped by fail-fast. Failed
-/// and cancelled outcomes take precedence.
-fn interrupted(outcome: &str, fail_fast_skips: impl IntoIterator<Item = bool>) -> bool {
-    outcome == "passed" && fail_fast_skips.into_iter().any(|skip| skip)
+/// Whether an invocation with `outcome` was cut short by an enclosing
+/// fail-fast: none of its own results failed, timed out or was cancelled,
+/// yet a job or call was skipped by fail-fast. Only an enclosing failure can
+/// do that, so the calling job is skipped like the work it stopped, even
+/// when the skip left the child's own requirements unmet.
+fn interrupted(outcome: &str, results: &[runner::JobResult]) -> bool {
+    let own_failure = results.iter().any(|r| {
+        matches!(
+            r.status,
+            Status::Failed | Status::TimedOut | Status::Cancelled
+        )
+    });
+    matches!(outcome, "passed" | "failed")
+        && !own_failure
+        && results.iter().any(|r| r.fail_fast_skip)
 }
 
 /// The call result for a child invocation of `target` that ended with
 /// `finished`.
 fn child_end(target: &str, run_id: String, finished: Result<Option<Finished>>) -> runner::ChildEnd {
+    let evidence = matches!(&finished, Ok(Some(finished)) if finished.evidence);
     let (status, error, fail_fast_skip) = match finished {
         // Stopped before its first effect: the same skip as the call's
         // own check, with no child identity.
@@ -1576,13 +1822,15 @@ fn child_end(target: &str, run_id: String, finished: Result<Option<Finished>>) -
                 status: Status::Skipped,
                 error: Some(runner::FAIL_FAST_SKIP.into()),
                 fail_fast_skip: true,
+                skip_reason: Some(requirements::SkipReason::FailFast),
+                evidence: false,
             }
         }
         // The child's outcome, from its own signal snapshot.
         Ok(Some(finished)) => match finished.outcome {
             // Cut short by an enclosing fail-fast: skipped like the work it
             // stopped, though the child's own outcome stays passed.
-            "passed" if finished.interrupted => {
+            "passed" | "failed" if finished.interrupted => {
                 (Status::Skipped, Some(runner::FAIL_FAST_SKIP.into()), true)
             }
             "passed" => (Status::Passed, None, false),
@@ -1615,6 +1863,8 @@ fn child_end(target: &str, run_id: String, finished: Result<Option<Finished>>) -
         status,
         error,
         fail_fast_skip,
+        skip_reason: fail_fast_skip.then_some(requirements::SkipReason::FailFast),
+        evidence,
     }
 }
 
@@ -1727,6 +1977,11 @@ async fn invocation(
     });
     let children: Children = Arc::new(watch::channel(0).0);
     let late: Late = Default::default();
+    // Each workflow evaluates its own list; only the root adds CLI names.
+    let policy = run
+        .enforcement
+        .policy(&config.require_passed, parent.is_none());
+    let execution_context = run.enforcement.execution(&run.root_run_id);
     let early = Arc::new(std::sync::Mutex::new(Early {
         sender: parent
             .as_mut()
@@ -1735,6 +1990,8 @@ async fn invocation(
         signal: None,
         target: name.to_owned(),
         run_id: identity.id.clone(),
+        policy: policy.clone(),
+        scope: run.enforcement.scope(),
     }));
     let fire = {
         let (early, cancel) = (early.clone(), cancel.clone());
@@ -1852,13 +2109,10 @@ async fn invocation(
         session.finish(&results, cancel.clone(), output).await;
     }
     let count = |status| results.iter().filter(|r| r.status == status).count();
-    let success = results
-        .iter()
-        .all(|r| matches!(r.status, Status::Passed | Status::Skipped));
     // `started` and the optimizer fields are projected only here; live
     // job_finished events never carry them.
     let summary_results: Vec<_> = results.iter().map(runner::JobResult::summary).collect();
-    let mut summary = json!({"type":"summary", "success":success, "passed":count(Status::Passed), "failed":count(Status::Failed), "timed_out":count(Status::TimedOut), "skipped":count(Status::Skipped), "cancelled":count(Status::Cancelled), "results":summary_results});
+    let mut summary = json!({"type":"summary", "passed":count(Status::Passed), "failed":count(Status::Failed), "timed_out":count(Status::TimedOut), "skipped":count(Status::Skipped), "cancelled":count(Status::Cancelled), "results":summary_results});
     if let Some(dir) = &options.log_dir {
         // A non-UTF-8 path cannot be a JSON string; show it lossily.
         summary["log_dir"] = json!(dir.to_string_lossy());
@@ -1868,10 +2122,14 @@ async fn invocation(
     // signal after it cancels only the run record upload.
     let early_signal = early.lock().unwrap_or_else(|e| e.into_inner()).signal;
     let signal = early_signal.unwrap_or(*cancel.borrow());
+    let verdict =
+        requirements::evaluate(&results, signal.is_some(), &policy, run.enforcement.scope());
+    let success = verdict.success();
+    summary["success"] = json!(success);
     let fields = history::RunFields {
         run_id: identity.id.clone(),
         started_at: identity.started_at.clone(),
-        outcome: history::outcome(&results, signal.is_some()),
+        outcome: verdict.outcome,
         parallelism,
         graph_sha256,
         max_in_flight: execution.max_in_flight,
@@ -1881,6 +2139,10 @@ async fn invocation(
         for (key, value) in run_fields {
             summary[key] = value;
         }
+    }
+    summary["execution"] = json!(execution_context);
+    if let Some(requirements) = &verdict.requirements {
+        summary["requirements"] = json!(requirements);
     }
     let target = history::HistoryTarget {
         dir: &settings.history_dir,
@@ -1902,6 +2164,8 @@ async fn invocation(
         bytes: settings.history_bytes,
         workdir: &options.workdir,
         log_dir: options.log_dir.as_deref(),
+        execution: &execution_context,
+        requirements: verdict.requirements.as_ref(),
     };
     // The run record carries the outcome, so it follows the snapshot.
     if let Some(session) = session
@@ -1916,9 +2180,14 @@ async fn invocation(
             graph: Some(&graph),
         };
         let record = history::record(&target, &fields, execute_ms, &results, upload);
-        session
+        let delivery = session
             .publish_run_record(&record, &identity.id, cancel.clone(), output)
             .await;
+        let mut combined = run.delivery.lock().unwrap_or_else(|e| e.into_inner());
+        *combined = Some(match *combined {
+            Some(before) => before.combine(delivery),
+            None => delivery,
+        });
     }
     if settings.history {
         // History covers the jobs only, not reporting uploads after them.
@@ -1935,6 +2204,21 @@ async fn invocation(
             Err(error) => eprintln!("goodflows: warning: run history: {error:#}"),
         }
     }
+    // Delivery and the process exit are the root's, separate from `success`:
+    // a reporting failure never rewrites the execution outcome.
+    let delivery = run
+        .delivery
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .unwrap_or(requirements::Delivery::Disabled);
+    let delivered =
+        !run.enforcement.require_reporting || delivery == requirements::Delivery::Acknowledged;
+    // `--require-complete`: an incomplete enforced execution never exits 0.
+    let complete = !run.enforcement.require_complete
+        || verdict.requirements.as_ref().is_some_and(|a| a.complete);
+    if parent.is_none() {
+        summary["delivery"] = json!(delivery);
+    }
     // `duration_ms` covers every reporting upload; `execute_ms` only the jobs.
     summary["duration_ms"] = json!(run_start.elapsed().as_millis() as u64);
     summary["execute_ms"] = json!(execute_ms);
@@ -1950,20 +2234,30 @@ async fn invocation(
                 .map(|p| (p.run_id.as_str(), p.caller_job.as_str()));
             (identity.id.as_str(), parent)
         });
-        recorder.add(name, profile, invocation, signal.is_some(), summary.clone());
         // The root's summary is last; called workflows finished before it.
         if parent.is_none() {
             // The exit code `execute` gives, for `last` to exit with.
-            let code = cancel
-                .borrow()
-                .map(|s| (128 + s) as u8)
-                .unwrap_or(if success { 0 } else { 1 });
-            if let Err(error) = recorder.write(run.config_path.as_deref(), code) {
+            let code = exit_code(*cancel.borrow(), success && complete, delivered);
+            summary["exit_code"] = json!(code);
+        }
+        recorder.add(name, profile, invocation, signal.is_some(), summary.clone());
+        if parent.is_none() {
+            let code = exit_code(*cancel.borrow(), success && complete, delivered);
+            if let Err(error) = recorder.write(run.config_path.as_deref(), code, &run.enforcement) {
                 eprintln!("goodflows: warning: last run record: {error:#}");
             }
         }
+    } else if parent.is_none() {
+        summary["exit_code"] = json!(exit_code(*cancel.borrow(), success && complete, delivered));
     }
-    output
+    let summary_output = match &parent {
+        None => output.with_guarantees(
+            run.enforcement.require_complete,
+            run.enforcement.require_reporting,
+        ),
+        Some(_) => output.clone(),
+    };
+    summary_output
         .emit_summary(summary, config_path, None, signal.is_some())
         .await?;
     // A child that failed after its call job had ended fails this
@@ -1974,12 +2268,11 @@ async fn invocation(
     // A signal during the run record upload leaves the outcome as
     // snapshotted but still decides the exit code.
     let exit_signal = *cancel.borrow();
-    Ok(Some(Finished {
-        outcome: fields.outcome,
-        success,
-        signal: exit_signal,
-        interrupted: interrupted(fields.outcome, results.iter().map(|r| r.fail_fast_skip)),
-    }))
+    Ok(Some(Finished::new(
+        &verdict,
+        &results,
+        exit_code(exit_signal, success && complete, delivered),
+    )))
 }
 
 type Cancellation = (watch::Sender<Option<i32>>, watch::Receiver<Option<i32>>);
@@ -2018,9 +2311,9 @@ mod tests {
         let ended = |outcome, interrupted| {
             Ok(Some(Finished {
                 outcome,
-                success: outcome == "passed",
-                signal: None,
                 interrupted,
+                evidence: true,
+                exit: 0,
             }))
         };
         // Stopped by fail-fast before it started: skipped, with no identity.
@@ -2032,7 +2325,9 @@ mod tests {
         );
         assert!(skipped.run_id.is_none() && skipped.fail_fast_skip);
         // That skip interrupts the invocation that owns the call in turn.
-        assert!(interrupted("passed", [skipped.fail_fast_skip]));
+        let mut call = runner::JobResult::fixture("call", Status::Skipped);
+        call.fail_fast_skip = skipped.fail_fast_skip;
+        assert!(interrupted("passed", std::slice::from_ref(&call)));
         let passed = end(ended("passed", false));
         assert_eq!(
             (passed.status, passed.error, passed.run_id.as_deref()),
@@ -2059,19 +2354,32 @@ mod tests {
             (Status::Skipped, Some(runner::FAIL_FAST_SKIP), Some("child"))
         );
         assert!(cut.fail_fast_skip && !failed.fail_fast_skip);
-        assert!(interrupted("passed", [cut.fail_fast_skip]));
+        // A child failed only by a required job an enclosing fail-fast
+        // skipped is cut short the same way: no failure is fabricated.
+        let cut = end(ended("failed", true));
+        assert_eq!(cut.status, Status::Skipped);
+        assert!(cut.fail_fast_skip);
     }
 
     #[test]
-    fn only_a_passed_child_with_fail_fast_skips_is_interrupted() {
+    fn only_a_child_without_its_own_failure_is_interrupted() {
+        use runner::JobResult;
+        let mut fail_fast = JobResult::fixture("b", Status::Skipped);
+        fail_fast.fail_fast_skip = true;
+        let passed = JobResult::fixture("a", Status::Passed);
+        let skipped = JobResult::fixture("c", Status::Skipped);
         // Passed jobs and skips by a false condition or a dependency carry no
         // fail-fast flag, so they leave the child passed.
-        let (fail_fast, other) = (true, false);
-        assert!(!interrupted("passed", [other, other, other]));
-        assert!(interrupted("passed", [other, fail_fast]));
-        // A failed or cancelled outcome takes precedence.
-        assert!(!interrupted("failed", [fail_fast]));
-        assert!(!interrupted("cancelled", [fail_fast]));
+        assert!(!interrupted("passed", &[passed.clone(), skipped.clone()]));
+        assert!(interrupted("passed", &[passed.clone(), fail_fast.clone()]));
+        // Failed only by the unmet requirement the outer stop caused.
+        assert!(interrupted("failed", &[passed.clone(), fail_fast.clone()]));
+        // The child's own failure or cancellation takes precedence.
+        for status in [Status::Failed, Status::TimedOut, Status::Cancelled] {
+            let own = JobResult::fixture("d", status);
+            assert!(!interrupted("failed", &[own.clone(), fail_fast.clone()]));
+            assert!(!interrupted("cancelled", &[own, fail_fast.clone()]));
+        }
     }
 
     /// Run `config` for real in a fresh git checkout with local history on,
@@ -2154,6 +2462,9 @@ mod tests {
             caches: Default::default(),
             cache_forwarded: None,
             secrets: Default::default(),
+            enforcement: Default::default(),
+            root_run_id: String::new(),
+            delivery: Default::default(),
         };
         let started = root.join("started");
         let signaller = tokio::spawn(async move {
