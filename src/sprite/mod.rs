@@ -942,14 +942,7 @@ fn shipped_config(
     snap: &snapshot::Snapshot,
     reporting: Option<&config::Reporting>,
 ) -> Result<String> {
-    let resolved = reporting.and_then(|r| match r.project_source() {
-        config::ProjectSource::Env { set: true, .. } => r.project(),
-        _ => None,
-    });
-    if snap.repo_text.is_none() && resolved.is_none() {
-        return Ok(snap.config_text.clone());
-    }
-    use crate::config_layers::{merge, LayerRole};
+    use crate::config_layers::{layer_paths, merge, LayerRole};
     let parse = |text: &str| -> Result<toml::Table> {
         toml::from_str(text).context("parse the snapshot's config")
     };
@@ -959,9 +952,29 @@ fn shipped_config(
         parse(&snap.config_text)?,
     )];
     if let Some(text) = &snap.repo_text {
-        layers.push((LayerRole::Repo, PathBuf::new(), parse(text)?));
+        let [_, (role, path), _] = layer_paths(Path::new(&snap.config_path));
+        layers.push((role, path, parse(text)?));
     }
     let mut table = merge(layers)?.table;
+    let expected = reporting.map(|r| match r.project_source() {
+        config::ProjectSource::Env { name, .. } => (None, Some(name)),
+        config::ProjectSource::Literal => (r.project(), None),
+    });
+    let staged = table.get("reporting").map(|r| {
+        (
+            r.get("project").and_then(toml::Value::as_str),
+            r.get("project_env").and_then(toml::Value::as_str),
+        )
+    });
+    if staged != expected {
+        bail!("reporting project changed while preparing the Sprite snapshot; retry the run");
+    }
+    let resolved = reporting
+        .filter(|r| r.project_env.is_some())
+        .and_then(config::Reporting::project);
+    if snap.repo_text.is_none() && resolved.is_none() {
+        return Ok(snap.config_text.clone());
+    }
     if let (Some(project), Some(toml::Value::Table(reporting))) =
         (resolved, table.get_mut("reporting"))
     {
@@ -1188,6 +1201,7 @@ async fn run_inner(
         )
     })?;
     drop(sensitive);
+    let config_text = shipped_config(&snap, document.reporting.as_ref())?;
     let snapshot_ms = started.elapsed().as_millis() as u64;
     // The run's links come from the controller's checkout and environment,
     // and only when the run it sends can record: the remote runner never
@@ -1314,7 +1328,7 @@ async fn run_inner(
         run_id: run_id.clone(),
         scope_digest: scope.digest(),
         runner_version: env!("CARGO_PKG_VERSION").into(),
-        config_text: shipped_config(&snap, document.reporting.as_ref())?,
+        config_text,
         config_path: snap.config_path.clone(),
         workdirs: snap.workdirs.clone(),
         manifest_sha256: Header::manifest_digest(&snap.manifest),
@@ -1844,7 +1858,7 @@ pub fn trusted_spool(
     if manifest.workflow_run_id != run_id {
         bail!("spool belongs to a different run");
     }
-    if Some(manifest.project.as_str()) != reporting.project()
+    if manifest.project != reporting.require_project("Sprite spool upload")?
         || manifest.workflow != workflow
         || manifest.environment.as_deref() != environment
     {

@@ -433,12 +433,17 @@ pub fn take(
     let mut excluded = Vec::new();
     let mut staged: BTreeMap<Vec<u8>, Staged> = BTreeMap::new();
     let mut links: Vec<(Vec<u8>, PathBuf)> = Vec::new();
+    let [_, (_, repo_layer), (_, local_layer)] = crate::config_layers::layer_paths(config_file);
     for rel in &paths {
+        let source = root.join(OsStr::from_bytes(rel));
+        if source == local_layer {
+            excluded.push((encode_path(rel), "local config layer"));
+            continue;
+        }
         if let Some(reason) = exclusion_reason(rel) {
             excluded.push((encode_path(rel), reason));
             continue;
         }
-        let source = root.join(OsStr::from_bytes(rel));
         let meta = match std::fs::symlink_metadata(&source) {
             Ok(meta) => meta,
             // Deleted in the working tree: absent from the snapshot.
@@ -550,10 +555,9 @@ pub fn take(
             .with_context(|| format!("{what} {path} is not UTF-8"))
     };
     let config_text = staged_text(&config_path, "config")?;
-    let [_, (_, repo_layer), _] = crate::config_layers::layer_paths(config_file);
-    let repo_text = if repo_layer.exists() {
-        let path = relative(root, &repo_layer, "config layer")?;
-        Some(staged_text(&path, "config layer")?)
+    let repo_path = relative(root, &repo_layer, "config layer")?;
+    let repo_text = if staged.contains_key(&decode_path(&repo_path)?) || repo_layer.try_exists()? {
+        Some(staged_text(&repo_path, "config layer")?)
     } else {
         None
     };

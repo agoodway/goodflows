@@ -6596,11 +6596,61 @@ fn sprite_runs_apply_the_repo_layer_and_never_the_local_layer() {
     .unwrap();
     assert!(invocation.contains("added"), "{invocation}");
     assert!(!invocation.contains("mine"), "{invocation}");
+    let source = fake.run_dir(&run_id(&events(&output))).join("source");
+    assert!(source.join("goodflows.repo.toml").is_file());
+    assert!(!source.join("goodflows.local.toml").exists());
 
     // The local layer's job does not exist for a Sprite run.
     let only = fake.run(&["run", "--sprite", "T-1", "--jobs", "mine", "--json"]);
     assert_eq!(only.status.code(), Some(2), "{}", stderr(&only));
     assert_eq!(of_type(&events(&only), "error")[0]["code"], "unknown_job");
+}
+
+#[test]
+fn sprite_rejects_a_project_changed_since_preflight() {
+    let fake = Fake::new(LAYERED);
+    fake.write(
+        "goodflows.repo.toml",
+        "[reporting]\nproject_env = 'GOODFLOWS_PROJECT'\n",
+    );
+    fake.arm("snapshot-copy-.gitignore");
+    let child = spawn_run(&fake, "T-1");
+    fake.wait_reached("snapshot-copy-.gitignore");
+    fake.write("goodflows.repo.toml", "[reporting]\nproject = 'second'\n");
+    fake.release("snapshot-copy-.gitignore");
+    let output = child.wait_with_output().unwrap();
+    assert!(!output.status.success());
+    assert!(
+        text(&output).contains("reporting project changed"),
+        "{}",
+        text(&output)
+    );
+    assert!(!fake.invoked());
+}
+
+#[test]
+fn sprite_does_not_resolve_an_unset_project_from_its_own_environment() {
+    let fake = Fake::new(&CACHED.replace("project = \"app\"", "project_env = 'LANG'"));
+    let server = cache_server(201);
+    let output = fake
+        .command()
+        .env_remove("LANG")
+        .env("GOODFLOWS_URL", &server.url)
+        .env("GOODFLOWS_API_KEY", CONTROLLER_KEY)
+        .args(["run", "--sprite", "T-1", "--json"])
+        .output()
+        .unwrap();
+    assert!(output.status.success(), "{}", text(&output));
+    assert!(server.requests().is_empty());
+    let all = events(&output);
+    assert_eq!(
+        of_type(&all, "cache_remote_unavailable")[0]["reason"],
+        "project_unset"
+    );
+    assert_eq!(
+        of_type(&all, "cache_saved")[0]["tiers"],
+        serde_json::json!(["local"])
+    );
 }
 
 #[test]

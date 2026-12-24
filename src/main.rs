@@ -1114,8 +1114,6 @@ async fn run(cli: &Cli, output: &mut Output, cancel: watch::Receiver<Option<i32>
     if rerun_failed && !cli.jobs.is_empty() {
         return Err(usage("--jobs cannot be used with run --failed"));
     }
-    // A Sprite runs the snapshot's layers, never the local one, so the
-    // controller resolves the same jobs the Sprite will see.
     let sprite_run = matches!(
         &cli.command,
         Some(Commands::Run {

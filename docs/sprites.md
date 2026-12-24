@@ -239,9 +239,10 @@ delivers internal symlinks as copies of the in-root file they name.
 The remote run uses the config the controller merged from the snapshot's
 copies of the config and its `goodflows.repo.toml`, when there is one (see
 [Per-repo overrides](../README.md#per-repo-overrides)). A repo layer on disk
-that is not in the snapshot fails the run like an untracked config. Sprite runs
-and `sprite` commands never apply `goodflows.local.toml`, so a developer's local
-layer cannot make the controller and the remote run disagree. When `[reporting]`
+that Git ignores or the snapshot excludes fails the run. If the reporting project
+or its variable changes between validation and the snapshot, retry the run. Sprite runs omit
+the selected config's local layer from the source archive even if Git lists it.
+Neither runs on Sprites nor `sprite` commands apply that layer. When `[reporting]`
 names its project through `project_env`, the controller resolves it and sends
 the literal slug; with the variable unset, the remote run reports nothing and
 the controller mints no cache key. `pass_env` cannot name the `project_env`
