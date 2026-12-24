@@ -1,0 +1,22 @@
+{
+  "format": "goodflows-enforcement-case/1",
+  "contract_version": 1,
+  "id": "E11",
+  "title": "Unknown required name is a usage error",
+  "surfaces": [
+    "cli"
+  ],
+  "cli": {
+    "config": "[[workflows.backend.jobs]]\nname = \"lint\"\ncommand = \"true\"\n\n[[workflows.backend.jobs]]\nname = \"test\"\ncommand = \"true\"\n",
+    "argv": [
+      "run",
+      "backend",
+      "--require-passed",
+      "nope"
+    ],
+    "expect": {
+      "exit": 2,
+      "record": null
+    }
+  }
+}

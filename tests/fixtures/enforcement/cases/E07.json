@@ -1,0 +1,257 @@
+{
+  "format": "goodflows-enforcement-case/1",
+  "contract_version": 1,
+  "id": "E07",
+  "title": "Partition 2/3 fails and fail-fast skips 3/3: unmet names each exact partition",
+  "surfaces": [
+    "cli",
+    "web"
+  ],
+  "note": "The CLI cannot skip one partition by condition; the agreed variant fails partition 2 and fail-fast skips partition 3.",
+  "cli": {
+    "config": "[workflows.backend]\nrequire_passed = [\"test\"]\n\n[workflows.backend.settings]\nfail_fast = true\nparallelism = 1\n\n[[workflows.backend.jobs]]\nname = \"test\"\npartitions = 3\ncommand = \"test \\\"$GOODFLOWS_PARTITION\\\" != 2\"\n",
+    "argv": [
+      "run",
+      "backend",
+      "--base-only"
+    ],
+    "expect": {
+      "exit": 1,
+      "record": {
+        "outcome": "failed",
+        "scope": "full",
+        "requirements": {
+          "enforced": true,
+          "complete": true,
+          "met": false,
+          "sources": {
+            "config": [
+              "test"
+            ],
+            "cli": []
+          },
+          "required": [
+            "test"
+          ],
+          "passed": [],
+          "out_of_scope": [],
+          "unmet": [
+            {
+              "job": "test",
+              "partition": {
+                "index": 2,
+                "count": 3
+              },
+              "status": "failed",
+              "reason": "failed"
+            },
+            {
+              "job": "test",
+              "partition": {
+                "index": 3,
+                "count": 3
+              },
+              "status": "skipped",
+              "reason": "skipped_fail_fast"
+            }
+          ]
+        },
+        "statuses": {
+          "test[1/3]": "passed",
+          "test[2/3]": "failed",
+          "test[3/3]": "skipped"
+        }
+      },
+      "delivery": "disabled"
+    }
+  },
+  "web": {
+    "policies": {
+      "strict_test": {
+        "format": "review-policy/1",
+        "evidence": {
+          "required_workflows": [
+            "backend"
+          ],
+          "required_jobs": {
+            "backend": [
+              "test"
+            ]
+          }
+        }
+      }
+    },
+    "documents": {
+      "run": {
+        "schema_version": 1,
+        "workflow": "backend",
+        "run_id": "e0700001-0000-4000-8000-000000000001",
+        "started_at": "2026-12-01T10:00:00Z",
+        "outcome": "failed",
+        "duration_ms": 1000,
+        "parallelism": 2,
+        "graph_sha256": "03c9d1cc6d6989c3dab210175e13ffcc82a2bf7f1a81bfd2f980e7c35b8c7d57",
+        "max_in_flight": 1,
+        "host": {
+          "os": "linux",
+          "arch": "x86_64",
+          "logical_cpus": 4
+        },
+        "source": {
+          "commit": "698a4ca8b4257bcc0cc8929169096f79d1bfdd90",
+          "dirty": false,
+          "branch": "feature/enforcement"
+        },
+        "ci": {
+          "provider": "github_actions",
+          "event": "pull_request",
+          "run_id": "70001",
+          "attempt": 1
+        },
+        "execution": {
+          "scope": "full",
+          "root_run_id": "e0700001-0000-4000-8000-000000000001",
+          "config_mode": "base_only",
+          "config_layers": {
+            "base": "applied",
+            "repo": "skipped_base_only",
+            "local": "skipped_base_only"
+          }
+        },
+        "requirements": {
+          "enforced": true,
+          "complete": true,
+          "met": false,
+          "sources": {
+            "config": [
+              "test"
+            ],
+            "cli": []
+          },
+          "required": [
+            "test"
+          ],
+          "passed": [],
+          "out_of_scope": [],
+          "unmet": [
+            {
+              "job": "test",
+              "partition": {
+                "index": 2,
+                "count": 3
+              },
+              "status": "failed",
+              "reason": "failed"
+            },
+            {
+              "job": "test",
+              "partition": {
+                "index": 3,
+                "count": 3
+              },
+              "status": "skipped",
+              "reason": "skipped_fail_fast"
+            }
+          ]
+        },
+        "results": [
+          {
+            "name": "test",
+            "partition": {
+              "index": 1,
+              "count": 3
+            },
+            "status": "passed",
+            "exit_code": 0,
+            "command": "true",
+            "error": null,
+            "duration_ms": 10,
+            "started": true,
+            "executed": true,
+            "blocked_ms": 0,
+            "queued_ms": 0,
+            "commands": [
+              {
+                "kind": "command",
+                "wall_ms": 9
+              }
+            ]
+          },
+          {
+            "name": "test",
+            "partition": {
+              "index": 2,
+              "count": 3
+            },
+            "status": "failed",
+            "exit_code": 1,
+            "command": "true",
+            "error": null,
+            "duration_ms": 10,
+            "started": true,
+            "executed": true,
+            "blocked_ms": 0,
+            "queued_ms": 0,
+            "commands": [
+              {
+                "kind": "command",
+                "wall_ms": 9
+              }
+            ]
+          },
+          {
+            "name": "test",
+            "partition": {
+              "index": 3,
+              "count": 3
+            },
+            "status": "skipped",
+            "exit_code": null,
+            "command": "true",
+            "error": null,
+            "duration_ms": 0,
+            "started": false,
+            "executed": false,
+            "blocked_ms": 0,
+            "queued_ms": 0
+          }
+        ]
+      }
+    },
+    "steps": [
+      {
+        "upload": "run",
+        "producer": "trusted",
+        "expect": {
+          "http_status": 201
+        }
+      },
+      {
+        "expect_verdict": {
+          "policy": "strict_test",
+          "workflow_reasons": [
+            {
+              "rule": "required_workflow_failed",
+              "outcome": "blocked",
+              "subject": [
+                "backend"
+              ]
+            }
+          ],
+          "evidence": {
+            "backend": {
+              "state": "failed",
+              "run_id": "e0700001-0000-4000-8000-000000000001",
+              "detail": null
+            }
+          }
+        }
+      }
+    ],
+    "commits": {
+      "head": "698a4ca8b4257bcc0cc8929169096f79d1bfdd90",
+      "other": "1164d7ed646e3baace48470823795309f8bce139"
+    },
+    "resolution": "same"
+  }
+}

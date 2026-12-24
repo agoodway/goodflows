@@ -1,0 +1,322 @@
+{
+  "format": "goodflows-enforcement-case/1",
+  "contract_version": 1,
+  "id": "E16",
+  "title": "Selected parent with a child that ran everything: no child qualifies",
+  "surfaces": [
+    "cli",
+    "web"
+  ],
+  "cli": {
+    "config": "[workflows.backend]\nrequire_passed = [\"lint\", \"checks\"]\n\n[[workflows.backend.jobs]]\nname = \"lint\"\ncommand = \"true\"\n\n[[workflows.backend.jobs]]\nname = \"checks\"\nworkflow = \"suite\"\n\n[workflows.suite]\nrequire_passed = [\"unit\"]\n\n[[workflows.suite.jobs]]\nname = \"unit\"\ncommand = \"true\"\n",
+    "argv": [
+      "run",
+      "backend",
+      "--base-only",
+      "--jobs",
+      "checks"
+    ],
+    "expect": {
+      "exit": 0,
+      "record": {
+        "outcome": "passed",
+        "scope": "selected",
+        "requirements": {
+          "enforced": true,
+          "complete": false,
+          "met": true,
+          "sources": {
+            "config": [
+              "lint",
+              "checks"
+            ],
+            "cli": []
+          },
+          "required": [
+            "lint",
+            "checks"
+          ],
+          "passed": [
+            "checks"
+          ],
+          "out_of_scope": [
+            {
+              "job": "lint",
+              "reason": "not_selected"
+            }
+          ],
+          "unmet": []
+        },
+        "statuses": {
+          "checks": "passed"
+        }
+      },
+      "delivery": "disabled",
+      "child_record": {
+        "workflow": "suite",
+        "outcome": "passed",
+        "scope": "selected",
+        "requirements": {
+          "enforced": true,
+          "complete": false,
+          "met": true,
+          "sources": {
+            "config": [
+              "unit"
+            ],
+            "cli": []
+          },
+          "required": [
+            "unit"
+          ],
+          "passed": [
+            "unit"
+          ],
+          "out_of_scope": [],
+          "unmet": []
+        },
+        "statuses": {
+          "unit": "passed"
+        }
+      }
+    }
+  },
+  "web": {
+    "policies": {
+      "strict_suite": {
+        "format": "review-policy/1",
+        "evidence": {
+          "required_workflows": [
+            "backend",
+            "suite"
+          ],
+          "required_jobs": {
+            "backend": [
+              "lint",
+              "checks"
+            ],
+            "suite": [
+              "unit"
+            ]
+          }
+        }
+      }
+    },
+    "documents": {
+      "run": {
+        "schema_version": 1,
+        "workflow": "backend",
+        "requested_jobs": [
+          "checks"
+        ],
+        "run_id": "e1600001-0000-4000-8000-000000000001",
+        "started_at": "2026-12-01T10:00:00Z",
+        "outcome": "passed",
+        "duration_ms": 1000,
+        "parallelism": 2,
+        "graph_sha256": "03c9d1cc6d6989c3dab210175e13ffcc82a2bf7f1a81bfd2f980e7c35b8c7d57",
+        "max_in_flight": 1,
+        "host": {
+          "os": "linux",
+          "arch": "x86_64",
+          "logical_cpus": 4
+        },
+        "source": {
+          "commit": "698a4ca8b4257bcc0cc8929169096f79d1bfdd90",
+          "dirty": false,
+          "branch": "feature/enforcement"
+        },
+        "ci": {
+          "provider": "github_actions",
+          "event": "pull_request",
+          "run_id": "160001",
+          "attempt": 1
+        },
+        "execution": {
+          "scope": "selected",
+          "root_run_id": "e1600001-0000-4000-8000-000000000001",
+          "config_mode": "base_only",
+          "config_layers": {
+            "base": "applied",
+            "repo": "skipped_base_only",
+            "local": "skipped_base_only"
+          }
+        },
+        "requirements": {
+          "enforced": true,
+          "complete": false,
+          "met": true,
+          "sources": {
+            "config": [
+              "lint",
+              "checks"
+            ],
+            "cli": []
+          },
+          "required": [
+            "lint",
+            "checks"
+          ],
+          "passed": [
+            "checks"
+          ],
+          "out_of_scope": [
+            {
+              "job": "lint",
+              "reason": "not_selected"
+            }
+          ],
+          "unmet": []
+        },
+        "results": [
+          {
+            "name": "checks",
+            "workflow": "suite",
+            "child_run_id": "e1600002-0000-4000-8000-000000000002",
+            "status": "passed",
+            "exit_code": 0,
+            "command": null,
+            "error": null,
+            "duration_ms": 10,
+            "started": true,
+            "executed": true,
+            "blocked_ms": 0,
+            "queued_ms": 0
+          }
+        ]
+      },
+      "child": {
+        "schema_version": 1,
+        "workflow": "suite",
+        "run_id": "e1600002-0000-4000-8000-000000000002",
+        "parent_run_id": "e1600001-0000-4000-8000-000000000001",
+        "caller_job": "checks",
+        "started_at": "2026-12-01T10:00:00Z",
+        "outcome": "passed",
+        "duration_ms": 1000,
+        "parallelism": 2,
+        "graph_sha256": "1b6ba9d919fca90c8e7f15ea761229a5d12eddfcb35bdc3a0d313bcb40495f8f",
+        "max_in_flight": 1,
+        "host": {
+          "os": "linux",
+          "arch": "x86_64",
+          "logical_cpus": 4
+        },
+        "source": {
+          "commit": "698a4ca8b4257bcc0cc8929169096f79d1bfdd90",
+          "dirty": false,
+          "branch": "feature/enforcement"
+        },
+        "ci": {
+          "provider": "github_actions",
+          "event": "pull_request",
+          "run_id": "160002",
+          "attempt": 1
+        },
+        "execution": {
+          "scope": "selected",
+          "root_run_id": "e1600001-0000-4000-8000-000000000001",
+          "config_mode": "base_only",
+          "config_layers": {
+            "base": "applied",
+            "repo": "skipped_base_only",
+            "local": "skipped_base_only"
+          }
+        },
+        "requirements": {
+          "enforced": true,
+          "complete": false,
+          "met": true,
+          "sources": {
+            "config": [
+              "unit"
+            ],
+            "cli": []
+          },
+          "required": [
+            "unit"
+          ],
+          "passed": [
+            "unit"
+          ],
+          "out_of_scope": [],
+          "unmet": []
+        },
+        "results": [
+          {
+            "name": "unit",
+            "status": "passed",
+            "exit_code": 0,
+            "command": "true",
+            "error": null,
+            "duration_ms": 10,
+            "started": true,
+            "executed": true,
+            "blocked_ms": 0,
+            "queued_ms": 0,
+            "commands": [
+              {
+                "kind": "command",
+                "wall_ms": 9
+              }
+            ]
+          }
+        ]
+      }
+    },
+    "steps": [
+      {
+        "upload": "run",
+        "producer": "trusted",
+        "expect": {
+          "http_status": 201
+        }
+      },
+      {
+        "upload": "child",
+        "producer": "trusted",
+        "expect": {
+          "http_status": 201
+        }
+      },
+      {
+        "expect_verdict": {
+          "policy": "strict_suite",
+          "workflow_reasons": [
+            {
+              "rule": "required_workflow_missing",
+              "outcome": "pending",
+              "subject": [
+                "backend"
+              ]
+            },
+            {
+              "rule": "required_workflow_missing",
+              "outcome": "pending",
+              "subject": [
+                "suite"
+              ]
+            }
+          ],
+          "evidence": {
+            "backend": {
+              "state": "missing",
+              "run_id": null,
+              "detail": null
+            },
+            "suite": {
+              "state": "missing",
+              "run_id": null,
+              "detail": null
+            }
+          }
+        }
+      }
+    ],
+    "commits": {
+      "head": "698a4ca8b4257bcc0cc8929169096f79d1bfdd90",
+      "other": "1164d7ed646e3baace48470823795309f8bce139"
+    },
+    "resolution": "same"
+  }
+}

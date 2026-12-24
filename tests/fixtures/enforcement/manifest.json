@@ -1,0 +1,363 @@
+{
+  "format": "goodflows-enforcement-manifest/1",
+  "contract": {
+    "title": "GoodFlows enforcement contract",
+    "version": 1,
+    "url": "https://ampcode.com/artifacts/goodflows-enforcement-contract-aec05d55-fa9a-4353-81c4-7eb0a31067aa?version=1"
+  },
+  "conventions": {
+    "documents": "Each web.documents value is a complete schema-1 run-history upload body.",
+    "producer": {
+      "trusted": "Stored through a key the server's producer binding verifies; lineage is ci.run_id and attempt is ci.attempt.",
+      "untrusted": "Stored through a valid project write key with no verified producer binding.",
+      "other_project": "Stored in a different project of the same account, through that project's trusted key."
+    },
+    "default_server": "Without a configured producer binding every strict candidate is untrusted_producer, so a strict workflow never satisfies the gate.",
+    "verdict": "expect_verdict lists only reasons from required-workflow rules, in verdict order. The harness makes every other input clean.",
+    "evidence_states": [
+      "qualified",
+      "failed",
+      "unqualified",
+      "missing"
+    ],
+    "unqualified_details": [
+      "untrusted_producer",
+      "legacy_record",
+      "cancelled",
+      "dirty_checkout",
+      "unknown_cleanliness",
+      "config_mode_not_approved",
+      "enforcement_missing",
+      "enforcement_incomplete",
+      "floor_not_covered",
+      "policy_job_not_passed",
+      "ambiguous_order",
+      "child_proof_incomplete"
+    ],
+    "head_rules": {
+      "failed": "required_workflow_failed (blocked, [workflow])",
+      "missing": "required_workflow_missing (pending, [workflow])",
+      "unqualified": "required_workflow_unqualified (pending, [workflow, detail])"
+    },
+    "resolution": "When web.resolution is \"same\", repeat each sequence with the commit as a merge resolution's commit; rules become merge_result_workflow_failed, merge_result_workflow_missing and merge_result_workflow_unqualified with the same subjects.",
+    "legacy_policy": "A policy without evidence.required_jobs keeps the legacy rule (clean or unknown dirty, any producer), except that known selected, retry and diagnostic runs are informational and a same-second conflict is ambiguous_order.",
+    "error_path": "422 cases freeze the rendered JSON path only; Web renders the document root as body.",
+    "merge_checks": "acquire_lease and report_merge recompute the verdict first: acquisition refuses a verdict that is not mergeable (409 not_mergeable), and completion records merged_without_mergeable_verdict from the recomputed state.",
+    "config_layers": "base must be applied. repo is applied, absent or skipped_base_only; local is applied, absent, skipped_ci, skipped_sprite or skipped_base_only. base_only allows only absent or skipped_base_only for repo and local, and skipped_base_only appears only under base_only. reject_overrides never has an applied repo or local layer.",
+    "cli_statuses": "cli.expect.record.statuses maps result name (name[index/count] for partitions) to status."
+  },
+  "commits": {
+    "head": "698a4ca8b4257bcc0cc8929169096f79d1bfdd90",
+    "other": "1164d7ed646e3baace48470823795309f8bce139"
+  },
+  "cases": [
+    {
+      "id": "E01",
+      "file": "cases/E01.json",
+      "sha256": "f5c3cfd793c8437757871aeea51824ca1fde2c8bf7a611e2f92e4bc00e2c5ec1",
+      "surfaces": [
+        "cli",
+        "web"
+      ]
+    },
+    {
+      "id": "E02",
+      "file": "cases/E02.json",
+      "sha256": "ba1a4e2e26f59c4eee1c479caf41a7f30240ef996ec8d6a8316ce60ef2d4fa5c",
+      "surfaces": [
+        "cli",
+        "web"
+      ]
+    },
+    {
+      "id": "E03",
+      "file": "cases/E03.json",
+      "sha256": "adf0120bc6d9c940977794226c00dcbfda4288df76d3e2501b21537ee377fdcb",
+      "surfaces": [
+        "cli",
+        "web"
+      ]
+    },
+    {
+      "id": "E04",
+      "file": "cases/E04.json",
+      "sha256": "9b7b0dc8422367bfcf406e210428c8203a111178eceaebc3c8b1b59a6f62d95e",
+      "surfaces": [
+        "cli",
+        "web"
+      ]
+    },
+    {
+      "id": "E05",
+      "file": "cases/E05.json",
+      "sha256": "e9ccd471960edaa35bec550afec266f8d1f1a166910d80e9c9820588a68f9f1c",
+      "surfaces": [
+        "cli",
+        "web"
+      ]
+    },
+    {
+      "id": "E06",
+      "file": "cases/E06.json",
+      "sha256": "d842025169a3c87457dd664e583d527e4849cffcd2f2c8b1fd78e769c315d836",
+      "surfaces": [
+        "cli",
+        "web"
+      ]
+    },
+    {
+      "id": "E07",
+      "file": "cases/E07.json",
+      "sha256": "fd33ba55352537d4fc5d32e41199cf7aa2f5f462f991312fac3094164a15e8b9",
+      "surfaces": [
+        "cli",
+        "web"
+      ]
+    },
+    {
+      "id": "E08",
+      "file": "cases/E08.json",
+      "sha256": "42a9f87c0bf344f39a2e2d5ff4894128a6a29f070aff095ace4156f1d581c43c",
+      "surfaces": [
+        "cli",
+        "web"
+      ]
+    },
+    {
+      "id": "E09",
+      "file": "cases/E09.json",
+      "sha256": "55bbabf5633492e2cccaff5cb7b6238a92daf67a67f1cdf87f699d164765844d",
+      "surfaces": [
+        "cli",
+        "web"
+      ]
+    },
+    {
+      "id": "E10",
+      "file": "cases/E10.json",
+      "sha256": "4d0553cc941bff8181718662ac9b573725596c4d4582d025d77f4224e1bf034e",
+      "surfaces": [
+        "cli",
+        "web"
+      ]
+    },
+    {
+      "id": "E11",
+      "file": "cases/E11.json",
+      "sha256": "05144dd1a7445f0a89ad7c0aa4f401fbc1aefce71136ceae14c5d6318d526597",
+      "surfaces": [
+        "cli"
+      ]
+    },
+    {
+      "id": "E12",
+      "file": "cases/E12.json",
+      "sha256": "52d9374244b64d100c7471488f6456e675fd225be8f92c82f24f769db0a3ea77",
+      "surfaces": [
+        "cli"
+      ]
+    },
+    {
+      "id": "E13",
+      "file": "cases/E13.json",
+      "sha256": "40e341513c8930ec352ef7a22658c78328bbdbcf2f1294e952965990f5e1cc84",
+      "surfaces": [
+        "cli",
+        "web"
+      ]
+    },
+    {
+      "id": "E14",
+      "file": "cases/E14.json",
+      "sha256": "099c7c30434340a6bf4d2bad3e65b476bb64fbf2338f12cd1b2dabe87e14ad09",
+      "surfaces": [
+        "cli",
+        "web"
+      ]
+    },
+    {
+      "id": "E15",
+      "file": "cases/E15.json",
+      "sha256": "f2a8ab7a1a200fe771c633e38dc1a1880d87f8414e6b6b88c83d80c9230b1709",
+      "surfaces": [
+        "cli",
+        "web"
+      ]
+    },
+    {
+      "id": "E16",
+      "file": "cases/E16.json",
+      "sha256": "e1315bad576376c29f3298de49f26aed3f000b20c5aa8306d6dddf1df4467eec",
+      "surfaces": [
+        "cli",
+        "web"
+      ]
+    },
+    {
+      "id": "E17",
+      "file": "cases/E17.json",
+      "sha256": "339813303f041975bfb961f91d355db04e4c714f1e672cdc20fad75ec2934bd5",
+      "surfaces": [
+        "cli",
+        "web"
+      ]
+    },
+    {
+      "id": "E18",
+      "file": "cases/E18.json",
+      "sha256": "6a9b8f9d50a44647125e83d5b0a6891d9896993b602bd680378373a092747712",
+      "surfaces": [
+        "cli",
+        "web"
+      ]
+    },
+    {
+      "id": "E19",
+      "file": "cases/E19.json",
+      "sha256": "724502b60e9203fc372985697d50a49a15f273fceafdbf7389900a4104a78cae",
+      "surfaces": [
+        "cli"
+      ]
+    },
+    {
+      "id": "E20",
+      "file": "cases/E20.json",
+      "sha256": "872b2260f4b35c66a8d8ba6c4ee4b433d4a60ed6a057d6059657ba7d6a01c893",
+      "surfaces": [
+        "cli",
+        "web"
+      ]
+    },
+    {
+      "id": "E21",
+      "file": "cases/E21.json",
+      "sha256": "6a04bdcb988bf221e422c9482754f5023e3a8fb5d5f554db9d1499a25e10daa4",
+      "surfaces": [
+        "cli",
+        "web"
+      ]
+    },
+    {
+      "id": "E22",
+      "file": "cases/E22.json",
+      "sha256": "d8e30425e42755c741c6dbcc0f0fbe8ed14e9cdc27fb21913ff8bb1fb33cf59f",
+      "surfaces": [
+        "cli",
+        "web"
+      ]
+    },
+    {
+      "id": "E23",
+      "file": "cases/E23.json",
+      "sha256": "e0063fdcf6ac9b1241cd7524c8f88ca680f6cae15dc3082c6c39a203da12e312",
+      "surfaces": [
+        "web"
+      ]
+    },
+    {
+      "id": "E24",
+      "file": "cases/E24.json",
+      "sha256": "e12b4f5653900f084b046bae604b978f9cd8724790196e55c6e640e4e5851a13",
+      "surfaces": [
+        "web"
+      ]
+    },
+    {
+      "id": "E25",
+      "file": "cases/E25.json",
+      "sha256": "260a6a2e6d472b9fb6998c3009ef2ab4bb67aba1344fa2c5a45e89f132906d8b",
+      "surfaces": [
+        "web"
+      ]
+    },
+    {
+      "id": "E26",
+      "file": "cases/E26.json",
+      "sha256": "dea4b54b76e2e53bcd3c7abaea59e98352e5c5ebc633269c9577b773d719b367",
+      "surfaces": [
+        "web"
+      ]
+    },
+    {
+      "id": "E27",
+      "file": "cases/E27.json",
+      "sha256": "754874b48b8975f542778ff9b320f9368fa2152db235e2644ca2a52085ac0f5c",
+      "surfaces": [
+        "web"
+      ]
+    },
+    {
+      "id": "E28",
+      "file": "cases/E28.json",
+      "sha256": "740285640ca91449f8c3ba925e8203c85e553ef1615559b143f30c8a9466d5cd",
+      "surfaces": [
+        "web"
+      ]
+    },
+    {
+      "id": "E29",
+      "file": "cases/E29.json",
+      "sha256": "53048cfe9adf4ce49d87bff3318f84cf6f2966a1039b74a0de9bf13ce87c31f6",
+      "surfaces": [
+        "web"
+      ]
+    },
+    {
+      "id": "E30",
+      "file": "cases/E30.json",
+      "sha256": "e13eb1ab681dcc24efd8af3e6988bb95447f144e8d52ce558e2733bb0c0fc536",
+      "surfaces": [
+        "web"
+      ]
+    },
+    {
+      "id": "E31",
+      "file": "cases/E31.json",
+      "sha256": "12a445e73babcf14fd904c03a0763894418a7fdfb5d4f0906181018c9f13781f",
+      "surfaces": [
+        "web"
+      ]
+    },
+    {
+      "id": "E32",
+      "file": "cases/E32.json",
+      "sha256": "fe72e9aacca34310798fe5e82ee6f2988977d4da8880d9064f48afad23f87175",
+      "surfaces": [
+        "web"
+      ]
+    },
+    {
+      "id": "E33",
+      "file": "cases/E33.json",
+      "sha256": "69f4ee2893e5511ca31636184dd1c3c21a47ea2bd25a7ea1d945c5e8b4a4c3bc",
+      "surfaces": [
+        "web"
+      ]
+    },
+    {
+      "id": "E34",
+      "file": "cases/E34.json",
+      "sha256": "23ce2d9373166211ed19e386b902552e0351d47235ba1f8dfddf7d0c0d061413",
+      "surfaces": [
+        "cli",
+        "web"
+      ]
+    },
+    {
+      "id": "E35",
+      "file": "cases/E35.json",
+      "sha256": "23e34324ecaab40e2ed7ffcc9461d8304ae4ab3328af6509fefaade19e9a2229",
+      "surfaces": [
+        "web"
+      ]
+    },
+    {
+      "id": "E36",
+      "file": "cases/E36.json",
+      "sha256": "0ba9355b9cc179797544d2abd94e0d8f980a821a8a7988ebc70255ea29b68b80",
+      "surfaces": [
+        "web"
+      ]
+    }
+  ]
+}

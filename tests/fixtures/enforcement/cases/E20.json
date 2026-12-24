@@ -1,0 +1,1710 @@
+{
+  "format": "goodflows-enforcement-case/1",
+  "contract_version": 1,
+  "id": "E20",
+  "title": "Invalid partition, requirement set or scope is a field-level 422",
+  "surfaces": [
+    "cli",
+    "web"
+  ],
+  "note": "Paths only; each repository keeps its own error codes and messages. The CLI's client validator rejects the same documents at the same paths.",
+  "web": {
+    "policies": {},
+    "documents": {
+      "partition_out_of_range": {
+        "schema_version": 1,
+        "workflow": "backend",
+        "run_id": "e2000001-0000-4000-8000-000000000001",
+        "started_at": "2026-12-01T10:00:00Z",
+        "outcome": "failed",
+        "duration_ms": 1000,
+        "parallelism": 2,
+        "graph_sha256": "03c9d1cc6d6989c3dab210175e13ffcc82a2bf7f1a81bfd2f980e7c35b8c7d57",
+        "max_in_flight": 1,
+        "host": {
+          "os": "linux",
+          "arch": "x86_64",
+          "logical_cpus": 4
+        },
+        "source": {
+          "commit": "698a4ca8b4257bcc0cc8929169096f79d1bfdd90",
+          "dirty": false,
+          "branch": "feature/enforcement"
+        },
+        "ci": {
+          "provider": "github_actions",
+          "event": "pull_request",
+          "run_id": "200001",
+          "attempt": 1
+        },
+        "execution": {
+          "scope": "full",
+          "root_run_id": "e2000001-0000-4000-8000-000000000001",
+          "config_mode": "base_only",
+          "config_layers": {
+            "base": "applied",
+            "repo": "skipped_base_only",
+            "local": "skipped_base_only"
+          }
+        },
+        "requirements": {
+          "enforced": true,
+          "complete": true,
+          "met": false,
+          "sources": {
+            "config": [
+              "lint",
+              "test"
+            ],
+            "cli": []
+          },
+          "required": [
+            "lint",
+            "test"
+          ],
+          "passed": [
+            "lint"
+          ],
+          "out_of_scope": [],
+          "unmet": [
+            {
+              "job": "test",
+              "partition": {
+                "index": 3,
+                "count": 2
+              },
+              "status": "failed",
+              "reason": "failed"
+            }
+          ]
+        },
+        "results": [
+          {
+            "name": "lint",
+            "status": "passed",
+            "exit_code": 0,
+            "command": "true",
+            "error": null,
+            "duration_ms": 10,
+            "started": true,
+            "executed": true,
+            "blocked_ms": 0,
+            "queued_ms": 0,
+            "commands": [
+              {
+                "kind": "command",
+                "wall_ms": 9
+              }
+            ]
+          },
+          {
+            "name": "test",
+            "partition": {
+              "index": 2,
+              "count": 2
+            },
+            "status": "failed",
+            "exit_code": 1,
+            "command": "true",
+            "error": null,
+            "duration_ms": 10,
+            "started": true,
+            "executed": true,
+            "blocked_ms": 0,
+            "queued_ms": 0,
+            "commands": [
+              {
+                "kind": "command",
+                "wall_ms": 9
+              }
+            ]
+          }
+        ]
+      },
+      "partition_missing_instance": {
+        "schema_version": 1,
+        "workflow": "backend",
+        "run_id": "e2000002-0000-4000-8000-000000000002",
+        "started_at": "2026-12-01T10:00:00Z",
+        "outcome": "passed",
+        "duration_ms": 1000,
+        "parallelism": 2,
+        "graph_sha256": "03c9d1cc6d6989c3dab210175e13ffcc82a2bf7f1a81bfd2f980e7c35b8c7d57",
+        "max_in_flight": 1,
+        "host": {
+          "os": "linux",
+          "arch": "x86_64",
+          "logical_cpus": 4
+        },
+        "source": {
+          "commit": "698a4ca8b4257bcc0cc8929169096f79d1bfdd90",
+          "dirty": false,
+          "branch": "feature/enforcement"
+        },
+        "ci": {
+          "provider": "github_actions",
+          "event": "pull_request",
+          "run_id": "200002",
+          "attempt": 1
+        },
+        "execution": {
+          "scope": "full",
+          "root_run_id": "e2000002-0000-4000-8000-000000000002",
+          "config_mode": "base_only",
+          "config_layers": {
+            "base": "applied",
+            "repo": "skipped_base_only",
+            "local": "skipped_base_only"
+          }
+        },
+        "requirements": {
+          "enforced": true,
+          "complete": true,
+          "met": true,
+          "sources": {
+            "config": [
+              "lint",
+              "test"
+            ],
+            "cli": []
+          },
+          "required": [
+            "lint",
+            "test"
+          ],
+          "passed": [
+            "lint",
+            "test"
+          ],
+          "out_of_scope": [],
+          "unmet": []
+        },
+        "results": [
+          {
+            "name": "lint",
+            "status": "passed",
+            "exit_code": 0,
+            "command": "true",
+            "error": null,
+            "duration_ms": 10,
+            "started": true,
+            "executed": true,
+            "blocked_ms": 0,
+            "queued_ms": 0,
+            "commands": [
+              {
+                "kind": "command",
+                "wall_ms": 9
+              }
+            ]
+          },
+          {
+            "name": "test",
+            "partition": {
+              "index": 1,
+              "count": 2
+            },
+            "status": "passed",
+            "exit_code": 0,
+            "command": "true",
+            "error": null,
+            "duration_ms": 10,
+            "started": true,
+            "executed": true,
+            "blocked_ms": 0,
+            "queued_ms": 0,
+            "commands": [
+              {
+                "kind": "command",
+                "wall_ms": 9
+              }
+            ]
+          }
+        ]
+      },
+      "required_not_source_union": {
+        "schema_version": 1,
+        "workflow": "backend",
+        "run_id": "e2000003-0000-4000-8000-000000000003",
+        "started_at": "2026-12-01T10:00:00Z",
+        "outcome": "passed",
+        "duration_ms": 1000,
+        "parallelism": 2,
+        "graph_sha256": "03c9d1cc6d6989c3dab210175e13ffcc82a2bf7f1a81bfd2f980e7c35b8c7d57",
+        "max_in_flight": 1,
+        "host": {
+          "os": "linux",
+          "arch": "x86_64",
+          "logical_cpus": 4
+        },
+        "source": {
+          "commit": "698a4ca8b4257bcc0cc8929169096f79d1bfdd90",
+          "dirty": false,
+          "branch": "feature/enforcement"
+        },
+        "ci": {
+          "provider": "github_actions",
+          "event": "pull_request",
+          "run_id": "200003",
+          "attempt": 1
+        },
+        "execution": {
+          "scope": "full",
+          "root_run_id": "e2000003-0000-4000-8000-000000000003",
+          "config_mode": "base_only",
+          "config_layers": {
+            "base": "applied",
+            "repo": "skipped_base_only",
+            "local": "skipped_base_only"
+          }
+        },
+        "requirements": {
+          "enforced": true,
+          "complete": true,
+          "met": true,
+          "sources": {
+            "config": [
+              "lint",
+              "test"
+            ],
+            "cli": []
+          },
+          "required": [
+            "lint"
+          ],
+          "passed": [
+            "lint",
+            "test"
+          ],
+          "out_of_scope": [],
+          "unmet": []
+        },
+        "results": [
+          {
+            "name": "lint",
+            "status": "passed",
+            "exit_code": 0,
+            "command": "true",
+            "error": null,
+            "duration_ms": 10,
+            "started": true,
+            "executed": true,
+            "blocked_ms": 0,
+            "queued_ms": 0,
+            "commands": [
+              {
+                "kind": "command",
+                "wall_ms": 9
+              }
+            ]
+          },
+          {
+            "name": "test",
+            "status": "passed",
+            "exit_code": 0,
+            "command": "true",
+            "error": null,
+            "duration_ms": 10,
+            "started": true,
+            "executed": true,
+            "blocked_ms": 0,
+            "queued_ms": 0,
+            "commands": [
+              {
+                "kind": "command",
+                "wall_ms": 9
+              }
+            ]
+          }
+        ]
+      },
+      "sets_not_disjoint": {
+        "schema_version": 1,
+        "workflow": "backend",
+        "run_id": "e2000004-0000-4000-8000-000000000004",
+        "started_at": "2026-12-01T10:00:00Z",
+        "outcome": "passed",
+        "duration_ms": 1000,
+        "parallelism": 2,
+        "graph_sha256": "03c9d1cc6d6989c3dab210175e13ffcc82a2bf7f1a81bfd2f980e7c35b8c7d57",
+        "max_in_flight": 1,
+        "host": {
+          "os": "linux",
+          "arch": "x86_64",
+          "logical_cpus": 4
+        },
+        "source": {
+          "commit": "698a4ca8b4257bcc0cc8929169096f79d1bfdd90",
+          "dirty": false,
+          "branch": "feature/enforcement"
+        },
+        "ci": {
+          "provider": "github_actions",
+          "event": "pull_request",
+          "run_id": "200004",
+          "attempt": 1
+        },
+        "execution": {
+          "scope": "full",
+          "root_run_id": "e2000004-0000-4000-8000-000000000004",
+          "config_mode": "base_only",
+          "config_layers": {
+            "base": "applied",
+            "repo": "skipped_base_only",
+            "local": "skipped_base_only"
+          }
+        },
+        "requirements": {
+          "enforced": true,
+          "complete": true,
+          "met": false,
+          "sources": {
+            "config": [
+              "lint",
+              "test"
+            ],
+            "cli": []
+          },
+          "required": [
+            "lint",
+            "test"
+          ],
+          "passed": [
+            "lint",
+            "test"
+          ],
+          "out_of_scope": [],
+          "unmet": [
+            {
+              "job": "test",
+              "status": "passed",
+              "reason": "no_command_executed"
+            }
+          ]
+        },
+        "results": [
+          {
+            "name": "lint",
+            "status": "passed",
+            "exit_code": 0,
+            "command": "true",
+            "error": null,
+            "duration_ms": 10,
+            "started": true,
+            "executed": true,
+            "blocked_ms": 0,
+            "queued_ms": 0,
+            "commands": [
+              {
+                "kind": "command",
+                "wall_ms": 9
+              }
+            ]
+          },
+          {
+            "name": "test",
+            "status": "passed",
+            "exit_code": 0,
+            "command": "true",
+            "error": null,
+            "duration_ms": 10,
+            "started": true,
+            "executed": true,
+            "blocked_ms": 0,
+            "queued_ms": 0,
+            "commands": [
+              {
+                "kind": "command",
+                "wall_ms": 9
+              }
+            ]
+          }
+        ]
+      },
+      "unmet_reason_contradicts_status": {
+        "schema_version": 1,
+        "workflow": "backend",
+        "run_id": "e2000005-0000-4000-8000-000000000005",
+        "started_at": "2026-12-01T10:00:00Z",
+        "outcome": "failed",
+        "duration_ms": 1000,
+        "parallelism": 2,
+        "graph_sha256": "03c9d1cc6d6989c3dab210175e13ffcc82a2bf7f1a81bfd2f980e7c35b8c7d57",
+        "max_in_flight": 1,
+        "host": {
+          "os": "linux",
+          "arch": "x86_64",
+          "logical_cpus": 4
+        },
+        "source": {
+          "commit": "698a4ca8b4257bcc0cc8929169096f79d1bfdd90",
+          "dirty": false,
+          "branch": "feature/enforcement"
+        },
+        "ci": {
+          "provider": "github_actions",
+          "event": "pull_request",
+          "run_id": "200005",
+          "attempt": 1
+        },
+        "execution": {
+          "scope": "full",
+          "root_run_id": "e2000005-0000-4000-8000-000000000005",
+          "config_mode": "base_only",
+          "config_layers": {
+            "base": "applied",
+            "repo": "skipped_base_only",
+            "local": "skipped_base_only"
+          }
+        },
+        "requirements": {
+          "enforced": true,
+          "complete": true,
+          "met": false,
+          "sources": {
+            "config": [
+              "lint",
+              "test"
+            ],
+            "cli": []
+          },
+          "required": [
+            "lint",
+            "test"
+          ],
+          "passed": [
+            "lint"
+          ],
+          "out_of_scope": [],
+          "unmet": [
+            {
+              "job": "test",
+              "status": "skipped",
+              "reason": "failed"
+            }
+          ]
+        },
+        "results": [
+          {
+            "name": "lint",
+            "status": "passed",
+            "exit_code": 0,
+            "command": "true",
+            "error": null,
+            "duration_ms": 10,
+            "started": true,
+            "executed": true,
+            "blocked_ms": 0,
+            "queued_ms": 0,
+            "commands": [
+              {
+                "kind": "command",
+                "wall_ms": 9
+              }
+            ]
+          },
+          {
+            "name": "test",
+            "status": "skipped",
+            "exit_code": null,
+            "command": "true",
+            "error": null,
+            "duration_ms": 0,
+            "started": false,
+            "executed": false,
+            "blocked_ms": 0,
+            "queued_ms": 0
+          }
+        ]
+      },
+      "diagnostic_enforced": {
+        "schema_version": 1,
+        "workflow": "backend",
+        "run_id": "e2000006-0000-4000-8000-000000000006",
+        "started_at": "2026-12-01T10:00:00Z",
+        "outcome": "passed",
+        "duration_ms": 1000,
+        "parallelism": 2,
+        "graph_sha256": "03c9d1cc6d6989c3dab210175e13ffcc82a2bf7f1a81bfd2f980e7c35b8c7d57",
+        "max_in_flight": 1,
+        "host": {
+          "os": "linux",
+          "arch": "x86_64",
+          "logical_cpus": 4
+        },
+        "source": {
+          "commit": "698a4ca8b4257bcc0cc8929169096f79d1bfdd90",
+          "dirty": false,
+          "branch": "feature/enforcement"
+        },
+        "ci": {
+          "provider": "github_actions",
+          "event": "pull_request",
+          "run_id": "200006",
+          "attempt": 1
+        },
+        "execution": {
+          "scope": "diagnostic",
+          "root_run_id": "e2000006-0000-4000-8000-000000000006",
+          "config_mode": "base_only",
+          "config_layers": {
+            "base": "applied",
+            "repo": "skipped_base_only",
+            "local": "skipped_base_only"
+          }
+        },
+        "requirements": {
+          "enforced": true,
+          "complete": true,
+          "met": true,
+          "sources": {
+            "config": [
+              "lint",
+              "test"
+            ],
+            "cli": []
+          },
+          "required": [
+            "lint",
+            "test"
+          ],
+          "passed": [
+            "lint",
+            "test"
+          ],
+          "out_of_scope": [],
+          "unmet": []
+        },
+        "results": [
+          {
+            "name": "lint",
+            "status": "passed",
+            "exit_code": 0,
+            "command": "true",
+            "error": null,
+            "duration_ms": 10,
+            "started": true,
+            "executed": true,
+            "blocked_ms": 0,
+            "queued_ms": 0,
+            "commands": [
+              {
+                "kind": "command",
+                "wall_ms": 9
+              }
+            ]
+          },
+          {
+            "name": "test",
+            "status": "passed",
+            "exit_code": 0,
+            "command": "true",
+            "error": null,
+            "duration_ms": 10,
+            "started": true,
+            "executed": true,
+            "blocked_ms": 0,
+            "queued_ms": 0,
+            "commands": [
+              {
+                "kind": "command",
+                "wall_ms": 9
+              }
+            ]
+          }
+        ]
+      },
+      "out_of_scope_in_full_scope": {
+        "schema_version": 1,
+        "workflow": "backend",
+        "run_id": "e2000007-0000-4000-8000-000000000007",
+        "started_at": "2026-12-01T10:00:00Z",
+        "outcome": "passed",
+        "duration_ms": 1000,
+        "parallelism": 2,
+        "graph_sha256": "03c9d1cc6d6989c3dab210175e13ffcc82a2bf7f1a81bfd2f980e7c35b8c7d57",
+        "max_in_flight": 1,
+        "host": {
+          "os": "linux",
+          "arch": "x86_64",
+          "logical_cpus": 4
+        },
+        "source": {
+          "commit": "698a4ca8b4257bcc0cc8929169096f79d1bfdd90",
+          "dirty": false,
+          "branch": "feature/enforcement"
+        },
+        "ci": {
+          "provider": "github_actions",
+          "event": "pull_request",
+          "run_id": "200007",
+          "attempt": 1
+        },
+        "execution": {
+          "scope": "full",
+          "root_run_id": "e2000007-0000-4000-8000-000000000007",
+          "config_mode": "base_only",
+          "config_layers": {
+            "base": "applied",
+            "repo": "skipped_base_only",
+            "local": "skipped_base_only"
+          }
+        },
+        "requirements": {
+          "enforced": true,
+          "complete": true,
+          "met": true,
+          "sources": {
+            "config": [
+              "lint",
+              "test"
+            ],
+            "cli": []
+          },
+          "required": [
+            "lint",
+            "test"
+          ],
+          "passed": [
+            "lint"
+          ],
+          "out_of_scope": [
+            {
+              "job": "test",
+              "reason": "not_selected"
+            }
+          ],
+          "unmet": []
+        },
+        "results": [
+          {
+            "name": "lint",
+            "status": "passed",
+            "exit_code": 0,
+            "command": "true",
+            "error": null,
+            "duration_ms": 10,
+            "started": true,
+            "executed": true,
+            "blocked_ms": 0,
+            "queued_ms": 0,
+            "commands": [
+              {
+                "kind": "command",
+                "wall_ms": 9
+              }
+            ]
+          }
+        ]
+      },
+      "child_root_is_self": {
+        "schema_version": 1,
+        "workflow": "backend",
+        "run_id": "e2000008-0000-4000-8000-000000000008",
+        "started_at": "2026-12-01T10:00:00Z",
+        "outcome": "passed",
+        "duration_ms": 1000,
+        "parallelism": 2,
+        "graph_sha256": "03c9d1cc6d6989c3dab210175e13ffcc82a2bf7f1a81bfd2f980e7c35b8c7d57",
+        "max_in_flight": 1,
+        "host": {
+          "os": "linux",
+          "arch": "x86_64",
+          "logical_cpus": 4
+        },
+        "source": {
+          "commit": "698a4ca8b4257bcc0cc8929169096f79d1bfdd90",
+          "dirty": false,
+          "branch": "feature/enforcement"
+        },
+        "ci": {
+          "provider": "github_actions",
+          "event": "pull_request",
+          "run_id": "200008",
+          "attempt": 1
+        },
+        "execution": {
+          "scope": "full",
+          "root_run_id": "e2000008-0000-4000-8000-000000000008",
+          "config_mode": "base_only",
+          "config_layers": {
+            "base": "applied",
+            "repo": "skipped_base_only",
+            "local": "skipped_base_only"
+          }
+        },
+        "requirements": {
+          "enforced": true,
+          "complete": true,
+          "met": true,
+          "sources": {
+            "config": [
+              "lint",
+              "test"
+            ],
+            "cli": []
+          },
+          "required": [
+            "lint",
+            "test"
+          ],
+          "passed": [
+            "lint",
+            "test"
+          ],
+          "out_of_scope": [],
+          "unmet": []
+        },
+        "results": [
+          {
+            "name": "lint",
+            "status": "passed",
+            "exit_code": 0,
+            "command": "true",
+            "error": null,
+            "duration_ms": 10,
+            "started": true,
+            "executed": true,
+            "blocked_ms": 0,
+            "queued_ms": 0,
+            "commands": [
+              {
+                "kind": "command",
+                "wall_ms": 9
+              }
+            ]
+          },
+          {
+            "name": "test",
+            "status": "passed",
+            "exit_code": 0,
+            "command": "true",
+            "error": null,
+            "duration_ms": 10,
+            "started": true,
+            "executed": true,
+            "blocked_ms": 0,
+            "queued_ms": 0,
+            "commands": [
+              {
+                "kind": "command",
+                "wall_ms": 9
+              }
+            ]
+          }
+        ],
+        "parent_run_id": "e2000063-0000-4000-8000-000000000063",
+        "caller_job": "checks"
+      },
+      "root_root_mismatch": {
+        "schema_version": 1,
+        "workflow": "backend",
+        "run_id": "e2000009-0000-4000-8000-000000000009",
+        "started_at": "2026-12-01T10:00:00Z",
+        "outcome": "passed",
+        "duration_ms": 1000,
+        "parallelism": 2,
+        "graph_sha256": "03c9d1cc6d6989c3dab210175e13ffcc82a2bf7f1a81bfd2f980e7c35b8c7d57",
+        "max_in_flight": 1,
+        "host": {
+          "os": "linux",
+          "arch": "x86_64",
+          "logical_cpus": 4
+        },
+        "source": {
+          "commit": "698a4ca8b4257bcc0cc8929169096f79d1bfdd90",
+          "dirty": false,
+          "branch": "feature/enforcement"
+        },
+        "ci": {
+          "provider": "github_actions",
+          "event": "pull_request",
+          "run_id": "200009",
+          "attempt": 1
+        },
+        "execution": {
+          "scope": "full",
+          "root_run_id": "e2000062-0000-4000-8000-000000000062",
+          "config_mode": "base_only",
+          "config_layers": {
+            "base": "applied",
+            "repo": "skipped_base_only",
+            "local": "skipped_base_only"
+          }
+        },
+        "requirements": {
+          "enforced": true,
+          "complete": true,
+          "met": true,
+          "sources": {
+            "config": [
+              "lint",
+              "test"
+            ],
+            "cli": []
+          },
+          "required": [
+            "lint",
+            "test"
+          ],
+          "passed": [
+            "lint",
+            "test"
+          ],
+          "out_of_scope": [],
+          "unmet": []
+        },
+        "results": [
+          {
+            "name": "lint",
+            "status": "passed",
+            "exit_code": 0,
+            "command": "true",
+            "error": null,
+            "duration_ms": 10,
+            "started": true,
+            "executed": true,
+            "blocked_ms": 0,
+            "queued_ms": 0,
+            "commands": [
+              {
+                "kind": "command",
+                "wall_ms": 9
+              }
+            ]
+          },
+          {
+            "name": "test",
+            "status": "passed",
+            "exit_code": 0,
+            "command": "true",
+            "error": null,
+            "duration_ms": 10,
+            "started": true,
+            "executed": true,
+            "blocked_ms": 0,
+            "queued_ms": 0,
+            "commands": [
+              {
+                "kind": "command",
+                "wall_ms": 9
+              }
+            ]
+          }
+        ]
+      },
+      "base_only_with_applied_repo": {
+        "schema_version": 1,
+        "workflow": "backend",
+        "run_id": "e200000a-0000-4000-8000-00000000000a",
+        "started_at": "2026-12-01T10:00:00Z",
+        "outcome": "passed",
+        "duration_ms": 1000,
+        "parallelism": 2,
+        "graph_sha256": "03c9d1cc6d6989c3dab210175e13ffcc82a2bf7f1a81bfd2f980e7c35b8c7d57",
+        "max_in_flight": 1,
+        "host": {
+          "os": "linux",
+          "arch": "x86_64",
+          "logical_cpus": 4
+        },
+        "source": {
+          "commit": "698a4ca8b4257bcc0cc8929169096f79d1bfdd90",
+          "dirty": false,
+          "branch": "feature/enforcement"
+        },
+        "ci": {
+          "provider": "github_actions",
+          "event": "pull_request",
+          "run_id": "200010",
+          "attempt": 1
+        },
+        "execution": {
+          "scope": "full",
+          "root_run_id": "e200000a-0000-4000-8000-00000000000a",
+          "config_mode": "base_only",
+          "config_layers": {
+            "base": "applied",
+            "repo": "applied",
+            "local": "skipped_base_only"
+          }
+        },
+        "requirements": {
+          "enforced": true,
+          "complete": true,
+          "met": true,
+          "sources": {
+            "config": [
+              "lint",
+              "test"
+            ],
+            "cli": []
+          },
+          "required": [
+            "lint",
+            "test"
+          ],
+          "passed": [
+            "lint",
+            "test"
+          ],
+          "out_of_scope": [],
+          "unmet": []
+        },
+        "results": [
+          {
+            "name": "lint",
+            "status": "passed",
+            "exit_code": 0,
+            "command": "true",
+            "error": null,
+            "duration_ms": 10,
+            "started": true,
+            "executed": true,
+            "blocked_ms": 0,
+            "queued_ms": 0,
+            "commands": [
+              {
+                "kind": "command",
+                "wall_ms": 9
+              }
+            ]
+          },
+          {
+            "name": "test",
+            "status": "passed",
+            "exit_code": 0,
+            "command": "true",
+            "error": null,
+            "duration_ms": 10,
+            "started": true,
+            "executed": true,
+            "blocked_ms": 0,
+            "queued_ms": 0,
+            "commands": [
+              {
+                "kind": "command",
+                "wall_ms": 9
+              }
+            ]
+          }
+        ]
+      },
+      "unknown_execution_field": {
+        "schema_version": 1,
+        "workflow": "backend",
+        "run_id": "e200000b-0000-4000-8000-00000000000b",
+        "started_at": "2026-12-01T10:00:00Z",
+        "outcome": "passed",
+        "duration_ms": 1000,
+        "parallelism": 2,
+        "graph_sha256": "03c9d1cc6d6989c3dab210175e13ffcc82a2bf7f1a81bfd2f980e7c35b8c7d57",
+        "max_in_flight": 1,
+        "host": {
+          "os": "linux",
+          "arch": "x86_64",
+          "logical_cpus": 4
+        },
+        "source": {
+          "commit": "698a4ca8b4257bcc0cc8929169096f79d1bfdd90",
+          "dirty": false,
+          "branch": "feature/enforcement"
+        },
+        "ci": {
+          "provider": "github_actions",
+          "event": "pull_request",
+          "run_id": "200011",
+          "attempt": 1
+        },
+        "execution": {
+          "scope": "full",
+          "root_run_id": "e200000b-0000-4000-8000-00000000000b",
+          "config_mode": "base_only",
+          "config_layers": {
+            "base": "applied",
+            "repo": "skipped_base_only",
+            "local": "skipped_base_only"
+          },
+          "trusted": true
+        },
+        "requirements": {
+          "enforced": true,
+          "complete": true,
+          "met": true,
+          "sources": {
+            "config": [
+              "lint",
+              "test"
+            ],
+            "cli": []
+          },
+          "required": [
+            "lint",
+            "test"
+          ],
+          "passed": [
+            "lint",
+            "test"
+          ],
+          "out_of_scope": [],
+          "unmet": []
+        },
+        "results": [
+          {
+            "name": "lint",
+            "status": "passed",
+            "exit_code": 0,
+            "command": "true",
+            "error": null,
+            "duration_ms": 10,
+            "started": true,
+            "executed": true,
+            "blocked_ms": 0,
+            "queued_ms": 0,
+            "commands": [
+              {
+                "kind": "command",
+                "wall_ms": 9
+              }
+            ]
+          },
+          {
+            "name": "test",
+            "status": "passed",
+            "exit_code": 0,
+            "command": "true",
+            "error": null,
+            "duration_ms": 10,
+            "started": true,
+            "executed": true,
+            "blocked_ms": 0,
+            "queued_ms": 0,
+            "commands": [
+              {
+                "kind": "command",
+                "wall_ms": 9
+              }
+            ]
+          }
+        ]
+      },
+      "missing_executed": {
+        "schema_version": 1,
+        "workflow": "backend",
+        "run_id": "e200000c-0000-4000-8000-00000000000c",
+        "started_at": "2026-12-01T10:00:00Z",
+        "outcome": "passed",
+        "duration_ms": 1000,
+        "parallelism": 2,
+        "graph_sha256": "03c9d1cc6d6989c3dab210175e13ffcc82a2bf7f1a81bfd2f980e7c35b8c7d57",
+        "max_in_flight": 1,
+        "host": {
+          "os": "linux",
+          "arch": "x86_64",
+          "logical_cpus": 4
+        },
+        "source": {
+          "commit": "698a4ca8b4257bcc0cc8929169096f79d1bfdd90",
+          "dirty": false,
+          "branch": "feature/enforcement"
+        },
+        "ci": {
+          "provider": "github_actions",
+          "event": "pull_request",
+          "run_id": "200012",
+          "attempt": 1
+        },
+        "execution": {
+          "scope": "full",
+          "root_run_id": "e200000c-0000-4000-8000-00000000000c",
+          "config_mode": "base_only",
+          "config_layers": {
+            "base": "applied",
+            "repo": "skipped_base_only",
+            "local": "skipped_base_only"
+          }
+        },
+        "requirements": {
+          "enforced": true,
+          "complete": true,
+          "met": true,
+          "sources": {
+            "config": [
+              "lint",
+              "test"
+            ],
+            "cli": []
+          },
+          "required": [
+            "lint",
+            "test"
+          ],
+          "passed": [
+            "lint",
+            "test"
+          ],
+          "out_of_scope": [],
+          "unmet": []
+        },
+        "results": [
+          {
+            "name": "lint",
+            "status": "passed",
+            "exit_code": 0,
+            "command": "true",
+            "error": null,
+            "duration_ms": 10,
+            "started": true,
+            "blocked_ms": 0,
+            "queued_ms": 0,
+            "commands": [
+              {
+                "kind": "command",
+                "wall_ms": 9
+              }
+            ]
+          },
+          {
+            "name": "test",
+            "status": "passed",
+            "exit_code": 0,
+            "command": "true",
+            "error": null,
+            "duration_ms": 10,
+            "started": true,
+            "executed": true,
+            "blocked_ms": 0,
+            "queued_ms": 0,
+            "commands": [
+              {
+                "kind": "command",
+                "wall_ms": 9
+              }
+            ]
+          }
+        ]
+      },
+      "skipped_but_executed": {
+        "schema_version": 1,
+        "workflow": "backend",
+        "run_id": "e200000d-0000-4000-8000-00000000000d",
+        "started_at": "2026-12-01T10:00:00Z",
+        "outcome": "failed",
+        "duration_ms": 1000,
+        "parallelism": 2,
+        "graph_sha256": "03c9d1cc6d6989c3dab210175e13ffcc82a2bf7f1a81bfd2f980e7c35b8c7d57",
+        "max_in_flight": 1,
+        "host": {
+          "os": "linux",
+          "arch": "x86_64",
+          "logical_cpus": 4
+        },
+        "source": {
+          "commit": "698a4ca8b4257bcc0cc8929169096f79d1bfdd90",
+          "dirty": false,
+          "branch": "feature/enforcement"
+        },
+        "ci": {
+          "provider": "github_actions",
+          "event": "pull_request",
+          "run_id": "200013",
+          "attempt": 1
+        },
+        "execution": {
+          "scope": "full",
+          "root_run_id": "e200000d-0000-4000-8000-00000000000d",
+          "config_mode": "base_only",
+          "config_layers": {
+            "base": "applied",
+            "repo": "skipped_base_only",
+            "local": "skipped_base_only"
+          }
+        },
+        "requirements": {
+          "enforced": true,
+          "complete": true,
+          "met": false,
+          "sources": {
+            "config": [
+              "lint",
+              "test"
+            ],
+            "cli": []
+          },
+          "required": [
+            "lint",
+            "test"
+          ],
+          "passed": [
+            "lint"
+          ],
+          "out_of_scope": [],
+          "unmet": [
+            {
+              "job": "test",
+              "status": "skipped",
+              "reason": "skipped_condition"
+            }
+          ]
+        },
+        "results": [
+          {
+            "name": "lint",
+            "status": "passed",
+            "exit_code": 0,
+            "command": "true",
+            "error": null,
+            "duration_ms": 10,
+            "started": true,
+            "executed": true,
+            "blocked_ms": 0,
+            "queued_ms": 0,
+            "commands": [
+              {
+                "kind": "command",
+                "wall_ms": 9
+              }
+            ]
+          },
+          {
+            "name": "test",
+            "status": "skipped",
+            "exit_code": null,
+            "command": "true",
+            "error": null,
+            "duration_ms": 0,
+            "started": false,
+            "executed": true,
+            "blocked_ms": 0,
+            "queued_ms": 0,
+            "commands": [
+              {
+                "kind": "command",
+                "wall_ms": 9
+              }
+            ]
+          }
+        ]
+      },
+      "failed_without_failure_and_met": {
+        "schema_version": 1,
+        "workflow": "backend",
+        "run_id": "e200000e-0000-4000-8000-00000000000e",
+        "started_at": "2026-12-01T10:00:00Z",
+        "outcome": "failed",
+        "duration_ms": 1000,
+        "parallelism": 2,
+        "graph_sha256": "03c9d1cc6d6989c3dab210175e13ffcc82a2bf7f1a81bfd2f980e7c35b8c7d57",
+        "max_in_flight": 1,
+        "host": {
+          "os": "linux",
+          "arch": "x86_64",
+          "logical_cpus": 4
+        },
+        "source": {
+          "commit": "698a4ca8b4257bcc0cc8929169096f79d1bfdd90",
+          "dirty": false,
+          "branch": "feature/enforcement"
+        },
+        "ci": {
+          "provider": "github_actions",
+          "event": "pull_request",
+          "run_id": "200014",
+          "attempt": 1
+        },
+        "execution": {
+          "scope": "full",
+          "root_run_id": "e200000e-0000-4000-8000-00000000000e",
+          "config_mode": "base_only",
+          "config_layers": {
+            "base": "applied",
+            "repo": "skipped_base_only",
+            "local": "skipped_base_only"
+          }
+        },
+        "requirements": {
+          "enforced": true,
+          "complete": true,
+          "met": true,
+          "sources": {
+            "config": [
+              "lint",
+              "test"
+            ],
+            "cli": []
+          },
+          "required": [
+            "lint",
+            "test"
+          ],
+          "passed": [
+            "lint",
+            "test"
+          ],
+          "out_of_scope": [],
+          "unmet": []
+        },
+        "results": [
+          {
+            "name": "lint",
+            "status": "passed",
+            "exit_code": 0,
+            "command": "true",
+            "error": null,
+            "duration_ms": 10,
+            "started": true,
+            "executed": true,
+            "blocked_ms": 0,
+            "queued_ms": 0,
+            "commands": [
+              {
+                "kind": "command",
+                "wall_ms": 9
+              }
+            ]
+          },
+          {
+            "name": "test",
+            "status": "passed",
+            "exit_code": 0,
+            "command": "true",
+            "error": null,
+            "duration_ms": 10,
+            "started": true,
+            "executed": true,
+            "blocked_ms": 0,
+            "queued_ms": 0,
+            "commands": [
+              {
+                "kind": "command",
+                "wall_ms": 9
+              }
+            ]
+          }
+        ]
+      },
+      "cancelled_result_but_failed_outcome": {
+        "schema_version": 1,
+        "workflow": "backend",
+        "run_id": "e200000f-0000-4000-8000-00000000000f",
+        "started_at": "2026-12-01T10:00:00Z",
+        "outcome": "failed",
+        "duration_ms": 1000,
+        "parallelism": 2,
+        "graph_sha256": "03c9d1cc6d6989c3dab210175e13ffcc82a2bf7f1a81bfd2f980e7c35b8c7d57",
+        "max_in_flight": 1,
+        "host": {
+          "os": "linux",
+          "arch": "x86_64",
+          "logical_cpus": 4
+        },
+        "source": {
+          "commit": "698a4ca8b4257bcc0cc8929169096f79d1bfdd90",
+          "dirty": false,
+          "branch": "feature/enforcement"
+        },
+        "ci": {
+          "provider": "github_actions",
+          "event": "pull_request",
+          "run_id": "200015",
+          "attempt": 1
+        },
+        "execution": {
+          "scope": "full",
+          "root_run_id": "e200000f-0000-4000-8000-00000000000f",
+          "config_mode": "base_only",
+          "config_layers": {
+            "base": "applied",
+            "repo": "skipped_base_only",
+            "local": "skipped_base_only"
+          }
+        },
+        "requirements": {
+          "enforced": true,
+          "complete": true,
+          "met": false,
+          "sources": {
+            "config": [
+              "lint",
+              "test"
+            ],
+            "cli": []
+          },
+          "required": [
+            "lint",
+            "test"
+          ],
+          "passed": [
+            "lint"
+          ],
+          "out_of_scope": [],
+          "unmet": [
+            {
+              "job": "test",
+              "status": "cancelled",
+              "reason": "cancelled"
+            }
+          ]
+        },
+        "results": [
+          {
+            "name": "lint",
+            "status": "passed",
+            "exit_code": 0,
+            "command": "true",
+            "error": null,
+            "duration_ms": 10,
+            "started": true,
+            "executed": true,
+            "blocked_ms": 0,
+            "queued_ms": 0,
+            "commands": [
+              {
+                "kind": "command",
+                "wall_ms": 9
+              }
+            ]
+          },
+          {
+            "name": "test",
+            "status": "cancelled",
+            "exit_code": null,
+            "command": "true",
+            "error": null,
+            "duration_ms": 10,
+            "started": true,
+            "executed": true,
+            "blocked_ms": 0,
+            "queued_ms": 0,
+            "commands": [
+              {
+                "kind": "command",
+                "wall_ms": 9
+              }
+            ]
+          }
+        ]
+      },
+      "requirements_without_execution": {
+        "schema_version": 1,
+        "workflow": "backend",
+        "run_id": "e2000010-0000-4000-8000-000000000010",
+        "started_at": "2026-12-01T10:00:00Z",
+        "outcome": "passed",
+        "duration_ms": 1000,
+        "parallelism": 2,
+        "graph_sha256": "03c9d1cc6d6989c3dab210175e13ffcc82a2bf7f1a81bfd2f980e7c35b8c7d57",
+        "max_in_flight": 1,
+        "host": {
+          "os": "linux",
+          "arch": "x86_64",
+          "logical_cpus": 4
+        },
+        "source": {
+          "commit": "698a4ca8b4257bcc0cc8929169096f79d1bfdd90",
+          "dirty": false,
+          "branch": "feature/enforcement"
+        },
+        "ci": {
+          "provider": "github_actions",
+          "event": "pull_request",
+          "run_id": "200016",
+          "attempt": 1
+        },
+        "requirements": {
+          "enforced": true,
+          "complete": true,
+          "met": true,
+          "sources": {
+            "config": [
+              "lint",
+              "test"
+            ],
+            "cli": []
+          },
+          "required": [
+            "lint",
+            "test"
+          ],
+          "passed": [
+            "lint",
+            "test"
+          ],
+          "out_of_scope": [],
+          "unmet": []
+        },
+        "results": [
+          {
+            "name": "lint",
+            "status": "passed",
+            "exit_code": 0,
+            "command": "true",
+            "error": null,
+            "duration_ms": 10,
+            "started": true,
+            "blocked_ms": 0,
+            "queued_ms": 0,
+            "commands": [
+              {
+                "kind": "command",
+                "wall_ms": 9
+              }
+            ]
+          },
+          {
+            "name": "test",
+            "status": "passed",
+            "exit_code": 0,
+            "command": "true",
+            "error": null,
+            "duration_ms": 10,
+            "started": true,
+            "blocked_ms": 0,
+            "queued_ms": 0,
+            "commands": [
+              {
+                "kind": "command",
+                "wall_ms": 9
+              }
+            ]
+          }
+        ]
+      }
+    },
+    "steps": [
+      {
+        "upload": "partition_out_of_range",
+        "producer": "trusted",
+        "expect": {
+          "http_status": 422,
+          "error_path": "requirements.unmet[0].partition"
+        }
+      },
+      {
+        "upload": "partition_missing_instance",
+        "producer": "trusted",
+        "expect": {
+          "http_status": 422,
+          "error_path": "requirements"
+        }
+      },
+      {
+        "upload": "required_not_source_union",
+        "producer": "trusted",
+        "expect": {
+          "http_status": 422,
+          "error_path": "requirements"
+        }
+      },
+      {
+        "upload": "sets_not_disjoint",
+        "producer": "trusted",
+        "expect": {
+          "http_status": 422,
+          "error_path": "requirements"
+        }
+      },
+      {
+        "upload": "unmet_reason_contradicts_status",
+        "producer": "trusted",
+        "expect": {
+          "http_status": 422,
+          "error_path": "requirements.unmet[0].reason"
+        }
+      },
+      {
+        "upload": "diagnostic_enforced",
+        "producer": "trusted",
+        "expect": {
+          "http_status": 422,
+          "error_path": "requirements"
+        }
+      },
+      {
+        "upload": "out_of_scope_in_full_scope",
+        "producer": "trusted",
+        "expect": {
+          "http_status": 422,
+          "error_path": "requirements"
+        }
+      },
+      {
+        "upload": "child_root_is_self",
+        "producer": "trusted",
+        "expect": {
+          "http_status": 422,
+          "error_path": "execution.root_run_id"
+        }
+      },
+      {
+        "upload": "root_root_mismatch",
+        "producer": "trusted",
+        "expect": {
+          "http_status": 422,
+          "error_path": "execution.root_run_id"
+        }
+      },
+      {
+        "upload": "base_only_with_applied_repo",
+        "producer": "trusted",
+        "expect": {
+          "http_status": 422,
+          "error_path": "execution.config_layers.repo"
+        }
+      },
+      {
+        "upload": "unknown_execution_field",
+        "producer": "trusted",
+        "expect": {
+          "http_status": 422,
+          "error_path": "execution"
+        }
+      },
+      {
+        "upload": "missing_executed",
+        "producer": "trusted",
+        "expect": {
+          "http_status": 422,
+          "error_path": "results[0].executed"
+        }
+      },
+      {
+        "upload": "skipped_but_executed",
+        "producer": "trusted",
+        "expect": {
+          "http_status": 422,
+          "error_path": "results[1].executed"
+        }
+      },
+      {
+        "upload": "failed_without_failure_and_met",
+        "producer": "trusted",
+        "expect": {
+          "http_status": 422,
+          "error_path": "outcome"
+        }
+      },
+      {
+        "upload": "cancelled_result_but_failed_outcome",
+        "producer": "trusted",
+        "expect": {
+          "http_status": 422,
+          "error_path": "outcome"
+        }
+      },
+      {
+        "upload": "requirements_without_execution",
+        "producer": "trusted",
+        "expect": {
+          "http_status": 422,
+          "error_path": "requirements"
+        }
+      }
+    ],
+    "commits": {
+      "head": "698a4ca8b4257bcc0cc8929169096f79d1bfdd90",
+      "other": "1164d7ed646e3baace48470823795309f8bce139"
+    },
+    "resolution": "skip"
+  }
+}
