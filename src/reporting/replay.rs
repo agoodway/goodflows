@@ -9,7 +9,7 @@
 use super::publish::RunAck;
 use super::publish::{self, Ack, Limits};
 use super::{
-    deliver, emit, manifest_version, protect_process, read_run_marker, run_contract,
+    deliver, emit, manifest_version, protect_process, read_run_marker, run_contract, run_delivery,
     send_run_record, settle_run_record, Head, Item, JobDirs, Manifest, ManifestPartition,
     ManifestState, Rejection, RunRejection, MANIFEST, MANIFEST_VERSION,
     PARTITIONED_MANIFEST_VERSION, RUN_RECORD, RUN_RECORD_ACK, RUN_RECORD_MANIFEST_VERSION,
@@ -36,7 +36,25 @@ pub async fn upload(
 ) -> Result<u8> {
     let limits = Limits::default();
     let limits = budget.map_or(limits, |budget| limits.with_budget(budget));
-    upload_with(run_dir, output, cancel, limits).await
+    Ok(upload_with(run_dir, output, cancel, limits).await?.code)
+}
+
+/// What one replay of a run directory settled.
+pub struct Replay {
+    /// `reports upload`'s exit code.
+    pub code: u8,
+    /// The run record's delivery; `None` when the manifest lists none.
+    pub run_record: Option<crate::requirements::Delivery>,
+}
+
+/// [`upload`] for a caller that accounts for the run record's delivery,
+/// as a Sprite controller does for `--require-reporting`.
+pub async fn replay(
+    run_dir: &Path,
+    output: &mut Output,
+    cancel: watch::Receiver<Option<i32>>,
+) -> Result<Replay> {
+    upload_with(run_dir, output, cancel, Limits::default()).await
 }
 
 /// Read and validate a saved manifest. Any rule violation refuses the whole run.
@@ -177,7 +195,8 @@ pub async fn upload_with(
     output: &mut Output,
     cancel: watch::Receiver<Option<i32>>,
     limits: Limits,
-) -> Result<u8> {
+) -> Result<Replay> {
+    use crate::requirements::Delivery;
     let manifest = load_manifest(run_dir)?;
     *output = output.with_workflow(&manifest.workflow);
     if let Some(environment) = &manifest.environment {
@@ -306,13 +325,13 @@ pub async fn upload_with(
             let state = match load_run_record(run_dir, &manifest) {
                 None => {
                     emit(output, event("invalid_record", None)).await;
-                    "invalid"
+                    ("invalid", Delivery::Error)
                 }
                 Some(_)
                     if read_run_marker::<RunAck>(run_dir, RUN_RECORD_ACK)
                         .is_some_and(|ack| ack.run_id == run_id) =>
                 {
-                    "acknowledged"
+                    ("acknowledged", Delivery::Acknowledged)
                 }
                 Some(body) => {
                     let rejection = read_run_marker::<RunRejection>(run_dir, RUN_RECORD_REJECTED)
@@ -324,7 +343,7 @@ pub async fn upload_with(
                             event("rejected_by_server", Some(marker.http_status)),
                         )
                         .await;
-                        "rejected"
+                        ("rejected", Delivery::Rejected)
                     } else {
                         let outcome = send_run_record(
                             &mut publisher,
@@ -335,12 +354,20 @@ pub async fn upload_with(
                             cancel.clone(),
                         )
                         .await;
-                        settle_run_record(run_dir, run_id, outcome, output).await
+                        let delivery = run_delivery(&outcome);
+                        (
+                            settle_run_record(run_dir, run_id, outcome, output).await,
+                            delivery,
+                        )
                     }
                 }
             };
             Some(state)
         }
+    };
+    let (run_record, run_delivery) = match run_record {
+        Some((state, delivery)) => (Some(state), Some(delivery)),
+        None => (None, None),
     };
     let success = pending == 0
         && rejected == 0
@@ -350,9 +377,12 @@ pub async fn upload_with(
         .emit(json!({"type":"reports_upload_summary", "run_id":run_id, "acknowledged":acknowledged, "pending":pending, "rejected":rejected, "invalid":invalid, "run_record":run_record, "success":success}))
         .await?;
     let signal = *cancel.borrow();
-    Ok(signal
-        .map(|s| (128 + s) as u8)
-        .unwrap_or(if success { 0 } else { 1 }))
+    Ok(Replay {
+        code: signal
+            .map(|s| (128 + s) as u8)
+            .unwrap_or(if success { 0 } else { 1 }),
+        run_record: run_delivery,
+    })
 }
 
 /// Read a listed run record for replay: never through a

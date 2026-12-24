@@ -3162,6 +3162,33 @@ fn incompatible_or_unpublished_runners_fail_before_hooks_without_latest() {
     // anything is submitted.
     publish(Some(runner(&hello(version, 1, arch))), None);
     attempt("the Sprite runner speaks Sprite protocol 1, but this goodflows");
+    // So is a `--require-reporting` run: nothing executes or uploads.
+    let base = std::fs::read_to_string(fake.project.join("goodflows.toml")).unwrap();
+    fake.write(
+        "goodflows.toml",
+        &format!("{base}\n[reporting]\nproject = \"demo\"\nhistory = true\n"),
+    );
+    let store = common::mock::Mock::store();
+    let output = fake.env_run(
+        &["run", "--sprite", "T-1", "--json", "--require-reporting"],
+        &[
+            ("GOODFLOWS_TEST_RELEASE_URL", &url),
+            ("NO_PROXY", "127.0.0.1"),
+            ("no_proxy", "127.0.0.1"),
+            ("GOODFLOWS_URL", &store.url),
+            ("GOODFLOWS_API_KEY", SENTINEL),
+        ],
+    );
+    assert_eq!(output.status.code(), Some(1), "{}", text(&output));
+    assert!(
+        text(&output).contains("Sprite protocol 1"),
+        "{}",
+        text(&output)
+    );
+    assert!(of_type(&events(&output), "sprite_hook_output").is_empty());
+    assert!(!fake.home().join(".goodflows/runs").exists());
+    assert!(store.requests().is_empty());
+    fake.write("goodflows.toml", &base);
     // A release archive without the executable.
     publish(Some(tar_gz(&[("README", b"no binary", 0o644)])), None);
     attempt("has no goodflows executable");
@@ -6977,24 +7004,119 @@ fn incompatible_protocol_peers_fail_before_execution_with_upgrade_guidance() {
 }
 
 #[test]
-fn require_reporting_is_refused_before_any_sprite_call() {
-    let fake = Fake::new(&format!(
-        "{LAYERED}\n[reporting]\nproject = \"app\"\nhistory = true\n"
-    ));
-    let output = fake
-        .command()
-        .env("GOODFLOWS_URL", "http://127.0.0.1:9")
-        .env("GOODFLOWS_API_KEY", CONTROLLER_KEY)
-        .args(["run", "--sprite", "T-1", "--json", "--require-reporting"])
-        .output()
-        .unwrap();
-    assert_eq!(output.status.code(), Some(2), "{}", text(&output));
-    let error = of_type(&events(&output), "error")[0].clone();
-    assert_eq!(error["code"], "reporting_unavailable");
-    assert!(
-        error["message"].as_str().unwrap().contains("--sprite"),
-        "{error}"
+fn require_reporting_on_a_sprite_counts_the_controllers_acknowledgements() {
+    use common::mock::{store_reply, Mock, Reply};
+    let fake = Fake::new(RUN_RECORDS);
+    let run = |url: &str| {
+        let output = fake.env_run(
+            &[
+                "run",
+                "ci",
+                "--sprite",
+                "T-1",
+                "--json",
+                "--require-reporting",
+            ],
+            &[
+                CI_ENV[0],
+                CI_ENV[1],
+                CI_ENV[2],
+                ("GOODFLOWS_URL", url),
+                ("GOODFLOWS_API_KEY", SENTINEL),
+            ],
+        );
+        let all = events(&output);
+        let root = all.last().unwrap().clone();
+        assert_eq!(root["type"], "summary", "{}", text(&output));
+        (output.status.code(), root, all)
+    };
+    // Every expected record acknowledged: the guarantee holds.
+    let mock = Mock::store();
+    let (code, root, _) = run(&mock.url);
+    assert_eq!(code, Some(0));
+    assert_eq!(
+        (&root["outcome"], &root["delivery"], &root["exit_code"]),
+        (
+            &serde_json::json!("passed"),
+            &serde_json::json!("acknowledged"),
+            &serde_json::json!(0)
+        )
     );
-    assert!(!text(&output).contains(CONTROLLER_KEY));
-    assert!(!fake.invoked());
+    assert_eq!(run_records(&mock).len(), 2);
+
+    // The root's record acknowledged but the child's never: the execution
+    // still passed, and the run exits 1 because one record is unproven.
+    let rows = std::sync::Mutex::new(std::collections::HashMap::new());
+    let next = std::sync::Mutex::new(0);
+    let root_only = Mock::start(move |request, _| {
+        if request.path == RUNS_PATH && request.json().get("parent_run_id").is_some() {
+            Reply::Status(503, vec![("Retry-After".into(), "0".into())], String::new())
+        } else {
+            store_reply(&rows, &next, request)
+        }
+    });
+    let (code, root, all) = run(&root_only.url);
+    assert_eq!(code, Some(1));
+    assert_eq!(
+        (
+            &root["outcome"],
+            &root["success"],
+            &root["delivery"],
+            &root["exit_code"]
+        ),
+        (
+            &serde_json::json!("passed"),
+            &serde_json::json!(true),
+            &serde_json::json!("pending"),
+            &serde_json::json!(1)
+        )
+    );
+    let uploaded: Vec<_> = of_type(&all, "run_uploaded")
+        .iter()
+        .map(|e| e["run_id"].clone())
+        .collect();
+    assert_eq!(uploaded, [root["run_id"].clone()]);
+    assert!(!text_of(&all).contains(SENTINEL));
+
+    // Without the flag the same outage never changes the exit code.
+    let output = fake.env_run(
+        &["run", "ci", "--sprite", "T-1", "--json"],
+        &[
+            CI_ENV[0],
+            CI_ENV[1],
+            CI_ENV[2],
+            ("GOODFLOWS_URL", "http://127.0.0.1:9"),
+            ("GOODFLOWS_API_KEY", SENTINEL),
+        ],
+    );
+    assert_eq!(output.status.code(), Some(0), "{}", text(&output));
+    let root = events(&output).last().unwrap().clone();
+    assert_eq!(
+        (&root["delivery"], &root["exit_code"]),
+        (&serde_json::json!("error"), &serde_json::json!(0))
+    );
+
+    // Missing prerequisites still stop the run before any Sprite call.
+    let invoked = fake.argv_log();
+    let output = fake.env_run(
+        &[
+            "run",
+            "ci",
+            "--sprite",
+            "T-1",
+            "--json",
+            "--require-reporting",
+        ],
+        &[CI_ENV[0], CI_ENV[1], CI_ENV[2], ("GOODFLOWS_URL", "")],
+    );
+    assert_eq!(output.status.code(), Some(2), "{}", text(&output));
+    assert_eq!(
+        of_type(&events(&output), "error")[0]["code"],
+        "reporting_unavailable"
+    );
+    assert_eq!(fake.argv_log(), invoked);
+}
+
+fn text_of(events: &[Value]) -> String {
+    events.iter().map(Value::to_string).collect()
 }

@@ -2280,7 +2280,11 @@ async fn exec_workflow(args: &[String]) -> Result<u8> {
         let (name, mut config) = document.workflow(request.workflow.as_deref(), profile)?;
         // The controller checked its names against the config it shipped;
         // a name this copy lacks would otherwise read as out of scope.
-        let enforcement = header.enforcement.context();
+        let mut enforcement = header.enforcement.context();
+        // The Sprite holds no reporting credentials: the controller publishes
+        // the collected records and folds their acknowledgements into the
+        // exit, so the remote exit describes execution only.
+        enforcement.require_reporting = false;
         if let Some(unknown) = enforcement
             .cli
             .iter()

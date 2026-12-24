@@ -2219,6 +2219,25 @@ async fn invocation(
     if parent.is_none() {
         summary["delivery"] = json!(delivery);
     }
+    // A child that failed after its call job had ended fails this
+    // invocation like an error in its own reporting or summary. Children
+    // finished before this invocation's reporting, so the list is final.
+    let late = late
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .first()
+        .cloned();
+    // One read of the signal decides the exit that the summary, the last
+    // run record and the process report. Every record of the outcome was
+    // stored by now, so a later signal has nothing left to cancel.
+    let exit = exit_code(
+        *cancel.borrow(),
+        success && complete && late.is_none(),
+        delivered,
+    );
+    if parent.is_none() {
+        summary["exit_code"] = json!(exit);
+    }
     // `duration_ms` covers every reporting upload; `execute_ms` only the jobs.
     summary["duration_ms"] = json!(run_start.elapsed().as_millis() as u64);
     summary["execute_ms"] = json!(execute_ms);
@@ -2234,21 +2253,13 @@ async fn invocation(
                 .map(|p| (p.run_id.as_str(), p.caller_job.as_str()));
             (identity.id.as_str(), parent)
         });
+        recorder.add(name, profile, invocation, signal.is_some(), summary.clone());
         // The root's summary is last; called workflows finished before it.
         if parent.is_none() {
-            // The exit code `execute` gives, for `last` to exit with.
-            let code = exit_code(*cancel.borrow(), success && complete, delivered);
-            summary["exit_code"] = json!(code);
-        }
-        recorder.add(name, profile, invocation, signal.is_some(), summary.clone());
-        if parent.is_none() {
-            let code = exit_code(*cancel.borrow(), success && complete, delivered);
-            if let Err(error) = recorder.write(run.config_path.as_deref(), code, &run.enforcement) {
+            if let Err(error) = recorder.write(run.config_path.as_deref(), exit, &run.enforcement) {
                 eprintln!("goodflows: warning: last run record: {error:#}");
             }
         }
-    } else if parent.is_none() {
-        summary["exit_code"] = json!(exit_code(*cancel.borrow(), success && complete, delivered));
     }
     let summary_output = match &parent {
         None => output.with_guarantees(
@@ -2260,19 +2271,19 @@ async fn invocation(
     summary_output
         .emit_summary(summary, config_path, None, signal.is_some())
         .await?;
-    // A child that failed after its call job had ended fails this
-    // invocation like an error in its own reporting or summary.
-    if let Some(error) = late.lock().unwrap_or_else(|e| e.into_inner()).first() {
-        anyhow::bail!("{error}");
+    match late {
+        // The root reports the error itself and keeps the exit it stored.
+        Some(error) if parent.is_none() => {
+            output
+                .emit(json!({"type":"error", "code":"runtime", "message":error}))
+                .await?;
+        }
+        Some(error) => anyhow::bail!("{error}"),
+        None => {}
     }
     // A signal during the run record upload leaves the outcome as
-    // snapshotted but still decides the exit code.
-    let exit_signal = *cancel.borrow();
-    Ok(Some(Finished::new(
-        &verdict,
-        &results,
-        exit_code(exit_signal, success && complete, delivered),
-    )))
+    // snapshotted but still decides the exit code, which is `exit`.
+    Ok(Some(Finished::new(&verdict, &results, exit)))
 }
 
 type Cancellation = (watch::Sender<Option<i32>>, watch::Receiver<Option<i32>>);

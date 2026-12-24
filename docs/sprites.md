@@ -280,10 +280,15 @@ relax them. The remote summaries and history files carry the same
 `execution` and `requirements` as a local run, and the exit code follows the
 same rules.
 
-`--require-reporting` is not supported with `--sprite` yet. It exits 2 with
-`reporting_unavailable` before anything remote, because the Sprite holds no
-reporting key and the controller's publication does not count
-acknowledgements toward the exit. Run the trusted invocation locally.
+`--require-reporting` works with `--sprite`. The controller checks its own
+`[reporting]` block, project and key variables before anything remote and
+exits 2 with `reporting_unavailable` without them. The Sprite holds no
+reporting key, so the remote exit describes execution only. After collection
+the controller publishes the run record of the root and of every called
+workflow, and the run exits 1 unless the server acknowledged each one (a
+duplicate acknowledgement counts). A signal keeps 130 or 143. The root
+summary the controller prints carries the controller's `delivery` and the
+final `exit_code`; the collected bundle keeps the remote run's own summary.
 
 The controller and the runner speak Sprite protocol 2, which adds these
 choices to the run's header. A peer of another protocol, such as a runner or

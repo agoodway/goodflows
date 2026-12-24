@@ -18,6 +18,7 @@ pub mod transport;
 use crate::config::{self, Config, SpriteConfig};
 use crate::output::Output;
 use crate::requirements::ConfigMode;
+use crate::requirements::Delivery;
 use anyhow::{bail, Context, Result};
 use control::{Header, Phase, Provenance, Record, Request, PROTOCOL};
 use naming::{Owner, Scope};
@@ -1185,17 +1186,6 @@ async fn run_inner(
         "Sprite runs require [sprite] resume (use `true` for a deliberate no-op); resume scripts are never discovered",
     )?;
     check_remote_env(&document, &sprite_config)?;
-    if enforcement.require_reporting {
-        // The Sprite holds no reporting credentials and the controller's
-        // replay does not yet count acknowledgements toward the exit, so the
-        // guarantee could not be kept.
-        let mut error = config::ConfigError::new(
-            "reporting_unavailable",
-            "--require-reporting is not supported with run --sprite yet",
-        );
-        error.hint = Some("run locally to require reporting, or drop --require-reporting".into());
-        return Err(error.into());
-    }
     let mut forwarded = resolve_pass_env(&sprite_config.pass_env)?;
     let cli = sprite_cli()?;
     let config_dir = config_file
@@ -1682,6 +1672,12 @@ async fn run_inner(
             None
         }
     };
+    // Every expected invocation's run record delivery, as the controller
+    // published it: `None` until a record was expected.
+    let mut delivery: Option<Delivery> = None;
+    let mut settle = |state: Delivery| {
+        delivery = Some(delivery.map_or(state, |before| before.combine(state)));
+    };
     if let (Some(collected), Some(reporting)) = (&collected, &selected.reporting) {
         // Like a local run: every called invocation's own session, then the
         // root's. A child spool is published only for a reachable target
@@ -1700,6 +1696,10 @@ async fn run_inner(
         for (id, workflow, config) in spools {
             let spool = collected.dir.join("results/reports").join(&id);
             if !spool.join(crate::reporting::MANIFEST).exists() {
+                // A run record was due from every invocation of the tree.
+                if reporting.history {
+                    settle(Delivery::Error);
+                }
                 continue;
             }
             let publish = trusted_spool(
@@ -1713,15 +1713,22 @@ async fn run_inner(
             match publish {
                 Ok(()) => {
                     let mut replay_output = output.clone();
-                    let _ = crate::reporting::replay::upload(
+                    let replayed = crate::reporting::replay::replay(
                         &spool,
                         &mut replay_output,
                         cancel.clone(),
-                        None,
                     )
                     .await;
+                    match replayed.map(|r| r.run_record) {
+                        Ok(Some(state)) => settle(state),
+                        Ok(None) if !reporting.history => {}
+                        Ok(None) | Err(_) => settle(Delivery::Error),
+                    }
                 }
                 Err(error) => {
+                    if reporting.history {
+                        settle(Delivery::Error);
+                    }
                     emit(
                         output,
                         json!({"type": "sprite_publication_refused", "run_id": id, "reason": format!("{error:#}")}),
@@ -1753,10 +1760,24 @@ async fn run_inner(
         .await;
     }
     let terminal = record.terminal.clone();
+    let delivery = delivery.unwrap_or(Delivery::Disabled);
+    // The remote exit describes execution; an unacknowledged record fails
+    // a `--require-reporting` run here, below any signal.
+    let delivered = !enforcement.require_reporting || delivery == Delivery::Acknowledged;
+    let finish = |summary: &mut Value, code: u8| {
+        if selected.reporting.is_some() {
+            summary["delivery"] = json!(delivery);
+        }
+        summary["exit_code"] = json!(code);
+    };
     match record.phase {
         Phase::Completed => {
-            let code = terminal.and_then(|t| t.exit_code).unwrap_or(1);
-            if let Some(summary) = summary {
+            let code = terminal.and_then(|t| t.exit_code).unwrap_or(1) as u8;
+            let code = signal
+                .map(|s| (128 + s) as u8)
+                .unwrap_or(if code == 0 && !delivered { 1 } else { code });
+            if let Some(mut summary) = summary {
+                finish(&mut summary, code);
                 output
                     .with_guarantees(enforcement.require_complete, enforcement.require_reporting)
                     .emit_summary(
@@ -1767,19 +1788,21 @@ async fn run_inner(
                     )
                     .await?;
             }
-            Ok(signal.map(|s| (128 + s) as u8).unwrap_or(code as u8))
+            Ok(code)
         }
         Phase::Cancelled => {
-            if let Some(summary) = summary {
+            // An attached interrupt keeps the local signal code; otherwise the
+            // remote runner's own signal-derived code, or 1 before jobs started.
+            let native = terminal.and_then(|t| t.exit_code).unwrap_or(1);
+            let code = signal.map(|s| (128 + s) as u8).unwrap_or(native as u8);
+            if let Some(mut summary) = summary {
+                finish(&mut summary, code);
                 output
                     .with_guarantees(enforcement.require_complete, enforcement.require_reporting)
                     .emit_summary(summary, rerun_config.as_deref(), Some(&identity), true)
                     .await?;
             }
-            // An attached interrupt keeps the local signal code; otherwise the
-            // remote runner's own signal-derived code, or 1 before jobs started.
-            let native = terminal.and_then(|t| t.exit_code).unwrap_or(1);
-            Ok(signal.map(|s| (128 + s) as u8).unwrap_or(native as u8))
+            Ok(code)
         }
         Phase::PreparationFailed => {
             let reason = terminal

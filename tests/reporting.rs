@@ -4113,6 +4113,27 @@ fn a_signal_during_the_run_upload_cancels_only_the_upload() {
     assert!(dir.join("run-record.json").exists());
     assert!(!dir.join("run-record.ack.json").exists());
     assert_eq!(mock.requests().len(), 1);
+    // Every stored copy agrees with the frozen outcome and the real exit:
+    // the spooled record and the request carry the summary's verdict, and
+    // the summary and the last run record carry the process's exit.
+    let spooled: Value =
+        serde_json::from_slice(&std::fs::read(dir.join("run-record.json")).unwrap()).unwrap();
+    assert_eq!(mock.requests()[0].json(), spooled);
+    for key in ["outcome", "execution"] {
+        assert_eq!(spooled[key], summary[key], "{key}");
+        assert_eq!(file[key], summary[key], "{key}");
+    }
+    assert_eq!(summary["exit_code"], 143);
+    assert_eq!(summary["delivery"], "pending");
+    let last_dir = p.dir.join(".goodflows/last");
+    let last = std::fs::read_dir(&last_dir)
+        .unwrap()
+        .next()
+        .unwrap()
+        .unwrap()
+        .path();
+    let last: Value = serde_json::from_slice(&std::fs::read(last).unwrap()).unwrap();
+    assert_eq!(last["exit_code"], 143);
 }
 
 #[test]

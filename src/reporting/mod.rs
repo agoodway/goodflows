@@ -693,7 +693,7 @@ impl Session {
 /// retry (an old server's 422 among them) is a rejection, though a pending
 /// one stays spooled for replay; no HTTP answer at all is an error, and a
 /// cancelled, throttled or out-of-budget send is still pending.
-fn run_delivery(outcome: &publish::Outcome<RunAck>) -> requirements::Delivery {
+pub(super) fn run_delivery(outcome: &publish::Outcome<RunAck>) -> requirements::Delivery {
     match outcome {
         publish::Outcome::Uploaded(_) => requirements::Delivery::Acknowledged,
         publish::Outcome::Rejected { .. } => requirements::Delivery::Rejected,
