@@ -73,15 +73,13 @@ pub fn layer_paths(base: &Path) -> [(LayerRole, PathBuf); 3] {
             whole.push(suffix);
             return PathBuf::from(whole);
         };
-        let name = match name.to_str().and_then(|n| n.strip_suffix(".toml")) {
-            Some(stem) => format!("{stem}{suffix}").into(),
-            None => {
-                let mut whole = name.to_os_string();
-                whole.push(suffix);
-                whole
-            }
+        let mut stem = if base.extension().is_some_and(|ext| ext == "toml") {
+            base.file_stem().unwrap_or(name).to_os_string()
+        } else {
+            name.to_os_string()
         };
-        base.with_file_name(name)
+        stem.push(suffix);
+        base.with_file_name(stem)
     };
     [
         (LayerRole::Base, base.to_path_buf()),
@@ -99,10 +97,12 @@ pub fn local_skip(lookup: &dyn Fn(&str) -> Option<String>) -> Option<LayerState>
     (ci || actions).then_some(LayerState::SkippedCi)
 }
 
-/// Merge `layers` (in base, repo, local order) by the plan's rules.
+/// Merge layers in base, repo, local order. Only jobs merge by name.
 pub fn merge(layers: Vec<(LayerRole, PathBuf, toml::Table)>) -> Result<Merged> {
     let mut layers = layers.into_iter();
-    let (role, path, table) = layers.next().expect("merge needs the base layer");
+    let (role, path, table) = layers.next().ok_or_else(|| {
+        crate::config::ConfigError::new("missing_config", "config merge requires a base file")
+    })?;
     let base_file = file_label(&path);
     let mut merger = Merger {
         sources: BTreeMap::new(),
@@ -147,12 +147,28 @@ fn file_label(path: &Path) -> String {
 }
 
 fn layer_error(file: &str, message: String) -> anyhow::Error {
-    crate::config::ConfigError::new("config_invalid", format!("{file}: {message}")).into()
+    crate::config::ConfigError::invalid(vec![format!("{file}: {message}")])
 }
 
 /// Whether `path` is where a jobs list lives: `jobs` or `workflows.NAME.jobs`.
 fn is_jobs_path(path: &[&str]) -> bool {
     matches!(path, ["jobs"] | ["workflows", _, "jobs"])
+}
+
+fn source_key(path: &[&str]) -> String {
+    if !path.iter().any(|part| part.contains(['.', '"', '\\'])) {
+        return path.join(".");
+    }
+    path.iter()
+        .map(|part| {
+            if part.contains(['.', '"', '\\']) {
+                serde_json::to_string(part).expect("strings serialize as JSON")
+            } else {
+                part.to_string()
+            }
+        })
+        .collect::<Vec<_>>()
+        .join(".")
 }
 
 fn tables(value: &toml::Value) -> Option<&Vec<toml::Value>> {
@@ -194,17 +210,25 @@ impl Merger {
                 }
             }
             _ => {
-                self.sources.insert(path.join("."), self.role);
+                self.sources.insert(source_key(path), self.role);
             }
         }
     }
 
     /// Drop the sources at `path` and below it.
     fn forget(&mut self, path: &[&str]) {
-        let key = path.join(".");
-        let below = format!("{key}.");
-        self.sources
-            .retain(|source, _| source != &key && !source.starts_with(&below));
+        let key = source_key(path);
+        self.sources.remove(&key);
+        let prefix = format!("{key}.");
+        let keys: Vec<_> = self
+            .sources
+            .range(prefix.clone()..)
+            .take_while(|(name, _)| name.starts_with(&prefix))
+            .map(|(name, _)| name.clone())
+            .collect();
+        for name in keys {
+            self.sources.remove(&name);
+        }
     }
 
     /// Every job name in a jobs list, by index; an error naming `file` for a
@@ -215,9 +239,9 @@ impl Merger {
         jobs: &[toml::Value],
     ) -> Result<BTreeMap<String, usize>> {
         let mut names = BTreeMap::new();
+        let where_ = source_key(path);
         for (index, job) in jobs.iter().enumerate() {
             let entry = index + 1;
-            let where_ = path.join(".");
             let Some(name) = job.get("name").and_then(toml::Value::as_str) else {
                 return Err(layer_error(
                     file,
@@ -227,7 +251,10 @@ impl Merger {
             if names.insert(name.to_string(), index).is_some() {
                 return Err(layer_error(
                     file,
-                    format!("{where_} entry {entry} repeats job name '{name}'"),
+                    format!(
+                        "{where_} entry {entry} repeats job name '{}'",
+                        name.escape_debug()
+                    ),
                 ));
             }
         }
@@ -272,7 +299,9 @@ impl Merger {
         for (key, value) in over {
             let child = [path, &[key.as_str()]].concat();
             match (acc.get_mut(&key), value) {
-                (Some(toml::Value::Table(earlier)), toml::Value::Table(later)) => {
+                (Some(toml::Value::Table(earlier)), toml::Value::Table(later))
+                    if !matches!(group, Group::Job) || key != "condition" =>
+                {
                     self.merge_table(earlier, later, &child, Group::None)?;
                 }
                 (Some(toml::Value::Array(earlier)), toml::Value::Array(later))

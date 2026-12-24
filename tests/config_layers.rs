@@ -12,31 +12,14 @@ fn last_event(output: &std::process::Output) -> Value {
 
 fn job_names(output: &std::process::Output) -> Vec<String> {
     success(output);
-    let mut names: Vec<String> = stdout(output)
-        .lines()
-        .map(|line| serde_json::from_str::<Value>(line).unwrap())
-        .flat_map(|event| {
-            let mut found = Vec::new();
-            collect_names(&event, &mut found);
-            found
-        })
-        .collect();
-    names.sort();
-    names.dedup();
-    names
-}
-
-fn collect_names(value: &Value, found: &mut Vec<String>) {
-    match value {
-        Value::Object(map) => {
-            if let Some(Value::String(name)) = map.get("name") {
-                found.push(name.clone());
-            }
-            map.values().for_each(|v| collect_names(v, found));
-        }
-        Value::Array(items) => items.iter().for_each(|v| collect_names(v, found)),
-        _ => {}
-    }
+    let event = last_event(output);
+    assert_eq!(event["type"], "jobs");
+    event["jobs"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|job| job["name"].as_str().unwrap().to_owned())
+        .collect()
 }
 
 #[test]
@@ -47,8 +30,7 @@ fn a_repo_layer_job_is_listed_and_runs() {
         None,
     );
     let names = job_names(&p.run(&["list", "--json"]));
-    assert!(names.contains(&"a".to_owned()), "{names:?}");
-    assert!(names.contains(&"extra".to_owned()), "{names:?}");
+    assert_eq!(names, ["a", "extra"]);
     let run = p.run(&["run", "--jobs", "extra"]);
     success(&run);
     assert!(p.dir.join("extra-ran").exists());
@@ -71,6 +53,38 @@ fn the_local_layer_applies_outside_ci_only() {
     std::fs::remove_file(p.dir.join("out")).unwrap();
     success(&p.command().arg("run").env("CI", "true").output().unwrap());
     assert_eq!(p.read("out").trim(), "base");
+}
+
+#[test]
+fn a_broken_repo_symlink_cannot_silently_restore_the_base_project() {
+    let p = Project::new(&format!("{BASE}\n[reporting]\nproject='upstream'\n"));
+    std::os::unix::fs::symlink("missing.toml", p.dir.join("goodflows.repo.toml")).unwrap();
+    let output = p.run(&["validate", "--json"]);
+    assert_eq!(output.status.code(), Some(2));
+    let event = last_event(&output);
+    assert_eq!(event["code"], "missing_config");
+    assert!(event["message"]
+        .as_str()
+        .unwrap()
+        .contains("goodflows.repo.toml"));
+}
+
+#[test]
+fn non_utf8_environment_values_are_set_and_invalid_slugs_are_private() {
+    use std::os::unix::ffi::OsStrExt;
+    let p = Project::new(&format!(
+        "{BASE}\n[reporting]\nproject_env='GOODFLOWS_PROJECT'\n"
+    ));
+    p.write_layers(None, Some("invalid toml"));
+    let value = std::ffi::OsStr::from_bytes(b"private\xff");
+    let mut cmd = p.command();
+    cmd.args(["validate", "--json"]).env("CI", value);
+    success(&cmd.output().unwrap());
+    let output = cmd.env("GOODFLOWS_PROJECT", value).output().unwrap();
+    assert_eq!(output.status.code(), Some(2));
+    assert_eq!(last_event(&output)["code"], "config_invalid");
+    assert!(stdout(&output).contains("GOODFLOWS_PROJECT"));
+    assert!(!format!("{}{}", stdout(&output), stderr(&output)).contains("private"));
 }
 
 #[test]
@@ -123,9 +137,28 @@ fn an_explicit_config_picks_up_its_own_repo_layer() {
     )
     .unwrap();
     let names = job_names(&p.run(&["--config", "sub/x.toml", "list", "--json"]));
-    assert!(names.contains(&"x".to_owned()), "{names:?}");
-    assert!(names.contains(&"x-repo".to_owned()), "{names:?}");
-    assert!(!names.contains(&"a".to_owned()), "{names:?}");
+    assert_eq!(names, ["x", "x-repo"]);
+    std::fs::remove_file(p.dir.join("sub/x.toml")).unwrap();
+    let output = p.run(&["--config", "sub/x.toml", "list", "--json"]);
+    assert_eq!(output.status.code(), Some(2));
+    let event = last_event(&output);
+    let hint = event["hint"].as_str().unwrap();
+    assert!(hint.contains("sub/x.repo.toml") && hint.contains("sub/x.toml"));
+}
+
+#[test]
+fn duplicate_overlay_jobs_report_a_structured_problem() {
+    let p = Project::new(BASE);
+    p.write_layers(Some("[[jobs]]\nname='a'\n[[jobs]]\nname='a'\n"), None);
+    let output = p.run(&["validate", "--json"]);
+    assert_eq!(output.status.code(), Some(2));
+    let event = last_event(&output);
+    assert_eq!(event["code"], "config_invalid");
+    assert_eq!(event["problems"][0], event["message"]);
+    assert!(event["message"]
+        .as_str()
+        .unwrap()
+        .contains("goodflows.repo.toml"));
 }
 
 #[test]

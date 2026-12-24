@@ -105,7 +105,7 @@ goodflows --jobs test
 
 `--jobs` runs the named jobs and every job they depend on. Names are separated by commas. `--config PATH` reads or writes that file instead of `goodflows.toml`. `--workflow NAME` on `init` puts the generated jobs under `[[workflows.NAME.jobs]]`. `--force` overwrites an existing file. Without `--force`, `init` asks on a terminal and keeps the file when the answer is not `y` or `yes`.
 
-goodflows loads `goodflows.toml`, then `.goodflows.toml`, from the current directory. A `goodflows.repo.toml` and a `goodflows.local.toml` beside it override parts of it; see [Per-repo overrides](#per-repo-overrides).
+goodflows uses `goodflows.toml` in the current directory, falling back to `.goodflows.toml` when the first file is absent. See [Per-repo overrides](#per-repo-overrides) for how to customize that file without editing it.
 
 ## Feature reference
 
@@ -175,9 +175,9 @@ With `--json`, a run or other command that cannot do what it was asked ends with
 | `code` | Exit | Meaning |
 |---|---|---|
 | `usage` | 2 | The arguments did not parse, or combine flags that do not go together |
-| `missing_config` | 2 | No `goodflows.toml` or `.goodflows.toml`, or the `--config` file cannot be read |
-| `config_parse` | 2 | The file is not valid TOML, or has an unknown key or a wrong type |
-| `config_invalid` | 2 | The file parsed but failed validation; `problems` lists every problem |
+| `missing_config` | 2 | The base file is missing, or goodflows cannot read it or one of its layers |
+| `config_parse` | 2 | A file contains invalid TOML, an unknown key or a wrong type |
+| `config_invalid` | 2 | The merged config failed validation, for example because `project_env` holds an invalid slug. See `problems` for details |
 | `no_default_workflow` | 2 | The file has no default workflow and the command named none |
 | `unknown_workflow` | 2 | The workflow name is not in the file |
 | `unknown_job` | 2 | A `--jobs` name is not in the selected workflow |
@@ -201,7 +201,7 @@ A product can ship one `goodflows.toml` that many repositories copy and upgrade 
 
 1. `goodflows.toml`, the shared file.
 2. `goodflows.repo.toml`, optional and committed: this repository's changes.
-3. `goodflows.local.toml`, optional and gitignored: one developer's changes. goodflows skips it when `CI` is set to anything other than empty, `0` or `false`, when `GITHUB_ACTIONS` is `true`, and for [Sprite](#sprites) runs and `sprite` commands.
+3. `goodflows.local.toml`, optional: one developer's changes. Add this filename to your `.gitignore`. goodflows skips it when `CI` is set to anything other than empty, `0` or `false` (case insensitive), when `GITHUB_ACTIONS` is `true`, and for [Sprite](#sprites) runs and `sprite` commands.
 
 With `--config PATH`, the layers are the files beside it with the same name: `ci.toml` pairs with `ci.repo.toml` and `ci.local.toml`, and `.goodflows.toml` with `.goodflows.repo.toml`. Relative paths in any layer resolve from the shared file's directory.
 
@@ -234,9 +234,9 @@ depends_on = ["test"]
 
 A later layer wins key by key. Tables merge by key: `[settings]`, `[reporting]`, `[cache]`, `[sprite]`, every `env` and `secrets` table, workflows, and profiles, including their `partitions` counts. Jobs, at the top level and in each workflow, merge by `name`: a job keeps its place and merges like a table, and a new name is added after the existing jobs. Everything else replaces the earlier value, including lists such as `depends_on`, `pass_env`, `steps`, and `caches`. Setting one of a job's `command`, `steps`, or `workflow` removes the other two from earlier layers, and so does setting one of `[reporting]` `project` or `project_env`. A layer cannot remove a job or a key.
 
-Each layer must parse on its own, so an unknown key or a wrong type fails with that file's name. The merged result is then validated like a single file, so a dependency on a job from another layer works, and a cycle across layers is a config error.
+An override replaces a job's whole `condition`, so you can switch from a shell check to an expression. Each layer must parse on its own, so an unknown key or a wrong type fails with that file's name. The merged result is then validated like a single file, so a dependency on a job from another layer works, and a cycle across layers is a config error.
 
-`goodflows config show` prints the merged config. `--sources` adds each layer's state (`applied`, `absent`, `skipped_ci`, or `skipped_sprite`), the layer that set each key, and where the reporting project comes from. It prints the names of the URL and key variables and whether they are set, never their values. `--json` prints one `config` event.
+`goodflows config show` prints the merged config. `--sources` adds each layer's state (`applied`, `absent`, or `skipped_ci`), the layer that set each key, and where the reporting project comes from. Names containing dots are quoted, as in `jobs."build.web".command`. It prints the names of the URL and key variables and whether they are set, never their values. `--json` prints one `config` event. Include `--sources` for the per-key source map.
 
 ```bash
 goodflows config show --sources
@@ -811,6 +811,8 @@ reports = ["test-timings"]
 `project` is an existing project slug.
 
 A shared config can write `project_env = "GOODFLOWS_PROJECT"` instead, so each repository that copies it reports to the project its own environment names; write one of the two, not both. goodflows reads the variable once at start. A value that is not a project slug is a config error. Only goodflows' own environment sets it: no `env` table, `secrets` name or `[sprite] pass_env` may name it, and profiles cannot change the project.
+
+Use a dedicated, nonsecret variable. `config show --sources` displays its value and Sprite runs receive it. goodflows rejects the configured URL and token variables, the default API and cache key names, and Sprite credential variables as project sources.
 
 When it is unset or empty, runs keep scrubbing the key from commands but write no spool and upload nothing: jobs that list `reports` run without `GOODFLOWS_REPORT_DIR`, `--json` shows `reporting_skipped` with reason `project_unset`, a remote cache reports `cache_remote_unavailable` with the same reason, and `history`, `cr`, `policy`, `features`, `events`, and the stored `change` commands exit 1 naming the variable.
 

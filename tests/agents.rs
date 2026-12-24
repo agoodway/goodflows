@@ -1967,6 +1967,17 @@ fn mcp_validate_and_list_report_and_config_errors_are_tool_errors() {
     let event: Value = serde_json::from_str(&texts[0]).unwrap();
     assert_eq!(event["jobs"][0]["secrets"], json!(["TOKEN"]));
 
+    std::fs::write(
+        p.dir.join("other.repo.toml"),
+        "[[jobs]]\nname='solo'\ncommand='echo repo'\n",
+    )
+    .unwrap();
+    let (texts, error) = client.call("list", json!({"config":"other.toml"}));
+    assert!(!error, "{texts:?}");
+    let event: Value = serde_json::from_str(&texts[0]).unwrap();
+    assert_eq!(event["jobs"][0]["command"], "echo repo");
+    assert_eq!(event["jobs"][0]["secrets"], json!(["TOKEN"]));
+
     let (texts, error) = client.call("run", json!({"config":"missing.toml"}));
     assert!(error);
     assert!(texts[0].contains("exit code 2"), "{texts:?}");

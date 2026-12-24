@@ -115,6 +115,32 @@ fn credentials_show_only_variable_names() {
 }
 
 #[test]
+fn credential_variables_cannot_be_printed_as_project_slugs() {
+    for name in [
+        "SPRITE_TOKEN",
+        "SPRITES_TOKEN",
+        "GOODFLOWS_API_KEY",
+        "GOODFLOWS_CACHE_KEY",
+    ] {
+        let p = Project::new(&BASE.replace(
+            "project = \"acme\"",
+            &format!("project_env = '{name}'\ntoken_env = 'CUSTOM_KEY'"),
+        ));
+        let output = p
+            .command()
+            .env(name, "synthetic_test_marker")
+            .args(["config", "show", "--json"])
+            .output()
+            .unwrap();
+        assert_eq!(output.status.code(), Some(2), "{name}");
+        assert!(stdout(&output).contains("project_env"));
+        assert!(
+            !format!("{}{}", stdout(&output), stderr(&output)).contains("synthetic_test_marker")
+        );
+    }
+}
+
+#[test]
 fn repo_layer_override_is_attributed_to_the_repo_file() {
     let project = Project::new(BASE);
     project.write_layers(
@@ -152,6 +178,45 @@ fn repo_layer_override_is_attributed_to_the_repo_file() {
         .map(|layer| layer["role"].as_str().unwrap())
         .collect();
     assert_eq!(roles, ["base", "repo", "local"]);
+}
+
+#[test]
+fn replacing_a_condition_preserves_sources_for_dotted_job_names() {
+    let p = Project::new(
+        "[[jobs]]\nname='build'\ncommand='true'\ncondition={shell='true'}\n\
+        [[jobs]]\nname='build.condition'\ncommand='true'\n",
+    );
+    p.write_layers(
+        Some("[[jobs]]\nname='build'\ncondition={expression='false'}\n"),
+        None,
+    );
+    let event = config_event(&p.run(&["config", "show", "--sources", "--json"]));
+    assert_eq!(
+        event["config"]["jobs"][0]["condition"],
+        serde_json::json!({"expression": "false"})
+    );
+    let sources = &event["sources"];
+    assert_eq!(sources["jobs.build.condition.expression"], "repo");
+    assert!(sources.get("jobs.build.condition.shell").is_none());
+    assert_eq!(sources[r#"jobs."build.condition".command"#], "base");
+}
+
+#[test]
+fn non_utf8_config_names_still_find_their_layers_and_emit_json() {
+    use std::os::unix::ffi::OsStrExt;
+    let p = Project::new(BASE);
+    let base = std::ffi::OsStr::from_bytes(b"ci\xff.toml");
+    let repo = std::ffi::OsStr::from_bytes(b"ci\xff.repo.toml");
+    std::fs::write(p.dir.join(base), BASE).unwrap();
+    std::fs::write(p.dir.join(repo), "[reporting]\nproject='other'\n").unwrap();
+    let output = p
+        .command()
+        .args(["config", "show", "--json", "--config"])
+        .arg(base)
+        .output()
+        .unwrap();
+    let event = config_event(&output);
+    assert_eq!(event["reporting"]["project"], "other");
 }
 
 #[test]

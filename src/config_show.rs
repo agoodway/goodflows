@@ -22,7 +22,7 @@ pub async fn show(
             "type": "config",
             "layers": merged.layers.iter().map(|layer| json!({
                 "role": layer.role.as_str(),
-                "path": layer.path,
+                "path": layer.path.to_string_lossy(),
                 "state": layer.state.as_str(),
             })).collect::<Vec<_>>(),
             "config": serde_json::to_value(&merged.table)?,

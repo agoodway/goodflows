@@ -46,7 +46,7 @@ impl ConfigError {
     }
 
     /// A `config_invalid` error naming each of `problems`, which is not empty.
-    fn invalid(problems: Vec<String>) -> anyhow::Error {
+    pub(crate) fn invalid(problems: Vec<String>) -> anyhow::Error {
         let message = match problems.as_slice() {
             [problem] => problem.clone(),
             all => format!(
@@ -444,11 +444,10 @@ impl Reporting {
         let Some(name) = &self.project_env else {
             return Ok(());
         };
-        let Some(value) = lookup(name) else {
+        let Some(value) = lookup(name).filter(|v| !v.is_empty()) else {
             self.resolved = None;
             return Ok(());
         };
-        // The value never enters the message: the variable may hold anything.
         if !valid_project_slug(&value) {
             bail!("{name} must hold a project slug: 1-64 bytes matching [a-z0-9][a-z0-9_-]*");
         }
@@ -497,6 +496,17 @@ impl Reporting {
             }
             if *name == self.token_env {
                 bail!("reporting project_env and token_env must name different variables");
+            }
+            if crate::sprite::CONTROLLER_CREDENTIALS.contains(&name.as_str())
+                || [
+                    "GOODFLOWS_API_KEY",
+                    DEFAULT_CACHE_TOKEN_ENV,
+                    crate::cache::SPRITE_CACHE_ENV,
+                    crate::secrets::SPRITE_SECRETS_ENV,
+                ]
+                .contains(&name.as_str())
+            {
+                bail!("reporting project_env must not name a credential variable: {name}");
             }
         }
         if self
@@ -1324,7 +1334,20 @@ impl Config {
                 .find(|p| p.exists())
                 .ok_or_else(Self::missing_config)?,
         };
-        path.canonicalize().with_context(|| unreadable(&path))
+        path.canonicalize().with_context(|| {
+            let hint = crate::config_layers::layer_paths(&path)
+                .into_iter()
+                .skip(1)
+                .find(|(_, layer)| layer.exists())
+                .map(|(_, layer)| {
+                    format!(
+                        "found {}, but a layer requires a readable base file at {}",
+                        layer.display(),
+                        path.display()
+                    )
+                });
+            unreadable(&path).with_hint(hint)
+        })
     }
 
     /// The `missing_config` error, with a hint naming a layer file found
@@ -1373,19 +1396,19 @@ impl Config {
             path: path.clone(),
             state: LayerState::Applied,
         }];
-        let lookup = |name: &str| std::env::var(name).ok();
+        let lookup = |name: &str| std::env::var_os(name).map(|v| v.to_string_lossy().into_owned());
         for (role, layer) in layer_paths(&path) {
             if role == LayerRole::Base {
                 continue;
             }
-            let state = if !layer.exists() {
-                LayerState::Absent
-            } else if role == LayerRole::Local && options.local == LocalLayer::Skip {
-                LayerState::SkippedSprite
-            } else if role == LayerRole::Local {
-                local_skip(&lookup).unwrap_or(LayerState::Applied)
-            } else {
-                LayerState::Applied
+            let skip = match (role, options.local) {
+                (LayerRole::Local, LocalLayer::Skip) => Some(LayerState::SkippedSprite),
+                (LayerRole::Local, LocalLayer::Auto) => local_skip(&lookup),
+                _ => None,
+            };
+            let state = match layer.symlink_metadata() {
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => LayerState::Absent,
+                _ => skip.unwrap_or(LayerState::Applied),
             };
             if state == LayerState::Applied {
                 let (_, table) = Self::read_layer(&layer)?;
@@ -1419,12 +1442,12 @@ impl Config {
                     )
                 })?;
         }
-        let config = Self::finish(config, &path).map_err(|mut error| {
+        let config = Self::finish(config, &path, &lookup).map_err(|mut error| {
             if applied.len() > 1 {
                 if let Some(error) = error.downcast_mut::<ConfigError>() {
                     if error.code == "config_invalid" && error.hint.is_none() {
                         error.hint = Some(format!(
-                            "merged from {}; `goodflows config show --sources` shows where each value came from",
+                            "merged from {}; check the overrides in these files",
                             applied.join(", ")
                         ));
                     }
@@ -1444,17 +1467,12 @@ impl Config {
         Ok((config, table))
     }
 
-    /// Exactly the file at `path`, without layers, such as a Sprite's
-    /// private `invocation.toml`.
+    /// The Sprite controller has already resolved the project. A remaining
+    /// `project_env` means unset, regardless of the worker's environment.
     pub fn load_exact(path: &Path) -> Result<Self> {
         let path = path.canonicalize().with_context(|| unreadable(path))?;
         let content = std::fs::read_to_string(&path).with_context(|| unreadable(&path))?;
-        Self::from_text(&content, &path)
-    }
-
-    /// Parse `content`, then `finish` it as the file at `path`.
-    fn from_text(content: &str, path: &Path) -> Result<Self> {
-        Self::finish(Self::parse(content, path)?, path)
+        Self::finish(Self::parse(&content, &path)?, &path, &|_| None)
     }
 
     /// `content` as a typed config, a `config_parse` error naming `path`.
@@ -1464,7 +1482,11 @@ impl Config {
 
     /// Resolve paths against `path`'s directory, resolve the project, and
     /// validate.
-    fn finish(mut config: Self, path: &Path) -> Result<Self> {
+    fn finish(
+        mut config: Self,
+        path: &Path,
+        lookup: &dyn Fn(&str) -> Option<String>,
+    ) -> Result<Self> {
         let base = path.parent().context("config has no parent directory")?;
         // Path problems join the validation problems, so one pass reports all.
         let mut problems = Vec::new();
@@ -1541,10 +1563,9 @@ impl Config {
             {
                 reporting.spool_dir = Some(base.join(reporting.spool_dir()));
             }
-            let lookup = |name: &str| std::env::var(name).ok().filter(|v| !v.is_empty());
             note(
                 &mut problems,
-                reporting.resolve_project(&lookup).context("reporting"),
+                reporting.resolve_project(lookup).context("reporting"),
             );
         }
         problems.extend(config.check());
@@ -4055,7 +4076,6 @@ mod tests {
                 value.map(str::to_string)
             }
         };
-        // Unset (callers map an empty value to None too): no project.
         let mut reporting = env_reporting("DOWNSTREAM_PROJECT");
         reporting
             .resolve_project(&lookup_for("DOWNSTREAM_PROJECT", None))

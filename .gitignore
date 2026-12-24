@@ -4,6 +4,8 @@
 .DS_Store
 .amp/portals/*
 /.goodflows/
+/goodflows.local.toml
+/.goodflows.local.toml
 node_modules/
 /.verify/
 # Installed by .agents/setup from this checkout's skills/ with goodflows skills install
