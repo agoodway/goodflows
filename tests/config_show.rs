@@ -201,6 +201,7 @@ fn replacing_a_condition_preserves_sources_for_dotted_job_names() {
     assert_eq!(sources[r#"jobs."build.condition".command"#], "base");
 }
 
+#[cfg(target_os = "linux")]
 #[test]
 fn non_utf8_config_names_still_find_their_layers_and_emit_json() {
     use std::os::unix::ffi::OsStrExt;
