@@ -472,7 +472,7 @@ mod tests {
         // A signal or a cancelled result without a failure cancels, even
         // with an unmet floor.
         assert_eq!(
-            evaluate(&[skipped.clone()], true, &floor, Scope::Full).outcome,
+            evaluate(std::slice::from_ref(&skipped), true, &floor, Scope::Full).outcome,
             "cancelled"
         );
         let cancelled = [result("other", Status::Cancelled), skipped.clone()];
