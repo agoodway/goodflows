@@ -1186,4 +1186,4 @@ When this README and `docs/` say nothing about a behavior, the code defines it a
 
 ## License
 
-goodflows is licensed under the [PolyForm Internal Use License 1.0.0](LICENSE). Any business may use and modify it for free, including for commercial work, as part of its internal operations. The license does not permit distributing goodflows or modified versions of it. Versions released under the MIT License remain under that license.
+goodflows is licensed under the [MIT License](LICENSE).
