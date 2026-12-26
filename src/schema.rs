@@ -700,7 +700,7 @@ Preconditions:
     ]);
     let handling = lines(&[
         "goodflows features sync uploads the files with paths as the project's feature index, which maps changed files to features; at least one file needs paths.",
-        "With several verify-*/features directories, pass --dir to goodflows features validate and sync.",
+        "With several verify-*/features directories, pass --dir to goodflows features validate and sync once for each directory the index needs: each sync replaces the whole index, and no two files across the directories may share an id.",
         "When a journey cannot pass because the seed data lacks a precondition, record the reason under Gotchas; never weaken the journey.",
     ]);
     Schema {

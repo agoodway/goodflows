@@ -286,6 +286,7 @@ enum Commands {
     #[command(after_help = "Examples:
   goodflows features sync                    # the one .agents/skills/verify-*/features directory
   goodflows features sync --dir .claude/skills/verify-web/features   # another directory
+  goodflows features sync --dir .claude/skills/verify-web/features --dir app/apps/shop/verify   # both as one index
   goodflows features sync --json             # print the version and features as JSON")]
     Features {
         #[command(subcommand)]

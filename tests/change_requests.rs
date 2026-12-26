@@ -1867,6 +1867,240 @@ fn features_sync_uploads_feature_files_with_paths() {
     let event = last_event(&output);
     assert_eq!(event["version"], 4);
     assert_eq!(event["skipped"], json!(["api-keys"]));
+    assert_eq!(event["dir"], dir.display().to_string());
+    assert_eq!(event["dirs"], json!([dir.display().to_string()]));
+
+    std::fs::create_dir_all(p.dir.join(".claude/skills/verify-api/features")).unwrap();
+    let several = run(&p, &mock, &["features", "sync"]);
+    assert_eq!(several.status.code(), Some(1));
+    assert!(
+        stderr(&several).contains("found several feature directories"),
+        "{}",
+        stderr(&several)
+    );
+    assert_eq!(mock.requests().len(), 1, "the refused sync sent a request");
+}
+
+#[test]
+fn features_sync_reads_every_dir_as_one_index() {
+    let p = checkout();
+    let upstream = p.dir.join(".claude/skills/verify-goodbase/features");
+    let product = p.dir.join("app/apps/shop/verify");
+    std::fs::create_dir_all(&upstream).unwrap();
+    std::fs::create_dir_all(&product).unwrap();
+    std::fs::write(
+        product.join("orders.md"),
+        "---\npaths: [lib/orders/**]\n---\n# Orders\n",
+    )
+    .unwrap();
+    std::fs::write(
+        upstream.join("members.md"),
+        "---\npaths: [lib/members/**]\n---\n# Members\n",
+    )
+    .unwrap();
+    let mock = Mock::start(|_, _| created(json!({"data": {"version": 2}})));
+    let (u, s) = (
+        upstream.display().to_string(),
+        product.display().to_string(),
+    );
+    let s_again = p
+        .dir
+        .join("app/apps/shop/../shop/verify")
+        .display()
+        .to_string();
+    let both = [
+        "features", "sync", "--json", "--dir", &s, "--dir", &u, "--dir", &s_again,
+    ];
+    let output = run(&p, &mock, &both);
+    success(&output);
+    assert_eq!(
+        mock.requests().pop().unwrap().json(),
+        json!({"features": [
+            {"id": "orders", "title": "Orders", "paths": ["lib/orders/**"]},
+            {"id": "members", "title": "Members", "paths": ["lib/members/**"]}
+        ]})
+    );
+    let event = last_event(&output);
+    assert_eq!(event["dirs"], json!([s, u]));
+    assert!(event.get("dir").is_none(), "{event}");
+
+    std::fs::write(
+        product.join("members.md"),
+        "---\npaths: [lib/shop/members/**]\n---\n",
+    )
+    .unwrap();
+    let validate = run(
+        &p,
+        &mock,
+        &["features", "validate", "--json", "--dir", &u, "--dir", &s],
+    );
+    assert_eq!(validate.status.code(), Some(1), "{}", stderr(&validate));
+    assert_eq!(
+        last_event(&validate)["errors"],
+        json!([format!(
+            "feature id members is used by {} and {}; give each file its own id",
+            upstream.join("members.md").display(),
+            product.join("members.md").display()
+        )])
+    );
+    let reversed = run(
+        &p,
+        &mock,
+        &["features", "validate", "--json", "--dir", &s, "--dir", &u],
+    );
+    assert_eq!(
+        last_event(&reversed)["errors"],
+        json!([format!(
+            "feature id members is used by {} and {}; give each file its own id",
+            product.join("members.md").display(),
+            upstream.join("members.md").display()
+        )])
+    );
+    let sync = run(&p, &mock, &["features", "sync", "--dir", &u, "--dir", &s]);
+    assert_eq!(sync.status.code(), Some(1));
+    assert!(
+        stderr(&sync).contains("feature id members is used by"),
+        "{}",
+        stderr(&sync)
+    );
+    assert_eq!(mock.requests().len(), 1, "the refused sync sent a request");
+}
+
+#[cfg(unix)]
+#[test]
+fn features_sync_refuses_an_unreadable_file_in_another_dir() {
+    let p = checkout();
+    let good = p.dir.join("good");
+    let product = p.dir.join("product");
+    std::fs::create_dir_all(&good).unwrap();
+    std::fs::create_dir_all(&product).unwrap();
+    std::fs::write(good.join("orders.md"), "---\npaths: [lib/orders/**]\n---\n").unwrap();
+    std::os::unix::fs::symlink(p.dir.join("gone.md"), product.join("shop.md")).unwrap();
+    let mock = Mock::start(|_, _| created(json!({"data": {"version": 1}})));
+    let (g, s) = (good.display().to_string(), product.display().to_string());
+    let sync = run(&p, &mock, &["features", "sync", "--dir", &g, "--dir", &s]);
+    assert_eq!(sync.status.code(), Some(1), "{}", stderr(&sync));
+    let shop = product.join("shop.md").display().to_string();
+    assert!(
+        stderr(&sync).contains(&format!("could not read {shop}: ")),
+        "{}",
+        stderr(&sync)
+    );
+    assert!(
+        stderr(&sync).contains("; fix or remove the file"),
+        "{}",
+        stderr(&sync)
+    );
+    assert!(
+        mock.requests().is_empty(),
+        "the refused sync sent a request"
+    );
+
+    std::fs::remove_file(product.join("shop.md")).unwrap();
+    let socket = product.join("s.md");
+    let _listener = std::os::unix::net::UnixListener::bind(&socket).unwrap();
+    let sync = run(&p, &mock, &["features", "sync", "--dir", &g, "--dir", &s]);
+    assert_eq!(sync.status.code(), Some(1), "{}", stderr(&sync));
+    assert!(
+        stderr(&sync).contains(&format!(
+            "could not read {}: not a regular file; fix or remove the file",
+            socket.display()
+        )),
+        "{}",
+        stderr(&sync)
+    );
+    assert!(
+        mock.requests().is_empty(),
+        "the refused sync sent a request"
+    );
+}
+
+#[test]
+fn features_validate_lists_a_missing_dir_with_the_other_problems() {
+    let p = checkout();
+    let good = p.dir.join("good");
+    std::fs::create_dir_all(&good).unwrap();
+    std::fs::write(good.join("orders.md"), "---\npaths: [lib/orders/**]\n---\n").unwrap();
+    std::fs::write(good.join("bad.md"), "---\nid: [x]\n---\n").unwrap();
+    let missing = p.dir.join("missing");
+    let mock = Mock::start(|_, _| created(json!({"data": {"version": 1}})));
+    let (g, m) = (good.display().to_string(), missing.display().to_string());
+    let validate = run(
+        &p,
+        &mock,
+        &["features", "validate", "--json", "--dir", &g, "--dir", &m],
+    );
+    assert_eq!(validate.status.code(), Some(1), "{}", stderr(&validate));
+    let event = last_event(&validate);
+    let errors = event["errors"].as_array().unwrap();
+    assert_eq!(errors.len(), 1, "{event}");
+    assert!(
+        errors[0]
+            .as_str()
+            .unwrap()
+            .starts_with(&format!("could not read {m}: ")),
+        "{event}"
+    );
+    assert!(
+        errors[0]
+            .as_str()
+            .unwrap()
+            .ends_with("; check that the directory exists and can be read"),
+        "{event}"
+    );
+    assert_eq!(
+        event["files"][0]["file"],
+        good.join("bad.md").display().to_string()
+    );
+    assert_eq!(event["files"][0]["ok"], false);
+    let text = run(
+        &p,
+        &mock,
+        &["features", "validate", "--dir", &g, "--dir", &m],
+    );
+    assert_eq!(text.status.code(), Some(1));
+    let out = String::from_utf8_lossy(&text.stdout);
+    assert!(
+        out.contains(&format!("error: could not read {m}: ")),
+        "{out}"
+    );
+    assert!(
+        out.contains("2 checked: 1 ok, 1 failed; the files together have errors"),
+        "{out}"
+    );
+    let sync = run(&p, &mock, &["features", "sync", "--dir", &g, "--dir", &m]);
+    assert_eq!(sync.status.code(), Some(1));
+    assert!(
+        mock.requests().is_empty(),
+        "the refused sync sent a request"
+    );
+
+    // Only a missing directory: its problem alone, no "has paths" problem.
+    let only = run(&p, &mock, &["features", "validate", "--json", "--dir", &m]);
+    assert_eq!(only.status.code(), Some(1), "{}", stderr(&only));
+    let errors = last_event(&only)["errors"].clone();
+    assert_eq!(errors.as_array().unwrap().len(), 1, "{errors}");
+    assert!(
+        errors[0]
+            .as_str()
+            .unwrap()
+            .starts_with(&format!("could not read {m}: ")),
+        "{errors}"
+    );
+
+    // sync reports the problems without an API key.
+    let sync = p
+        .command()
+        .args(["features", "sync", "--dir", &g, "--dir", &m])
+        .env_remove("GOODFLOWS_API_KEY")
+        .output()
+        .unwrap();
+    assert_eq!(sync.status.code(), Some(1), "{}", stderr(&sync));
+    assert!(
+        stderr(&sync).contains(&format!("could not read {m}: ")),
+        "{}",
+        stderr(&sync)
+    );
 }
 
 #[test]

@@ -46,6 +46,21 @@ decisions:
     answer: It is read once, compared by canonical path.
     by: agent
     why: Reading it twice would report every id in it as shared with itself, which names no real problem.
+  - id: D5
+    question: Where does a directory given more than once go in the read order?
+    answer: At its first position; later repeats are dropped.
+    by: agent
+    why: "Found while building: the position decides the upload order and the dirs list, and the requirement said only that the directory is read once. Keeping the first position matches how the caller first named it."
+  - id: D6
+    question: What happens when a directory, one of its entries, or a .md file in it can't be read?
+    answer: "An unreadable directory or entry is the directory problem `could not read <dir>: <error>; check that the directory exists and can be read`, and goodflows still reads the other directories; a .md file that is not a readable regular file, such as a dangling symlink, is the file problem `could not read <file>: <error>; fix or remove the file`. Either fails validate and stops sync with no request."
+    by: agent
+    why: "Found while building: dropping such a file silently let another directory's features pass the no-paths check, so sync replaced the index without that directory's features and exited 0; and stopping at the first unreadable directory hid every other problem and the validate summary."
+  - id: D7
+    question: Is the no-paths problem reported when a directory could not be read?
+    answer: No. Goodflows reports it only when every directory could be read.
+    by: agent
+    why: "Found while building: for a missing directory, the no-paths problem told the person to add globs to a directory that does not exist."
 left_to_builder:
   - Exact help text and README wording.
 ---

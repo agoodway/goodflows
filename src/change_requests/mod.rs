@@ -733,34 +733,39 @@ pub enum FeaturesCommand {
     /// Upload the verify skill's feature files (id, title, paths globs) as a new feature index version
     #[command(
         after_help = "Each feature file's front matter may set id (default: the file name), title (default: its
-# heading) and paths, the globs of the code it covers. Files without paths are skipped.
+# heading) and paths, the globs of the code it covers. Files without paths are skipped. Each sync
+replaces the whole index, so pass every directory the index needs; no two files in them may share
+an id.
 
 Examples:
   goodflows features sync                     # the one .agents/skills/verify-*/features directory
   goodflows features sync --dir .claude/skills/verify-web/features   # another directory
+  goodflows features sync --dir .claude/skills/verify-web/features --dir app/apps/shop/verify   # both as one index
   goodflows features sync --json              # print the version and features as JSON"
     )]
     Sync {
-        /// The features directory (default: the one verify-*/features directory in .agents/skills, .claude/skills or .cursor/skills)
+        /// A features directory; repeat it to upload several as one index (default: the one verify-*/features directory in .agents/skills, .claude/skills or .cursor/skills)
         #[arg(long)]
-        dir: Option<PathBuf>,
+        dir: Vec<PathBuf>,
     },
     /// Check the feature files as features sync reads them, without a server, and list every problem
     #[command(
         after_help = "Checks each feature file's front matter: valid YAML, id and title strings, and paths a list of
-globs. Also checks that no two files with paths share an id and that some file has paths. A file
+globs. Also checks that no two files with paths share an id, across every --dir, and that some
+file has paths. A file
 without paths is a warning, since features sync skips it. Exits 1 when anything sync would refuse
 is found. Needs no API key or goodflows.toml.
 
 Examples:
   goodflows features validate                 # the one .agents/skills/verify-*/features directory
   goodflows features validate --dir .claude/skills/verify-web/features   # another directory
+  goodflows features validate --dir .claude/skills/verify-web/features --dir app/apps/shop/verify   # both as one index
   goodflows features validate --json          # every file's errors and warnings as JSON"
     )]
     Validate {
-        /// The features directory (default: the one verify-*/features directory in a skills directory)
+        /// A features directory; repeat it to check several as one index (default: the one verify-*/features directory in a skills directory)
         #[arg(long)]
-        dir: Option<PathBuf>,
+        dir: Vec<PathBuf>,
     },
 }
 
@@ -3120,19 +3125,33 @@ pub async fn features(
     cancel: watch::Receiver<Option<i32>>,
 ) -> Result<u8> {
     let token_env = reporting.map_or("GOODFLOWS_API_KEY", |r| r.token_env.as_str());
-    let dir = match command {
-        FeaturesCommand::Sync { dir } | FeaturesCommand::Validate { dir } => match dir {
-            Some(dir) => dir.clone(),
-            None => features_dir(&Git::new(token_env).toplevel().await?)?,
-        },
+    let (FeaturesCommand::Sync { dir } | FeaturesCommand::Validate { dir }) = command;
+    let dirs = if dir.is_empty() {
+        vec![features_dir(&Git::new(token_env).toplevel().await?)?]
+    } else {
+        // The same directory given twice is read once, so its files
+        // don't collide with themselves.
+        let mut seen = std::collections::HashSet::new();
+        dir.iter()
+            .filter(|d| seen.insert(d.canonicalize().unwrap_or_else(|_| d.to_path_buf())))
+            .cloned()
+            .collect()
     };
-    let read = read_features(&dir)?;
-    let errors = feature_dir_problems(&dir, &read);
-    if let FeaturesCommand::Validate { .. } = command {
-        return validate_features(&dir, read, errors, output).await;
+    let mut read = Vec::new();
+    let mut errors = Vec::new();
+    for dir in &dirs {
+        match read_features(dir) {
+            Ok(files) => read.extend(files),
+            Err(error) => errors.push(format!(
+                "{error:#}; check that the directory exists and can be read"
+            )),
+        }
     }
-    // Needs the server, unlike validate.
-    let ctx = Ctx::new(reporting, "features sync", output, cancel)?;
+    let all_read = errors.is_empty();
+    errors.extend(feature_dir_problems(&dirs, &read, all_read));
+    if let FeaturesCommand::Validate { .. } = command {
+        return validate_features(&dirs, read, errors, output).await;
+    }
     let mut problems = Problems(errors);
     let mut features = Vec::new();
     let mut skipped = Vec::new();
@@ -3145,6 +3164,8 @@ pub async fn features(
         }
     }
     problems.check()?;
+    // Needs the server, unlike validate.
+    let ctx = Ctx::new(reporting, "features sync", output, cancel)?;
     let body = ctx
         .api
         .post(
@@ -3153,33 +3174,49 @@ pub async fn features(
         )
         .await?;
     let index = data(body, "features sync")?;
-    ctx.emit(json!({
+    let mut event = json!({
         "type": "feature_index",
-        "dir": dir.display().to_string(),
         "version": index["version"],
         "features": features.iter().map(|f| f["id"].clone()).collect::<Vec<_>>(),
         "skipped": skipped,
-    }))
-    .await?;
+    });
+    with_dirs(&mut event, &dirs);
+    ctx.emit(event).await?;
     Ok(0)
+}
+
+/// Adds `dirs`, and `dir` when there is only one, which readers of a
+/// single directory's event already take.
+fn with_dirs(event: &mut Value, dirs: &[PathBuf]) {
+    let shown: Vec<String> = dirs.iter().map(|d| d.display().to_string()).collect();
+    if let [dir] = shown.as_slice() {
+        event["dir"] = json!(dir);
+    }
+    event["dirs"] = json!(shown);
 }
 
 /// Each feature file of `dir`, every `.md` but README, with what it reads
 /// as or its problems.
 type FeatureFiles = Vec<(PathBuf, Result<markdown::Feature, Vec<String>>)>;
 
+/// Fails with `could not read <dir>: <error>` when the directory or one of
+/// its entries can't be read. A `.md` entry that is not a readable regular
+/// file, such as a dangling symlink, is a file with the problem
+/// `could not read <file>: <error>; fix or remove the file`.
 fn read_features(dir: &Path) -> Result<FeatureFiles> {
-    let mut files: Vec<PathBuf> = std::fs::read_dir(dir)
-        .with_context(|| format!("could not read {}", dir.display()))?
-        .filter_map(|entry| entry.ok().map(|e| e.path()))
-        .filter(|path| {
-            path.extension().is_some_and(|e| e == "md")
-                && !path
-                    .file_stem()
-                    .is_some_and(|s| s.eq_ignore_ascii_case("readme"))
-                && path.is_file()
-        })
-        .collect();
+    let unreadable = || format!("could not read {}", dir.display());
+    let mut files = Vec::new();
+    for entry in std::fs::read_dir(dir).with_context(unreadable)? {
+        let path = entry.with_context(unreadable)?.path();
+        if path.extension().is_some_and(|e| e == "md")
+            && !path
+                .file_stem()
+                .is_some_and(|s| s.eq_ignore_ascii_case("readme"))
+            && !path.is_dir()
+        {
+            files.push(path);
+        }
+    }
     files.sort();
     Ok(files
         .into_iter()
@@ -3189,18 +3226,35 @@ fn read_features(dir: &Path) -> Result<FeatureFiles> {
                 .file_stem()
                 .map(|s| s.to_string_lossy().into_owned())
                 .unwrap_or_default();
-            let feature = read_text(&file)
-                .and_then(|text| markdown::feature(&text, &stem, &shown))
-                .map_err(markdown::problems);
+            let unreadable = |error: &dyn std::fmt::Display| {
+                vec![format!(
+                    "could not read {shown}: {error}; fix or remove the file"
+                )]
+            };
+            let feature = std::fs::metadata(&file)
+                .map_err(|e| unreadable(&e))
+                .and_then(|meta| {
+                    if !meta.is_file() {
+                        return Err(unreadable(&"not a regular file"));
+                    }
+                    std::fs::read(&file).map_err(|e| unreadable(&e))
+                })
+                .and_then(|bytes| {
+                    String::from_utf8(bytes).map_err(|_| vec![format!("{shown} is not UTF-8")])
+                })
+                .and_then(|text| {
+                    markdown::feature(&text, &stem, &shown).map_err(markdown::problems)
+                });
             (file, feature)
         })
         .collect())
 }
 
-/// Problems of the directory as a whole: an id that several files with
-/// paths share, which the index could hold only once, and no file with
+/// Problems of the directories as a whole: an id that several files with
+/// paths share, in one directory or across them, which the index could
+/// hold only once, and, when every directory could be read, no file with
 /// paths, which leaves nothing to sync.
-fn feature_dir_problems(dir: &Path, files: &FeatureFiles) -> Vec<String> {
+fn feature_dir_problems(dirs: &[PathBuf], files: &FeatureFiles, all_read: bool) -> Vec<String> {
     let mut by_id: BTreeMap<&str, Vec<String>> = BTreeMap::new();
     for (file, feature) in files {
         if let Some(feature) = feature.as_ref().ok().filter(|f| !f.paths.is_empty()) {
@@ -3220,17 +3274,20 @@ fn feature_dir_problems(dir: &Path, files: &FeatureFiles) -> Vec<String> {
             )
         })
         .collect();
-    if by_id.is_empty() {
+    if by_id.is_empty() && all_read {
         problems.push(format!(
             "no feature file in {} has paths globs in its front matter; nothing to sync",
-            dir.display()
+            dirs.iter()
+                .map(|d| d.display().to_string())
+                .collect::<Vec<_>>()
+                .join(" or ")
         ));
     }
     problems
 }
 
 async fn validate_features(
-    dir: &Path,
+    dirs: &[PathBuf],
     read: FeatureFiles,
     errors: Vec<String>,
     output: &Output,
@@ -3260,17 +3317,16 @@ async fn validate_features(
             }
         });
     }
-    output
-        .emit(json!({
-            "type": "feature_validation",
-            "dir": dir.display().to_string(),
-            "ok": ok,
-            "features": features,
-            "skipped": skipped,
-            "files": files,
-            "errors": errors,
-        }))
-        .await?;
+    let mut event = json!({
+        "type": "feature_validation",
+        "ok": ok,
+        "features": features,
+        "skipped": skipped,
+        "files": files,
+        "errors": errors,
+    });
+    with_dirs(&mut event, dirs);
+    output.emit(event).await?;
     Ok(if ok { 0 } else { 1 })
 }
 
