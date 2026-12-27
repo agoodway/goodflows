@@ -49,6 +49,68 @@ struct State {
     read_only: bool,
     /// Lookups no longer send a scope after a `403` on a scoped lookup.
     scope_dropped: bool,
+    /// The server refused a Zstandard reservation by its `compression`
+    /// field; no further Zstandard saves this run.
+    zstd_refused: bool,
+}
+
+/// What a `422` on a reservation refused.
+#[derive(Debug, PartialEq, Eq)]
+enum Refused {
+    /// `compression`, which wins over `parts`: the server cannot store
+    /// this archive format.
+    Compression,
+    /// Only `parts`: reserve once more for a single upload.
+    Parts,
+    Other,
+}
+
+/// Read a reservation's `422` body. A refused field counts only when the
+/// reservation sent it.
+fn refused(body: &Value, sent_compression: bool, sent_parts: bool) -> Refused {
+    let errors = &body["errors"];
+    if sent_compression && errors.get("compression").is_some() {
+        Refused::Compression
+    } else if sent_parts && errors.get("parts").is_some() {
+        Refused::Parts
+    } else {
+        Refused::Other
+    }
+}
+
+const REFUSED_ZSTD: &str = "the cache server does not accept Zstandard archives; skipping remote Zstandard saves for this run (set GOODFLOWS_CACHE_COMPRESSION=gzip for this server)";
+
+/// The reservation body. A Gzip (v1) body has no `compression` key, as
+/// before Zstandard archives existed.
+fn reservation_body(
+    name: &str,
+    partial: &str,
+    scope: &str,
+    format: Format,
+    written: &archive::Written,
+    parts: Option<&(u64, Vec<String>)>,
+) -> Value {
+    let mut body = json!({"name": name, "partial": partial, "scope": scope,
+        "size": written.bytes, "sha256": written.sha256});
+    if let Some(compression) = format.compression() {
+        body["compression"] = json!(compression);
+    }
+    if let Some((size, md5s)) = parts {
+        body["parts"] = json!({"size": size, "md5": md5s});
+    }
+    body
+}
+
+/// Whether signed upload headers allow an archive of `format`: no
+/// `content-type`, or one whose media type is `format`'s. A different one
+/// would store the archive under another type, so it is never relabelled.
+fn content_type_allowed(headers: &header::HeaderMap, format: Format) -> bool {
+    headers.get_all(header::CONTENT_TYPE).iter().all(|value| {
+        value.to_str().is_ok_and(|v| {
+            let media = v.split(';').next().unwrap_or_default().trim();
+            media.eq_ignore_ascii_case(format.content_type())
+        })
+    })
 }
 
 pub struct Remote {
@@ -387,11 +449,14 @@ impl Remote {
     /// The `cache_save_skipped` reason [`Remote::save`] would return for an
     /// archive of `format` before any request, so a caller can skip
     /// building the archive.
-    pub fn refusal(&self, _format: Format) -> Option<&'static str> {
-        if self.state().read_only {
+    pub fn refusal(&self, format: Format) -> Option<&'static str> {
+        let state = self.state();
+        if state.read_only {
             Some("read_only")
         } else if self.scope.is_none() {
             Some("no_scope")
+        } else if format == Format::Zstd && state.zstd_refused {
+            Some("error")
         } else {
             None
         }
@@ -586,7 +651,7 @@ impl Remote {
         name: &str,
         partial: &str,
         key: &str,
-        _format: Format,
+        format: Format,
         path: &Path,
         written: &archive::Written,
         events: &Events<'_>,
@@ -601,21 +666,18 @@ impl Remote {
         let Some(scope) = &self.scope else {
             return Saved::Skipped("no_scope");
         };
-        let mut body = json!({"name": name, "partial": partial, "scope": scope,
-            "size": written.bytes, "sha256": written.sha256});
+        if format == Format::Zstd && self.state().zstd_refused {
+            return Saved::Skipped("error");
+        }
         let mut parts = multipart(written, part_bytes());
         let reservation = loop {
-            if let Some((size, md5s)) = parts {
-                body["parts"] = json!({"size": size, "md5": md5s});
-            } else if let Some(body) = body.as_object_mut() {
-                body.remove("parts");
-            }
+            let body = reservation_body(name, partial, scope, format, written, parts);
             match self
                 .send(
                     Method::POST,
                     &self.path(&format!("entries/{key}")),
                     &[],
-                    Some(body.clone()),
+                    Some(body),
                     abort,
                 )
                 .await
@@ -624,10 +686,23 @@ impl Remote {
                 Reply::Aborted => return Saved::Unavailable,
                 Reply::Status(StatusCode::CREATED, Some(body)) => break body,
                 Reply::Status(StatusCode::CONFLICT, _) => return Saved::Stored,
-                // A server without multipart support refuses `parts` by
-                // name: reserve once more for a single upload.
+                // A server older than Zstandard archives refuses
+                // `compression` by name, also when it refuses `parts` too.
+                // These bytes are never sent again as another format.
                 Reply::Status(StatusCode::UNPROCESSABLE_ENTITY, Some(errors))
-                    if parts.is_some() && errors["errors"].get("parts").is_some() =>
+                    if refused(&errors, format.compression().is_some(), parts.is_some())
+                        == Refused::Compression =>
+                {
+                    self.state().zstd_refused = true;
+                    events.run_warning(REFUSED_ZSTD).await;
+                    return Saved::Skipped("error");
+                }
+                // A server without multipart support refuses `parts` by
+                // name: reserve once more for a single upload, keeping
+                // `compression`. With `parts` gone, this cannot repeat.
+                Reply::Status(StatusCode::UNPROCESSABLE_ENTITY, Some(errors))
+                    if refused(&errors, format.compression().is_some(), parts.is_some())
+                        == Refused::Parts =>
                 {
                     events
                         .run_warning(
@@ -694,6 +769,18 @@ impl Remote {
                 return Saved::Failed("the cache server returned an invalid reservation".into())
             }
         };
+        let allowed = match &upload {
+            Upload::Single(_, headers) => content_type_allowed(headers, format),
+            Upload::Parts(parts) => parts
+                .iter()
+                .all(|part| content_type_allowed(&part.headers, format)),
+        };
+        if !allowed {
+            return Saved::Failed(
+                "the cache server signed the upload for another content type than the archive's"
+                    .into(),
+            );
+        }
         let multipart = matches!(upload, Upload::Parts(_));
         let uploaded = async {
             // Streamed from the file: an archive of up to 5 GB is never held
@@ -1182,6 +1269,101 @@ mod tests {
             part_md5: None,
         };
         assert!(multipart(&none, 16).is_none());
+    }
+
+    fn written() -> archive::Written {
+        archive::Written {
+            bytes: 64,
+            sha256: "ab".repeat(32),
+            part_md5: None,
+        }
+    }
+
+    #[test]
+    fn a_gzip_reservation_has_no_compression_key_and_a_zstd_one_adds_only_it() {
+        let parts = (16, vec!["AA==".to_owned(); 4]);
+        let sha = "ab".repeat(32);
+        let gzip = reservation_body("deps", "p", "main", Format::Gzip, &written(), None);
+        assert_eq!(
+            gzip.to_string(),
+            format!(r#"{{"name":"deps","partial":"p","scope":"main","sha256":"{sha}","size":64}}"#)
+        );
+        let gzip_parts =
+            reservation_body("deps", "p", "main", Format::Gzip, &written(), Some(&parts));
+        assert!(gzip_parts.get("compression").is_none());
+        assert_eq!(gzip_parts["parts"], json!({"size": 16, "md5": parts.1}));
+        for parts in [None, Some(&parts)] {
+            let gzip = reservation_body("deps", "p", "main", Format::Gzip, &written(), parts);
+            let mut zstd = reservation_body("deps", "p", "main", Format::Zstd, &written(), parts);
+            assert_eq!(zstd["compression"], "zstd");
+            zstd.as_object_mut().unwrap().remove("compression");
+            assert_eq!(zstd, gzip);
+        }
+    }
+
+    #[test]
+    fn a_refused_compression_wins_over_refused_parts() {
+        let both = json!({"errors": {"compression": ["is invalid"], "parts": ["is not allowed"]}});
+        let compression = json!({"errors": {"compression": ["is invalid"]}});
+        let parts = json!({"errors": {"parts": ["is not allowed"]}});
+        let other = json!({"errors": {"scope": ["is invalid"]}});
+        assert_eq!(refused(&both, true, true), Refused::Compression);
+        assert_eq!(refused(&compression, true, false), Refused::Compression);
+        assert_eq!(refused(&compression, true, true), Refused::Compression);
+        assert_eq!(refused(&parts, true, true), Refused::Parts);
+        assert_eq!(refused(&parts, false, true), Refused::Parts);
+        // Parts already dropped: a second refusal of them is a failure, so
+        // the retry cannot loop.
+        assert_eq!(refused(&parts, true, false), Refused::Other);
+        // A gzip reservation never sent `compression`.
+        assert_eq!(refused(&both, false, true), Refused::Parts);
+        assert_eq!(refused(&compression, false, false), Refused::Other);
+        assert_eq!(refused(&other, true, true), Refused::Other);
+        assert_eq!(refused(&json!({}), true, true), Refused::Other);
+    }
+
+    #[test]
+    fn signed_headers_must_name_the_archives_content_type_or_none() {
+        let headers = |pairs: &[(&str, &str)]| {
+            let map: serde_json::Map<String, Value> =
+                pairs.iter().map(|(k, v)| ((*k).into(), json!(v))).collect();
+            presigned_headers(&map).unwrap()
+        };
+        let none = headers(&[("x-amz-checksum-sha256", "x")]);
+        assert!(content_type_allowed(&none, Format::Gzip));
+        assert!(content_type_allowed(&none, Format::Zstd));
+        let gzip = headers(&[("content-type", "application/gzip")]);
+        assert!(content_type_allowed(&gzip, Format::Gzip));
+        assert!(!content_type_allowed(&gzip, Format::Zstd));
+        let zstd = headers(&[("Content-Type", "Application/ZSTD; charset=binary")]);
+        assert!(content_type_allowed(&zstd, Format::Zstd));
+        assert!(!content_type_allowed(&zstd, Format::Gzip));
+        let other = headers(&[("content-type", "application/octet-stream")]);
+        assert!(!content_type_allowed(&other, Format::Gzip));
+        assert!(!content_type_allowed(
+            &headers(&[("content-type", "")]),
+            Format::Gzip
+        ));
+    }
+
+    #[test]
+    fn a_refused_zstd_server_refuses_only_zstd_saves() {
+        let crate::reporting::publish::Credentials::Ready(target) =
+            crate::reporting::publish::resolve(
+                Some("https://goodflows.example"),
+                Some("ck_x"),
+                Some("app"),
+            )
+        else {
+            panic!("no target");
+        };
+        let remote = Remote::new(target, Some("main".into())).unwrap();
+        assert_eq!(remote.refusal(Format::Zstd), None);
+        remote.state().zstd_refused = true;
+        assert_eq!(remote.refusal(Format::Zstd), Some("error"));
+        assert_eq!(remote.refusal(Format::Gzip), None);
+        remote.state().read_only = true;
+        assert_eq!(remote.refusal(Format::Gzip), Some("read_only"));
     }
 
     #[test]

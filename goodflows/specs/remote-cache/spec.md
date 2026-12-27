@@ -85,6 +85,41 @@ goodflows SHALL map upload refusals as follows. A `403` on reserve makes the run
 - **WHEN** reserve returns `507`
 - **THEN** the local entry is kept and `cache_save_skipped` has reason `quota`
 
+### Requirement: Archive compression on reserve
+A reserve for a Zstandard (v2) archive SHALL add `"compression": "zstd"` to the body and change nothing else. A reserve for a gzip (v1) archive MUST NOT send a `compression` key, so its body stays what servers older than Zstandard archives accept.
+
+#### Scenario: Gzip reserve
+- **WHEN** a run that writes gzip archives saves a cache
+- **THEN** the reserve body has exactly name, partial, scope, size and sha256, plus `parts` for a multipart upload, and no `compression` key
+
+#### Scenario: Zstandard reserve
+- **WHEN** a run with `GOODFLOWS_CACHE_COMPRESSION=zstd` saves a cache
+- **THEN** the reserve body has the same keys as a gzip reserve plus `"compression": "zstd"`
+
+### Requirement: Servers without Zstandard archives
+When a reserve that sends `compression` gets `422` naming `compression`, goodflows SHALL print one `cache_warning` for the run, `the cache server does not accept Zstandard archives; skipping remote Zstandard saves for this run (set GOODFLOWS_CACHE_COMPRESSION=gzip for this server)`, report `cache_save_skipped` with reason `error`, and keep the local entry when the local store is on. Every later Zstandard save in that run SHALL be skipped with reason `error` and no request. goodflows MUST NOT send the same archive again as gzip or under another label. Gzip saves, lookups and downloads SHALL keep working.
+
+A `422` that names `compression` and `parts` together SHALL be handled as a `compression` refusal, with no second reserve. A `422` that names only `parts` SHALL get one more reserve without `parts` and with `compression` unchanged; a `compression` refusal of that second reserve SHALL still be handled as above.
+
+#### Scenario: Old server refuses both fields
+- **WHEN** a run with `GOODFLOWS_CACHE_COMPRESSION=zstd` saves two caches, and the first multipart reserve gets `422` naming `compression` and `parts`
+- **THEN** goodflows sends that one reserve and no upload, prints one `cache_warning`, saves both caches locally, skips both remote saves with reason `error`, and sends no reserve for the second cache
+
+#### Scenario: Server without multipart support
+- **WHEN** a Zstandard multipart reserve gets `422` naming only `parts`
+- **THEN** goodflows reserves once more without `parts` and with `"compression": "zstd"`, and uploads the archive in one `PUT`
+
+#### Scenario: Compression refused on the second reserve
+- **WHEN** a Zstandard multipart reserve gets `422` naming only `parts`, and the reserve without `parts` gets `422` naming `compression`
+- **THEN** goodflows sends no third reserve and no upload, and skips the remote save with reason `error`
+
+### Requirement: Signed content type
+goodflows SHALL send the reservation's `upload_headers`, and each part's `headers`, exactly as returned. When the single upload's headers or any part's headers carry a `content-type` whose media type differs, ignoring case, from the archive's (`application/gzip` for v1, `application/zstd` for v2), goodflows SHALL fail the remote save with a `cache_warning` before it uploads any byte, and keep the local entry. A missing `content-type` SHALL be allowed.
+
+#### Scenario: Zstandard upload signed for gzip
+- **WHEN** the reservation for a Zstandard archive returns `upload_headers` with `content-type: application/gzip`
+- **THEN** goodflows sends no `PUT` and no commit, prints one `cache_warning`, and keeps the local entry
+
 ### Requirement: Server unavailable
 A `503` from any cache route, a connection failure, or a timeout SHALL turn the remote store off for the rest of the run, with one `cache_remote_unavailable` event. Jobs SHALL then use only the local store.
 

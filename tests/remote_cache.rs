@@ -74,6 +74,24 @@ struct State {
     corrupt_part: Option<usize>,
     /// Return one part fewer than requested.
     short_parts: bool,
+    /// Reject `compression` on reserve like a server older than Zstandard
+    /// archives. With `no_multipart`, one `422` names both fields.
+    no_zstd: bool,
+    /// With `no_zstd` and `no_multipart`, name only `parts` while a
+    /// reservation sends them, like a server that checks one field at a
+    /// time.
+    parts_first: bool,
+    /// Sign uploads (the single one and every part) for this
+    /// `content-type` instead of the reserved format's.
+    signed_type: Option<&'static str>,
+}
+
+/// The `content-type` a reservation's upload is signed for.
+fn reserved_type(body: &Value) -> &'static str {
+    match body.get("compression") {
+        Some(c) if c == "zstd" => "application/zstd",
+        _ => "application/gzip",
+    }
 }
 
 struct Fake {
@@ -209,9 +227,9 @@ fn handle(state: &Mutex<State>, request: &Request) -> Reply {
             }
             let (body, _, header) = state.uploads[object].clone();
             let sha = hex(Sha256::digest(&request.body));
+            let signed = state.signed_type.unwrap_or(reserved_type(&body));
             let headers_ok = request.headers.get("x-amz-checksum-sha256") == Some(&header)
-                && request.headers.get("content-type").map(String::as_str)
-                    == Some("application/gzip");
+                && request.headers.get("content-type").map(String::as_str) == Some(signed);
             if sha != body["sha256"] || !headers_ok || request.body.len() as u64 != body["size"] {
                 return status(400, json!({}));
             }
@@ -300,10 +318,22 @@ fn handle(state: &Mutex<State>, request: &Request) -> Reply {
             let key = rest.strip_prefix("entries/").unwrap().to_owned();
             let body = request.json();
             let parts = body.get("parts").filter(|p| !p.is_null()).cloned();
+            // goodflows_web without multipart or Zstandard support refuses
+            // unknown keys.
+            let mut errors = serde_json::Map::new();
             if parts.is_some() && state.no_multipart {
-                // goodflows_web without multipart support refuses unknown keys.
-                return status(422, json!({"errors": {"parts": ["is not allowed"]}}));
+                errors.insert("parts".into(), json!(["is not allowed"]));
             }
+            if body.get("compression").is_some()
+                && state.no_zstd
+                && !(state.parts_first && errors.contains_key("parts"))
+            {
+                errors.insert("compression".into(), json!(["is not allowed"]));
+            }
+            if !errors.is_empty() {
+                return status(422, json!({ "errors": errors }));
+            }
+            let signed = state.signed_type.unwrap_or(reserved_type(&body));
             if state
                 .entries
                 .iter()
@@ -339,9 +369,13 @@ fn handle(state: &Mutex<State>, request: &Request) -> Reply {
                     .iter()
                     .enumerate()
                     .map(|(i, (len, md5))| {
-                        json!({"number": i + 1,
+                        let mut part = json!({"number": i + 1,
                             "url": format!("{}/objects/{id}/parts/{}?X-Amz-Signature=sig", state.base, i + 1),
-                            "headers": {"content-length": len.to_string(), "content-md5": md5}})
+                            "headers": {"content-length": len.to_string(), "content-md5": md5}});
+                        if let Some(signed) = state.signed_type {
+                            part["headers"]["content-type"] = json!(signed);
+                        }
+                        part
                     })
                     .collect();
                 if state.short_parts {
@@ -357,7 +391,7 @@ fn handle(state: &Mutex<State>, request: &Request) -> Reply {
             status(
                 201,
                 json!({"data": {"upload_id": id, "upload_url": format!("{}/objects/{id}?X-Amz-Signature=sig", state.base),
-                    "upload_headers": {"content-length": body["size"].to_string(), "content-type": "application/gzip",
+                    "upload_headers": {"content-length": body["size"].to_string(), "content-type": signed,
                         "x-amz-checksum-sha256": header},
                     "upload_url_expires_at": "x", "expires_at": "x"}}),
             )
@@ -509,7 +543,7 @@ impl Machine {
     fn entries(&self) -> Vec<PathBuf> {
         files_under(&self.cache_home)
             .into_iter()
-            .filter(|f| f.extension().is_some_and(|e| e == "tgz"))
+            .filter(|f| f.extension().is_some_and(|e| e == "tgz" || e == "zst"))
             .collect()
     }
 }
@@ -1724,4 +1758,235 @@ fn an_unset_project_env_uses_the_local_store() {
         of_type(&output, "cache_saved")[0]["tiers"],
         json!(["local"])
     );
+}
+
+/// Write Zstandard (v2) archives.
+const ZSTD: (&str, &str) = ("GOODFLOWS_CACHE_COMPRESSION", "zstd");
+
+const REFUSED_ZSTD: &str = "the cache server does not accept Zstandard archives; skipping remote Zstandard saves for this run (set GOODFLOWS_CACHE_COMPRESSION=gzip for this server)";
+
+const TWO: &str = "[[jobs.caches]]\nname = 'a'\npaths = ['deps']\n[[jobs.caches]]\nname = 'b'\npaths = ['mix.lock']\n";
+
+fn keys(body: &Value) -> Vec<String> {
+    let mut keys: Vec<String> = body.as_object().unwrap().keys().cloned().collect();
+    keys.sort();
+    keys
+}
+
+#[test]
+fn a_gzip_reservation_has_no_compression_key() {
+    let fake = Fake::start();
+    seed(&fake, "main");
+    let sent = reserves(&fake);
+    assert_eq!(sent.len(), 1);
+    assert_eq!(
+        keys(&sent[0]),
+        ["name", "partial", "scope", "sha256", "size"]
+    );
+    assert_eq!(
+        (&sent[0]["name"], &sent[0]["scope"]),
+        (&json!("deps"), &json!("main"))
+    );
+    assert_eq!(sent[0]["size"], object_size(&fake));
+    // A multipart reservation adds `parts` only.
+    let fake = Fake::start();
+    save_in_parts(&fake, &[]);
+    let sent = reserves(&fake);
+    assert_eq!(
+        keys(&sent[0]),
+        ["name", "partial", "parts", "scope", "sha256", "size"]
+    );
+}
+
+#[test]
+fn a_zstd_reservation_adds_only_the_compression_field() {
+    for vars in [vec![], vec![SMALL_PARTS]] {
+        let gzip = Fake::start();
+        let p = checkout(&config("", ONE), "main", "v1");
+        success(&Machine::new().run(&p, &gzip.mock.url, &["--json"], &vars));
+        let zstd = Fake::start();
+        let p = checkout(&config("", ONE), "main", "v1");
+        let mut all = vars.clone();
+        all.push(ZSTD);
+        let output = Machine::new().run(&p, &zstd.mock.url, &["--json"], &all);
+        success(&output);
+        assert_eq!(
+            saved_tiers(&output),
+            json!(["local", "remote"]),
+            "{}",
+            stdout(&output)
+        );
+        let (v1, mut v2) = (reserves(&gzip).remove(0), reserves(&zstd).remove(0));
+        assert_eq!(v2["compression"], "zstd", "{v2}");
+        v2.as_object_mut().unwrap().remove("compression");
+        assert_eq!(keys(&v2), keys(&v1));
+        assert_eq!((&v2["name"], &v2["scope"]), (&v1["name"], &v1["scope"]));
+        assert_eq!(v2["parts"].is_object(), !vars.is_empty());
+        assert_ne!(v2["partial"], v1["partial"], "v2 names another lineage");
+        // The upload went up signed for application/zstd.
+        let put = zstd
+            .requests()
+            .into_iter()
+            .find(|r| r.method == "PUT")
+            .unwrap();
+        if vars.is_empty() {
+            assert_eq!(put.headers["content-type"], "application/zstd");
+        }
+    }
+}
+
+#[test]
+fn a_gzip_save_ignores_a_server_that_refuses_zstd() {
+    let fake = Fake::start();
+    fake.set(|s| s.no_zstd = true);
+    let (_, output) = save_in_parts(&fake, &[]);
+    assert_eq!(
+        saved_tiers(&output),
+        json!(["local", "remote"]),
+        "{}",
+        stdout(&output)
+    );
+    assert!(of_type(&output, "cache_warning").is_empty());
+}
+
+#[test]
+fn a_server_refusing_zstd_and_parts_warns_once_and_later_saves_skip_it() {
+    let fake = Fake::start();
+    fake.set(|s| {
+        s.no_zstd = true;
+        s.no_multipart = true;
+    });
+    let machine = Machine::new();
+    let p = checkout(&config("", TWO), "main", "v1");
+    let output = machine.run(&p, &fake.mock.url, &["--json"], &[SMALL_PARTS, ZSTD]);
+    success(&output);
+    // One reservation: no retry without parts, and none as gzip.
+    let sent = reserves(&fake);
+    assert_eq!(sent.len(), 1, "{}", stdout(&output));
+    assert_eq!(sent[0]["compression"], "zstd");
+    assert!(fake.requests().iter().all(|r| r.method != "PUT"));
+    assert_eq!(commits(&fake), 0);
+    let warnings = of_type(&output, "cache_warning");
+    assert_eq!(warnings.len(), 1, "{}", stdout(&output));
+    assert_eq!(warnings[0]["message"], REFUSED_ZSTD);
+    assert_eq!(reasons(&output), ["error", "error"]);
+    let saved = of_type(&output, "cache_saved");
+    assert_eq!(saved.len(), 2, "{}", stdout(&output));
+    assert!(saved.iter().all(|e| e["tiers"] == json!(["local"])));
+    assert_eq!(machine.entries().len(), 2);
+}
+
+#[test]
+fn a_remote_only_run_refused_zstd_saves_nothing_and_says_so() {
+    let fake = Fake::start();
+    fake.set(|s| s.no_zstd = true);
+    let machine = Machine::new();
+    let p = checkout(&config("local = false", TWO), "main", "v1");
+    let output = machine.run(&p, &fake.mock.url, &["--json"], &[ZSTD]);
+    success(&output);
+    assert_eq!(reserves(&fake).len(), 1, "{}", stdout(&output));
+    let warnings = of_type(&output, "cache_warning");
+    assert_eq!(warnings.len(), 1, "{}", stdout(&output));
+    assert_eq!(warnings[0]["message"], REFUSED_ZSTD);
+    assert!(!REFUSED_ZSTD.contains("locally"));
+    assert_eq!(reasons(&output), ["error", "error"]);
+    assert!(of_type(&output, "cache_saved").is_empty());
+    assert!(machine.entries().is_empty());
+}
+
+#[test]
+fn a_zstd_reservation_refused_for_its_parts_is_sent_once_more_with_compression() {
+    let fake = Fake::start();
+    fake.set(|s| s.no_multipart = true);
+    let (_, output) = save_in_parts(&fake, &[ZSTD]);
+    assert_eq!(
+        saved_tiers(&output),
+        json!(["local", "remote"]),
+        "{}",
+        stdout(&output)
+    );
+    let sent = reserves(&fake);
+    assert_eq!(sent.len(), 2);
+    assert!(sent[0]["parts"].is_object());
+    assert!(sent[1].get("parts").is_none(), "{}", sent[1]);
+    assert!(sent.iter().all(|r| r["compression"] == "zstd"));
+    let warnings = of_type(&output, "cache_warning");
+    assert_eq!(warnings.len(), 1, "{}", stdout(&output));
+    assert_eq!(warnings[0]["message"], REFUSED_MULTIPART);
+    assert_eq!(single_puts(&fake), 1);
+    assert_eq!(commits(&fake), 1);
+}
+
+#[test]
+fn a_compression_refusal_on_the_parts_retry_still_wins() {
+    let fake = Fake::start();
+    fake.set(|s| {
+        s.no_zstd = true;
+        s.no_multipart = true;
+        s.parts_first = true;
+    });
+    let (machine, output) = save_in_parts(&fake, &[ZSTD]);
+    let sent = reserves(&fake);
+    assert_eq!(sent.len(), 2, "{}", stdout(&output));
+    assert!(sent[1].get("parts").is_none());
+    assert!(fake.requests().iter().all(|r| r.method != "PUT"));
+    let messages: Vec<Value> = of_type(&output, "cache_warning")
+        .into_iter()
+        .map(|w| w["message"].clone())
+        .collect();
+    assert_eq!(messages, [REFUSED_MULTIPART, REFUSED_ZSTD]);
+    assert_eq!(reasons(&output), ["error"]);
+    assert_eq!(saved_tiers(&output), json!(["local"]));
+    assert_eq!(machine.entries().len(), 1);
+}
+
+/// A save whose upload the fake signs for `signed`, which must upload
+/// nothing and keep the local entry.
+fn assert_not_uploaded(signed: &'static str, vars: &[(&str, &str)]) {
+    let fake = Fake::start();
+    fake.set(|s| s.signed_type = Some(signed));
+    let (machine, output) = save_in_parts(&fake, vars);
+    assert_eq!(reserves(&fake).len(), 1);
+    assert!(
+        fake.requests().iter().all(|r| r.method != "PUT"),
+        "{signed}"
+    );
+    assert_eq!(commits(&fake), 0);
+    let warnings = of_type(&output, "cache_warning");
+    assert_eq!(warnings.len(), 1, "{}", stdout(&output));
+    assert!(warnings[0]["message"]
+        .as_str()
+        .unwrap()
+        .contains("another content type"));
+    assert_eq!(saved_tiers(&output), json!(["local"]));
+    assert_eq!(machine.entries().len(), 1);
+}
+
+#[test]
+fn a_gzip_upload_signed_for_another_content_type_is_not_sent() {
+    // One PUT, and in parts.
+    assert_not_uploaded(
+        "application/zstd",
+        &[("GOODFLOWS_TEST_CACHE_PART_BYTES", "1048576")],
+    );
+    assert_not_uploaded("application/octet-stream", &[]);
+    // The same media type in another case is the same type.
+    let fake = Fake::start();
+    fake.set(|s| s.signed_type = Some("Application/GZIP"));
+    let (_, output) = save_in_parts(&fake, &[]);
+    assert_eq!(
+        saved_tiers(&output),
+        json!(["local", "remote"]),
+        "{}",
+        stdout(&output)
+    );
+}
+
+#[test]
+fn a_zstd_upload_signed_for_gzip_is_not_relabelled() {
+    assert_not_uploaded(
+        "application/gzip",
+        &[("GOODFLOWS_TEST_CACHE_PART_BYTES", "1048576"), ZSTD],
+    );
+    assert_not_uploaded("application/gzip", &[ZSTD]);
 }
