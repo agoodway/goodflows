@@ -188,6 +188,28 @@ pub struct Session {
     store_dir: Result<PathBuf, String>,
     remote: Option<remote::Remote>,
     warned: Mutex<HashSet<String>>,
+    /// The format saves write, from [`COMPRESSION_ENV`]. Restores read
+    /// both formats whatever it is.
+    write_format: key::Format,
+}
+
+/// Picks the format saves write: unset, empty or `gzip` writes gzip (v1),
+/// `zstd` writes Zstandard (v2).
+pub const COMPRESSION_ENV: &str = "GOODFLOWS_CACHE_COMPRESSION";
+
+/// The write format [`COMPRESSION_ENV`] names, or gzip and a warning for a
+/// value it does not accept.
+fn write_format(value: Option<std::ffi::OsString>) -> (key::Format, Option<String>) {
+    match value.as_ref().map(|v| v.to_str()) {
+        None | Some(Some("" | "gzip")) => (key::Format::Gzip, None),
+        Some(Some("zstd")) => (key::Format::Zstd, None),
+        Some(_) => (
+            key::Format::Gzip,
+            Some(format!(
+                "{COMPRESSION_ENV} must be empty, gzip or zstd; saving gzip archives"
+            )),
+        ),
+    }
 }
 
 pub struct Start<'a> {
@@ -354,10 +376,12 @@ fn store_dir(start: &Start) -> Result<PathBuf, String> {
 impl Session {
     /// Start the run's cache session; events go to `output`.
     pub async fn start(start: Start<'_>, output: &Output) -> Arc<Self> {
+        let (write_format, warning) = write_format(std::env::var_os(COMPRESSION_ENV));
         let mut session = Self {
             store_dir: store_dir(&start),
             remote: None,
             warned: Mutex::new(HashSet::new()),
+            write_format,
         };
         let cache = start.cache;
         let events = Events {
@@ -365,6 +389,9 @@ impl Session {
             session: &session,
             job: None,
         };
+        if let Some(warning) = warning {
+            events.run_warning(&warning).await;
+        }
         let remote = match (cache, start.reporting) {
             (Some(cache), Some(reporting)) if cache.remote_enabled() => {
                 if start.sprite_state.is_some() {
@@ -451,11 +478,52 @@ pub struct Request {
     pub values: Result<(Vec<Value>, Vec<Value>), String>,
 }
 
+/// One lineage of a cache: a format and its partial digest and key.
+#[derive(Clone)]
+struct Lineage {
+    format: key::Format,
+    partial: String,
+    key: String,
+}
+
+/// A cache's keys in every format, from one `key.files` digest, in
+/// [`key::Format::READ_ORDER`].
+#[derive(Clone)]
+struct Keys([Lineage; 2]);
+
+impl Keys {
+    fn new(name: &str, values: &[Value], files: &str, unique: &[Value]) -> Self {
+        Self(key::Format::READ_ORDER.map(|format| {
+            let partial = key::partial(
+                format,
+                name,
+                std::env::consts::OS,
+                std::env::consts::ARCH,
+                values,
+            );
+            let key = key::key(&partial, files, unique);
+            Lineage {
+                format,
+                partial,
+                key,
+            }
+        }))
+    }
+
+    fn of(&self, format: key::Format) -> &Lineage {
+        self.0
+            .iter()
+            .find(|l| l.format == format)
+            .expect("a lineage per format")
+    }
+}
+
 struct Prepared {
     cache: Cache,
-    /// `(partial, key)`, or `None` when the key could not be computed.
-    keys: Option<(String, String)>,
-    hit: bool,
+    /// `None` when the key could not be computed.
+    keys: Option<Keys>,
+    /// The format of the exact key that hit, if one did.
+    hit: Option<key::Format>,
 }
 
 /// The caches of one job after restore, waiting for the job's final status.
@@ -607,17 +675,7 @@ impl Invocation {
                         Ok(key::files_digest(&dir, &files, abort)?)
                     });
                     match digest.await {
-                        Ok(files) => {
-                            let partial = key::partial(
-                                key::Format::Gzip,
-                                &cache.name,
-                                std::env::consts::OS,
-                                std::env::consts::ARCH,
-                                &values,
-                            );
-                            let key = key::key(&partial, &files, &unique);
-                            Some((partial, key))
-                        }
+                        Ok(files) => Some(Keys::new(&cache.name, &values, &files, &unique)),
                         Err(error) => {
                             events
                                 .warning(&format!("hashing key.files failed: {error:#}"))
@@ -642,16 +700,15 @@ impl Invocation {
                 keys = None;
             }
             let (result, tier, bytes, hit) = match &keys {
-                None => ("miss", None, 0, false),
-                Some((partial, key)) => {
+                None => ("miss", None, 0, None),
+                Some(keys) => {
                     let place = Place {
                         workdir,
                         home: home.as_deref(),
                         deadline,
                         cancel,
                     };
-                    self.restore_one(&events, &place, &cache, partial, key)
-                        .await
+                    self.restore_one(&events, &place, &cache, keys).await
                 }
             };
             let duration_ms = started.elapsed().as_millis() as u64;
@@ -683,15 +740,15 @@ impl Invocation {
         }
     }
 
-    /// `(result, tier, bytes, hit)` for one cache.
+    /// `(result, tier, bytes, hit)` for one cache, where `hit` is the
+    /// format of the exact key that hit.
     async fn restore_one(
         &self,
         events: &Events<'_>,
         place: &Place<'_>,
         cache: &Cache,
-        partial: &str,
-        key: &str,
-    ) -> (&'static str, Option<&'static str>, u64, bool) {
+        keys: &Keys,
+    ) -> (&'static str, Option<&'static str>, u64, Option<key::Format>) {
         let (workdir, home) = (place.workdir, place.home);
         {
             // A killed restore may have left the old tree aside, whether or
@@ -731,13 +788,15 @@ impl Invocation {
                 events
                     .warning(&format!("restore failed, so the cache misses: {error:#}"))
                     .await;
-                return ("miss", None, 0, false);
+                return ("miss", None, 0, None);
             }
         };
         if present {
-            return match read_stamp(workdir, &cache.name) {
-                Some(stamp) if stamp == key => ("exact", Some("workdir"), 0, true),
-                _ => ("present", Some("workdir"), 0, false),
+            // A tree stamped with the exact key of either format is exact.
+            let stamp = read_stamp(workdir, &cache.name);
+            return match keys.0.iter().find(|l| stamp.as_deref() == Some(&l.key)) {
+                Some(lineage) => ("exact", Some("workdir"), 0, Some(lineage.format)),
+                None => ("present", Some("workdir"), 0, None),
             };
         }
         let abort = Arc::new(AtomicBool::new(false));
@@ -746,48 +805,53 @@ impl Invocation {
             cache.timeout().as_secs(),
             &abort,
             place.cancel,
-            self.fetch(events, workdir, home, cache, partial, key, &abort),
+            self.fetch(events, workdir, home, cache, keys, &abort),
         )
         .await;
         match fetched {
-            Ok(Some((found, tier, bytes))) => {
+            Ok(Some(Fetched {
+                key: found,
+                format,
+                exact,
+                tier,
+                bytes,
+            })) => {
                 if let Err(error) = write_stamp(workdir, &cache.name, &found) {
                     events
                         .warning(&format!("writing the key stamp failed: {error:#}"))
                         .await;
                 }
-                let exact = found == key;
                 (
                     if exact { "exact" } else { "fallback" },
                     Some(tier),
                     bytes,
-                    exact,
+                    exact.then_some(format),
                 )
             }
-            Ok(None) => ("miss", None, 0, false),
+            Ok(None) => ("miss", None, 0, None),
             Err(error) => {
                 events
                     .warning(&format!("restore failed, so the cache misses: {error:#}"))
                     .await;
-                ("miss", None, 0, false)
+                ("miss", None, 0, None)
             }
         }
     }
 
-    /// Restore in the order exact local, exact remote, fallback local,
-    /// fallback remote. Returns the restored entry's key, its tier and size.
-    #[allow(clippy::too_many_arguments)]
+    /// Restore the first entry found, trying the exact keys and then, with
+    /// `fallback`, the newest entries of each partial digest. Within each
+    /// of those tiers it tries the local store and then the remote store,
+    /// each in [`key::Format::READ_ORDER`]: Zstandard (v2), then gzip (v1).
     async fn fetch(
         &self,
         events: &Events<'_>,
         workdir: &Path,
         home: Option<&Path>,
         cache: &Cache,
-        partial: &str,
-        key: &str,
+        keys: &Keys,
         abort: &Arc<AtomicBool>,
-    ) -> Result<Option<(String, &'static str, u64)>> {
-        let extract = |archive: PathBuf, size: u64, sha256: String| {
+    ) -> Result<Option<Fetched>> {
+        let extract = |archive: PathBuf, format: key::Format, size: u64, sha256: String| {
             let (workdir, home, paths, abort) = (
                 workdir.to_path_buf(),
                 home.map(Path::to_path_buf),
@@ -797,7 +861,7 @@ impl Invocation {
             blocking(move || {
                 archive::extract(
                     &archive,
-                    key::Format::Gzip,
+                    format,
                     size,
                     &sha256,
                     &archive::Declared {
@@ -809,33 +873,51 @@ impl Invocation {
                 )
             })
         };
-        for (exact, local) in [(true, true), (true, false), (false, true), (false, false)] {
+        let mut attempts = Vec::new();
+        for exact in [true, false] {
+            for local in [true, false] {
+                attempts.extend(keys.0.iter().map(|lineage| (exact, local, lineage)));
+            }
+        }
+        for (exact, local, lineage) in attempts {
             if !exact && !cache.fallback {
                 break;
             }
+            let Lineage {
+                format,
+                partial,
+                key,
+            } = lineage;
+            let format = *format;
             if local {
                 let Some(store) = self.store() else { continue };
                 let found = if exact {
-                    store.read(key).map(|r| (key.to_owned(), r))
+                    store.read(format, key).map(|r| (key.to_owned(), r))
                 } else {
                     store
-                        .newest(partial)
-                        .and_then(|(found, _)| store.read(&found).map(|r| (found, r)))
+                        .newest(format, partial)
+                        .and_then(|(found, _)| store.read(format, &found).map(|r| (found, r)))
                 };
                 let Some((found, reading)) = found else {
                     continue;
                 };
                 let (size, sha256) = (reading.meta.size, reading.meta.sha256.clone());
                 let path = reading.path.clone();
-                let result = extract(path, size, sha256).await;
+                let result = extract(path, reading.format, size, sha256).await;
                 drop(reading);
                 if let Err(error) = result {
                     if !error.is::<archive::Aborted>() {
-                        store.remove(&found);
+                        store.remove(format, &found);
                     }
                     return Err(error.context("the local entry is unusable and was removed"));
                 }
-                return Ok(Some((found, "local", size)));
+                return Ok(Some(Fetched {
+                    key: found,
+                    format,
+                    exact,
+                    tier: "local",
+                    bytes: size,
+                }));
             }
             let Some(remote) = &self.session.remote else {
                 continue;
@@ -855,7 +937,7 @@ impl Invocation {
             };
             let result = async {
                 remote.download(&entry, &temp, abort).await?;
-                extract(temp.clone(), entry.size, entry.sha256.clone()).await?;
+                extract(temp.clone(), format, entry.size, entry.sha256.clone()).await?;
                 if let Some(store) = self.store() {
                     let now = local::now_ms();
                     let meta = local::Meta {
@@ -866,7 +948,7 @@ impl Invocation {
                         created_at_ms: now,
                         accessed_at_ms: now,
                     };
-                    if let Err(error) = store.put(&entry.key, &temp, &meta) {
+                    if let Err(error) = store.put(format, &entry.key, &temp, &meta) {
                         events
                             .warning(&format!("keeping the downloaded entry failed: {error:#}"))
                             .await;
@@ -885,10 +967,26 @@ impl Invocation {
                 );
                 let _ = blocking(move || local::Store::open(&store_dir)?.prune(bytes, &keep)).await;
             }
-            return Ok(Some((entry.key, "remote", entry.size)));
+            return Ok(Some(Fetched {
+                key: entry.key,
+                format,
+                exact,
+                tier: "remote",
+                bytes: entry.size,
+            }));
         }
         Ok(None)
     }
+}
+
+/// The entry a restore extracted.
+struct Fetched {
+    key: String,
+    format: key::Format,
+    /// Found by an exact key, not by a partial digest.
+    exact: bool,
+    tier: &'static str,
+    bytes: u64,
 }
 
 impl Pending {
@@ -896,12 +994,14 @@ impl Pending {
     pub fn hits(&self) -> HashMap<String, bool> {
         self.prepared
             .iter()
-            .map(|p| (p.cache.name.clone(), p.hit))
+            .map(|p| (p.cache.name.clone(), p.hit.is_some()))
             .collect()
     }
 
     /// Save each cache after the job ended with `status`, and return the
-    /// final reports. Never fails. Saves run in `slot`, the job's slot.
+    /// final reports. Never fails. A save writes one archive, in the
+    /// session's write format under that format's key; an exact hit in
+    /// either format is not saved (`hit`), so a gzip hit is never repacked. Saves run in `slot`, the job's slot.
     /// With `activity`, each archive is taken while no unit of the run
     /// executes, and taken again when one started meanwhile. While a save
     /// waits for that, it frees its slot, so other jobs can start, and takes
@@ -926,8 +1026,12 @@ impl Pending {
                 Status::Failed => prepared.cache.saves_failed(),
                 _ => false,
             };
+            let write_format = invocation.session.write_format;
             if accepted {
-                if let Some((_, key)) = &prepared.keys {
+                if let Some(keys) = &prepared.keys {
+                    // An exact hit keeps the key it hit; otherwise the tree
+                    // is what a save in the write format archives.
+                    let key = &keys.of(prepared.hit.unwrap_or(write_format)).key;
                     if let Err(error) = write_stamp(&self.workdir, &prepared.cache.name, key) {
                         events
                             .warning(&format!("writing the key stamp failed: {error:#}"))
@@ -937,7 +1041,7 @@ impl Pending {
             }
             let skip = if prepared.keys.is_none() {
                 Some("error")
-            } else if prepared.hit {
+            } else if prepared.hit.is_some() {
                 Some("hit")
             } else if !accepted {
                 Some("not_passed")
@@ -954,7 +1058,12 @@ impl Pending {
                 report.skipped = Some(reason);
                 continue;
             }
-            let (partial, key) = prepared.keys.clone().expect("checked above");
+            let lineage = prepared
+                .keys
+                .as_ref()
+                .expect("checked above")
+                .of(write_format)
+                .clone();
             let started = Instant::now();
             let mut budget = prepared.cache.timeout();
             let saved = loop {
@@ -998,8 +1107,7 @@ impl Pending {
                         &self.workdir,
                         self.home.as_deref(),
                         &prepared.cache,
-                        &partial,
-                        &key,
+                        &lineage,
                         &abort,
                         quiet_at,
                         &self.cancel,
@@ -1059,6 +1167,8 @@ struct SaveOutcome {
 }
 
 impl Invocation {
+    /// Archive and store one cache in `lineage`'s format, unless that
+    /// format's key is already stored locally or remotely (`exists`).
     #[allow(clippy::too_many_arguments)]
     async fn save_one(
         &self,
@@ -1066,18 +1176,26 @@ impl Invocation {
         workdir: &Path,
         home: Option<&Path>,
         cache: &Cache,
-        partial: &str,
-        key: &str,
+        lineage: &Lineage,
         abort: &Arc<AtomicBool>,
         quiet_at: Option<(&dyn Activity, u64)>,
         cancel: &Cancel,
     ) -> Result<SaveOutcome> {
+        let Lineage {
+            format,
+            partial,
+            key,
+        } = lineage;
+        let (format, partial, key) = (*format, partial.as_str(), key.as_str());
         let skipped = |reason| SaveOutcome {
             tiers: Vec::new(),
             bytes: 0,
             skipped: Some((reason, None)),
         };
-        if self.store().is_some_and(|store| store.get(key).is_some()) {
+        if self
+            .store()
+            .is_some_and(|store| store.get(format, key).is_some())
+        {
             return Ok(skipped("exists"));
         }
         if let Some(remote) = &self.session.remote {
@@ -1101,12 +1219,7 @@ impl Invocation {
         // Only the remote store would take it, and it would refuse: skip
         // building an archive that would be thrown away.
         if self.store.is_none() {
-            if let Some(reason) = self
-                .session
-                .remote
-                .as_ref()
-                .and_then(|r| r.refusal(key::Format::Gzip))
-            {
+            if let Some(reason) = self.session.remote.as_ref().and_then(|r| r.refusal(format)) {
                 return Ok(skipped(reason));
             }
         }
@@ -1124,7 +1237,7 @@ impl Invocation {
             .session
             .remote
             .as_ref()
-            .filter(|r| !r.disabled() && r.refusal(key::Format::Gzip).is_none())
+            .filter(|r| !r.disabled() && r.refusal(format).is_none())
             .map(|_| remote::part_bytes());
         let written = {
             let (temp, workdir, home, paths, key, partial, abort) = (
@@ -1144,7 +1257,7 @@ impl Invocation {
                         home: home.as_deref(),
                         paths: &paths,
                     },
-                    key::Format::Gzip,
+                    format,
                     &key,
                     &partial,
                     archive::MAX_ENTRY_BYTES,
@@ -1188,7 +1301,7 @@ impl Invocation {
                     accessed_at_ms: now,
                 };
                 // A concurrent writer of the same key counts as saved.
-                store.put(key, &temp, &meta)?;
+                store.put(format, key, &temp, &meta)?;
                 outcome.tiers.push("local");
             }
             if let Some(remote) = &self.session.remote {
@@ -1197,7 +1310,7 @@ impl Invocation {
                         &cache.name,
                         partial,
                         key,
-                        key::Format::Gzip,
+                        format,
                         &temp,
                         &written,
                         events,
@@ -1356,6 +1469,21 @@ mod tests {
             );
         }
         assert_eq!(normalize_remote("/srv/repo.git"), "srv/repo");
+    }
+
+    #[test]
+    fn the_compression_variable_picks_the_write_format() {
+        use key::Format::{Gzip, Zstd};
+        for (value, expected) in [(None, Gzip), (Some(""), Gzip), (Some("gzip"), Gzip)] {
+            assert_eq!(write_format(value.map(Into::into)), (expected, None));
+        }
+        assert_eq!(write_format(Some("zstd".into())), (Zstd, None));
+        for bad in ["ZSTD", "zstd ", "brotli"] {
+            let (format, warning) = write_format(Some(bad.into()));
+            assert_eq!(format, Gzip);
+            let warning = warning.unwrap();
+            assert!(warning.contains(COMPRESSION_ENV) && warning.contains("zstd"));
+        }
     }
 
     #[test]

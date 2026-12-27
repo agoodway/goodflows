@@ -50,7 +50,11 @@ A cache path that starts with `~/` SHALL name a directory below the home directo
 - **THEN** validation fails before any job runs
 
 ### Requirement: Cache keys
-After the job's condition passes, goodflows SHALL compute a partial digest over the cache format version, the cache name, the operating system, the CPU architecture and the evaluated `key.values` in order. It SHALL compute the key over the partial digest, a digest of the sorted relative paths and contents of the files matching `key.files`, and the evaluated `key.unique`. No matching file is not an error.
+After the job's condition passes, goodflows SHALL compute a partial digest over the cache format version, the cache name, the operating system, the CPU architecture and the evaluated `key.values` in order. It SHALL compute the key over the partial digest, a digest of the sorted relative paths and contents of the files matching `key.files`, and the evaluated `key.unique`. No matching file is not an error. goodflows SHALL compute a partial digest and a key for each archive format, version 1 (gzip) and version 2 (Zstandard), from one digest of the files, so each format is a lineage of its own and an entry of one format is never found under the other's keys.
+
+#### Scenario: Two lineages
+- **WHEN** a cache named `deps` on Linux x86_64 has no `key.values`, `key.files` or `key.unique`
+- **THEN** its version 1 partial digest is `c6885ba2e932baba8e47c0f8d0db63523df28a88a48ad282f56a9a3fff752f74` with key `9f01247cb0590515204404101310f24b9aa38830e3939f889dcf65b8149f18f4`, and its version 2 partial digest is `5d5b6279081a6f7bdf344aa9873a58ae3b947d712f1292767a1a1d221665d1d1` with key `5acb539a28873d844106ed0021e2c5e28113ec9ba0c0609a1b9dcd5020f026f0`
 
 #### Scenario: Lockfile change
 - **WHEN** a file that matches `key.files` changes between two runs
@@ -71,6 +75,21 @@ After the job's condition passes, goodflows SHALL compute a partial digest over 
 - **WHEN** a cache declares `paths = ["~/.cache/ccache"]` and `key.unique = ["env.GITHUB_SHA"]`, and CI runs on a new commit
 - **THEN** the run restores the previous commit's entry as `fallback`, and after the job passes it saves an entry for the new commit
 
+### Requirement: Write format
+`GOODFLOWS_CACHE_COMPRESSION` SHALL choose the format saves write, read once per run: unset, empty or `gzip` writes version 1 gzip archives, and `zstd` writes version 2 Zstandard archives. Any other value SHALL produce one run-level `cache_warning` that names the variable and its accepted values, and saves SHALL write gzip. Restores SHALL read both formats whatever the variable says.
+
+#### Scenario: Default
+- **WHEN** `GOODFLOWS_CACHE_COMPRESSION` is unset and a job saves a cache
+- **THEN** the local store holds a `<key>.tgz` archive under the version 1 key
+
+#### Scenario: Zstandard writes
+- **WHEN** `GOODFLOWS_CACHE_COMPRESSION=zstd` and a job saves a cache
+- **THEN** the local store holds a `<key>.tar.zst` archive under the version 2 key, and a fresh checkout restores it as `exact`
+
+#### Scenario: Unknown value
+- **WHEN** `GOODFLOWS_CACHE_COMPRESSION=brotli` and two jobs save caches
+- **THEN** the run prints one `cache_warning` naming `GOODFLOWS_CACHE_COMPRESSION`, `gzip` and `zstd`, and both caches are saved as gzip
+
 ### Requirement: Bad key values miss
 Each `key.values` and `key.unique` result MUST be a scalar. A value that fails to evaluate or is not a scalar SHALL make that cache miss for the run, with a `cache_warning` event, and the job SHALL still run.
 
@@ -79,11 +98,23 @@ Each `key.values` and `key.unique` result MUST be a scalar. A value that fails t
 - **THEN** goodflows reports a `cache_warning`, skips restore and save for that cache, and runs the job
 
 ### Requirement: Restore order
-After the job's condition passes and before its command or first step starts, when a declared path is missing, goodflows SHALL look up the exact key in the local store, then in the remote store. When `fallback` is true, it SHALL then look up the newest entry with the same partial digest, locally and then remotely. An entry found remotely SHALL also be stored locally when the local store is enabled.
+After the job's condition passes and before its command or first step starts, when a declared path is missing, goodflows SHALL look up the exact keys, in the order local version 2, local version 1, remote version 2, remote version 1. When `fallback` is true, it SHALL then look up the newest entry with each partial digest in the same order. It SHALL restore the first entry found and extract it with that entry's format. One `timeout_secs` bound and the run's cancellation SHALL cover all the lookups together. An entry found remotely SHALL also be stored locally, in its own format, when the local store is enabled. An exact key of either format SHALL count as an exact hit, and an entry found by a partial digest SHALL NOT.
 
 #### Scenario: Exact hit
 - **WHEN** the exact key exists in the local store and `priv/plts` is missing
 - **THEN** the entry is extracted before the command starts, and the run reports `exact` from `local`
+
+#### Scenario: Version 1 exact hit with Zstandard writes
+- **WHEN** `GOODFLOWS_CACHE_COMPRESSION=zstd`, the local store holds only the version 1 entry of the exact key, and `priv/plts` is missing
+- **THEN** the run restores it and reports `exact` from `local`, `caches.plts.hit` is true, the save is skipped with reason `hit`, and no `.tar.zst` archive is written
+
+#### Scenario: Fallback across formats
+- **WHEN** the exact keys miss, and the local store holds a version 2 entry and a newer version 1 entry of the cache's partial digests
+- **THEN** the run restores the version 2 entry and reports `fallback`
+
+#### Scenario: Fallback disabled
+- **WHEN** `fallback = false` and the store holds only an entry with the same partial digest
+- **THEN** the cache reports `miss` and the job builds the tree
 
 #### Scenario: Skipped job
 - **WHEN** a job's condition is false or a dependency did not pass
@@ -105,18 +136,22 @@ goodflows SHALL restore an entry only when at least one declared path is missing
 - **THEN** goodflows restores the fallback entry and reports `fallback`
 
 ### Requirement: Key stamps
-goodflows SHALL record, in the `.goodflows/` state directory, the key each cache's tree was built for, per workdir and cache name. It SHALL set the stamp to the entry's key after a restore, and to the computed key when the job ends with a status that `save` accepts, whether or not an entry is written.
+goodflows SHALL record, in the `.goodflows/` state directory, the key each cache's tree was built for, per workdir and cache name. It SHALL set the stamp to the entry's key after a restore, and, when the job ends with a status that `save` accepts, whether or not an entry is written, to the exact key that hit, or else to the key of the write format.
 
 #### Scenario: Stamp after a passing job
 - **WHEN** a job passes after a miss with `write = false`
 - **THEN** nothing is saved and the stamp holds the computed key
 
 ### Requirement: Present trees report from their stamp
-When every declared path exists, goodflows SHALL report the cache as `exact` with tier `workdir` if its stamp matches the computed key, and as `present` otherwise.
+When every declared path exists, goodflows SHALL report the cache as `exact` with tier `workdir` if its stamp matches the version 1 or the version 2 key, and as `present` otherwise.
 
 #### Scenario: Lockfile unchanged
 - **WHEN** `priv/plts` exists and its stamp matches the key
 - **THEN** the cache reports `exact` from `workdir` and `caches.plts.hit` is true
+
+#### Scenario: Stamp from the other format
+- **WHEN** `GOODFLOWS_CACHE_COMPRESSION=zstd`, `priv/plts` exists, and its stamp holds the version 1 key
+- **THEN** the cache reports `exact` from `workdir` and nothing is saved
 
 #### Scenario: Lockfile changed
 - **WHEN** `priv/plts` exists and `mix.lock` changed since the stamp was written
@@ -141,7 +176,7 @@ Expressions in a job's step conditions and `outputs` SHALL be able to read `cach
 - **THEN** validation fails, because the condition runs before the restore
 
 ### Requirement: When a cache is saved
-goodflows SHALL save a cache only when it was not an exact hit, its exact key is not already stored, writes are enabled, and the job's status matches `save`. With `save = "passed"` that status is `passed`. With `save = "always"` it is `passed` or `failed`. A job that timed out, was cancelled or was skipped MUST NOT save.
+goodflows SHALL save a cache only when it was not an exact hit in either format, the write format's exact key is not already stored locally or remotely, writes are enabled, and the job's status matches `save`. A save SHALL write one archive, in the write format under that format's key and partial digest, so an exact hit on a version 1 entry is never repacked. With `save = "passed"` that status is `passed`. With `save = "always"` it is `passed` or `failed`. A job that timed out, was cancelled or was skipped MUST NOT save.
 
 #### Scenario: Passing job after a miss
 - **WHEN** the exact key missed and the job passed
@@ -182,7 +217,7 @@ A failure to look up, download, verify, restore, archive or save a cache MUST NO
 - **THEN** the job keeps its `passed` status and the run exits 0
 
 ### Requirement: Saved archives are safe
-A cache archive SHALL be a gzip tar holding only the declared paths. Saving MUST refuse special files, and symlinks that point outside the workdir for a workdir path or outside the declared directory for a `~/` path. An archive larger than 5,000,000,000 bytes compressed SHALL NOT be saved, and SHALL be reported as `cache_save_skipped` with reason `too_large`.
+A cache archive SHALL be a tar, compressed with gzip (version 1) or Zstandard (version 2), holding only the declared paths. Saving MUST refuse special files, and symlinks that point outside the workdir for a workdir path or outside the declared directory for a `~/` path. An archive larger than 5,000,000,000 bytes compressed SHALL NOT be saved, and SHALL be reported as `cache_save_skipped` with reason `too_large`.
 
 #### Scenario: Oversized cache
 - **WHEN** the archived paths exceed 5,000,000,000 bytes compressed
@@ -206,8 +241,15 @@ Unless `[cache] local = false`, goodflows SHALL keep a private (0700) local stor
 - **WHEN** `[cache] local = false` and the remote store is configured
 - **THEN** goodflows restores from and saves to the remote store only, and writes nothing under the user's cache directory
 
+### Requirement: Local store layout
+The local store SHALL hold each entry as an archive named for its key and format, `<key>.tgz` for version 1 and `<key>.tar.zst` for version 2, with a `<key>.meta` JSON sidecar of the same schema for both formats, so an older goodflows still reads the version 1 entries a newer one writes. Listing, pruning, removal of stale archives without a sidecar, and reader locks SHALL cover both formats.
+
+#### Scenario: Mixed store
+- **WHEN** the local store holds `.tgz` and `.tar.zst` entries
+- **THEN** each restores only under its own format's keys, and both count toward `local_bytes`
+
 ### Requirement: Local store size
-goodflows SHALL keep the local store under `[cache] local_bytes` (default 5 GiB) by deleting the least recently used entries after saves. It MUST NOT delete an entry that a running job is reading.
+goodflows SHALL keep the local store under `[cache] local_bytes` (default 5 GiB) by deleting the least recently used entries of either format after saves. It MUST NOT delete an entry that a running job is reading.
 
 #### Scenario: Store over its cap
 - **WHEN** a save brings the store over `local_bytes`

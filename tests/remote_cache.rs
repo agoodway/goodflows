@@ -631,13 +631,13 @@ fn a_saved_entry_restores_on_another_machine_without_authorization_on_presigned_
     // The remote hit is kept in the local store.
     assert_eq!(machine.entries().len(), 1);
     // Lookups send the branch scope; the server fell back to main.
-    // The seed run made three lookups: exact, fallback and the save's check.
+    // The seed run made five lookups: exact and fallback for each format,
+    // and the save's check. This run looked up the exact v2 key, then v1.
     let lookups = fake.lookups();
-    assert_eq!(lookups.len(), 4);
-    assert_eq!(
-        lookups[3].1.get("scope").map(String::as_str),
-        Some("feat-x")
-    );
+    assert_eq!(lookups.len(), 7);
+    for (_, query) in &lookups[5..] {
+        assert_eq!(query.get("scope").map(String::as_str), Some("feat-x"));
+    }
     for request in fake.requests() {
         let presigned = request.path.starts_with("/objects/");
         assert_eq!(

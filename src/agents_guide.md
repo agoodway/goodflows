@@ -674,13 +674,18 @@ Cache events never change a job's status or the exit code:
 - `cache_restored`: `job`, `partition`, `cache`, `result` (`exact`,
   `fallback`, `present` or `miss`), `tier` (`local`, `remote`, `workdir` or
   null), `bytes` and `duration_ms`. A `present` or `miss` result means the job
-  rebuilt or reused what was already in the tree.
+  rebuilt or reused what was already in the tree. An exact key of either
+  archive format (gzip or Zstandard) is `exact`.
 - `cache_saved` with `tiers`, or `cache_save_skipped` with `reason` (`hit`,
   `exists`, `not_passed`, `read_only`, `no_scope`, `too_large`, `quota` or
   `error`).
 - `cache_warning` with `message`: a restore or save failed and the job ran as
   on a miss. `cache_remote_unavailable` with `reason`: the run uses only the
   local store.
+
+Saves write gzip archives; `GOODFLOWS_CACHE_COMPRESSION=zstd` writes
+Zstandard instead, and any value other than empty, `gzip` or `zstd` prints
+one `cache_warning` and keeps gzip. Restores read both formats.
 
 The `run_status` event from `status`, `cancel`, and a `wait` that timed out
 has `state` (`running`, `finished` or `lost`), `exit_code` once finished,
