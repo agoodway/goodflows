@@ -27,11 +27,12 @@ Preconditions:
 ```bash
 export GOODFLOWS_WEB_DIR=/path/to/goodflows_web
 eval "$($C launch)"     # exports RUN_ID, GF_URL, GF_RUN_DIR, GF_CHECKOUT
+eval "$($C launch --scenarios goodflows/changes/<id>/qa-scenarios.md)"   # a run that grades a scenario set
 ```
 
 Launch does this:
 
-1. Creates `.verify/goodflows-cli/$RUN_ID/` with `run.md`, and adds `/.verify/` to `.gitignore` when it is missing.
+1. Creates `.verify/goodflows-cli/$RUN_ID/` with `run.md`, and adds `/.verify/` to `.gitignore` when it is missing. With `--scenarios <file>`, it copies the set byte for byte to `scenarios.md` and records the commit, branch, clean or dirty tree and changed files before it builds, so the run can be uploaded (see [Grading a scenario set](#grading-a-scenario-set)).
 2. Runs `cargo build`; the binary is `target/debug/goodflows`.
 3. Starts versitygw 1.11.0 (downloaded once to `~/.cache/verify-goodflows-cli/` and checked against its SHA-256) on a free port in 4500–4599, with a `verify-artifacts` bucket on local disk, and exports `CACHE_S3_*` so the server stores verify-run evidence there. moto does not return `x-amz-checksum-sha256` on HEAD, which goodflows_web checks before committing a run, and MinIO no longer publishes binaries.
 4. Runs goodflows_web's `control-goodflows launch`. A cold Phoenix compile takes minutes; it waits up to 180 s once compiled.
@@ -136,7 +137,25 @@ $C record cr-create "cr open --claims (cr: null)" pass cli/open.stdout api/cr-1.
 $C finish pass "one-line summary"      # or fail / partial
 ```
 
-`record` refuses an artifact that is missing or empty. List only non-empty files as evidence in a scenario run's `run.md` too: `goodflows cr validate` refuses an empty evidence file, so `cr runs upload` would be refused as well.
+`record` refuses an artifact that is missing or empty, and files each sub-feature under the feature file whose `Sub-features` section lists it, since goodflows knows features by their file name. An id no feature file lists is refused; record the gap with `$C drift "<text>"`.
+
+### Grading a scenario set
+
+A run launched with `--scenarios <file>` is the verify skill's run mode: gf-change-build's QA check and ship drive a change's intent set this way, and the folder is what `goodflows cr runs upload` sends.
+
+```bash
+eval "$($C launch --scenarios goodflows/changes/add-login/qa-scenarios.md)"
+# drive scenario 1 with $C cli / $C api, then:
+$C result 1 passed cli/s1-sync.stdout api/s1-index.json
+$C result 2 failed --step 3 --reason "Expected exit 1, saw exit 0" cli/s2-sync.exit
+$C result 4 not_run --reason "Needs a second machine"
+$C finish pass "all Must scenarios passed"
+goodflows cr runs upload "$GF_RUN_DIR"
+```
+
+- `result <id> <passed|failed|not_run> [--step N] [--reason TEXT] [evidence...]` records one scenario. Evidence paths are relative to the run folder and must be non-empty. The last result for an id wins, and a scenario of the set with no result is written `not_run`.
+- `finish` writes `run.md`'s `verify-run-notes/1` front matter from the launch facts, the results, the recorded features and the drift, above the Markdown index, then runs this checkout's `goodflows cr validate` on the folder and fails when it refuses. A second `finish` replaces what the first wrote. It refuses a result whose id is not in the set.
+- Launch from a clean tree at the commit under test: a dirty run is stored but never counts as evidence. Never edit `scenarios.md` or `run.md` by hand.
 
 Proof standards:
 

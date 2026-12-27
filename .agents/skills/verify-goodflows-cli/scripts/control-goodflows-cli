@@ -4,7 +4,7 @@
 # GoodFlows Web server (goodflows_web's own verify-goodflows launch) with a
 # throwaway project, key and scratch git checkout. See ../SKILL.md.
 #
-#   eval "$(control-goodflows-cli launch)"   # exports RUN_ID, GF_URL, GF_RUN_DIR, GF_CHECKOUT
+#   eval "$(control-goodflows-cli launch [--scenarios <set file>])"   # exports RUN_ID, GF_URL, GF_RUN_DIR, GF_CHECKOUT
 #   control-goodflows-cli doctor
 #   control-goodflows-cli cli <name> <goodflows args...>   # in the scratch checkout
 #   control-goodflows-cli git <git args...>               # in the scratch checkout
@@ -21,7 +21,9 @@
 #   control-goodflows-cli session expect <state>|run:<run> <label> <jq filter>
 #   control-goodflows-cli session url run|old-server|dead | binary current|<rev> | begin|end <scenario>
 #   control-goodflows-cli record <feature-id> <entry-point> <pass|fail> <artifact>...
-#   control-goodflows-cli finish <pass|fail|partial> [note]
+#   control-goodflows-cli result <scenario-id> <passed|failed|not_run> [--step N] [--reason TEXT] [evidence...]
+#   control-goodflows-cli drift <text>
+#   control-goodflows-cli finish <pass|fail|partial> [note]   # writes run.md's verify-run-notes/1 front matter
 #   control-goodflows-cli cleanup
 #
 # GOODFLOWS_WEB_DIR names a goodflows_web checkout whose .agents/setup has run
@@ -108,17 +110,38 @@ cmd_launch() {
   web_dir=$(cd "$web_dir" && pwd)
   command -v jq >/dev/null || die "jq is not installed"
 
-  local stamp sha run_id
+  # A scenario set to grade, such as a change's qa-scenarios.md. goodflows
+  # uploads only runs that graded a set.
+  local set_file="" set_path=""
+  while [[ $# -gt 0 ]]; do
+    case $1 in
+      --scenarios) set_file=${2:?--scenarios needs a file}; shift 2 ;;
+      *) die "launch takes --scenarios <file>, not '$1'" ;;
+    esac
+  done
+  if [[ -n $set_file ]]; then
+    [[ -f $set_file ]] || die "scenario set $set_file does not exist; pass the path of a qa-scenarios/2 file"
+    set_file=$(realpath "$set_file")
+    set_path=$(realpath --relative-to="$repo" "$set_file")
+  fi
+
+  local stamp sha run_id started_at
   stamp=$(date -u +%Y%m%dT%H%M%SZ)
+  started_at=$(date -u +%Y-%m-%dT%H:%M:%SZ)
   sha=$(git -C "$repo" rev-parse HEAD)
   run_id="$stamp-${sha:0:7}"
   run_dir="$evidence_root/$run_id"
-  mkdir -p "$run_dir"
+  mkdir -p "$run_dir/notes"
   grep -qxF '/.verify/' "$repo/.gitignore" 2>/dev/null || printf '/.verify/\n' >>"$repo/.gitignore"
+  # The run's copy of the set, byte for byte: its SHA-256 is the set digest.
+  [[ -n $set_file ]] && cp "$set_file" "$run_dir/scenarios.md"
 
-  local porcelain tree
+  local porcelain tree branch
   porcelain=$(git -C "$repo" status --porcelain -- . ':!.verify' ':!.gitignore')
   if [[ -z $porcelain ]]; then tree=clean; else tree=dirty; fi
+  # The changed paths, the new name for a rename, for the front matter.
+  [[ -n $porcelain ]] && printf '%s\n' "$porcelain" | cut -c4- | sed 's/.* -> //' >"$run_dir/notes/changed-files"
+  branch=$(git -C "$repo" branch --show-current || true)
 
   echo "control-goodflows-cli: building the CLI" >&2
   (cd "$repo" && cargo build --quiet) >"$run_dir/cargo-build.log" 2>&1 ||
@@ -204,18 +227,21 @@ GF_S3_DIR=$s3_dir
 GF_S3_URL=http://127.0.0.1:$s3_port
 GOODFLOWS_API_KEY=$key
 ENV
+  printf 'GF_BRANCH=%q\nGF_DIRTY=%s\nGF_STARTED_AT=%s\nGF_SET_PATH=%q\n' \
+    "$branch" "$([[ $tree == dirty ]] && echo true || echo false)" "$started_at" "$set_path" >>"$run_dir/instance.env"
   chmod 600 "$run_dir/instance.env"
   {
     echo "# goodflows CLI verification run $run_id"
     echo
     echo "- Commit: \`$sha\`"
-    echo "- Branch: \`$(git -C "$repo" branch --show-current || true)\`"
+    echo "- Branch: \`$branch\`"
     echo "- Working tree: $tree"
     if [[ $tree == dirty ]]; then
       echo "- Changed files:"
       printf '%s\n' "$porcelain" | sed 's/^/  - `/; s/$/`/'
     fi
-    echo "- Started: $(date -u +%Y-%m-%dT%H:%M:%SZ)"
+    echo "- Started: $started_at"
+    [[ -n $set_path ]] && echo "- Scenario set: \`$set_path\` (copied as \`scenarios.md\`)"
     echo "- Server: $web_url, goodflows_web \`$(git -C "$web_dir" rev-parse HEAD)\` (evidence in \`$web_run_dir\`)"
     echo "- Project: \`$project\`; scratch checkout \`$checkout\` on \`feat/verify\`"
     echo "- Evidence storage: versitygw $vgw_version at http://127.0.0.1:$s3_port, bucket \`verify-artifacts\` in \`$s3_dir/data\`"
@@ -377,12 +403,128 @@ cmd_record() {
   for artifact in "$@"; do
     [[ -s "$run_dir/$artifact" ]] || die "artifact $artifact is missing or empty in $run_dir; an empty capture is not evidence, so record a file that shows the result"
   done
-  echo "| \`$feature\` | $entry | $result | $(printf '`%s` ' "$@")|" >>"$run_dir/run.md"
+  local row="| \`$feature\` | $entry | $result | $(printf '`%s` ' "$@")|"
+  case $result in pass) result=passed ;; fail) result=failed ;; *) die "result must be pass or fail" ;; esac
+  # goodflows knows features by their file name in features/, so a
+  # sub-feature counts toward the file whose Sub-features section lists it.
+  local id=$feature map="$repo/.agents/skills/verify-goodflows-cli/features" file
+  if [[ ! -f "$map/$feature.md" ]]; then
+    id=""
+    for file in "$map"/*.md; do
+      awk -v sub_id="$feature" '/^## /{on = ($0 == "## Sub-features")}
+        on && (index($0, "- `" sub_id "` ") == 1 || index($0, "- " sub_id ":") == 1) {found = 1} END {exit !found}' "$file" &&
+        id=$(basename "$file" .md)
+    done
+    [[ -n $id ]] || die "$feature is neither a feature nor a sub-feature in $map; record the gap with: drift <text>"
+  fi
+  jq -nc --arg id "$id" --arg entry "$entry" --arg result "$result" \
+    '{id: $id, entry_point: $entry, result: $result}' >>"$run_dir/notes/features.jsonl"
+  echo "$row" >>"$run_dir/run.md"
+}
+
+cmd_result() {
+  load_run
+  [[ -f "$run_dir/scenarios.md" ]] || die "this run graded no scenario set; launch with --scenarios <file>"
+  [[ $# -ge 2 ]] || die "usage: result <scenario-id> <passed|failed|not_run> [--step N] [--reason TEXT] [evidence...]"
+  local id=$1 result=$2 step="" reason=""
+  shift 2
+  [[ $result =~ ^(passed|failed|not_run)$ ]] || die "result must be passed, failed, or not_run"
+  grep -qE "^####? $(printf '%s' "$id" | sed 's/[.]/\\./g')\. " "$run_dir/scenarios.md" ||
+    die "scenario $id is not in the set; use an id from the ### <id>. headings of $run_dir/scenarios.md"
+  while [[ ${1:-} == --step || ${1:-} == --reason ]]; do
+    if [[ $1 == --step ]]; then step=${2:?--step needs a step number}; else reason=${2:?--reason needs text}; fi
+    shift 2
+  done
+  local file
+  for file in "$@"; do
+    [[ -s "$run_dir/$file" ]] || die "evidence $file is missing or empty in $run_dir; an empty capture is not evidence, so name a file that shows the result"
+  done
+  jq -nc --arg id "$id" --arg result "$result" --arg step "$step" --arg reason "$reason" \
+    '{id: $id, result: $result, failed_step: (if $step == "" then null else $step end), reason: (if $reason == "" then null else $reason end), evidence: $ARGS.positional}' \
+    --args "$@" >>"$run_dir/notes/results.jsonl"
+}
+
+cmd_drift() {
+  load_run
+  jq -nc --arg text "${1:?usage: drift <text>}" '$text' >>"$run_dir/notes/drift.jsonl"
+}
+
+# The verify-run-notes/1 front matter that `goodflows cr runs upload` reads,
+# built from what launch, record, result, and drift wrote under notes/.
+front_matter() {
+  local set_ids=()
+  if [[ -f "$run_dir/scenarios.md" ]]; then
+    # Scenario IDs from the set's `### <id>. ` (or `#### <id>. `) headings under
+    # `## Scenarios`, which goodflows requires to match its front matter.
+    mapfile -t set_ids < <(awk '/^## /{on = ($0 == "## Scenarios")} on && /^####? [A-Za-z0-9][A-Za-z0-9._-]*\. /{sub(/^####? /, ""); sub(/\. .*/, ""); print}' "$run_dir/scenarios.md")
+  fi
+  jq -nr \
+    --arg commit "$GF_SHA" --arg branch "${GF_BRANCH:-}" --argjson dirty "${GF_DIRTY:-false}" \
+    --arg started "${GF_STARTED_AT:?this run was launched before run notes existed; launch again}" \
+    --arg finished "$(date -u +%Y-%m-%dT%H:%M:%SZ)" \
+    --arg set_path "${GF_SET_PATH:-}" \
+    --arg sha256 "$([[ -f "$run_dir/scenarios.md" ]] && sha256sum "$run_dir/scenarios.md" | cut -d' ' -f1)" \
+    --rawfile changed <(cat "$run_dir/notes/changed-files" 2>/dev/null) \
+    --slurpfile results <(cat "$run_dir/notes/results.jsonl" 2>/dev/null) \
+    --slurpfile features <(cat "$run_dir/notes/features.jsonl" 2>/dev/null) \
+    --slurpfile drift <(cat "$run_dir/notes/drift.jsonl" 2>/dev/null) \
+    --args '
+    def q: tojson;
+    def nq: if . == null then "null" else tojson end;
+    def idv: if test("^[1-9][0-9]*$") then . else tojson end;
+    def list(f): if length == 0 then " []" else map("\n" + f) | join("") end;
+    # The last result recorded for each scenario wins; a scenario of the set
+    # with none is not_run.
+    ($results | map({key: .id, value: .}) | from_entries) as $by_id
+    | ($ARGS.positional | map($by_id[.] // {id: ., result: "not_run", failed_step: null, reason: "Not driven in this run", evidence: []})) as $all
+    # One entry per feature: failed when any of its drives failed.
+    | ($features | group_by(.id) | map({id: .[0].id, entry_point: (map(.entry_point) | unique | join("; ")),
+        result: (if any(.result == "failed") then "failed" else "passed" end)})) as $feats
+    | "---",
+      "format: \"verify-run-notes/1\"",
+      (if $set_path != "" then "set:\n  path: \($set_path | q)\n  sha256: \($sha256 | q)" else empty end),
+      "commit: \($commit | q)",
+      "branch: \(if $branch == "" then "null" else ($branch | q) end)",
+      "dirty: \($dirty)",
+      "changed_files:\($changed | split("\n") | map(select(. != "")) | list("  - \(q)"))",
+      "started_at: \($started | q)",
+      "finished_at: \($finished | q)",
+      "results:\($all | list("  - id: \(.id | idv)\n    result: \(.result)\n    failed_step: \(.failed_step | nq)\n    reason: \(.reason | nq)\n    evidence:\(.evidence | list("      - \(q)"))"))",
+      "features:\($feats | list("  - id: \(.id | q)\n    entry_point: \(.entry_point | q)\n    result: \(.result)"))",
+      "drift:\($drift | list("  - \(q)"))",
+      "---"
+    ' "${set_ids[@]}"
 }
 
 cmd_finish() {
   load_run
-  { echo; echo "## Outcome"; echo; echo "- Finished: $(date -u +%Y-%m-%dT%H:%M:%SZ)"; echo "- Outcome: ${1:?pass, fail, or partial}${2:+ — $2}"; } >>"$run_dir/run.md"
+  local outcome=${1:?pass, fail, or partial}
+  if [[ -f "$run_dir/scenarios.md" && -f "$run_dir/notes/results.jsonl" ]]; then
+    local unknown
+    unknown=$(jq -r .id "$run_dir/notes/results.jsonl" | while read -r id; do
+      grep -qE "^####? $(printf '%s' "$id" | sed 's/[.]/\\./g')\. " "$run_dir/scenarios.md" || echo "$id"
+    done)
+    [[ -z $unknown ]] || die "results name scenarios the set does not have: $(echo $unknown)"
+  fi
+  local body
+  # A second finish replaces the front matter and the outcome the first one wrote.
+  body=$(awk '
+    NR == 1 && $0 == "---" {fm = 1; next}
+    fm {if ($0 == "---") fm = 0; next}
+    $0 == "## Outcome" {out = 1; next}
+    out && /^## / {out = 0}
+    out && (/^- (Finished|Outcome):/ || $0 == "") {next}
+    {out = 0; print}' "$run_dir/run.md" | cat -s)
+  { front_matter
+    printf '%s\n' "$body"
+    echo; echo "## Outcome"; echo; echo "- Finished: $(date -u +%Y-%m-%dT%H:%M:%SZ)"; echo "- Outcome: $outcome${2:+ — $2}"
+  } >"$run_dir/run.md.new"
+  mv "$run_dir/run.md.new" "$run_dir/run.md"
+  if [[ -f "$run_dir/scenarios.md" ]]; then
+    "$binary" cr validate "$run_dir" || die "$run_dir does not validate; fix what it lists and finish again"
+  else
+    echo "control-goodflows-cli: no scenario set, so this run is local evidence only and cannot be uploaded" >&2
+  fi
 }
 
 cmd_cleanup() {
@@ -741,7 +883,7 @@ cmd_session() {
 command=${1:-}
 shift || true
 case $command in
-  launch | doctor | cli | git | api | key | session | record | finish | cleanup) "cmd_$command" "$@" ;;
+  launch | doctor | cli | git | api | key | session | record | result | drift | finish | cleanup) "cmd_$command" "$@" ;;
   old-server | old-cli) "cmd_${command//-/_}" "$@" ;;
-  *) sed -n '2,28p' "${BASH_SOURCE[0]}" | sed 's/^# \{0,1\}//'; exit 2 ;;
+  *) sed -n '2,30p' "${BASH_SOURCE[0]}" | sed 's/^# \{0,1\}//'; exit 2 ;;
 esac

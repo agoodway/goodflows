@@ -23,7 +23,7 @@ This directory is the maintained source for verifying the goodflows CLI's server
 
 - CLI proof is the saved command, stdout, stderr and exit code.
 - Every mutation also needs a second view: an `api` read of the stored record, a file in the checkout, or `git ls-remote`.
-- Record each driven sub-feature with `$C record <id> "<entry point>" <pass|fail> <artifacts...>`, then run `$C finish`.
+- Record each driven sub-feature with `$C record <id> "<entry point>" <pass|fail> <artifacts...>`; in a run launched with `--scenarios <file>`, also record each scenario with `$C result <id> <passed|failed|not_run> [evidence...]`. Then run `$C finish`, which writes the `verify-run-notes/1` front matter and validates the folder.
 - When the server refuses a request, record `fail` with the CLI's message and the matching line from the server log in goodflows_web's run folder. Do not change the recipe's files to get past it.
 - Report an unreachable path with the attempted command and the unmet precondition. Do not report a skipped entry point as verified through another path.
 
