@@ -872,11 +872,6 @@ fn a_stale_aside_is_removed_before_the_job_runs() {
 
 const ZSTD: &[(&str, &str)] = &[("GOODFLOWS_CACHE_COMPRESSION", "zstd")];
 
-/// The file name of an archive, without its directory.
-fn file_name(path: &Path) -> &str {
-    path.file_name().unwrap().to_str().unwrap()
-}
-
 #[test]
 fn an_unknown_compression_warns_once_and_saves_gzip() {
     let env = Env::new();
@@ -933,7 +928,10 @@ fn by_default_a_save_writes_a_version_1_gzip_entry() {
     assert_eq!(of_type(&output, "cache_saved").len(), 1);
     let entries = env.entries();
     assert_eq!(entries.len(), 1);
-    assert_eq!(file_name(&entries[0]), format!("{V1_KEY}.tgz"));
+    assert_eq!(
+        entries[0].file_name().unwrap().to_str().unwrap(),
+        format!("{V1_KEY}.tgz")
+    );
     assert!(env.archives(".tar.zst").is_empty());
     let sidecar: Value =
         serde_json::from_str(&std::fs::read_to_string(entries[0].with_extension("meta")).unwrap())
