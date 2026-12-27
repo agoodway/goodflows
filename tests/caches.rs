@@ -49,9 +49,11 @@ impl Env {
         self.run_in(p, &self.home, args, &[])
     }
 
-    /// Every stored gzip archive in every project store.
+    /// Every stored archive, of either format, in every project store.
     fn entries(&self) -> Vec<PathBuf> {
-        self.archives(".tgz")
+        let mut entries = self.archives(".tgz");
+        entries.extend(self.archives(".tar.zst"));
+        entries
     }
 
     /// Every stored archive whose name ends with `suffix`.
@@ -406,16 +408,17 @@ paths = ["deps"]
 
 /// The paths an entry holds, sorted, without the header.
 fn archived(entry: &Path) -> Vec<String> {
-    let output = std::process::Command::new("tar")
-        .arg("tzf")
-        .arg(entry)
-        .output()
-        .unwrap();
-    assert!(output.status.success(), "{}", stderr(&output));
-    let mut names: Vec<_> = stdout(&output)
-        .lines()
-        .filter(|l| l.starts_with("workdir/"))
-        .map(str::to_owned)
+    let file = std::fs::File::open(entry).unwrap();
+    let decoded: Box<dyn std::io::Read> = if entry.to_string_lossy().ends_with(".tar.zst") {
+        Box::new(zstd::stream::read::Decoder::new(file).unwrap())
+    } else {
+        Box::new(flate2::read::GzDecoder::new(file))
+    };
+    let mut names: Vec<_> = tar::Archive::new(decoded)
+        .entries()
+        .unwrap()
+        .map(|e| e.unwrap().path().unwrap().to_string_lossy().into_owned())
+        .filter(|name| name.starts_with("workdir/"))
         .collect();
     names.sort();
     names
@@ -871,6 +874,8 @@ fn a_stale_aside_is_removed_before_the_job_runs() {
 }
 
 const ZSTD: &[(&str, &str)] = &[("GOODFLOWS_CACHE_COMPRESSION", "zstd")];
+/// The rollback override for servers that do not accept Zstandard.
+const GZIP: &[(&str, &str)] = &[("GOODFLOWS_CACHE_COMPRESSION", "gzip")];
 
 #[test]
 fn an_unknown_compression_warns_once_and_saves_gzip() {
@@ -919,25 +924,34 @@ const V1_KEY: &str = "9f01247cb0590515204404101310f24b9aa38830e3939f889dcf65b814
 const V2_KEY: &str = "5acb539a28873d844106ed0021e2c5e28113ec9ba0c0609a1b9dcd5020f026f0";
 
 #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+const V2_PARTIAL: &str = "5d5b6279081a6f7bdf344aa9873a58ae3b947d712f1292767a1a1d221665d1d1";
+
+/// By default a save writes the version 2 Zstandard entry; the gzip
+/// override writes the version 1 entry that older goodflows releases read.
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
 #[test]
-fn by_default_a_save_writes_a_version_1_gzip_entry() {
-    let env = Env::new();
-    let p = checkout(GOLDEN, "https://example.com/org/golden");
-    let output = env.run(&p, &["--json"]);
-    success(&output);
-    assert_eq!(of_type(&output, "cache_saved").len(), 1);
-    let entries = env.entries();
-    assert_eq!(entries.len(), 1);
-    assert_eq!(
-        entries[0].file_name().unwrap().to_str().unwrap(),
-        format!("{V1_KEY}.tgz")
-    );
-    assert!(env.archives(".tar.zst").is_empty());
-    let sidecar: Value =
-        serde_json::from_str(&std::fs::read_to_string(entries[0].with_extension("meta")).unwrap())
-            .unwrap();
-    assert_eq!(sidecar["partial"], V1_PARTIAL);
-    assert_eq!(p.read(".goodflows/cache-stamps/deps").trim(), V1_KEY);
+fn a_save_writes_zstd_by_default_and_gzip_with_the_override() {
+    for (vars, key, partial, suffix, other) in [
+        (&[][..], V2_KEY, V2_PARTIAL, "tar.zst", ".tgz"),
+        (GZIP, V1_KEY, V1_PARTIAL, "tgz", ".tar.zst"),
+    ] {
+        let env = Env::new();
+        let p = checkout(GOLDEN, "https://example.com/org/golden");
+        let output = env.run_in(&p, &env.home, &["--json"], vars);
+        success(&output);
+        assert_eq!(of_type(&output, "cache_saved").len(), 1, "{suffix}");
+        let entries = env.entries();
+        assert_eq!(entries.len(), 1, "{suffix}");
+        assert_eq!(
+            entries[0].file_name().unwrap().to_str().unwrap(),
+            format!("{key}.{suffix}")
+        );
+        assert!(env.archives(other).is_empty(), "{suffix}");
+        let meta = entries[0].parent().unwrap().join(format!("{key}.meta"));
+        let sidecar: Value = serde_json::from_str(&std::fs::read_to_string(meta).unwrap()).unwrap();
+        assert_eq!(sidecar["partial"], partial);
+        assert_eq!(p.read(".goodflows/cache-stamps/deps").trim(), key);
+    }
 }
 
 #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
@@ -947,7 +961,7 @@ fn a_tree_stamped_with_either_formats_key_is_exact() {
     let p = checkout(GOLDEN, "https://example.com/org/stamps");
     std::fs::create_dir(p.dir.join("deps")).unwrap();
     std::fs::create_dir_all(p.dir.join(".goodflows/cache-stamps")).unwrap();
-    for (stamp, vars) in [(V2_KEY, &[][..]), (V1_KEY, ZSTD)] {
+    for (stamp, vars) in [(V2_KEY, GZIP), (V1_KEY, &[][..])] {
         std::fs::write(
             p.dir.join(".goodflows/cache-stamps/deps"),
             format!("{stamp}\n"),
@@ -972,8 +986,8 @@ fn a_stamp_with_the_version_1_key_is_exact_with_zstd_writes() {
     let env = Env::new();
     let p = checkout(DEPS, "https://example.com/org/v1-stamp");
     std::fs::write(p.dir.join("mix.lock"), "v1").unwrap();
-    success(&env.run(&p, &[]));
-    let output = env.run_in(&p, &env.home, &["--json"], ZSTD);
+    success(&env.run_in(&p, &env.home, &[], GZIP));
+    let output = env.run(&p, &["--json"]);
     success(&output);
     assert_eq!(result_of(&restored(&output)), ("exact", json!("workdir")));
     assert_eq!(of_type(&output, "cache_save_skipped")[0]["reason"], "hit");
@@ -985,11 +999,11 @@ fn a_version_1_entry_restores_exact_with_zstd_writes_and_is_not_repacked() {
     let env = Env::new();
     let a = checkout(DEPS, "https://example.com/org/v1-hit");
     std::fs::write(a.dir.join("mix.lock"), "v1").unwrap();
-    success(&env.run(&a, &[]));
-    assert_eq!(env.entries().len(), 1);
+    success(&env.run_in(&a, &env.home, &[], GZIP));
+    assert_eq!(env.archives(".tgz").len(), 1);
     let b = checkout(DEPS, "https://example.com/org/v1-hit");
     std::fs::write(b.dir.join("mix.lock"), "v1").unwrap();
-    let output = env.run_in(&b, &env.home, &["--json"], ZSTD);
+    let output = env.run(&b, &["--json"]);
     success(&output);
     assert_eq!(result_of(&restored(&output)), ("exact", json!("local")));
     assert_eq!(b.read("deps/built"), "v1");
@@ -1014,7 +1028,6 @@ fn without_fallback_a_partial_entry_misses() {
     assert_eq!(b.read("deps/built"), "v2");
 }
 
-// Needs the Zstandard codec in src/cache/archive.rs.
 #[test]
 fn a_zstd_save_writes_a_version_2_entry_that_a_fresh_checkout_restores() {
     let env = Env::new();
@@ -1029,7 +1042,7 @@ fn a_zstd_save_writes_a_version_2_entry_that_a_fresh_checkout_restores() {
         stdout(&output)
     );
     assert_eq!(env.archives(".tar.zst").len(), 1);
-    assert!(env.entries().is_empty(), "no gzip entry");
+    assert!(env.archives(".tgz").is_empty(), "no gzip entry");
     let b = checkout(DEPS, "https://example.com/org/zstd");
     std::fs::write(b.dir.join("mix.lock"), "v1").unwrap();
     let output = env.run_in(&b, &env.home, &["--json"], ZSTD);
@@ -1037,15 +1050,14 @@ fn a_zstd_save_writes_a_version_2_entry_that_a_fresh_checkout_restores() {
     assert_eq!(result_of(&restored(&output)), ("exact", json!("local")));
     assert_eq!(b.read("deps/built"), "v1");
     assert_eq!(of_type(&output, "cache_save_skipped")[0]["reason"], "hit");
-    // A gzip run reads the Zstandard entry too.
+    // A run with the gzip override reads the Zstandard entry too.
     let c = checkout(DEPS, "https://example.com/org/zstd");
     std::fs::write(c.dir.join("mix.lock"), "v1").unwrap();
-    let output = env.run(&c, &["--json"]);
+    let output = env.run_in(&c, &env.home, &["--json"], GZIP);
     success(&output);
     assert_eq!(result_of(&restored(&output)), ("exact", json!("local")));
 }
 
-// Needs the Zstandard codec in src/cache/archive.rs.
 #[test]
 fn a_fallback_prefers_the_version_2_entry() {
     let env = Env::new();
@@ -1062,10 +1074,10 @@ fn a_fallback_prefers_the_version_2_entry() {
         );
     };
     // The gzip entry is the newer one; the Zstandard lineage still wins.
-    saved("zstd", ZSTD);
-    saved("gzip", &[]);
+    saved("zstd", &[]);
+    saved("gzip", GZIP);
     assert_eq!(env.archives(".tar.zst").len(), 1);
-    assert_eq!(env.entries().len(), 1);
+    assert_eq!(env.archives(".tgz").len(), 1);
     let p = checkout(DEPS, "https://example.com/org/mixed");
     std::fs::write(p.dir.join("mix.lock"), "new").unwrap();
     let output = env.run(&p, &["--json"]);

@@ -683,9 +683,12 @@ Cache events never change a job's status or the exit code:
   on a miss. `cache_remote_unavailable` with `reason`: the run uses only the
   local store.
 
-Saves write gzip archives; `GOODFLOWS_CACHE_COMPRESSION=zstd` writes
-Zstandard instead, and any value other than empty, `gzip` or `zstd` prints
-one `cache_warning` and keeps gzip. Restores read both formats.
+Saves write Zstandard archives; `GOODFLOWS_CACHE_COMPRESSION=gzip` writes
+gzip instead, for a server older than Zstandard support, and any value
+other than empty, `gzip` or `zstd` prints one `cache_warning` and writes
+gzip. Restores read both formats. A server that refuses Zstandard prints
+one `cache_warning` naming the override and skips remote Zstandard saves
+for the run.
 
 The `run_status` event from `status`, `cancel`, and a `wait` that timed out
 has `state` (`running`, `finished` or `lost`), `exit_code` once finished,

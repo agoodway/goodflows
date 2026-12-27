@@ -6219,12 +6219,17 @@ fn cache_server(mint: u16) -> common::mock::Mock {
             }
             ("POST", p) if p.starts_with("/api/v1/projects/app/caches/entries/") => {
                 let body = request.json();
+                // Signed for the archive's format, as the server does.
+                let content_type = match body["compression"].as_str() {
+                    Some("zstd") => "application/zstd",
+                    _ => "application/gzip",
+                };
                 reply(
                     201,
                     serde_json::json!({"data": {"upload_id": "u1",
                         "upload_url": format!("{}/objects/u1", url.lock().unwrap()),
                         "upload_headers": {"content-length": body["size"].to_string(),
-                            "content-type": "application/gzip", "x-amz-checksum-sha256": "c"},
+                            "content-type": content_type, "x-amz-checksum-sha256": "c"},
                         "upload_url_expires_at": "x", "expires_at": "x"}}),
                 )
             }
@@ -6304,6 +6309,8 @@ fn a_minted_cache_key_reaches_only_the_runners_cache_client_and_is_revoked() {
         .expect("a reservation");
     assert_eq!(bearer(reserve), Some(format!("Bearer {MINTED}")));
     assert_eq!(reserve.json()["scope"], scope.as_str());
+    // The runner writes the default Zstandard archive.
+    assert_eq!(reserve.json()["compression"], "zstd");
     let put = requests.iter().find(|r| r.method == "PUT").unwrap();
     assert!(bearer(put).is_none());
     // Revoked after collection, with the controller's key.
@@ -6320,7 +6327,7 @@ fn a_minted_cache_key_reaches_only_the_runners_cache_client_and_is_revoked() {
     assert!(
         stored
             .iter()
-            .any(|f| f.extension().is_some_and(|e| e == "tgz")),
+            .any(|f| f.to_string_lossy().ends_with(".tar.zst")),
         "{stored:?}"
     );
     // Neither key reaches hooks or jobs.

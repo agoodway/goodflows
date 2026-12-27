@@ -632,9 +632,9 @@ fn a_saved_entry_restores_on_another_machine_without_authorization_on_presigned_
     assert_eq!(machine.entries().len(), 1);
     // Lookups send the branch scope; the server fell back to main.
     // The seed run made five lookups: exact and fallback for each format,
-    // and the save's check. This run looked up the exact v2 key, then v1.
+    // and the save's check. This run found the exact v2 key first.
     let lookups = fake.lookups();
-    assert_eq!(lookups.len(), 7);
+    assert_eq!(lookups.len(), 6);
     for (_, query) in &lookups[5..] {
         assert_eq!(query.get("scope").map(String::as_str), Some("feat-x"));
     }
@@ -1762,6 +1762,8 @@ fn an_unset_project_env_uses_the_local_store() {
 
 /// Write Zstandard (v2) archives.
 const ZSTD: (&str, &str) = ("GOODFLOWS_CACHE_COMPRESSION", "zstd");
+/// The rollback override for servers that do not accept Zstandard.
+const GZIP: (&str, &str) = ("GOODFLOWS_CACHE_COMPRESSION", "gzip");
 
 const REFUSED_ZSTD: &str = "the cache server does not accept Zstandard archives; skipping remote Zstandard saves for this run (set GOODFLOWS_CACHE_COMPRESSION=gzip for this server)";
 
@@ -1776,7 +1778,8 @@ fn keys(body: &Value) -> Vec<String> {
 #[test]
 fn a_gzip_reservation_has_no_compression_key() {
     let fake = Fake::start();
-    seed(&fake, "main");
+    let p = checkout(&config("", ONE), "main", "v1");
+    success(&Machine::new().run(&p, &fake.mock.url, &["--json"], &[GZIP]));
     let sent = reserves(&fake);
     assert_eq!(sent.len(), 1);
     assert_eq!(
@@ -1790,7 +1793,7 @@ fn a_gzip_reservation_has_no_compression_key() {
     assert_eq!(sent[0]["size"], object_size(&fake));
     // A multipart reservation adds `parts` only.
     let fake = Fake::start();
-    save_in_parts(&fake, &[]);
+    save_in_parts(&fake, &[GZIP]);
     let sent = reserves(&fake);
     assert_eq!(
         keys(&sent[0]),
@@ -1800,15 +1803,16 @@ fn a_gzip_reservation_has_no_compression_key() {
 
 #[test]
 fn a_zstd_reservation_adds_only_the_compression_field() {
+    // By default saves write Zstandard; the override writes gzip.
     for vars in [vec![], vec![SMALL_PARTS]] {
         let gzip = Fake::start();
         let p = checkout(&config("", ONE), "main", "v1");
-        success(&Machine::new().run(&p, &gzip.mock.url, &["--json"], &vars));
+        let mut all = vars.clone();
+        all.push(GZIP);
+        success(&Machine::new().run(&p, &gzip.mock.url, &["--json"], &all));
         let zstd = Fake::start();
         let p = checkout(&config("", ONE), "main", "v1");
-        let mut all = vars.clone();
-        all.push(ZSTD);
-        let output = Machine::new().run(&p, &zstd.mock.url, &["--json"], &all);
+        let output = Machine::new().run(&p, &zstd.mock.url, &["--json"], &vars);
         success(&output);
         assert_eq!(
             saved_tiers(&output),
@@ -1839,7 +1843,7 @@ fn a_zstd_reservation_adds_only_the_compression_field() {
 fn a_gzip_save_ignores_a_server_that_refuses_zstd() {
     let fake = Fake::start();
     fake.set(|s| s.no_zstd = true);
-    let (_, output) = save_in_parts(&fake, &[]);
+    let (_, output) = save_in_parts(&fake, &[GZIP]);
     assert_eq!(
         saved_tiers(&output),
         json!(["local", "remote"]),
@@ -1882,7 +1886,8 @@ fn a_remote_only_run_refused_zstd_saves_nothing_and_says_so() {
     fake.set(|s| s.no_zstd = true);
     let machine = Machine::new();
     let p = checkout(&config("local = false", TWO), "main", "v1");
-    let output = machine.run(&p, &fake.mock.url, &["--json"], &[ZSTD]);
+    // The default write format, against a server older than Zstandard.
+    let output = machine.run(&p, &fake.mock.url, &["--json"], &[]);
     success(&output);
     assert_eq!(reserves(&fake).len(), 1, "{}", stdout(&output));
     let warnings = of_type(&output, "cache_warning");
@@ -1967,13 +1972,13 @@ fn a_gzip_upload_signed_for_another_content_type_is_not_sent() {
     // One PUT, and in parts.
     assert_not_uploaded(
         "application/zstd",
-        &[("GOODFLOWS_TEST_CACHE_PART_BYTES", "1048576")],
+        &[("GOODFLOWS_TEST_CACHE_PART_BYTES", "1048576"), GZIP],
     );
-    assert_not_uploaded("application/octet-stream", &[]);
+    assert_not_uploaded("application/octet-stream", &[GZIP]);
     // The same media type in another case is the same type.
     let fake = Fake::start();
     fake.set(|s| s.signed_type = Some("Application/GZIP"));
-    let (_, output) = save_in_parts(&fake, &[]);
+    let (_, output) = save_in_parts(&fake, &[GZIP]);
     assert_eq!(
         saved_tiers(&output),
         json!(["local", "remote"]),
@@ -1986,7 +1991,7 @@ fn a_gzip_upload_signed_for_another_content_type_is_not_sent() {
 fn a_zstd_upload_signed_for_gzip_is_not_relabelled() {
     assert_not_uploaded(
         "application/gzip",
-        &[("GOODFLOWS_TEST_CACHE_PART_BYTES", "1048576"), ZSTD],
+        &[("GOODFLOWS_TEST_CACHE_PART_BYTES", "1048576")],
     );
     assert_not_uploaded("application/gzip", &[ZSTD]);
 }

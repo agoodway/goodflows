@@ -76,15 +76,15 @@ After the job's condition passes, goodflows SHALL compute a partial digest over 
 - **THEN** the run restores the previous commit's entry as `fallback`, and after the job passes it saves an entry for the new commit
 
 ### Requirement: Write format
-`GOODFLOWS_CACHE_COMPRESSION` SHALL choose the format saves write, read once per run: unset, empty or `gzip` writes version 1 gzip archives, and `zstd` writes version 2 Zstandard archives. Any other value SHALL produce one run-level `cache_warning` that names the variable and its accepted values, and saves SHALL write gzip. Restores SHALL read both formats whatever the variable says.
+`GOODFLOWS_CACHE_COMPRESSION` SHALL choose the format saves write, read once per run: unset, empty or `zstd` writes version 2 Zstandard archives at level 1, and `gzip` writes version 1 gzip archives. Any other value SHALL produce one run-level `cache_warning` that names the variable and its accepted values, and saves SHALL write gzip, which every server accepts. Restores SHALL read both formats whatever the variable says.
 
 #### Scenario: Default
 - **WHEN** `GOODFLOWS_CACHE_COMPRESSION` is unset and a job saves a cache
-- **THEN** the local store holds a `<key>.tgz` archive under the version 1 key
-
-#### Scenario: Zstandard writes
-- **WHEN** `GOODFLOWS_CACHE_COMPRESSION=zstd` and a job saves a cache
 - **THEN** the local store holds a `<key>.tar.zst` archive under the version 2 key, and a fresh checkout restores it as `exact`
+
+#### Scenario: Gzip override
+- **WHEN** `GOODFLOWS_CACHE_COMPRESSION=gzip` and a job saves a cache
+- **THEN** the local store holds a `<key>.tgz` archive under the version 1 key, and a run without the override restores it as `exact`
 
 #### Scenario: Unknown value
 - **WHEN** `GOODFLOWS_CACHE_COMPRESSION=brotli` and two jobs save caches
@@ -105,7 +105,7 @@ After the job's condition passes and before its command or first step starts, wh
 - **THEN** the entry is extracted before the command starts, and the run reports `exact` from `local`
 
 #### Scenario: Version 1 exact hit with Zstandard writes
-- **WHEN** `GOODFLOWS_CACHE_COMPRESSION=zstd`, the local store holds only the version 1 entry of the exact key, and `priv/plts` is missing
+- **WHEN** saves write Zstandard, the local store holds only the version 1 entry of the exact key, and `priv/plts` is missing
 - **THEN** the run restores it and reports `exact` from `local`, `caches.plts.hit` is true, the save is skipped with reason `hit`, and no `.tar.zst` archive is written
 
 #### Scenario: Fallback across formats
@@ -150,7 +150,7 @@ When every declared path exists, goodflows SHALL report the cache as `exact` wit
 - **THEN** the cache reports `exact` from `workdir` and `caches.plts.hit` is true
 
 #### Scenario: Stamp from the other format
-- **WHEN** `GOODFLOWS_CACHE_COMPRESSION=zstd`, `priv/plts` exists, and its stamp holds the version 1 key
+- **WHEN** saves write Zstandard, `priv/plts` exists, and its stamp holds the version 1 key
 - **THEN** the cache reports `exact` from `workdir` and nothing is saved
 
 #### Scenario: Lockfile changed

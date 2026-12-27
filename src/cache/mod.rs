@@ -193,16 +193,16 @@ pub struct Session {
     write_format: key::Format,
 }
 
-/// Picks the format saves write: unset, empty or `gzip` writes gzip (v1),
-/// `zstd` writes Zstandard (v2).
+/// Picks the format saves write: unset, empty or `zstd` writes Zstandard
+/// (v2), `gzip` writes gzip (v1) for servers that do not accept Zstandard.
 pub const COMPRESSION_ENV: &str = "GOODFLOWS_CACHE_COMPRESSION";
 
-/// The write format [`COMPRESSION_ENV`] names, or gzip and a warning for a
-/// value it does not accept.
+/// The write format [`COMPRESSION_ENV`] names, or gzip, which every server
+/// accepts, and a warning for a value it does not accept.
 fn write_format(value: Option<std::ffi::OsString>) -> (key::Format, Option<String>) {
     match value.as_ref().map(|v| v.to_str()) {
-        None | Some(Some("" | "gzip")) => (key::Format::Gzip, None),
-        Some(Some("zstd")) => (key::Format::Zstd, None),
+        None | Some(Some("" | "zstd")) => (key::Format::Zstd, None),
+        Some(Some("gzip")) => (key::Format::Gzip, None),
         Some(_) => (
             key::Format::Gzip,
             Some(format!(
@@ -1474,10 +1474,10 @@ mod tests {
     #[test]
     fn the_compression_variable_picks_the_write_format() {
         use key::Format::{Gzip, Zstd};
-        for (value, expected) in [(None, Gzip), (Some(""), Gzip), (Some("gzip"), Gzip)] {
+        for (value, expected) in [(None, Zstd), (Some(""), Zstd), (Some("zstd"), Zstd)] {
             assert_eq!(write_format(value.map(Into::into)), (expected, None));
         }
-        assert_eq!(write_format(Some("zstd".into())), (Zstd, None));
+        assert_eq!(write_format(Some("gzip".into())), (Gzip, None));
         for bad in ["ZSTD", "zstd ", "brotli"] {
             let (format, warning) = write_format(Some(bad.into()));
             assert_eq!(format, Gzip);

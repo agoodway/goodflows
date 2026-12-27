@@ -93,7 +93,7 @@ A reserve for a Zstandard (v2) archive SHALL add `"compression": "zstd"` to the 
 - **THEN** the reserve body has exactly name, partial, scope, size and sha256, plus `parts` for a multipart upload, and no `compression` key
 
 #### Scenario: Zstandard reserve
-- **WHEN** a run with `GOODFLOWS_CACHE_COMPRESSION=zstd` saves a cache
+- **WHEN** a run without `GOODFLOWS_CACHE_COMPRESSION` saves a cache
 - **THEN** the reserve body has the same keys as a gzip reserve plus `"compression": "zstd"`
 
 ### Requirement: Servers without Zstandard archives
@@ -101,8 +101,16 @@ When a reserve that sends `compression` gets `422` naming `compression`, goodflo
 
 A `422` that names `compression` and `parts` together SHALL be handled as a `compression` refusal, with no second reserve. A `422` that names only `parts` SHALL get one more reserve without `parts` and with `compression` unchanged; a `compression` refusal of that second reserve SHALL still be handled as above.
 
+#### Scenario: Default writes to an old server with no local store
+- **WHEN** a run with `local = false` and no `GOODFLOWS_CACHE_COMPRESSION` saves two caches to a server that refuses `compression`
+- **THEN** one reserve is sent, the run prints the warning once, both saves are skipped with reason `error`, nothing is stored, and the run's result is unchanged
+
+#### Scenario: Gzip override on an old server
+- **WHEN** a run with `GOODFLOWS_CACHE_COMPRESSION=gzip` saves a cache to a server that refuses `compression`
+- **THEN** the reserve has no `compression` key, the archive is saved to the remote store, and no warning is printed
+
 #### Scenario: Old server refuses both fields
-- **WHEN** a run with `GOODFLOWS_CACHE_COMPRESSION=zstd` saves two caches, and the first multipart reserve gets `422` naming `compression` and `parts`
+- **WHEN** a run that writes Zstandard archives saves two caches, and the first multipart reserve gets `422` naming `compression` and `parts`
 - **THEN** goodflows sends that one reserve and no upload, prints one `cache_warning`, saves both caches locally, skips both remote saves with reason `error`, and sends no reserve for the second cache
 
 #### Scenario: Server without multipart support
