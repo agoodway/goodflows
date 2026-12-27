@@ -1,24 +1,44 @@
-//! Cache archives: a gzip tar whose first entry is a JSON header, with the
+//! Cache archives: a tar whose first entry is a JSON header, with the
 //! declared workdir paths under `workdir/` and the `~/` paths under `home/`.
+//! Version 1 compresses the tar with gzip, version 2 with Zstandard (level
+//! 1, one frame with a content checksum); the header's `format` is the
+//! version, and a reader picks its decoder from the format it expects.
 //!
 //! The writer refuses special files and symlinks that leave their root (the
 //! workdir, or the declared `~/` directory). The extractor checks the
-//! archive's size and sha256, then every entry, before it writes anything;
-//! it unpacks into a staging directory and swaps the staged paths into place.
+//! archive's size and sha256, then decodes the whole stream once and checks
+//! every entry before it writes anything; it unpacks into a staging
+//! directory and swaps the staged paths into place. The decoded stream may
+//! not outgrow the file contents its header declares by more than the tar
+//! framing, and a Zstandard frame may not ask for a window over 128 MiB.
 
 use super::glob;
+use super::key::Format;
 use anyhow::{anyhow, bail, Context, Result};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
+use std::cell::Cell;
 use std::ffi::OsString;
 use std::io::{Read, Write};
 use std::path::{Component, Path, PathBuf};
+use std::rc::Rc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 
 /// The largest compressed entry goodflows saves.
 pub const MAX_ENTRY_BYTES: u64 = 5_000_000_000;
 const HEADER_NAME: &str = "goodflows-cache.json";
+/// The largest header entry a reader accepts.
+const MAX_HEADER_BYTES: u64 = 1 << 20;
+/// The Zstandard level version 2 archives are written with.
+const ZSTD_LEVEL: i32 = 1;
+/// The largest Zstandard window a reader allocates (2^27 bytes, the zstd
+/// CLI's default limit); level 1 frames use far less.
+const ZSTD_WINDOW_LOG_MAX: u32 = 27;
+/// Decoded bytes allowed past an entry's data: the next entry's header
+/// block with GNU long name and long link records for paths up to 4 KiB
+/// (about 10.5 KiB), or the end-of-archive blocks.
+const TAR_STEP_BYTES: u64 = 16 * 1024;
 
 /// What an archive holds, and where it goes back.
 pub struct Declared<'a> {
@@ -242,6 +262,111 @@ impl<W: Write> Write for Counting<W> {
     }
 }
 
+/// The compressor of one format, writing into the counting writer.
+enum Compressor<W: Write> {
+    Gzip(flate2::write::GzEncoder<W>),
+    Zstd(zstd::stream::write::Encoder<'static, W>),
+}
+
+impl<W: Write> Compressor<W> {
+    fn new(format: Format, inner: W) -> std::io::Result<Self> {
+        Ok(match format {
+            Format::Gzip => Self::Gzip(flate2::write::GzEncoder::new(
+                inner,
+                flate2::Compression::default(),
+            )),
+            Format::Zstd => {
+                let mut encoder = zstd::stream::write::Encoder::new(inner, ZSTD_LEVEL)?;
+                encoder.include_checksum(true)?;
+                Self::Zstd(encoder)
+            }
+        })
+    }
+
+    fn finish(self) -> std::io::Result<W> {
+        match self {
+            Self::Gzip(encoder) => encoder.finish(),
+            Self::Zstd(encoder) => encoder.finish(),
+        }
+    }
+}
+
+impl<W: Write> Write for Compressor<W> {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        match self {
+            Self::Gzip(encoder) => encoder.write(buf),
+            Self::Zstd(encoder) => encoder.write(buf),
+        }
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        match self {
+            Self::Gzip(encoder) => encoder.flush(),
+            Self::Zstd(encoder) => encoder.flush(),
+        }
+    }
+}
+
+/// The decoder for `format`; the bytes themselves are never sniffed.
+fn decoder(format: Format, file: std::fs::File) -> Result<Box<dyn Read>> {
+    Ok(match format {
+        Format::Gzip => Box::new(flate2::read::GzDecoder::new(file)),
+        Format::Zstd => {
+            let mut decoder = zstd::stream::read::Decoder::new(file)?;
+            decoder.window_log_max(ZSTD_WINDOW_LOG_MAX)?;
+            Box::new(decoder)
+        }
+    })
+}
+
+/// How many decoded bytes a reader has taken, and how many it may take.
+#[derive(Default)]
+struct Budget {
+    read: Cell<u64>,
+    limit: Cell<u64>,
+}
+
+impl Budget {
+    /// Allow the `size` data bytes of the entry just read, padded to tar
+    /// blocks, and one [`TAR_STEP_BYTES`] past them.
+    fn allow(&self, size: u64) {
+        let padded = size.saturating_add(511) & !511;
+        self.limit.set(
+            self.read
+                .get()
+                .saturating_add(padded)
+                .saturating_add(TAR_STEP_BYTES),
+        );
+    }
+}
+
+/// Fails once the decoded stream passes its [`Budget`].
+struct Bounded<R> {
+    inner: R,
+    budget: Rc<Budget>,
+}
+
+impl<R: Read> Read for Bounded<R> {
+    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        let room = self
+            .budget
+            .limit
+            .get()
+            .saturating_sub(self.budget.read.get());
+        // One byte past the room tells a stream that ends there from one
+        // that goes on.
+        let len = (buf.len() as u64).min(room.saturating_add(1)) as usize;
+        let read = self.inner.read(&mut buf[..len])?;
+        if read as u64 > room {
+            return Err(std::io::Error::other(
+                "the archive expands past the size its header declares",
+            ));
+        }
+        self.budget.read.set(self.budget.read.get() + read as u64);
+        Ok(read)
+    }
+}
+
 /// Reads exactly `remaining` bytes, failing if the file shrank meanwhile.
 struct Exact<R> {
     inner: R,
@@ -404,10 +529,11 @@ fn items(declared: &Declared, abort: &AtomicBool) -> Result<(Vec<Item>, u64)> {
 /// [`TooLarge`] past `cap` compressed bytes and with [`Aborted`] when
 /// `abort` is set. With `parts`, it also computes the MD5 of each
 /// `parts`-byte slice of the archive in the same pass.
+#[allow(clippy::too_many_arguments)]
 pub fn write(
     dest: &Path,
     declared: &Declared,
-    format: super::key::Format,
+    format: Format,
     key: &str,
     partial: &str,
     cap: u64,
@@ -435,11 +561,7 @@ pub fn write(
         abort: abort.clone(),
     };
     let result = (|| -> Result<Counting<_>> {
-        if format != super::key::Format::Gzip {
-            bail!("Zstandard archives are not supported yet");
-        }
-        let gz = flate2::write::GzEncoder::new(counting, flate2::Compression::default());
-        let mut builder = tar::Builder::new(gz);
+        let mut builder = tar::Builder::new(Compressor::new(format, counting)?);
         builder.follow_symlinks(false);
         let header = serde_json::to_vec(&Header {
             format: format.version(),
@@ -505,8 +627,7 @@ pub fn write(
                 );
             }
         }
-        let gz = builder.into_inner()?;
-        let mut counting = gz.finish()?;
+        let mut counting = builder.into_inner()?.finish()?;
         counting.flush()?;
         Ok(counting)
     })();
@@ -630,7 +751,7 @@ fn remove_path(path: &Path) -> std::io::Result<()> {
 /// directory is written unless every check passed.
 pub fn extract(
     archive: &Path,
-    format: super::key::Format,
+    format: Format,
     size: u64,
     sha256: &str,
     declared: &Declared,
@@ -640,12 +761,11 @@ pub fn extract(
     if actual_size != size || actual_sha != sha256 {
         bail!("the archive does not match its recorded size and sha256");
     }
-    if format != super::key::Format::Gzip {
-        bail!("Zstandard archives are not supported yet");
-    }
-    let open = || -> Result<tar::Archive<flate2::read::GzDecoder<std::fs::File>>> {
-        let mut archive =
-            tar::Archive::new(flate2::read::GzDecoder::new(std::fs::File::open(archive)?));
+    let open = |budget: &Rc<Budget>| -> Result<tar::Archive<Bounded<Box<dyn Read>>>> {
+        let mut archive = tar::Archive::new(Bounded {
+            inner: decoder(format, std::fs::File::open(archive)?)?,
+            budget: budget.clone(),
+        });
         // Permission bits only: setuid, setgid and sticky bits are dropped.
         archive.set_preserve_permissions(false);
         archive.set_preserve_mtime(true);
@@ -661,8 +781,15 @@ pub fn extract(
         target: Option<PathBuf>,
     }
     let mut checked: Vec<Checked> = Vec::new();
-    let mut tar = open()?;
+    // The decoded stream is held to the file contents the header declares
+    // plus the tar framing, one entry at a time, so neither a long name
+    // record nor an entry's data can expand without bound.
+    let budget = Rc::new(Budget::default());
+    budget.allow(0);
+    let mut tar = open(&budget)?;
     let mut first = true;
+    let mut contents: u64 = 0;
+    let mut declared_contents: u64 = 0;
     for entry in tar.entries()? {
         check(abort)?;
         let mut entry = entry?;
@@ -674,15 +801,25 @@ pub fn extract(
             {
                 bail!("the archive has no goodflows header");
             }
+            if entry.size() > MAX_HEADER_BYTES {
+                bail!("the archive header is not valid");
+            }
+            budget.allow(entry.size());
             let mut bytes = Vec::new();
-            (&mut entry).take(1 << 20).read_to_end(&mut bytes)?;
+            entry.read_to_end(&mut bytes)?;
             let header: Header =
                 serde_json::from_slice(&bytes).context("the archive header is not valid")?;
             if header.format != format.version() {
                 bail!("the archive has an unsupported format");
             }
+            declared_contents = header.size;
             continue;
         }
+        contents = contents.saturating_add(entry.size());
+        if contents > declared_contents {
+            bail!("the archive expands past the size its header declares");
+        }
+        budget.allow(entry.size());
         let kind = entry.header().entry_type();
         place(&path, declared)?;
         let target = match kind {
@@ -700,6 +837,12 @@ pub fn extract(
     if first {
         bail!("the archive is empty");
     }
+    // Decode to the end, so a truncated or corrupt stream fails its
+    // checksum here, before anything is staged.
+    budget.allow(0);
+    std::io::copy(&mut tar.into_inner(), &mut std::io::sink())?;
+    let expanded = Rc::new(Budget::default());
+    expanded.limit.set(budget.read.get());
     let links: std::collections::HashSet<PathBuf> = checked
         .iter()
         .filter(|c| c.target.is_some())
@@ -763,8 +906,9 @@ pub fn extract(
         Ok(stage.join(rel))
     };
     let mut dirs: Vec<(PathBuf, u32)> = Vec::new();
-    let mut tar = open()?;
-    // Read entries again; each must match the one checked above.
+    let mut tar = open(&expanded)?;
+    // Read entries again; each must match the one checked above, within
+    // the bytes the first pass decoded.
     for (index, entry) in tar.entries()?.enumerate() {
         check(abort)?;
         let mut entry = entry?;
@@ -1141,8 +1285,8 @@ fn check_ancestors(root: &Path, target: &Path) -> Result<()> {
 
 /// Read only the JSON header of an archive, for tests.
 #[cfg(test)]
-fn header_of(path: &Path) -> Result<Header> {
-    let mut tar = tar::Archive::new(flate2::read::GzDecoder::new(std::fs::File::open(path)?));
+fn header_of(path: &Path, format: Format) -> Result<Header> {
+    let mut tar = tar::Archive::new(decoder(format, std::fs::File::open(path)?)?);
     let mut entry = tar.entries()?.next().context("empty")??;
     let mut bytes = Vec::new();
     entry.read_to_end(&mut bytes)?;
@@ -1168,10 +1312,20 @@ mod tests {
     }
 
     fn save(workdir: &Path, home: &Path, paths: &[String], out: &Path) -> Result<Written> {
+        save_as(Format::Gzip, workdir, home, paths, out)
+    }
+
+    fn save_as(
+        format: Format,
+        workdir: &Path,
+        home: &Path,
+        paths: &[String],
+        out: &Path,
+    ) -> Result<Written> {
         write(
             out,
             &declared(workdir, home, paths),
-            Format::Gzip,
+            format,
             &"k".repeat(64),
             &"p".repeat(64),
             MAX_ENTRY_BYTES,
@@ -1182,6 +1336,12 @@ mod tests {
 
     #[test]
     fn round_trip_keeps_internal_symlinks_and_executable_bits() {
+        for format in Format::READ_ORDER {
+            round_trip(format);
+        }
+    }
+
+    fn round_trip(format: Format) {
         let (src, home, dest, out) = (
             tempfile::tempdir().unwrap(),
             tempfile::tempdir().unwrap(),
@@ -1202,13 +1362,16 @@ mod tests {
         std::fs::create_dir_all(home.path().join(".cargo/registry/x")).unwrap();
         std::fs::write(home.path().join(".cargo/registry/x/f"), "reg").unwrap();
         let paths = vec!["deps".to_owned(), "~/.cargo/registry".to_owned()];
-        let archive = out.path().join("a.tgz");
-        let written = save(w, home.path(), &paths, &archive).unwrap();
-        assert_eq!(header_of(&archive).unwrap().paths, paths);
+        let archive = out.path().join(format!("a.{}", format.suffix()));
+        let written = save_as(format, w, home.path(), &paths, &archive).unwrap();
+        let header = header_of(&archive, format).unwrap();
+        assert_eq!(header.paths, paths, "{format:?}");
+        assert_eq!(header.format, format.version());
+        assert_eq!(header.size, "#!/bin/sh\n".len() as u64 + 4 + 3);
         let fresh_home = tempfile::tempdir().unwrap();
         extract(
             &archive,
-            Format::Gzip,
+            format,
             written.bytes,
             &written.sha256,
             &declared(dest.path(), fresh_home.path(), &paths),
@@ -1278,42 +1441,71 @@ mod tests {
         let error = save(w, home.path(), &paths, &out.path().join("4")).unwrap_err();
         assert!(format!("{error:#}").contains("special file"), "{error:#}");
         std::fs::remove_file(&fifo).unwrap();
-        std::fs::write(w.join("deps/big"), vec![7u8; 100_000]).unwrap();
-        let error = write(
-            &out.path().join("5"),
-            &declared(w, home.path(), &paths),
-            Format::Gzip,
-            "k",
-            "p",
-            100,
-            None,
-            &abort(),
-        )
-        .unwrap_err();
-        assert!(error.is::<TooLarge>(), "{error:#}");
+        std::fs::write(w.join("deps/big"), noise(100_000)).unwrap();
+        for format in Format::READ_ORDER {
+            let error = write(
+                &out.path().join(format.suffix()),
+                &declared(w, home.path(), &paths),
+                format,
+                "k",
+                "p",
+                100,
+                None,
+                &abort(),
+            )
+            .unwrap_err();
+            assert!(error.is::<TooLarge>(), "{format:?}: {error:#}");
+        }
     }
 
     /// A gzip tar built by hand, with the goodflows header first.
     fn malicious(
         entries: &[(&str, tar::EntryType, &str)],
     ) -> (tempfile::TempDir, PathBuf, u64, String) {
+        by_hand(Format::Gzip, 1, entries)
+    }
+
+    /// An archive of `format` built by hand, whose header claims `version`
+    /// and declares exactly the data bytes of the entries.
+    fn by_hand(
+        format: Format,
+        version: u32,
+        entries: &[(&str, tar::EntryType, &str)],
+    ) -> (tempfile::TempDir, PathBuf, u64, String) {
+        let size: usize = entries
+            .iter()
+            .filter(|(_, kind, _)| *kind != tar::EntryType::Symlink)
+            .map(|(_, _, data)| data.len())
+            .sum();
+        by_hand_declaring(format, version, size as u64, entries)
+    }
+
+    fn by_hand_declaring(
+        format: Format,
+        version: u32,
+        size: u64,
+        entries: &[(&str, tar::EntryType, &str)],
+    ) -> (tempfile::TempDir, PathBuf, u64, String) {
         let dir = tempfile::tempdir().unwrap();
-        let path = dir.path().join("evil.tgz");
+        let path = dir.path().join(format!("evil.{}", format.suffix()));
         let file = std::fs::File::create(&path).unwrap();
-        let mut builder = tar::Builder::new(flate2::write::GzEncoder::new(
-            file,
-            flate2::Compression::default(),
-        ));
-        let header = br#"{"format":1,"key":"k","partial":"p","paths":["deps"],"size":0}"#;
+        let mut builder = tar::Builder::new(Compressor::new(format, file).unwrap());
+        let header = format!(
+            r#"{{"format":{version},"key":"k","partial":"p","paths":["deps"],"size":{size}}}"#
+        );
+        let header = header.as_bytes();
         let mut h = tar::Header::new_gnu();
         h.set_size(header.len() as u64);
         h.set_entry_type(tar::EntryType::Regular);
         h.set_mode(0o644);
-        builder
-            .append_data(&mut h, HEADER_NAME, &header[..])
-            .unwrap();
+        builder.append_data(&mut h, HEADER_NAME, header).unwrap();
         for (name, kind, data) in entries {
-            let mut h = tar::Header::new_old();
+            // Only GNU headers may carry a long name record.
+            let mut h = if kind.is_gnu_longname() {
+                tar::Header::new_gnu()
+            } else {
+                tar::Header::new_old()
+            };
             h.set_entry_type(*kind);
             h.set_mode(0o644);
             if *kind == tar::EntryType::Symlink {
@@ -1338,7 +1530,7 @@ mod tests {
     #[test]
     fn extractor_refuses_hostile_archives_before_writing() {
         let paths = vec!["deps".to_owned()];
-        for (entries, message) in [
+        let cases = [
             (
                 vec![("workdir/../.bashrc", tar::EntryType::Regular, "x")],
                 "'..'",
@@ -1364,30 +1556,37 @@ mod tests {
                 vec![("workdir/deps/h", tar::EntryType::Link, "workdir/deps/x")],
                 "not a file",
             ),
-        ] {
-            let (_dir, archive, size, sha) = malicious(&[
-                ("workdir/deps/ok", tar::EntryType::Regular, "fine"),
-                entries[0],
-            ]);
-            let (work, home) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
-            let error = extract(
-                &archive,
-                Format::Gzip,
-                size,
-                &sha,
-                &declared(work.path(), home.path(), &paths),
-                &AtomicBool::new(false),
-            )
-            .unwrap_err();
-            assert!(
-                format!("{error:#}").contains(message),
-                "{message}: {error:#}"
-            );
-            assert!(
-                !work.path().join("deps").exists(),
-                "{message}: wrote before checking"
-            );
-            assert!(!work.path().join(".bashrc").exists());
+        ];
+        for format in Format::READ_ORDER {
+            for (entries, message) in &cases {
+                let (_dir, archive, size, sha) = by_hand(
+                    format,
+                    format.version(),
+                    &[
+                        ("workdir/deps/ok", tar::EntryType::Regular, "fine"),
+                        entries[0],
+                    ],
+                );
+                let (work, home) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+                let error = extract(
+                    &archive,
+                    format,
+                    size,
+                    &sha,
+                    &declared(work.path(), home.path(), &paths),
+                    &AtomicBool::new(false),
+                )
+                .unwrap_err();
+                assert!(
+                    format!("{error:#}").contains(message),
+                    "{format:?} {message}: {error:#}"
+                );
+                assert!(
+                    !work.path().join("deps").exists(),
+                    "{format:?} {message}: wrote before checking"
+                );
+                assert!(!work.path().join(".bashrc").exists());
+            }
         }
     }
 
@@ -1801,31 +2000,41 @@ mod tests {
         assert_eq!(names.len(), 2, "{names:?}");
     }
 
+    /// `len` pseudo-random bytes, which no compressor shrinks.
+    fn noise(len: usize) -> Vec<u8> {
+        let mut state: u64 = 1;
+        (0..len)
+            .map(|_| {
+                state = state.wrapping_mul(6364136223846793005).wrapping_add(1);
+                (state >> 56) as u8
+            })
+            .collect()
+    }
+
     #[test]
     fn part_md5s_match_the_slices_on_disk() {
-        use base64::Engine;
         let (src, home, out) = (
             tempfile::tempdir().unwrap(),
             tempfile::tempdir().unwrap(),
             tempfile::tempdir().unwrap(),
         );
         // Incompressible bytes, so the archive spans many write calls.
-        let mut state: u64 = 1;
-        let noise: Vec<u8> = (0..200_000)
-            .map(|_| {
-                state = state.wrapping_mul(6364136223846793005).wrapping_add(1);
-                (state >> 56) as u8
-            })
-            .collect();
         std::fs::create_dir_all(src.path().join("deps")).unwrap();
-        std::fs::write(src.path().join("deps/noise"), &noise).unwrap();
+        std::fs::write(src.path().join("deps/noise"), noise(200_000)).unwrap();
         let paths = vec!["deps".to_owned()];
+        for format in Format::READ_ORDER {
+            part_md5s(format, src.path(), home.path(), out.path(), &paths);
+        }
+    }
+
+    fn part_md5s(format: Format, src: &Path, home: &Path, out: &Path, paths: &[String]) {
+        use base64::Engine;
         let archive = |name: &str, parts| {
-            let path = out.path().join(name);
+            let path = out.join(format!("{name}.{}", format.suffix()));
             let written = write(
                 &path,
-                &declared(src.path(), home.path(), &paths),
-                Format::Gzip,
+                &declared(src, home, paths),
+                format,
                 &"k".repeat(64),
                 &"p".repeat(64),
                 MAX_ENTRY_BYTES,
@@ -1904,5 +2113,200 @@ mod tests {
         assert!(dest.path().join("deps/new").exists());
         assert!(!dest.path().join("deps/stale").exists());
         assert!(dest.path().join("keep").exists());
+    }
+
+    /// A destination holding a live `deps`, to show a failed restore left
+    /// it alone.
+    fn live_destination() -> tempfile::TempDir {
+        let dest = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(dest.path().join("deps")).unwrap();
+        std::fs::write(dest.path().join("deps/mine"), "mine").unwrap();
+        dest
+    }
+
+    fn assert_untouched(dest: &Path, case: &str) {
+        let names: Vec<_> = std::fs::read_dir(dest.join("deps"))
+            .unwrap()
+            .flatten()
+            .map(|e| e.file_name().into_string().unwrap())
+            .collect();
+        assert_eq!(names, ["mine"], "{case}");
+        assert_eq!(
+            std::fs::read_to_string(dest.join("deps/mine")).unwrap(),
+            "mine",
+            "{case}"
+        );
+    }
+
+    fn extract_into(dest: &Path, archive: &Path, format: Format) -> Result<()> {
+        let (size, sha) = digest(archive).unwrap();
+        let paths = vec!["deps".to_owned()];
+        extract(
+            archive,
+            format,
+            size,
+            &sha,
+            &declared(dest, dest, &paths),
+            &AtomicBool::new(false),
+        )
+    }
+
+    #[test]
+    fn a_reader_never_takes_one_format_for_the_other() {
+        let (src, out) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+        std::fs::create_dir_all(src.path().join("deps")).unwrap();
+        std::fs::write(src.path().join("deps/f"), "cached").unwrap();
+        let paths = vec!["deps".to_owned()];
+        for (written_as, read_as) in [(Format::Gzip, Format::Zstd), (Format::Zstd, Format::Gzip)] {
+            let case = format!("{written_as:?} read as {read_as:?}");
+            let archive = out.path().join(written_as.suffix());
+            save_as(written_as, src.path(), src.path(), &paths, &archive).unwrap();
+            let dest = live_destination();
+            extract_into(dest.path(), &archive, read_as).unwrap_err();
+            assert_untouched(dest.path(), &case);
+            // The right decoder, but a header naming the other version.
+            let (_dir, archive, _, _) = by_hand(
+                read_as,
+                written_as.version(),
+                &[("workdir/deps/f", tar::EntryType::Regular, "x")],
+            );
+            let error = extract_into(dest.path(), &archive, read_as).unwrap_err();
+            assert!(
+                format!("{error:#}").contains("unsupported format"),
+                "{case}: {error:#}"
+            );
+            assert_untouched(dest.path(), &case);
+        }
+    }
+
+    #[test]
+    fn a_damaged_stream_with_a_matching_sha256_installs_nothing() {
+        let (src, out) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+        std::fs::create_dir_all(src.path().join("deps")).unwrap();
+        std::fs::write(src.path().join("deps/noise"), noise(50_000)).unwrap();
+        std::fs::write(src.path().join("deps/text"), "text ".repeat(10_000)).unwrap();
+        let paths = vec!["deps".to_owned()];
+        for format in Format::READ_ORDER {
+            let archive = out.path().join(format.suffix());
+            save_as(format, src.path(), src.path(), &paths, &archive).unwrap();
+            let bytes = std::fs::read(&archive).unwrap();
+            let mut flipped = bytes.clone();
+            flipped[bytes.len() / 2] ^= 0x55;
+            // The digest is taken of the damaged bytes, so only the
+            // decoder can tell.
+            for (damage, bytes) in [
+                ("trailer cut", bytes[..bytes.len() - 4].to_vec()),
+                ("cut in half", bytes[..bytes.len() / 2].to_vec()),
+                ("byte flipped", flipped),
+            ] {
+                let case = format!("{format:?} {damage}");
+                let damaged = out.path().join(format!("{format:?}-{damage}"));
+                std::fs::write(&damaged, bytes).unwrap();
+                let dest = live_destination();
+                extract_into(dest.path(), &damaged, format)
+                    .map(|_| panic!("{case}: restored"))
+                    .unwrap_err();
+                assert_untouched(dest.path(), &case);
+            }
+        }
+    }
+
+    #[test]
+    fn an_archive_may_not_expand_past_its_header() {
+        use tar::EntryType::{GNULongName, Regular};
+        let long_name = "x".repeat(1 << 20);
+        for format in Format::READ_ORDER {
+            // More file contents than the header declares.
+            let (_dir, archive, _, _) = by_hand_declaring(
+                format,
+                format.version(),
+                3,
+                &[("workdir/deps/f", Regular, "more than three")],
+            );
+            let dest = live_destination();
+            let error = extract_into(dest.path(), &archive, format).unwrap_err();
+            assert!(
+                format!("{error:#}").contains("expands past"),
+                "{format:?}: {error:#}"
+            );
+            assert_untouched(dest.path(), &format!("{format:?} contents"));
+            // A long name record no path needs, even with a header that
+            // declares that much.
+            let (_dir, archive, _, _) = by_hand_declaring(
+                format,
+                format.version(),
+                long_name.len() as u64 + 1,
+                &[
+                    ("././@LongLink", GNULongName, &long_name),
+                    ("workdir/deps/f", Regular, "x"),
+                ],
+            );
+            let error = extract_into(dest.path(), &archive, format).unwrap_err();
+            assert!(
+                format!("{error:#}").contains("expands past"),
+                "{format:?}: {error:#}"
+            );
+            assert_untouched(dest.path(), &format!("{format:?} long name"));
+        }
+    }
+
+    #[test]
+    fn a_zstandard_frame_may_not_ask_for_a_larger_window() {
+        let (src, out) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+        std::fs::create_dir_all(src.path().join("deps")).unwrap();
+        std::fs::write(src.path().join("deps/f"), "cached").unwrap();
+        let paths = vec!["deps".to_owned()];
+        let archive = out.path().join("a.tar.zst");
+        save_as(Format::Zstd, src.path(), src.path(), &paths, &archive).unwrap();
+        let tar = zstd::stream::decode_all(std::fs::File::open(&archive).unwrap()).unwrap();
+        // The same tar in a frame that declares a 2^28-byte window.
+        let wide = out.path().join("wide.tar.zst");
+        let mut encoder =
+            zstd::stream::write::Encoder::new(std::fs::File::create(&wide).unwrap(), 1).unwrap();
+        encoder.window_log(ZSTD_WINDOW_LOG_MAX + 1).unwrap();
+        encoder.write_all(&tar).unwrap();
+        encoder.finish().unwrap();
+        let dest = live_destination();
+        let error = extract_into(dest.path(), &wide, Format::Zstd).unwrap_err();
+        assert!(format!("{error:#}").contains("memory"), "{error:#}");
+        assert_untouched(dest.path(), "wide window");
+        // The original frame restores.
+        extract_into(dest.path(), &archive, Format::Zstd).unwrap();
+        assert_eq!(
+            std::fs::read_to_string(dest.path().join("deps/f")).unwrap(),
+            "cached"
+        );
+    }
+
+    #[test]
+    fn a_version_2_archive_is_a_standard_zstandard_frame() {
+        let (src, out) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+        std::fs::create_dir_all(src.path().join("deps")).unwrap();
+        std::fs::write(src.path().join("deps/f"), "cached").unwrap();
+        let paths = vec!["deps".to_owned()];
+        let archive = out.path().join("a.tar.zst");
+        save_as(Format::Zstd, src.path(), src.path(), &paths, &archive).unwrap();
+        let bytes = std::fs::read(&archive).unwrap();
+        assert_eq!(bytes[..4], [0x28, 0xb5, 0x2f, 0xfd]);
+        // The frame header descriptor's Content_Checksum_flag.
+        assert_ne!(bytes[4] & 0b100, 0, "no content checksum");
+        let tar = zstd::stream::decode_all(&bytes[..]).unwrap();
+        let mut tar = tar::Archive::new(&tar[..]);
+        let mut entries: Vec<(PathBuf, String)> = Vec::new();
+        for entry in tar.entries().unwrap() {
+            let mut entry = entry.unwrap();
+            let mut text = String::new();
+            entry.read_to_string(&mut text).unwrap();
+            entries.push((entry.path().unwrap().into_owned(), text));
+        }
+        assert_eq!(entries[0].0, Path::new(HEADER_NAME));
+        let header: Header = serde_json::from_str(&entries[0].1).unwrap();
+        assert_eq!(header.format, 2);
+        let names: Vec<_> = entries[1..].iter().map(|(p, _)| p.clone()).collect();
+        assert_eq!(
+            names,
+            [Path::new("workdir/deps"), Path::new("workdir/deps/f")]
+        );
+        assert_eq!(entries[2].1, "cached");
     }
 }

@@ -39,6 +39,9 @@ toml = "0.8"
 # Counts a change move's note in extended grapheme clusters, as the server does.
 unicode-segmentation = "1"
 uuid = { version = "1", features = ["v4", "v5", "serde"] }
+# Version 2 cache archives. Default features off: no legacy-format decoder
+# and no dictionary builder; libzstd is compiled from the bundled source.
+zstd = { version = "0.14", default-features = false }
 
 [target.'cfg(unix)'.dependencies]
 libc = "0.2"
