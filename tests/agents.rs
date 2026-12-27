@@ -1693,8 +1693,10 @@ fn installed_gf_change_merge_checks_the_summary_and_the_servers_archived_version
         step(&merge, "## Local mode\n"),
         &[
             "exactly one `goodflows/changes/archive/<date>-<id>/` directory does",
-            // `ls-tree -d` would hide a dependency archived with the server.
-            "as a directory `<date>-<dependency id>/` or a summary `<date>-<dependency id>.md` (`git ls-tree --name-only origin/<target> goodflows/changes/archive/` lists both)",
+            "`depends_on`, check `git ls-tree origin/<target> -- goodflows/changes/archive/`",
+            "directory (`040000 tree`) named `YYYY-MM-DD-<dependency id>`",
+            "regular summary file (`100644` or `100755` blob) named `YYYY-MM-DD-<dependency id>.md`",
+            "If neither matches, stop with `dependency_not_merged`",
         ],
     );
 }
