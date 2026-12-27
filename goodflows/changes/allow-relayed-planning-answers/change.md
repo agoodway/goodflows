@@ -113,6 +113,24 @@ decisions:
     by: agent
     why: Found by the builder check; a stale "Q3 yes" could settle a question that changed, and a replay could send a change back twice.
     rejected: []
+  - id: D19
+    question: When a source message mixes planning answers with a message that stays typed, does the requirement say the skill asks the person to type the rest?
+    answer: Yes. The skill names the parts that did not count and asks the person to type them in the receiving thread.
+    by: agent
+    why: "Found while building: D16 already decides this, and gf-change-write asks for the typed parts, but the requirement only said the skill names them."
+    rejected: []
+  - id: D20
+    question: When a relay carries a message that stays typed, what does the skill tell the person?
+    answer: It says the relayed message did not count because it stays typed, and asks the person to type it in the thread that acts on it. gf-change-build says this in its final report.
+    by: agent
+    why: "Found while building: gf-change-write, gf-change-build, gf-change-land and gf-change-merge already tell the person this, but the requirement only said each of these messages needs a typed message. D4 and D11 do not say what the person is told, so this tightens the requirement where it was silent."
+    rejected: []
+  - id: D21
+    question: How is a decision recorded when a relay asks the agent to decide named questions?
+    answer: "As by agent. Every other decision taken from a relayed answer stays by user, with the relay's source link in its why."
+    by: agent
+    why: "Found while building: D17 makes a relayed \"decide Q4 yourself\" a by agent decision, and gf-change-write records it that way, but the requirement said every decision taken from a relayed answer is by user."
+    rejected: []
 left_to_builder:
   - Wording and placement of each skill's new text, as long as each rule sits in the skill that acts on it and merges with edits other changes landed in the same skills.
   - How the receiving thread compares the quoted words with the message, as long as a changed, added or missing word fails the check and whitespace, quote style and Markdown emphasis do not.

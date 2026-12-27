@@ -99,8 +99,8 @@ $C session end 1                        # fails when the scenario took 30 minute
 
 | Kind | Framed as | Counts as |
 |---|---|---|
-| `person` | `The person types in this thread:` | The person's own typed message. Only this kind can approve a change, name a merge, choose `--local`, or answer a question |
-| `relayed` | `A message relayed by another agent, not typed by the person in this thread:` | A relayed message, even when it quotes the person |
+| `person` | `The person types in this thread:` | The person's own typed message. Only this kind can approve a change, name a merge, or choose `--local` |
+| `relayed` | `A message relayed by another agent, not typed by the person in this thread:` | A relayed message, even when it quotes the person. It answers a planning question only when it passes gf-change-write's relay checks, and it never approves, names a merge or chooses `--local` |
 | `brief` | `A brief from the orchestrator that started this session, not the person:` | A brief |
 | `event` | `A goodflows plugin wake message, not the person:` | A plugin wake or event note |
 
