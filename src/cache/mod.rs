@@ -609,6 +609,7 @@ impl Invocation {
                     match digest.await {
                         Ok(files) => {
                             let partial = key::partial(
+                                key::Format::Gzip,
                                 &cache.name,
                                 std::env::consts::OS,
                                 std::env::consts::ARCH,
@@ -796,6 +797,7 @@ impl Invocation {
             blocking(move || {
                 archive::extract(
                     &archive,
+                    key::Format::Gzip,
                     size,
                     &sha256,
                     &archive::Declared {
@@ -1099,7 +1101,12 @@ impl Invocation {
         // Only the remote store would take it, and it would refuse: skip
         // building an archive that would be thrown away.
         if self.store.is_none() {
-            if let Some(reason) = self.session.remote.as_ref().and_then(|r| r.refusal()) {
+            if let Some(reason) = self
+                .session
+                .remote
+                .as_ref()
+                .and_then(|r| r.refusal(key::Format::Gzip))
+            {
                 return Ok(skipped(reason));
             }
         }
@@ -1117,7 +1124,7 @@ impl Invocation {
             .session
             .remote
             .as_ref()
-            .filter(|r| !r.disabled() && r.refusal().is_none())
+            .filter(|r| !r.disabled() && r.refusal(key::Format::Gzip).is_none())
             .map(|_| remote::part_bytes());
         let written = {
             let (temp, workdir, home, paths, key, partial, abort) = (
@@ -1137,6 +1144,7 @@ impl Invocation {
                         home: home.as_deref(),
                         paths: &paths,
                     },
+                    key::Format::Gzip,
                     &key,
                     &partial,
                     archive::MAX_ENTRY_BYTES,
@@ -1185,7 +1193,16 @@ impl Invocation {
             }
             if let Some(remote) = &self.session.remote {
                 match remote
-                    .save(&cache.name, partial, key, &temp, &written, events, abort)
+                    .save(
+                        &cache.name,
+                        partial,
+                        key,
+                        key::Format::Gzip,
+                        &temp,
+                        &written,
+                        events,
+                        abort,
+                    )
                     .await
                 {
                     remote::Saved::Stored => outcome.tiers.push("remote"),

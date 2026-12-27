@@ -6,7 +6,7 @@
 //! documented shape, and diagnostics name HTTP statuses only, never bodies,
 //! URLs or keys. Presigned requests never carry `Authorization`.
 
-use super::{archive, key::valid_digest, Events};
+use super::{archive, key::valid_digest, key::Format, Events};
 use crate::reporting::publish::Target;
 use anyhow::{anyhow, bail, Context, Result};
 use reqwest::{header, redirect, Method, StatusCode, Url};
@@ -384,9 +384,10 @@ impl Remote {
         self.state().disabled
     }
 
-    /// The `cache_save_skipped` reason [`Remote::save`] would return before
-    /// any request, so a caller can skip building the archive.
-    pub fn refusal(&self) -> Option<&'static str> {
+    /// The `cache_save_skipped` reason [`Remote::save`] would return for an
+    /// archive of `format` before any request, so a caller can skip
+    /// building the archive.
+    pub fn refusal(&self, _format: Format) -> Option<&'static str> {
         if self.state().read_only {
             Some("read_only")
         } else if self.scope.is_none() {
@@ -585,6 +586,7 @@ impl Remote {
         name: &str,
         partial: &str,
         key: &str,
+        _format: Format,
         path: &Path,
         written: &archive::Written,
         events: &Events<'_>,

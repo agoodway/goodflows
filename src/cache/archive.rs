@@ -407,6 +407,7 @@ fn items(declared: &Declared, abort: &AtomicBool) -> Result<(Vec<Item>, u64)> {
 pub fn write(
     dest: &Path,
     declared: &Declared,
+    format: super::key::Format,
     key: &str,
     partial: &str,
     cap: u64,
@@ -434,11 +435,14 @@ pub fn write(
         abort: abort.clone(),
     };
     let result = (|| -> Result<Counting<_>> {
+        if format != super::key::Format::Gzip {
+            bail!("Zstandard archives are not supported yet");
+        }
         let gz = flate2::write::GzEncoder::new(counting, flate2::Compression::default());
         let mut builder = tar::Builder::new(gz);
         builder.follow_symlinks(false);
         let header = serde_json::to_vec(&Header {
-            format: super::key::FORMAT_VERSION,
+            format: format.version(),
             key: key.into(),
             partial: partial.into(),
             paths: declared.paths.to_vec(),
@@ -626,6 +630,7 @@ fn remove_path(path: &Path) -> std::io::Result<()> {
 /// directory is written unless every check passed.
 pub fn extract(
     archive: &Path,
+    format: super::key::Format,
     size: u64,
     sha256: &str,
     declared: &Declared,
@@ -634,6 +639,9 @@ pub fn extract(
     let (actual_size, actual_sha) = digest(archive)?;
     if actual_size != size || actual_sha != sha256 {
         bail!("the archive does not match its recorded size and sha256");
+    }
+    if format != super::key::Format::Gzip {
+        bail!("Zstandard archives are not supported yet");
     }
     let open = || -> Result<tar::Archive<flate2::read::GzDecoder<std::fs::File>>> {
         let mut archive =
@@ -670,7 +678,7 @@ pub fn extract(
             (&mut entry).take(1 << 20).read_to_end(&mut bytes)?;
             let header: Header =
                 serde_json::from_slice(&bytes).context("the archive header is not valid")?;
-            if header.format != super::key::FORMAT_VERSION {
+            if header.format != format.version() {
                 bail!("the archive has an unsupported format");
             }
             continue;
@@ -1143,6 +1151,7 @@ fn header_of(path: &Path) -> Result<Header> {
 
 #[cfg(test)]
 mod tests {
+    use super::super::key::Format;
     use super::*;
     use std::os::unix::fs::PermissionsExt;
 
@@ -1162,6 +1171,7 @@ mod tests {
         write(
             out,
             &declared(workdir, home, paths),
+            Format::Gzip,
             &"k".repeat(64),
             &"p".repeat(64),
             MAX_ENTRY_BYTES,
@@ -1198,6 +1208,7 @@ mod tests {
         let fresh_home = tempfile::tempdir().unwrap();
         extract(
             &archive,
+            Format::Gzip,
             written.bytes,
             &written.sha256,
             &declared(dest.path(), fresh_home.path(), &paths),
@@ -1271,6 +1282,7 @@ mod tests {
         let error = write(
             &out.path().join("5"),
             &declared(w, home.path(), &paths),
+            Format::Gzip,
             "k",
             "p",
             100,
@@ -1360,6 +1372,7 @@ mod tests {
             let (work, home) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
             let error = extract(
                 &archive,
+                Format::Gzip,
                 size,
                 &sha,
                 &declared(work.path(), home.path(), &paths),
@@ -1386,6 +1399,7 @@ mod tests {
         let paths = vec!["deps".to_owned()];
         let result = extract(
             &archive,
+            Format::Gzip,
             size,
             &sha,
             &declared(&work, &work, &paths),
@@ -1415,6 +1429,7 @@ mod tests {
                 }
                 extract(
                     &archive,
+                    Format::Gzip,
                     written.bytes,
                     &written.sha256,
                     &declared(d, d, &paths),
@@ -1589,6 +1604,7 @@ mod tests {
         let written = save(w, w, &paths, &archive).unwrap();
         extract(
             &archive,
+            Format::Gzip,
             written.bytes,
             &written.sha256,
             &declared(dest.path(), dest.path(), &paths),
@@ -1628,6 +1644,7 @@ mod tests {
         std::os::unix::fs::symlink(outside.path(), dest.path().join("deps")).unwrap();
         let error = extract(
             &archive,
+            Format::Gzip,
             written.bytes,
             &written.sha256,
             &declared(dest.path(), dest.path(), &paths),
@@ -1699,6 +1716,7 @@ mod tests {
             std::os::unix::fs::symlink(&cargo, home.path().join(".cargo")).unwrap();
             extract(
                 &archive,
+                Format::Gzip,
                 written.bytes,
                 &written.sha256,
                 &declared(work.path(), home.path(), &paths),
@@ -1760,6 +1778,7 @@ mod tests {
         std::fs::set_permissions(&sub, std::fs::Permissions::from_mode(0o555)).unwrap();
         let result = extract(
             &archive,
+            Format::Gzip,
             written.bytes,
             &written.sha256,
             &declared(dest.path(), dest.path(), &paths),
@@ -1806,6 +1825,7 @@ mod tests {
             let written = write(
                 &path,
                 &declared(src.path(), home.path(), &paths),
+                Format::Gzip,
                 &"k".repeat(64),
                 &"p".repeat(64),
                 MAX_ENTRY_BYTES,
@@ -1846,6 +1866,7 @@ mod tests {
         let paths = vec!["deps".to_owned()];
         let error = extract(
             &archive,
+            Format::Gzip,
             size,
             &"0".repeat(64),
             &declared(work.path(), work.path(), &paths),
@@ -1873,6 +1894,7 @@ mod tests {
         std::fs::write(dest.path().join("keep"), "mine").unwrap();
         extract(
             &archive,
+            Format::Gzip,
             written.bytes,
             &written.sha256,
             &declared(dest.path(), dest.path(), &paths),

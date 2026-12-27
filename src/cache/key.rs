@@ -7,8 +7,53 @@ use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
 use std::path::Path;
 
-/// Bumped when keys or archives change incompatibly.
-pub const FORMAT_VERSION: u32 = 1;
+/// An archive lineage. Its version starts the partial digest and is
+/// embedded in the archive header, so each format has its own keys and an
+/// older goodflows never finds an archive it cannot read.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum Format {
+    /// Version 1: tar + gzip, stored locally as `<key>.tgz`.
+    Gzip,
+    /// Version 2: tar + Zstandard, stored locally as `<key>.tar.zst`.
+    Zstd,
+}
+
+impl Format {
+    /// Every format, in the order a restore tries them within a tier.
+    pub const READ_ORDER: [Format; 2] = [Format::Zstd, Format::Gzip];
+
+    pub const fn version(self) -> u32 {
+        match self {
+            Format::Gzip => 1,
+            Format::Zstd => 2,
+        }
+    }
+
+    /// The local archive's file name suffix, without the leading dot.
+    pub const fn suffix(self) -> &'static str {
+        match self {
+            Format::Gzip => "tgz",
+            Format::Zstd => "tar.zst",
+        }
+    }
+
+    /// The object's Content-Type.
+    pub const fn content_type(self) -> &'static str {
+        match self {
+            Format::Gzip => "application/gzip",
+            Format::Zstd => "application/zstd",
+        }
+    }
+
+    /// The reservation's `compression` field; gzip omits it, so a request
+    /// for a gzip archive is the one older servers accept.
+    pub const fn compression(self) -> Option<&'static str> {
+        match self {
+            Format::Gzip => None,
+            Format::Zstd => Some("zstd"),
+        }
+    }
+}
 
 pub fn hex(digest: impl AsRef<[u8]>) -> String {
     digest.as_ref().iter().map(|b| format!("{b:02x}")).collect()
@@ -16,8 +61,8 @@ pub fn hex(digest: impl AsRef<[u8]>) -> String {
 
 /// sha256 of the canonical JSON array `[version, name, os, arch, values]`.
 /// Values are scalars, whose JSON encoding is canonical.
-pub fn partial(name: &str, os: &str, arch: &str, values: &[Value]) -> String {
-    let document = json!([FORMAT_VERSION, name, os, arch, values]);
+pub fn partial(format: Format, name: &str, os: &str, arch: &str, values: &[Value]) -> String {
+    let document = json!([format.version(), name, os, arch, values]);
     hex(Sha256::digest(document.to_string()))
 }
 
@@ -81,7 +126,7 @@ mod tests {
     use super::*;
 
     fn keys(dir: &Path, values: &[Value], unique: &[Value]) -> (String, String) {
-        let partial = partial("deps", "linux", "x86_64", values);
+        let partial = partial(Format::Gzip, "deps", "linux", "x86_64", values);
         let files = files_digest(dir, &["**/mix.lock".into()], &Default::default()).unwrap();
         let key = key(&partial, &files, unique);
         (partial, key)
@@ -102,15 +147,47 @@ mod tests {
         assert!(valid_digest(&p1) && valid_digest(&k1));
     }
 
+    /// Frozen vectors: deps on linux/x86_64 with no values, files or unique
+    /// values. Version 1 keys are the ones every released goodflows uses.
+    #[test]
+    fn keys_match_the_frozen_vectors_of_each_format() {
+        let files = hex(Sha256::digest([]));
+        for (format, expected) in [
+            (
+                Format::Gzip,
+                "9f01247cb0590515204404101310f24b9aa38830e3939f889dcf65b8149f18f4",
+            ),
+            (
+                Format::Zstd,
+                "5acb539a28873d844106ed0021e2c5e28113ec9ba0c0609a1b9dcd5020f026f0",
+            ),
+        ] {
+            let partial = partial(format, "deps", "linux", "x86_64", &[]);
+            assert_eq!(key(&partial, &files, &[]), expected, "{format:?}");
+        }
+    }
+
     #[test]
     fn value_order_matters_and_values_change_the_partial() {
-        let a = partial("deps", "linux", "x86_64", &[json!("a"), json!("b")]);
-        let b = partial("deps", "linux", "x86_64", &[json!("b"), json!("a")]);
+        let a = partial(
+            Format::Gzip,
+            "deps",
+            "linux",
+            "x86_64",
+            &[json!("a"), json!("b")],
+        );
+        let b = partial(
+            Format::Gzip,
+            "deps",
+            "linux",
+            "x86_64",
+            &[json!("b"), json!("a")],
+        );
         assert_ne!(a, b);
         // A string and a number with the same text are different values.
         assert_ne!(
-            partial("deps", "linux", "x86_64", &[json!("1")]),
-            partial("deps", "linux", "x86_64", &[json!(1)])
+            partial(Format::Gzip, "deps", "linux", "x86_64", &[json!("1")]),
+            partial(Format::Gzip, "deps", "linux", "x86_64", &[json!(1)])
         );
     }
 
@@ -127,10 +204,10 @@ mod tests {
 
     #[test]
     fn a_different_os_or_arch_changes_the_partial() {
-        let base = partial("deps", "linux", "x86_64", &[]);
-        assert_ne!(base, partial("deps", "macos", "x86_64", &[]));
-        assert_ne!(base, partial("deps", "linux", "aarch64", &[]));
-        assert_ne!(base, partial("other", "linux", "x86_64", &[]));
+        let base = partial(Format::Gzip, "deps", "linux", "x86_64", &[]);
+        assert_ne!(base, partial(Format::Gzip, "deps", "macos", "x86_64", &[]));
+        assert_ne!(base, partial(Format::Gzip, "deps", "linux", "aarch64", &[]));
+        assert_ne!(base, partial(Format::Gzip, "other", "linux", "x86_64", &[]));
     }
 
     #[test]
