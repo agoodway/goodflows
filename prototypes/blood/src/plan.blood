@@ -1,7 +1,18 @@
 namespace goodflows
 
 priv struct Invalid { message: str }
-priv struct Job { name: str, command: str, deps: Vec<u64>, timeout: u64 }
+@derive(std.Json, Copy)
+priv struct Partition { index: u64, count: u64 }
+priv enum Condition { Always, Shell(str), Expression(str) }
+priv struct Unit { id: str, command: str, condition: Condition, env: Map<str, str> }
+priv struct Job {
+    name: str,
+    units: Vec<Unit>,
+    outputs: Map<str, str>,
+    deps: Vec<u64>,
+    timeout: u64,
+    partition: Option<Partition> = .None,
+}
 priv struct Plan { jobs: Vec<Job>, limit: u64, fail_fast: bool }
 
 priv fn check_keys(table: toml.Value, allowed: Vec<str>) fails { Invalid } {
@@ -9,6 +20,42 @@ priv fn check_keys(table: toml.Value, allowed: Vec<str>) fails { Invalid } {
     for entry in entries {
         if !allowed.contains(entry.key) { fail Invalid { message: "Blood runner does not support '${entry.key}'" } }
     }
+}
+
+priv fn strings(row: toml.Value, key: str, mut values: Map<str, str>) fails { Invalid } {
+    let .Some(table) = row.get(key) else { return }
+    let .Table(entries) = table else { fail Invalid { message: "$key must be a table" } }
+    for item in entries {
+        let .Str(value) = item.value else { fail Invalid { message: "$key values must be strings" } }
+        if key == "env" && (item.key.is_empty() || item.key.contains("=") || item.key == "GOODFLOWS_OUTPUT" || item.key == "GOODFLOWS_PARTITION" || item.key == "GOODFLOWS_PARTITION_COUNT") {
+            fail Invalid { message: "invalid or reserved environment key '${item.key}'" }
+        }
+        values.insert(item.key.clone(), value.clone())
+    }
+}
+
+priv fn unit(row: toml.Value, id: str, inherited: Map<str, str>) -> Unit fails { Invalid } {
+    let env = inherited.clone()
+    strings(row, "env", mut env)?
+    let command = row.get_str("command") ?? ""
+    if (!id.is_empty() || row.get("command").is_some()) && command.trim().is_empty() {
+        fail Invalid { message: "expected a nonempty command" }
+    }
+    let condition = Condition.Always
+    if row.get("condition") is .Some(rule) {
+        if rule is .Str(script) { condition = .Shell(script.clone()) }
+        else if rule.get_str("shell") is .Some(script) {
+            check_keys(rule, ["shell"])?
+            condition = .Shell(script.clone())
+        } else if rule.get_str("expression") is .Some(expr) {
+            check_keys(rule, ["expression"])?
+            condition = .Expression(expr.clone())
+        } else { fail Invalid { message: "expected a shell or expression condition" } }
+        if condition is .Shell(script) {
+            if script.trim().is_empty() { fail Invalid { message: "empty shell condition" } }
+        }
+    }
+    Unit { id: id.clone(), command, condition, env }
 }
 
 priv fn plan_workflow(source: str, workflow: str, limit: u64, keep_going: bool) -> Plan fails { Invalid, toml.Error } {
@@ -25,9 +72,11 @@ priv fn plan_workflow(source: str, workflow: str, limit: u64, keep_going: bool) 
     }
     let parallelism: u64 = 4
     let fail_fast = true
+    let env = Map.new<str, str>()
     for table in [root.get("settings"), selected.get("settings")] {
         let .Some(settings) = table else { continue }
-        check_keys(settings, ["parallelism", "fail_fast"])?
+        check_keys(settings, ["parallelism", "fail_fast", "env"])?
+        strings(settings, "env", mut env)?
         if settings.get("parallelism") is .Some(value) {
             let .Int(n) = value else { fail Invalid { message: "parallelism must be an integer" } }
             if n <= 0 { fail Invalid { message: "parallelism must be positive" } }
@@ -43,10 +92,27 @@ priv fn plan_workflow(source: str, workflow: str, limit: u64, keep_going: bool) 
     let names = Map.new<str, u64>()
     let jobs = Vec.new<Job>()
     for row in rows {
-        check_keys(row, ["name", "command", "depends_on", "timeout_secs"])?
+        check_keys(row, ["name", "command", "depends_on", "timeout_secs", "condition", "steps", "partitions", "env", "outputs"])?
         let name = row.get_str("name") ?? ""
-        let command = row.get_str("command") ?? ""
-        if name.trim().is_empty() || command.trim().is_empty() { fail Invalid { message: "each job needs a name and command" } }
+        if name.trim().is_empty() { fail Invalid { message: "each job needs a name" } }
+        if row.get("command").is_some() == row.get("steps").is_some() { fail Invalid { message: "'$name' needs either command or steps" } }
+        let units = Vec.new<Unit>()
+        units.push(unit(row, "", env)?)
+        if row.get("steps").is_some() {
+            let steps = row.get_array("steps") ?? []
+            if steps.is_empty() { fail Invalid { message: "'$name' needs at least one step" } }
+            let ids = Set.new<str>()
+            for step in steps {
+                check_keys(step, ["id", "command", "condition", "env"])?
+                let id = step.get_str("id") ?? ""
+                if id.trim().is_empty() || !ids.insert(id.clone()) { fail Invalid { message: "missing or duplicate step id in '$name'" } }
+                let part = unit(step, id, units[0].env)?
+                units.push(move part)
+            }
+        }
+        let outputs = Map.new<str, str>()
+        strings(row, "outputs", mut outputs)?
+        if !outputs.is_empty() && (units.len() == 1 || row.get("partitions").is_some()) { fail Invalid { message: "only unpartitioned step jobs can map outputs" } }
         if names.contains(name) { fail Invalid { message: "duplicate job '$name'" } }
         names.insert(name.clone(), jobs.len())
         let timeout: u64 = 0
@@ -55,15 +121,35 @@ priv fn plan_workflow(source: str, workflow: str, limit: u64, keep_going: bool) 
             if seconds <= 0 { fail Invalid { message: "timeout_secs must be positive" } }
             timeout = seconds.to_u64()
         }
-        jobs.push(Job { name, command, deps: [], timeout })
+        let partition: Option<Partition> = .None
+        if row.get("partitions") is .Some(value) {
+            let count = if value is .Int(n) { n } else {
+                check_keys(value, ["count", "strategy"])?
+                if value.get("strategy").is_some() && (value.get_str("strategy") ?? "") != "index" { fail Invalid { message: "expected index strategy" } }
+                value.get_int("count") ?? 0
+            }
+            if count < 1 || count > 64 { fail Invalid { message: "partitions count must be from 1 to 64" } }
+            partition = .Some(Partition { index: 1, count: count.to_u64() })
+        }
+        jobs.push(Job { name, units, outputs, deps: [], timeout, partition })
     }
     for i in 0..rows.len() {
-        let .Some(value) = rows[i].get("depends_on") else { continue }
+        let value = rows[i].get("depends_on") ?? toml.Value.Array([])
         let .Array(deps) = value else { fail Invalid { message: "depends_on must be an array" } }
+        let available = Map.new<str, std.json.Value>()
         for dep in deps {
             let .Str(name) = dep else { fail Invalid { message: "expected a dependency name" } }
             let .Some(index) = names.lookup(name) else { fail Invalid { message: "unknown dependency '$name'" } }
+            if jobs[index].partition.is_none() { available.insert(name.clone(), .Null) }
             jobs[i].deps.push(index)
+        }
+        let prior = Map.new<str, std.json.Value>()
+        for part in jobs[i].units {
+            if part.condition is .Expression(expr) { check_expression(expr, prior, available)? }
+            if !part.id.is_empty() { prior.insert(part.id.clone(), .Null) }
+        }
+        for key in jobs[i].outputs.keys_view() {
+            check_expression(jobs[i].outputs.get(key) ?? "", prior, available)?
         }
     }
     // Check the entire graph before running even an unrelated command.
@@ -79,5 +165,27 @@ priv fn plan_workflow(source: str, workflow: str, limit: u64, keep_going: bool) 
         if ready.len() == jobs.len() { break }
         if ready.len() == before { fail Invalid { message: "dependency cycle in '$workflow'" } }
     }
-    Plan { jobs, limit: if limit > 0 { limit } else { parallelism }, fail_fast: fail_fast && !keep_going }
+    // An edge to a partitioned job waits for all its instances, including forward references.
+    let offsets: Vec<u64> = [0]
+    let total: u64 = 0
+    for job in jobs {
+        total = total + (if job.partition is .Some(p) { p.count } else { 1 })
+        offsets.push(total)
+    }
+    let instances = Vec.new<Job>()
+    for job in move jobs {
+        let deps = Vec.new<u64>()
+        for dep in job.deps {
+            for index in offsets[dep]..offsets[dep + 1] { deps.push(index) }
+        }
+        job.deps = move deps
+        if job.partition is .Some(p) {
+            for index in 1..=p.count {
+                let instance = job.clone()
+                instance.partition = .Some(Partition { index, count: p.count })
+                instances.push(move instance)
+            }
+        } else { instances.push(move job) }
+    }
+    Plan { jobs: move instances, limit: if limit > 0 { limit } else { parallelism }, fail_fast: fail_fast && !keep_going }
 }

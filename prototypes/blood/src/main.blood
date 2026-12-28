@@ -89,7 +89,7 @@ priv fn rerun(summary: Summary, config: Option<str>, enforcement: Option<std.jso
     cmd
 }
 
-priv fn replay(move record: Record, json: bool) -> u8 needs { std.sys.Stdio } fails { std.sys.IoError, std.Malformed } {
+priv fn replay(move record: Record, json: bool, rust: bool) -> u8 needs { std.sys.Stdio } fails { std.sys.IoError, std.Malformed } {
     let count = record.summaries.len()
     if count == 0 { fail std.Malformed { at: 0 } }
     let root = record.summaries[count - 1]
@@ -107,7 +107,7 @@ priv fn replay(move record: Record, json: bool) -> u8 needs { std.sys.Stdio } fa
     for s in move record.summaries {
         index = index + 1
         let results = s.event.get("results") ?? std.json.Value.Null
-        let cmd = if index == count { rerun(s, record.config, record.enforcement, results) } else { "" }
+        let cmd = if rust && index == count { rerun(s, record.config, record.enforcement, results) } else { "" }
         if json {
             s.event.insert("schema_version", std.json.Value.from_u64(1))
             s.event.insert("workflow", .Str(s.workflow.clone()))
@@ -144,13 +144,14 @@ priv fn error(json: bool, code: str, message: str, hint: str) -> u8 needs { std.
     2
 }
 
-priv fn run(args: Vec<str>) -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sys.FsSys, std.sys.Process, std.sys.Clock, std.sys.Signals, std.sys.Env } fails { std.sys.IoError } {
-    let usage = "Usage: goodflows last [--json] [--config PATH]\n       goodflows run [WORKFLOW] [--parallelism N] [--no-fail-fast] [--json] [--config PATH]"
+priv fn run(args: Vec<str>) -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sys.FsSys, std.sys.Process, std.sys.Clock, std.sys.Signals, std.sys.Env, std.os.Libc } fails { std.sys.IoError } {
+    let usage = "Usage: goodflows last [--json] [--config PATH]\n       goodflows run [WORKFLOW] [--parallelism N] [--no-fail-fast] [--output stream|failures] [--json] [--config PATH]"
     let json = args.contains("--json")
     let action = ""
     let workflow = ""
     let limit: u64 = 0
     let keep_going = false
+    let output = ""
     let config = ""
     let i: u64 = 0
     loop {
@@ -161,6 +162,15 @@ priv fn run(args: Vec<str>) -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sys.FsS
         if arg == "--json" { continue }
         if action.is_empty() && (arg == "last" || arg == "run") { action = arg.clone(); continue }
         if arg == "--no-fail-fast" { keep_going = true; continue }
+        if arg == "--output" || arg.starts_with("--output=") {
+            if arg == "--output" {
+                if i == args.len() { return error(json, "usage", usage, "")? }
+                output = args[i].clone()
+                i = i + 1
+            } else { output = arg[9..arg.len()].clone() }
+            if output != "stream" && output != "failures" { return error(json, "usage", usage, "")? }
+            continue
+        }
         if arg == "--parallelism" || arg.starts_with("--parallelism=") {
             let value = if arg == "--parallelism" {
                 if i == args.len() { return error(json, "usage", usage, "")? }
@@ -183,7 +193,7 @@ priv fn run(args: Vec<str>) -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sys.FsS
         if action == "run" && workflow.is_empty() && !arg.starts_with("-") { workflow = arg.clone(); continue }
         return error(json, "usage", usage, "")?
     }
-    if action.is_empty() || (action == "last" && (limit != 0 || keep_going)) { return error(json, "usage", usage, "")? }
+    if action.is_empty() || (action == "last" && (limit != 0 || keep_going || !output.is_empty())) { return error(json, "usage", usage, "")? }
     if config.is_empty() {
         if std.sys.Fs.exists("goodflows.toml")? { config = "goodflows.toml" }
         else if std.sys.Fs.exists(".goodflows.toml")? { config = ".goodflows.toml" }
@@ -192,6 +202,8 @@ priv fn run(args: Vec<str>) -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sys.FsS
     if !std.sys.Fs.exists(config)? { return error(json, "missing_config", "cannot read $config", "")? }
     let full = std.path.normalize(std.path.join(std.sys.cwd()?, config))
     let dir = std.path.parent(full) ?? "."
+    let name = std.path.file_name(full) ?? ""
+    let saved = std.path.join(dir, ".goodflows/blood-last/$name.json")
     if action == "run" {
         if workflow.is_empty() { workflow = "default" }
         let source = std.sys.Fs.read_text(full) ?? return error(json, "invalid_config", "cannot read $config", "")?
@@ -199,17 +211,18 @@ priv fn run(args: Vec<str>) -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sys.FsS
             toml.Error { line, col, msg, .. } => return error(json, "invalid_config", "$config:$line:$col: $msg", "")?,
             Invalid { message } => return error(json, "invalid_config", message, "")?,
         }
-        return execute(plan, workflow, dir, json)?
+        let stream = output == "stream" || (output.is_empty() && std.sys.Stdio.is_tty(1))
+        return execute(plan, workflow, dir, saved, json, stream)?
     }
-    let name = std.path.file_name(full) ?? ""
-    let path = std.path.join(dir, ".goodflows/last/$name.json")
+    let rust = !std.sys.Fs.exists(saved)?
+    let path = if rust { std.path.join(dir, ".goodflows/last/$name.json") } else { saved.clone() }
     if !std.sys.Fs.exists(path)? {
         return error(json, "no_last_run", "no previous local run of $full (looked for $path)", "run `goodflows run` first")?
     }
     let bytes = std.sys.Fs.read(path)?
     try {
         let record = std.json.decode_bytes<Record>(bytes)?
-        replay(move record, json)?
+        replay(move record, json, rust)?
     } catch {
         std.json.Bad { .. } | std.Malformed { .. } => error(json, "invalid_record", "invalid last run: $path", "")?,
         _ => ?
@@ -217,5 +230,5 @@ priv fn run(args: Vec<str>) -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sys.FsS
 }
 
 pub fn main() -> u8 fails { std.sys.IoError } {
-    provide { std.sys.Host, std.sys.FsSys } { run(std.os.args())? }
+    provide { std.sys.Host, std.sys.FsSys, std.os.Libc } { run(std.os.args())? }
 }

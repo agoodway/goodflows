@@ -1,0 +1,141 @@
+namespace goodflows
+
+@derive(std.Json)
+priv struct StepResult {
+    id: str,
+    command: str,
+    status: str,
+    exit_code: Option<u8>,
+    error: Option<str>,
+    outputs: std.json.Value,
+    duration_ms: u64,
+}
+
+@derive(std.Json)
+priv struct JobResult {
+    name: str,
+    command: Option<str>,
+    @std.Json(omit_empty) partition: Option<Partition>,
+    @std.Json(omit_empty) steps: Vec<StepResult>,
+    outputs: std.json.Value,
+    status: str = "pending",
+    started: bool = false,
+    executed: bool = false,
+    duration_ms: u64 = 0,
+    exit_code: Option<u8> = .None,
+    error: Option<str> = .None,
+    stdout_tail: str = "",
+    stderr_tail: str = "",
+}
+
+// Unit zero is the job condition and (for a single-command job) its command.
+priv struct Instance {
+    result: JobResult,
+    position: u64 = 0,
+    checking: bool = true,
+    start: u64 = 0,
+    unit_start: u64 = 0,
+    steps: Map<str, std.json.Value>,
+    needs_outputs: Map<str, std.json.Value>,
+    stdout: Channel,
+    stderr: Channel,
+    done: bool = false,
+}
+
+pub fn Instance.complete(mut state: Instance, job: Job, mut live: Live, status: str, code: Option<u8>, reason: Option<str>, outputs: std.json.Value) needs { std.sys.Clock } {
+    if state.position > 0 {
+        let part = job.units[state.position]
+        let step = StepResult { id: part.id.clone(), command: part.command.clone(), status: status.clone(), exit_code: code, error: reason.clone(), outputs: outputs.clone(), duration_ms: (std.sys.Clock.now() - state.unit_start) / 1000000 }
+        Live.event(mut live, "step_finished", job, part.id, as_value(step))
+        state.result.steps.push(move step)
+        if status == "passed" || status == "skipped" {
+            state.steps.insert(part.id.clone(), outputs.clone())
+            state.position = state.position + 1
+            state.checking = true
+            state.result.status = "ready"
+            return
+        }
+        state.result.command = .Some(part.command.clone())
+        if reason is .Some(msg) { state.result.error = .Some("step '${part.id}': $msg") }
+    } else {
+        state.result.error = reason.clone()
+        state.result.outputs = outputs.clone()
+    }
+    state.result.status = status.clone()
+    state.result.exit_code = code
+}
+
+pub fn Instance.finish(mut state: Instance, job: Job, mut live: Live) needs { std.sys.Clock } {
+    let cancelled = state.result.status == "cancelled"
+    let reason = if cancelled { "cancelled by signal" } else if state.position == 0 { "job did not run" } else { "previous step did not pass" }
+    for i in (state.result.steps.len() + 1)..job.units.len() {
+        let part = job.units[i]
+        let step = StepResult { id: part.id.clone(), command: part.command.clone(), status: if cancelled { "cancelled" } else { "skipped" }, error: .Some(reason.clone()), exit_code: .None, outputs: std.json.object().finish(), duration_ms: 0 }
+        if state.position > 0 { Live.event(mut live, "step_finished", job, part.id, as_value(step)) }
+        state.result.steps.push(move step)
+    }
+    if state.start != 0 { state.result.duration_ms = (std.sys.Clock.now() - state.start) / 1000000 }
+    if state.result.status != "passed" && state.result.status != "skipped" {
+        state.result.stdout_tail = std.text.from_utf8_lossy(state.stdout.bytes.view_of())
+        state.result.stderr_tail = std.text.from_utf8_lossy(state.stderr.bytes.view_of())
+    }
+    state.done = true
+    Live.event(mut live, "job_finished", job, "", as_value(state.result))
+}
+
+priv fn environment(job: Job, position: u64, base: Map<str, str>) -> Map<str, str> {
+    let env = base.clone()
+    let overrides = job.units[position].env
+    for key in overrides.keys_view() { env.insert(key.clone(), overrides.get(key) ?? "") }
+    if job.partition is .Some(p) {
+        env.insert("GOODFLOWS_PARTITION", "${p.index}")
+        env.insert("GOODFLOWS_PARTITION_COUNT", "${p.count}")
+    }
+    env
+}
+
+priv fn next_script(mut state: Instance, job: Job, mut live: Live, env: Map<str, str>) -> Option<str> needs { std.sys.Clock } fails { Invalid } {
+    if state.position == job.units.len() {
+        let mapped = std.json.object()
+        for key in job.outputs.keys_view() {
+            let expr = job.outputs.get(key) ?? ""
+            mapped.push(key, evaluate_scalar(expr, env, state.steps, state.needs_outputs)?)
+        }
+        state.result.outputs = mapped.finish()
+        state.result.status = "passed"
+        state.result.exit_code = .Some(0)
+        return .None
+    }
+    let part = job.units[state.position]
+    if state.checking {
+        state.unit_start = std.sys.Clock.now()
+        if state.position > 0 { Live.event(mut live, "step_started", job, part.id) }
+        if part.condition is .Shell(script) { return .Some(script.clone()) }
+        if part.condition is .Expression(expr) {
+            if !evaluate_condition(expr, env, state.steps, state.needs_outputs)? {
+                state.complete(job, mut live, "skipped", .None, .Some("condition expression was false"), std.json.object().finish())
+                return .None
+            }
+        }
+        state.checking = false
+    }
+    if part.command.is_empty() {
+        state.position = 1
+        state.checking = true
+        return .None
+    }
+    .Some(part.command.clone())
+}
+
+priv fn read_outputs(path: str) -> std.json.Value needs { std.sys.Fs } fails { Invalid } {
+    let bytes = std.sys.Fs.read_regular_bounded_nofollow(path, 65536) ?? fail Invalid { message: "cannot read job outputs (64 KiB limit)" }
+    if bytes.is_empty() { return std.json.object().finish() }
+    let obj = std.json.Value.parse_bytes(bytes) ?? std.json.Value.Null
+    let .Object { keys, values } = obj else { fail Invalid { message: "expected a JSON object in GOODFLOWS_OUTPUT" } }
+    for i in 0..keys.len() {
+        if keys[i].trim().is_empty() || values[i].is_object() || values[i].is_array() || values[i].is_null() {
+            fail Invalid { message: "invalid job output" }
+        }
+    }
+    obj
+}

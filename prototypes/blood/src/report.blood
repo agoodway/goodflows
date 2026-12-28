@@ -13,6 +13,14 @@ priv fn short_id(id: str) -> str {
     std.text.escape_term_hazards(id)
 }
 
+priv fn result_title(row: std.json.Value) -> str {
+    let p = row.get("partition") ?? std.json.Value.Null
+    let index = (p.get("index") ?? std.json.Value.Null).as_u64() ?? 0
+    let count = (p.get("count") ?? std.json.Value.Null).as_u64() ?? 0
+    let partition: Option<Partition> = if index > 0 { .Some(Partition { index, count }) } else { .None }
+    label(field(row, "name"), partition)
+}
+
 priv fn report(s: Summary, results: std.json.Value, cmd: str) -> str {
     let outcome = (s.event.get("outcome") ?? std.json.Value.Null).as_str() ?? ""
     let width: u64 = 0
@@ -20,7 +28,7 @@ priv fn report(s: Summary, results: std.json.Value, cmd: str) -> str {
     let cancelled = s.interrupted || outcome == "cancelled"
     for i in 0..results.len() {
         let row = results.at(i) ?? std.json.Value.Null
-        width = std.num.max(width, field(row, "name").len())
+        width = std.num.max(width, result_title(row).len())
         let status = field(row, "status")
         failed = failed || status == "failed" || status == "timed_out"
         cancelled = cancelled || status == "cancelled"
@@ -42,16 +50,15 @@ priv fn report(s: Summary, results: std.json.Value, cmd: str) -> str {
     let details = ""
     for i in 0..results.len() {
         let row = results.at(i) ?? std.json.Value.Null
-        let name = field(row, "name")
+        let title = result_title(row)
         let status = field(row, "status")
         let tag = match status {
             "passed" => "PASS", "skipped" => "SKIP", "timed_out" => "TIMEOUT",
             "cancelled" => "CANCEL", "failed" => "FAIL", _ => "?",
         }
-        let title = std.text.escape_term_hazards(name)
         out.push("  $tag  $title")
         if (row.get("duration_ms") ?? std.json.Value.Null).as_u64() is .Some(ms) {
-            out.push(std.text.repeat(" ", width - name.len() + 2))
+            out.push(std.text.repeat(" ", width - title.len() + 2))
             out.push(duration(ms))
         }
         let workflow = std.text.escape_term_hazards(field(row, "workflow"))

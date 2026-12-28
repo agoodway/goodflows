@@ -1,0 +1,91 @@
+namespace goodflows
+
+priv struct Live {
+    workflow: str,
+    json: bool,
+    stream: bool,
+    queue: std.bytes.Bytes,
+    dropped: bool = false,
+}
+
+priv fn label(name: str, partition: Option<Partition>) -> str {
+    let text = std.text.escape_term_hazards(name)
+    if partition is .Some(p) { text.push(" (${p.index}/${p.count})") }
+    text
+}
+
+// A slow reader must not hold up process cleanup. Flush the remainder after all children exit.
+pub fn Live.flush(mut live: Live) needs { std.os.Libc, std.sys.Stdio } {
+    loop {
+        if live.queue.is_empty() || std.os.term_poll(1, 4, 0) <= 0 { break }
+        let n = std.num.min(live.queue.len(), 4096)
+        let written = try std.sys.Stdio.write_out_no_sigpipe(live.queue.view_range(0, n))
+        if written.is_err() { break }
+        live.queue.consume(n)
+    }
+}
+
+pub fn Live.event(mut live: Live, kind: str, job: Job, step: str, result: std.json.Value = .Null, stream: str = "", data: str = "") {
+    if !live.json && !live.stream { return }
+    if kind == "job_output" && live.queue.len() >= 1048576 { live.dropped = true; return }
+    if live.json {
+        let e = Map.new<str, std.json.Value>()
+        e.insert("type", .Str(kind.clone()))
+        e.insert("workflow", .Str(live.workflow.clone()))
+        e.insert("schema_version", std.json.Value.from_u64(1))
+        if kind != "job_finished" {
+            e.insert("name", .Str(job.name.clone()))
+            if job.partition is .Some(p) { e.insert("partition", as_value(p)) }
+        }
+        if !step.is_empty() && kind != "step_finished" { e.insert("step", .Str(step.clone())) }
+        if !result.is_null() { e.insert("result", result.clone()) }
+        if kind == "job_output" {
+            e.insert("stream", .Str(stream.clone()))
+            e.insert("data", .Str(data.clone()))
+        }
+        live.queue.push_str("${std.json.encode(e)}\n")
+    } else {
+        let name = label(job.name, job.partition)
+        if !step.is_empty() { name.push("/${std.text.escape_term_hazards(step)}") }
+        if kind == "job_output" {
+            for line in data.lines() { live.queue.push_str("[$name $stream] ${std.text.escape_term_hazards(line)}\n") }
+        } else if kind.ends_with("_started") { live.queue.push_str("→ $name\n") }
+        else {
+            let status = field(result, "status")
+            live.queue.push_str("$name ${std.text.upper(status)}\n")
+        }
+    }
+}
+
+priv fn as_value<T: std.Json>(x: T) -> std.json.Value {
+    std.json.Value.parse(std.json.encode(x)) ?? std.json.Value.Null
+}
+
+priv struct Channel {
+    bytes: std.bytes.Bytes,
+    sent: u64 = 0,
+}
+
+pub fn Channel.publish(mut channel: Channel, mut live: Live, job: Job, step: str, stream: str, eof: bool) {
+    let end = channel.bytes.len()
+    if !eof && end > channel.sent {
+        // Hold an incomplete UTF-8 scalar for the next pipe read.
+        let data = channel.bytes.view_of()
+        let i = end - 1
+        loop {
+            if i == channel.sent || end - i >= 4 || data[i] < 128 || data[i] >= 192 { break }
+            i = i - 1
+        }
+        let size: u64 = if data[i] >= 240 { 4 } else if data[i] >= 224 { 3 } else if data[i] >= 192 { 2 } else { 1 }
+        if end - i < size { end = i }
+    }
+    if end > channel.sent {
+        let text = std.text.from_utf8_lossy(channel.bytes.view_range(channel.sent, end))
+        live.event("job_output", job, step, .Null, stream, text)
+        channel.sent = end
+    }
+    if channel.sent > 8192 {
+        channel.bytes.consume(channel.sent - 8192)
+        channel.sent = 8192
+    }
+}

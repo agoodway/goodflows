@@ -36,6 +36,8 @@ def check(jobs, expected, *args, code=0, interrupt=None):
         else:
             assert event['type'] == 'summary' and event['exit_code'] == code, event
             assert [row['status'] for row in event['results']] == expected, event
+            last = subprocess.run([binary, 'last', '--json'], cwd=root, capture_output=True, text=True, timeout=3)
+            assert last.returncode == code and json.loads(last.stdout) == event, last
         if interrupt or 'timed_out' in expected:
             time.sleep(0.5)
         assert not (root / 'escaped').exists(), 'a blocked or cancelled command ran'
@@ -136,5 +138,126 @@ command='(touch ready; sleep .3; touch escaped) & wait'
 name='queued'
 command='touch escaped'
 ''', ['cancelled', 'cancelled'], '--parallelism', '1', interrupt=sig, code=128 + sig)
+
+flow = check("""
+[[jobs]]
+name='join'
+depends_on=['shard']
+command='test -f done1 && test -f done2 && test -f done3'
+[[jobs]]
+name='shard'
+partitions={count=3, strategy='index'}
+depends_on=['detect']
+condition={expression='needs.detect.outputs.enabled && env.GOODFLOWS_PARTITION_COUNT == "3"'}
+[[jobs.steps]]
+id='identify'
+command='''printf '{"id":"%s"}' "$GOODFLOWS_PARTITION" > "$GOODFLOWS_OUTPUT"'''
+[[jobs.steps]]
+id='skip'
+condition={shell='false'}
+command='touch escaped'
+[[jobs.steps]]
+id='finish'
+env={MODE='step'}
+condition={expression='steps.identify.outputs.id == env.GOODFLOWS_PARTITION && env.MODE == "step"'}
+command='touch done$GOODFLOWS_PARTITION'
+[[jobs]]
+name='detect'
+outputs={enabled='steps.scan.outputs.n > 2'}
+[[jobs.steps]]
+id='scan'
+command='''echo '{"n":3}' > "$GOODFLOWS_OUTPUT"'''
+[[jobs.steps]]
+id='optional'
+condition={expression='false && steps.scan.outputs.missing'}
+command='touch escaped'
+""", ['passed'] * 5)
+for index, row in enumerate(flow['results'][1:4], 1):
+    assert row['partition'] == {'index': index, 'count': 3}
+    assert [s['status'] for s in row['steps']] == ['passed', 'skipped', 'passed']
+    assert row['steps'][0]['outputs'] == {'id': str(index)} and row['outputs'] == {}
+assert flow['results'][-1]['outputs'] == {'enabled': True}
+
+broken = check('''
+[[jobs]]
+name='check'
+partitions=2
+condition='test "$GOODFLOWS_PARTITION" = 1'
+[[jobs.steps]]
+id='bad'
+command='exit 9'
+[[jobs.steps]]
+id='unreachable'
+command='touch escaped'
+[[jobs]]
+name='blocked'
+depends_on=['check']
+command='touch escaped'
+''', ['failed', 'skipped', 'skipped'], '--no-fail-fast', code=1)
+assert broken['results'][0]['steps'][0]['exit_code'] == 9
+assert broken['results'][0]['steps'][1]['status'] == 'skipped'
+
+check('''
+[[jobs]]
+name='budget'
+timeout_secs=1
+condition='sleep .55'
+[[jobs.steps]]
+id='late'
+command='sleep .7; touch escaped'
+''', ['timed_out'], code=1)
+
+for invalid in ["partitions=65", "condition={expression='true || needs.first.outputs.x'}",
+                "condition={expression='env.FLAG =='}"]:
+    check(f"[[jobs]]\nname='first'\ncommand='touch escaped'\n[[jobs]]\nname='bad'\ncommand='true'\n{invalid}", [], code=2)
+
+cancelled = check('''
+[[jobs]]
+name='interrupt'
+[[jobs.steps]]
+id='active'
+command='touch ready; sleep .3; touch escaped'
+[[jobs.steps]]
+id='later'
+command='touch escaped'
+''', ['cancelled'], interrupt=signal.SIGINT, code=130)
+assert [s['status'] for s in cancelled['results'][0]['steps']] == ['cancelled', 'cancelled']
+
+check('''
+[[jobs]]
+name='producer'
+command='echo broken > "$GOODFLOWS_OUTPUT"'
+[[jobs]]
+name='consumer'
+depends_on=['producer']
+command='touch escaped'
+''', ['failed', 'skipped'], '--no-fail-fast', code=1)
+
+# The command cannot finish successfully until its live output reaches the reader.
+with TemporaryDirectory() as tmp:
+    root = Path(tmp)
+    (root / 'goodflows.toml').write_text('''
+[[jobs]]
+name='live'
+timeout_secs=2
+[[jobs.steps]]
+id='wait'
+command='echo ready >&2; until test -f ack; do sleep .01; done; echo done'
+''')
+    with subprocess.Popen([binary, 'run', '--json'], cwd=root, stdout=subprocess.PIPE, text=True) as proc:
+        events = []
+        streams = {'stdout': '', 'stderr': ''}
+        for line in proc.stdout:
+            event = json.loads(line)
+            if event['type'] != 'job_output':
+                events.append(event['type'])
+                continue
+            assert events[-1] == 'step_started' and event['name'] == 'live' and event['step'] == 'wait'
+            streams[event['stream']] += event['data']
+            if 'ready' in streams['stderr']:
+                (root / 'ack').touch()
+        assert proc.wait(timeout=3) == 0, events
+        assert streams == {'stderr': 'ready\n', 'stdout': 'done\n'}, streams
+        assert events == ['run_started', 'job_started', 'step_started', 'step_finished', 'job_finished', 'summary'], events
 
 print(f'{binary}: runner checks passed')
