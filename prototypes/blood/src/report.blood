@@ -1,0 +1,89 @@
+namespace goodflows
+
+priv fn duration(ms: u64) -> str {
+    if ms < 1000 { return "${ms}ms" }
+    if ms < 60000 { return "${ms / 1000}.${ms % 1000 / 100}s" }
+    let sec = ms % 60000 / 1000
+    let pad = if sec < 10 { "0" } else { "" }
+    "${ms / 60000}m$pad${sec}s"
+}
+
+priv fn short_id(id: str) -> str {
+    if id.len() > 8 && id.is_char_boundary(8) { return std.text.escape_term_hazards(id[0..8].clone()) }
+    std.text.escape_term_hazards(id)
+}
+
+priv fn report(s: Summary, results: std.json.Value, cmd: str) -> str {
+    let outcome = (s.event.get("outcome") ?? std.json.Value.Null).as_str() ?? ""
+    let width: u64 = 0
+    let failed = outcome == "failed"
+    let cancelled = s.interrupted || outcome == "cancelled"
+    for i in 0..results.len() {
+        let row = results.at(i) ?? std.json.Value.Null
+        width = std.num.max(width, field(row, "name").len())
+        let status = field(row, "status")
+        failed = failed || status == "failed" || status == "timed_out"
+        cancelled = cancelled || status == "cancelled"
+    }
+    let label = if failed { "FAILED" } else if cancelled { "CANCELLED" } else { "PASSED" }
+    let out = "\n${std.text.escape_term_hazards(s.workflow)}"
+    if s.invocation is .Some(call) { out.push(" [${short_id(call.id)}]") }
+    out.push("  $label")
+    if (s.event.get("exit_code") ?? std.json.Value.Null).as_u64() is .Some(code) {
+        if label == "PASSED" && code != 0 { out.push("  EXIT $code") }
+    }
+    if (s.event.get("duration_ms") ?? std.json.Value.Null).as_u64() is .Some(ms) { out.push("  in ${duration(ms)}") }
+    out.push("\n")
+    if s.invocation is .Some(call) {
+        if call.parent is .Some(pair) {
+            out.push("called by ${std.text.escape_term_hazards(pair[1])} in run ${std.text.escape_term_hazards(pair[0])}\n")
+        }
+    }
+    let details = ""
+    for i in 0..results.len() {
+        let row = results.at(i) ?? std.json.Value.Null
+        let name = field(row, "name")
+        let status = field(row, "status")
+        let tag = match status {
+            "passed" => "PASS", "skipped" => "SKIP", "timed_out" => "TIMEOUT",
+            "cancelled" => "CANCEL", "failed" => "FAIL", _ => "?",
+        }
+        let title = std.text.escape_term_hazards(name)
+        out.push("  $tag  $title")
+        if (row.get("duration_ms") ?? std.json.Value.Null).as_u64() is .Some(ms) {
+            out.push(std.text.repeat(" ", width - name.len() + 2))
+            out.push(duration(ms))
+        }
+        let workflow = std.text.escape_term_hazards(field(row, "workflow"))
+        let child = field(row, "child_run_id")
+        if !workflow.is_empty() { out.push("  workflow $workflow") }
+        if !child.is_empty() { out.push(" [${short_id(child)}]") }
+        out.push("\n")
+        if status != "failed" && status != "timed_out" { continue }
+        if details.is_empty() { details.push("\nFailures\n") }
+        details.push("--- $title  ${std.text.upper(status)}")
+        if (row.get("exit_code") ?? std.json.Value.Null).as_i64() is .Some(code) { details.push("  exit $code") }
+        details.push("\n")
+        if !workflow.is_empty() { details.push("  workflow: $workflow\n") }
+        if !child.is_empty() { details.push("  child run: ${std.text.escape_term_hazards(child)}\n") }
+        for key in ["command", "error"] {
+            let value = field(row, key)
+            if !value.is_empty() { details.push("  $key: ${std.text.escape_term_hazards(value)}\n") }
+        }
+        for stream in ["stdout", "stderr"] {
+            let tail = field(row, "${stream}_tail")
+            if tail.is_empty() { continue }
+            details.push("  $stream:\n")
+            for line in tail.lines() { details.push("    ${std.text.escape_term_hazards(line)}\n") }
+        }
+    }
+    let totals = Vec.new<str>()
+    for key in ["passed", "failed", "timed_out", "cancelled", "skipped"] {
+        let n = (s.event.get(key) ?? std.json.Value.Null).as_u64() ?? 0
+        if n > 0 { totals.push("$n $key") }
+    }
+    if !totals.is_empty() { out.push(std.text.join(totals, ", ")); out.push("\n") }
+    out.push(details)
+    if !cmd.is_empty() { out.push("\nRerun failed: ${std.text.escape_term_hazards(cmd)}\n") }
+    out
+}

@@ -1,0 +1,197 @@
+namespace goodflows
+
+@derive(std.Json)
+priv struct Record {
+    config: Option<str>,
+    exit_code: Option<u8>,
+    enforcement: Option<std.json.Value>,
+    summaries: Vec<Summary>,
+}
+
+@derive(std.Json)
+priv struct Summary {
+    workflow: str,
+    environment: Option<str>,
+    invocation: Option<Invocation>,
+    interrupted: bool,
+    event: Map<str, std.json.Value>,
+}
+
+@derive(std.Json)
+priv struct Invocation {
+    id: str,
+    parent: Option<Vec<str>>,
+}
+
+priv fn quote(s: str) -> str {
+    let safe = !s.is_empty()
+    for i in 0..s.len() {
+        let b = s.byte(i)
+        if b >= 128 || (!std.text.is_ascii_alnum(b) && !"_.:/-".contains(s[i..i+1])) { safe = false; break }
+    }
+    if safe { return s.clone() }
+    let escaped = s.replace("'", "'\"'\"'")
+    "'$escaped'"
+}
+
+priv fn field(v: std.json.Value, key: str) -> str {
+    (v.get(key) ?? std.json.Value.Null).as_str() ?? ""
+}
+
+priv fn rerun(summary: Summary, config: Option<str>, enforcement: Option<std.json.Value>, results: std.json.Value) -> str {
+    let jobs = Vec.new<str>()
+    let failed = false
+    let selective = true
+    for i in 0..results.len() {
+        let row = results.at(i) ?? std.json.Value.Null
+        let status = field(row, "status")
+        if status == "failed" || status == "timed_out" { failed = true }
+        else if field(row, "error") != "dependency did not pass" { continue }
+        let name = field(row, "name")
+        if name.contains(",") { selective = false }
+        if !jobs.contains(name) { jobs.push(move name) }
+    }
+    if !failed { return "" }
+    let cmd = "goodflows run"
+    if !summary.workflow.starts_with("-") { cmd.push(" ${quote(summary.workflow)}") }
+    if config is .Some(path) { cmd.push(" --config=${quote(path)}") }
+    if summary.environment is .Some(env) { cmd.push(" --env=${quote(env)}") }
+    if selective {
+        let names = std.text.join(jobs, ",")
+        cmd.push(" --jobs=${quote(names)}")
+    }
+    let execution = summary.event.get("execution") ?? std.json.Value.Null
+    if field(execution, "scope") == "diagnostic" { cmd.push(" --no-require-passed") }
+    else {
+        let requirements = summary.event.get("requirements") ?? std.json.Value.Null
+        let sources = requirements.get("sources") ?? std.json.Value.Null
+        let cli = sources.get("cli") ?? std.json.Value.Null
+        let required = Vec.new<str>()
+        for i in 0..cli.len() {
+            let job = (cli.at(i) ?? std.json.Value.Null).as_str() ?? ""
+            if !selective || jobs.contains(job) { required.push(move job) }
+        }
+        if !required.is_empty() {
+            let names = std.text.join(required, ",")
+            cmd.push(" --require-passed=${quote(names)}")
+        }
+        if enforcement is .Some(flags) {
+            if !selective && ((flags.get("require_complete") ?? std.json.Value.Null).as_bool() ?? false) { cmd.push(" --require-complete") }
+        }
+    }
+    if enforcement is .Some(flags) {
+        if (flags.get("require_reporting") ?? std.json.Value.Null).as_bool() ?? false { cmd.push(" --require-reporting") }
+    }
+    let mode = field(execution, "config_mode")
+    if mode == "base_only" { cmd.push(" --base-only") }
+    if mode == "reject_overrides" { cmd.push(" --reject-overrides") }
+    if summary.workflow.starts_with("-") { cmd.push(" -- ${quote(summary.workflow)}") }
+    cmd
+}
+
+priv fn replay(move record: Record, json: bool) -> u8 needs { std.sys.Stdio } fails { std.sys.IoError, std.Malformed } {
+    let count = record.summaries.len()
+    if count == 0 { fail std.Malformed { at: 0 } }
+    let root = record.summaries[count - 1]
+    let success = (root.event.get("success") ?? std.json.Value.Null).as_bool() ?? false
+    let fallback: u8 = if success && !root.interrupted { 0 } else { 1 }
+    let code = record.exit_code ?? ((root.event.get("exit_code") ?? std.json.Value.Null).as_u64() ?? fallback.to_u64()).to_u8()
+    for summary in record.summaries {
+        if summary.invocation is .Some(call) {
+            if call.parent is .Some(pair) {
+                if pair.len() != 2 { fail std.Malformed { at: 0 } }
+            }
+        }
+    }
+    let index: u64 = 0
+    for s in move record.summaries {
+        index = index + 1
+        let results = s.event.get("results") ?? std.json.Value.Null
+        let cmd = if index == count { rerun(s, record.config, record.enforcement, results) } else { "" }
+        if json {
+            s.event.insert("schema_version", std.json.Value.from_u64(1))
+            s.event.insert("workflow", .Str(s.workflow.clone()))
+            if s.environment is .Some(env) { s.event.insert("environment", .Str(env.clone())) }
+            if s.invocation is .Some(call) {
+                s.event.insert("invocation_id", .Str(call.id.clone()))
+                if call.parent is .Some(pair) {
+                    s.event.insert("parent_run_id", .Str(pair[0].clone()))
+                    s.event.insert("caller_job", .Str(pair[1].clone()))
+                }
+            }
+            if !cmd.is_empty() { s.event.insert("rerun_command", .Str(cmd.clone())) }
+            std.sys.Stdio.write_out("${std.json.encode(s.event)}\n")?
+        } else {
+            std.sys.Stdio.write_out(report(s, results, cmd))?
+        }
+    }
+    code
+}
+
+priv fn error(json: bool, code: str, message: str, hint: str) -> u8 needs { std.sys.Stdio } fails { std.sys.IoError } {
+    if json {
+        let event = Map.new<str, std.json.Value>()
+        event.insert("code", .Str(code.clone()))
+        if !hint.is_empty() { event.insert("hint", .Str(hint.clone())) }
+        event.insert("message", .Str(message.clone()))
+        event.insert("schema_version", std.json.Value.from_u64(1))
+        event.insert("type", .Str("error"))
+        std.sys.Stdio.write_out("${std.json.encode(event)}\n")?
+    } else {
+        std.sys.Stdio.eprintln("Error: ${std.text.escape_term_hazards(message)}")
+        if !hint.is_empty() { std.sys.Stdio.eprintln("Hint: $hint") }
+    }
+    2
+}
+
+priv fn run(args: Vec<str>) -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sys.FsSys } fails { std.sys.IoError } {
+    let usage = "Usage: goodflows last [--json] [--config PATH]"
+    let json = args.contains("--json")
+    let last = false
+    let config = ""
+    let i: u64 = 0
+    loop {
+        if i == args.len() { break }
+        let arg = args[i]
+        i = i + 1
+        if arg == "--help" || arg == "-h" { std.sys.Stdio.write_out("$usage\n")?; return 0 }
+        if arg == "--json" { continue }
+        if arg == "last" && !last { last = true; continue }
+        if arg == "--config" && i < args.len() && config.is_empty() {
+            config = args[i].clone()
+            i = i + 1
+            continue
+        }
+        if arg.starts_with("--config=") && arg.len() > 9 && config.is_empty() {
+            config = arg[9..arg.len()].clone()
+            continue
+        }
+        return error(json, "usage", usage, "")?
+    }
+    if !last { return error(json, "usage", usage, "")? }
+    if config.is_empty() {
+        if std.sys.Fs.exists("goodflows.toml")? { config = "goodflows.toml" }
+        else if std.sys.Fs.exists(".goodflows.toml")? { config = ".goodflows.toml" }
+        else { return error(json, "missing_config", "no config found (looked for goodflows.toml and .goodflows.toml)", "create one with `goodflows init`, or pass --config PATH")? }
+    }
+    if !std.sys.Fs.exists(config)? { return error(json, "missing_config", "cannot read $config", "")? }
+    let full = std.path.normalize(std.path.join(std.sys.cwd()?, config))
+    let dir = std.path.parent(full) ?? "."
+    let name = std.path.file_name(full) ?? ""
+    let path = std.path.join(dir, ".goodflows/last/$name.json")
+    if !std.sys.Fs.exists(path)? {
+        return error(json, "no_last_run", "no previous local run of $full (looked for $path)", "run `goodflows run` first")?
+    }
+    let bytes = std.sys.Fs.read(path)?
+    try {
+        let record = std.json.decode_bytes<Record>(bytes)?
+        replay(move record, json)?
+    } catch {
+        std.json.Bad { .. } | std.Malformed { .. } => error(json, "invalid_record", "invalid last run: $path", "")?,
+        _ => ?
+    }
+}
+
+pub fn main() -> u8 fails { std.sys.IoError } {
+    provide { std.sys.Host, std.sys.FsSys } { run(std.os.args())? }
+}

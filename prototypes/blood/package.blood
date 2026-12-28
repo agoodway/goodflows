@@ -1,0 +1,5 @@
+Package {
+    name: "goodflows"
+    entry: "goodflows.main"
+    ffi: Ffi { symbols: ["getcwd"] }
+}
