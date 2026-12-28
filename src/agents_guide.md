@@ -267,14 +267,21 @@ change's approval to the set: when the file is, byte for byte, the
 approved with no second step. A diff set, or an upload to a change
 request with no linked change, never sends it. With `approval` sent, the
 `scenario_set` event carries `change_approval` as the server answers it
-(null when the answer has none). `change_approval` with `recorded` false
+(null when the answer has none). When the server answers `400` or `422`
+to an upload that carried `approval`, as a server released before
+approval from a change does, the CLI sends the same upload once more
+without `approval`; when that one succeeds, `change_approval` is
+`{"recorded": false, "reason": "server_unsupported"}`, and when it fails,
+its refusal is the command's error. Any other refusal is the command's
+error with no second upload. `change_approval` with `recorded` false
 means the server stored the set but did not approve it. The upload still
 exits `0`, and the text output names the `reason` with a next step:
 `content_differs` (the file is not that version's `qa-scenarios.md`;
 upload that file, or push the change and approve it again),
 `no_approved_change_version` (approve the change first),
-`digest_rejected` (upload a revised set) or `approver_forbidden`
-(`scenarios.approver` no longer allows the change's approver). In each
+`digest_rejected` (upload a revised set), `approver_forbidden`
+(`scenarios.approver` no longer allows the change's approver) or
+`server_unsupported` (the server cannot record a change's approval). In each
 case the set still needs approval: run `goodflows cr scenarios approve`,
 or fix the cause and upload again.
 

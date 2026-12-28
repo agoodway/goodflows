@@ -11,6 +11,7 @@
 #   control-goodflows-cli api <name> <METHOD> <path> [json-body]
 #   control-goodflows-cli key rotate [--stale] | revoke | refresh   # the run's disposable key
 #   control-goodflows-cli old-server                      # stub of a released server, no /changes routes
+#   control-goodflows-cli old-server uploads <with> <without>|off  # stub lists draft CR 1 (add-login), answers its set uploads
 #   control-goodflows-cli old-cli <name> <goodflows args...>  # cli, against that stub
 #   control-goodflows-cli session install                 # skills, stub verify/run-ci skills, specs in the scratch app
 #   control-goodflows-cli session run <name> <shell cmd>  # a skill session's command: loopback URL, run key, run HOME only
@@ -294,17 +295,56 @@ cmd_cli() {
 # answers the run project's change request list with 200 and everything else
 # with that 404, and logs only the method, path and status, never the headers.
 old_server_py='
-import json, sys
+import hashlib, json, os, sys
 from http.server import BaseHTTPRequestHandler, HTTPServer
-port, project, log = int(sys.argv[1]), sys.argv[2], sys.argv[3]
+from urllib.parse import parse_qs, urlsplit
+port, project, log, mode = int(sys.argv[1]), sys.argv[2], sys.argv[3], sys.argv[4]
+base = f"/api/v1/projects/{project}/change-requests"
+stored = []
+def uploads():
+    try:
+        with open(mode) as f:
+            want, plain = f.read().split()
+        return int(want), int(plain)
+    except (OSError, ValueError):
+        return None
+def draft(branch):
+    return {"number": 1, "title": "Add login", "state": "draft", "source_branch": branch,
+            "target_branch": "main", "change_id": "add-login", "head": None, "merge": None}
 class H(BaseHTTPRequestHandler):
     def any(self):
-        if self.path.split("?")[0] == f"/api/v1/projects/{project}/change-requests" and self.command == "GET":
+        url = urlsplit(self.path)
+        query = parse_qs(url.query)
+        statuses = uploads()
+        extra = ""
+        if url.path == base and self.command == "GET":
             status, body = 200, {"data": [], "next_cursor": None}
+            if statuses and query.get("state") == ["draft"]:
+                body["data"] = [draft(query.get("source_branch", ["main"])[0])]
+        elif statuses and url.path == f"{base}/1" and self.command == "GET":
+            status, body = 200, {"data": draft("main")}
+        elif statuses and url.path == f"{base}/1/scenario-sets" and self.command == "POST":
+            sent = json.loads(self.rfile.read(int(self.headers.get("content-length", 0))) or b"{}")
+            content = sent.get("content", "")
+            digest = hashlib.sha256(content.encode()).hexdigest()
+            sections = json.dumps(sent.get("sections"), sort_keys=True, separators=(",", ":"))
+            carried = "approval" in sent
+            status = statuses[0] if carried else statuses[1]
+            said = "yes" if carried else "no"
+            extra = (f" approval={said} content_sha256={digest}"
+                     f" sections_sha256={hashlib.sha256(sections.encode()).hexdigest()}")
+            if status < 300:
+                if digest not in stored:
+                    stored.append(digest)
+                body = {"data": {"version": stored.index(digest) + 1, "digest": digest,
+                                 "source": "intent"}}
+            else:
+                field = "approval" if carried else "content"
+                body = {"errors": {field: [f"stub refused with {status}"]}}
         else:
             status, body = 404, {"errors": {"detail": "Not Found"}}
         with open(log, "a") as f:
-            f.write(f"{self.command} {self.path} {status}\n")
+            f.write(f"{self.command} {self.path} {status}{extra}\n")
         data = json.dumps(body).encode()
         self.send_response(status)
         self.send_header("content-type", "application/json")
@@ -318,20 +358,38 @@ HTTPServer(("127.0.0.1", port), H).serve_forever()
 
 cmd_old_server() {
   load_run
+  local mode_file="$run_dir/old-server.uploads"
+  case ${1:-} in
+    "") ;;
+    uploads)
+      if [[ ${2:-} == off && $# -eq 2 ]]; then :
+      elif [[ $# -eq 3 && ${2:-} =~ ^[1-5][0-9][0-9]$ && ${3:-} =~ ^[1-5][0-9][0-9]$ ]]; then :
+      else die "usage: old-server [uploads <with> <without> | uploads off], each status 100-599, e.g. old-server uploads 422 201"
+      fi ;;
+    *) die "usage: old-server [uploads <with> <without> | uploads off]" ;;
+  esac
   if [[ -n ${GF_OLD_PID:-} ]] && kill -0 "$GF_OLD_PID" 2>/dev/null; then
     echo "control-goodflows-cli: old server already at $GF_OLD_URL" >&2
-    return
+  else
+    rm -f "$mode_file"
+    local port
+    port=$(free_port 4600 4699)
+    setsid python3 -c "$old_server_py" "$port" "$GF_PROJECT" "$run_dir/old-server.log" "$mode_file" \
+      >"$run_dir/old-server.stderr" 2>&1 </dev/null &
+    local pid=$!
+    for _ in $(seq 50); do (exec 3<>"/dev/tcp/127.0.0.1/$port") 2>/dev/null && break; sleep 0.2; done
+    (exec 3<>"/dev/tcp/127.0.0.1/$port") 2>/dev/null || die "the old-server stub did not start; see $run_dir/old-server.stderr"
+    sed -i '/^GF_OLD_/d' "$run_dir/instance.env"
+    printf 'GF_OLD_URL=http://127.0.0.1:%s\nGF_OLD_PID=%s\n' "$port" "$pid" >>"$run_dir/instance.env"
+    echo "control-goodflows-cli: old server (no /changes routes) at http://127.0.0.1:$port; requests in $run_dir/old-server.log" >&2
   fi
-  local port
-  port=$(free_port 4600 4699)
-  setsid python3 -c "$old_server_py" "$port" "$GF_PROJECT" "$run_dir/old-server.log" \
-    >"$run_dir/old-server.stderr" 2>&1 </dev/null &
-  local pid=$!
-  for _ in $(seq 50); do (exec 3<>"/dev/tcp/127.0.0.1/$port") 2>/dev/null && break; sleep 0.2; done
-  (exec 3<>"/dev/tcp/127.0.0.1/$port") 2>/dev/null || die "the old-server stub did not start; see $run_dir/old-server.stderr"
-  sed -i '/^GF_OLD_/d' "$run_dir/instance.env"
-  printf 'GF_OLD_URL=http://127.0.0.1:%s\nGF_OLD_PID=%s\n' "$port" "$pid" >>"$run_dir/instance.env"
-  echo "control-goodflows-cli: old server (no /changes routes) at http://127.0.0.1:$port; requests in $run_dir/old-server.log" >&2
+  if [[ ${1:-} == uploads && $2 == off ]]; then
+    rm -f "$mode_file"
+    echo "control-goodflows-cli: old server uploads mode off" >&2
+  elif [[ ${1:-} == uploads ]]; then
+    printf '%s %s\n' "$2" "$3" >"$mode_file"
+    echo "control-goodflows-cli: old server lists draft change request 1 (add-login); intent uploads with approval get $2, without it $3" >&2
+  fi
 }
 
 cmd_old_cli() {
@@ -885,5 +943,5 @@ shift || true
 case $command in
   launch | doctor | cli | git | api | key | session | record | result | drift | finish | cleanup) "cmd_$command" "$@" ;;
   old-server | old-cli) "cmd_${command//-/_}" "$@" ;;
-  *) sed -n '2,30p' "${BASH_SOURCE[0]}" | sed 's/^# \{0,1\}//'; exit 2 ;;
+  *) sed -n '2,31p' "${BASH_SOURCE[0]}" | sed 's/^# \{0,1\}//'; exit 2 ;;
 esac

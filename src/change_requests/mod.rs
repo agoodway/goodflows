@@ -2370,19 +2370,43 @@ async fn scenarios(ctx: &Ctx<'_>, command: &ScenariosCommand) -> Result<u8> {
             } else {
                 (ctx.number(*pick).await?, false)
             };
-            let mut request = json!({"content": text, "sections": sections});
+            let request = json!({"content": text, "sections": sections});
+            let segments = ["change-requests", &number.to_string(), "scenario-sets"];
+            let mut first = request.clone();
             if approval {
-                request["approval"] = json!("change");
+                first["approval"] = json!("change");
             }
-            let (status, body) = ctx
+            let mut sent = ctx
                 .api
-                .send(
-                    Method::POST,
-                    &["change-requests", &number.to_string(), "scenario-sets"],
-                    &[],
-                    Body::Json(request),
-                )
-                .await?;
+                .send(Method::POST, &segments, &[], Body::Json(first))
+                .await;
+            // A server older than approval from a change refuses the
+            // unknown key (D1, D2): store the set without it, once.
+            let mut unsupported = false;
+            if approval
+                && sent.as_ref().is_err_and(|error| {
+                    HttpError::of(error, 422).is_some() || HttpError::of(error, 400).is_some()
+                })
+            {
+                unsupported = true;
+                sent = ctx
+                    .api
+                    .send(Method::POST, &segments, &[], Body::Json(request))
+                    .await;
+            }
+            let (status, body) = match sent {
+                Err(error)
+                    if unsupported
+                        && error
+                            .downcast_ref::<HttpError>()
+                            .is_some_and(|e| (400..500).contains(&e.status)) =>
+                {
+                    return Err(error.context(format!(
+                        "the server refused {shown} with approval \"change\" and again without it, so the set is not stored; fix what the server's errors name and upload it again"
+                    )));
+                }
+                sent => sent?,
+            };
             let version = data(body, "scenarios upload")?;
             if version["digest"].as_str().is_some_and(|d| d != digest) {
                 bail!(
@@ -2401,7 +2425,10 @@ async fn scenarios(ctx: &Ctx<'_>, command: &ScenariosCommand) -> Result<u8> {
                 "duplicate": status == 200,
                 "stored": version,
             });
-            if approval {
+            if unsupported {
+                event["change_approval"] =
+                    json!({"recorded": false, "reason": "server_unsupported"});
+            } else if approval {
                 event["change_approval"] = version["change_approval"].clone();
             }
             ctx.emit(event).await?;

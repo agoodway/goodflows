@@ -19,6 +19,7 @@ An agent uploads the `qa-scenarios/2` intent set for a change request before cod
 - `scenarios-diff` compares two intent versions by scenario ID.
 - `scenarios-upload-diff` uploads a diff set and refuses a `+dirty` `revision` before sending. The verdict grades it only when `revision` names the change request's head.
 - `scenarios-validate` checks a set offline, the way `cr scenarios upload` reads it, and warns on a `+dirty` revision.
+- `scenarios-upload-old-server` sends an intent upload once more without `approval` when a server refuses it with `400` or `422`, reports `change_approval` `{"recorded": false, "reason": "server_unsupported"}`, and fails on any other refusal or a refused retry.
 
 ## How to get to it (user POV)
 
@@ -81,6 +82,16 @@ Preconditions: builds on [Change request lifecycle](./change-request-lifecycle.m
 - **Reject.** `$C cli scen-reject cr scenarios reject goodflows/changes/add-login/qa-scenarios.md --note Two-musts-is-too-strict`. Exit `0`; the decision is `reject` with that note. Then approve it with `$C cli scen-approve-v2 cr scenarios approve goodflows/changes/add-login/qa-scenarios.md` so later recipes see an approved intent set.
 - **Refuse a dirty diff set.** Write `$GF_CHECKOUT/qa-diff.md` as a diff set (`source: diff`, `branch: "feat/verify"`, `base: "main"`, `revision: "<first 7 of HEAD>+dirty"`, `review: "1"`, `regressions: []`, the same two scenarios without `covers`, and the same body). `$C cli scen-dirty cr scenarios upload qa-diff.md` exits non-zero with a message naming `+dirty`, and `$C api sets …` lists no diff version.
 - **Upload a diff set.** Set `revision` to the first 7 characters of HEAD and run `$C cli scen-diff-up cr scenarios upload qa-diff.md --json`. Exit `0`; `.source` `diff`, `.version` `1`. The verdict now has a `diff set v1` line (diff sets are never approved, so it shows no approval) and a `scenario_results_missing  [diff]` reason.
+
+### Older server refuses approval
+
+Preconditions: a launch and the intent set above in the scratch checkout; nothing else. The stub stands in for the server, so these steps touch no server state. Clear the log before each step with `: > $GF_RUN_DIR/old-server.log`, and read it after.
+
+- **Retry after 422.** `$C old-server uploads 422 201`, then `$C old-cli old-up cr scenarios upload goodflows/changes/add-login/qa-scenarios.md --json`. Exit `0`; `.number` `1`, `.change_approval` `{"recorded": false, "reason": "server_unsupported"}`, `.version` `1`, the version the stub answered. Second view: `old-server.log` has two `POST …/change-requests/1/scenario-sets` lines, `422 approval=yes` then `201 approval=no`, with the same `content_sha256` (equal to `sha256sum` of the file) and the same `sections_sha256`.
+- **Retry after 400, text.** `$C old-server uploads 400 201`, then the same upload without `--json` as `old-up-text`. Exit `0` after two uploads in the log; the second line of stdout reads `change approval not recorded (server_unsupported)` and says the set still needs approval with `goodflows cr scenarios approve`.
+- **Another refusal.** `$C old-server uploads 403 201`, then the upload as `old-up-403`. Exit `1`; the error names `forbidden (HTTP 403)` and the stub's `approval` refusal; the log has one upload only.
+- **A refused retry.** `$C old-server uploads 422 422`, then the upload with `--json` as `old-up-422`. Exit `1`; the error event names `HTTP 422` and the stub's `content` refusal, the one it sends to the upload without `approval`; neither stream contains `server_unsupported`; the log has exactly two uploads.
+- `$C old-server uploads off` afterwards, so later old-server recipes see the empty list.
 
 ## Gotchas
 
