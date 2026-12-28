@@ -141,12 +141,14 @@ priv fn error(json: bool, code: str, message: str, hint: str) -> u8 needs { std.
         std.sys.Stdio.eprintln("Error: ${std.text.escape_term_hazards(message)}")
         if !hint.is_empty() { std.sys.Stdio.eprintln("Hint: $hint") }
     }
-    2
+    if code == "secret_unavailable" || code == "upload_failed" { 1 } else { 2 }
 }
 
 priv fn run(args: Vec<str>) -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sys.FsSys, std.sys.Process, std.sys.Clock, std.sys.Signals, std.sys.Env, std.sys.Random, std.os.Libc } fails { std.sys.IoError } {
-    let usage = "Usage: goodflows last [--json] [--config PATH]\n       goodflows run [WORKFLOW] [--parallelism N] [--no-fail-fast] [--output stream|failures] [--json] [--config PATH] [--base-only|--reject-overrides]"
+    let usage = "Usage: goodflows last [--json] [--config PATH]\n       goodflows run [WORKFLOW] [--env NAME] [--parallelism N] [--no-fail-fast] [--output stream|failures] [--json] [--config PATH] [--base-only|--reject-overrides]\n       goodflows reports upload RUN_DIR [--config PATH] [--json]"
     let mode = "layered"
+    let profile: Option<str> = .None
+    let retry = ""
     let json = args.contains("--json")
     let action = ""
     let workflow = ""
@@ -162,6 +164,23 @@ priv fn run(args: Vec<str>) -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sys.FsS
         if arg == "--help" || arg == "-h" { std.sys.Stdio.write_out("$usage\n")?; return 0 }
         if arg == "--json" { continue }
         if action.is_empty() && (arg == "last" || arg == "run") { action = arg.clone(); continue }
+        if action.is_empty() && arg == "reports" && i + 1 < args.len() && args[i] == "upload" {
+            action = "reports"
+            retry = args[i + 1].clone()
+            i += 2
+            continue
+        }
+        if arg == "--env" || arg.starts_with("--env=") {
+            if profile.is_some() { return error(json, "usage", usage, "")? }
+            let name = if arg == "--env" {
+                if i == args.len() { return error(json, "usage", usage, "")? }
+                i += 1
+                args[i - 1].clone()
+            } else { arg[6..arg.len()].clone() }
+            if name.trim().is_empty() { return error(json, "usage", usage, "")? }
+            profile = .Some(move name)
+            continue
+        }
         if arg == "--no-fail-fast" { keep_going = true; continue }
         if arg == "--base-only" || arg == "--reject-overrides" {
             if mode != "layered" { return error(json, "usage", usage, "")? }
@@ -199,7 +218,7 @@ priv fn run(args: Vec<str>) -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sys.FsS
         if action == "run" && workflow.is_empty() && !arg.starts_with("-") { workflow = arg.clone(); continue }
         return error(json, "usage", usage, "")?
     }
-    if action.is_empty() || (action == "last" && (limit != 0 || keep_going || !output.is_empty() || mode != "layered")) { return error(json, "usage", usage, "")? }
+    if action.is_empty() || (action != "run" && (limit != 0 || keep_going || !output.is_empty() || profile.is_some())) || (action == "last" && mode != "layered") { return error(json, "usage", usage, "")? }
     if config.is_empty() {
         if std.sys.Fs.exists("goodflows.toml")? { config = "goodflows.toml" }
         else if std.sys.Fs.exists(".goodflows.toml")? { config = ".goodflows.toml" }
@@ -210,9 +229,15 @@ priv fn run(args: Vec<str>) -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sys.FsS
     let dir = std.path.parent(full) ?? "."
     let name = std.path.file_name(full) ?? ""
     let saved = std.path.join(dir, ".goodflows/blood-last/$name.json")
+    if action == "reports" {
+        let settings = try { reporting(load_layers(full, mode)?.root, dir)? } catch {
+            Invalid { code, message } => return error(json, code, message, "")?,
+        }
+        return retry_reports(settings, std.path.normalize(std.path.join(std.sys.cwd()?, retry)), json)?
+    }
     if action == "run" {
         if workflow.is_empty() { workflow = "default" }
-        let plan = try { project(load_layers(full, mode)?, mode, dir, workflow, limit, keep_going)? } catch {
+        let plan = try { project(load_layers(full, mode)?, mode, dir, workflow, limit, keep_going, profile)? } catch {
             Invalid { code, message } => return error(json, code, message, "")?,
         }
         let stream = output == "stream" || (output.is_empty() && std.sys.Stdio.is_tty(1))

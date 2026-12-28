@@ -1,9 +1,9 @@
 # GoodFlows in Blood
 
 This prototype runs local shell jobs, saves the latest summary and can replay
-records from the Rust CLI. It does not contact GoodFlows. Only run trusted configs:
-jobs execute with your privileges and inherit your environment except for
-`GOODFLOWS_*` variables.
+records from the Rust CLI. Remote reporting requires `[reporting]`. Only run
+trusted configs. Jobs execute with your privileges and inherit your environment
+except for `GOODFLOWS_*` variables and the configured reporting token.
 
 Install [Blood 0.0.26](https://github.com/anomalyco/blood/releases/tag/v0.0.26)
 and Clang (tested with Clang 19 on Linux x86-64). From the repository root:
@@ -13,6 +13,7 @@ and Clang (tested with Clang 19 on Linux x86-64). From the repository root:
 prototypes/blood/goodflows run ci --config prototypes/blood/demo.toml --output stream
 prototypes/blood/goodflows last --config prototypes/blood/demo.toml --json
 python3 prototypes/blood/check_runner.py
+python3 prototypes/blood/check_reporting.py
 ```
 
 The [repo layer](demo.repo.toml) adds `ci` to the [base file](demo.toml).
@@ -67,6 +68,59 @@ Each instance gets a one-based `GOODFLOWS_PARTITION` and a shared
 conditions and steps. Step outputs stay within the instance. Dependents
 wait for every partition to pass.
 
+## Select a profile and supply credentials
+
+Add `--env small` to the demo run to run two test partitions one at a time.
+The profile applies to called workflows too. CLI flags override profile settings,
+which override workflow settings and then root defaults. `env` merges by key.
+Commands see the selected name in `GOODFLOWS_ENVIRONMENT`.
+
+```toml
+[settings.secrets]
+DATABASE_URL = "op://dev/postgres/url"
+
+[environments.ci.settings.secrets]
+DATABASE_URL = "op://ci/postgres/url"
+
+[[jobs]]
+name = "integration"
+secrets = ["DATABASE_URL"]
+command = 'test -n "$DATABASE_URL"'
+```
+
+Blood runs `op read --no-newline` once per distinct reference in reachable jobs,
+including conditional jobs. Reads run serially before scheduling. A failed read
+stops the run with exit 1. Only requesting commands and steps get the resolved
+value. Conditions and cache keys still see the ordinary environment.
+
+Blood masks exact values of at least four bytes in live output, failure tails
+and published outputs. It warns about shorter values. Keep secrets out of
+config text, files and caches. Masking cannot protect transformed values or
+files that jobs write, including the original timing reports.
+
+## Send timings and history
+
+Set `[reporting] project = "my-project"` or use `project_env` to name a
+variable that holds the slug. An unset project variable skips reporting.
+Set `GOODFLOWS_URL` and `GOODFLOWS_API_KEY` in the caller's environment.
+Blood uses `/usr/bin/curl` directly, without redirects or proxies. Use curl
+8.4 or later and an HTTPS origin. Only loopback accepts HTTP.
+
+Jobs with `reports = ["test-timings"]` get a `GOODFLOWS_RUN_ID` and a
+`GOODFLOWS_REPORT_DIR` for `test-timings/1` JSONL files. `history = true`
+in `[reporting]` also sends each invocation's graph, commands and results.
+History excludes output objects, logs and environment values. Blood checks
+timing fields and IDs but leaves detailed record types and event pairing to
+the server. It sends null Git metadata. Parent graph hashes use the child
+workflow name instead of a recursive digest. Queue and blocked times are zero.
+
+Uploads never change job exit codes. Retry a pending upload with
+`goodflows reports upload .goodflows/blood-reports/<run-id>` using the same
+config. A custom `spool_dir` replaces `.goodflows` in that path. Blood verifies
+pending snapshots and skips acknowledged and rejected requests. Only retry
+trusted directories. The manifest is specific to Blood. Large requests can
+stay pending if the escaped body exceeds curl's config line limit.
+
 ## Cache local directories
 
 Declare `[[jobs.caches]]` with a `name` and literal workdir-relative directory
@@ -105,7 +159,8 @@ no Blood record. With neither record it reports `no_last_run` and exits 2.
 ## Compare with Rust
 
 Use `demo.toml` rather than this repo's CI config. The prototype lacks
-environment profiles, remote reporting and production enforcement options.
+production enforcement options. `check_reporting.py` uses a fake `op` and
+a loopback receiver, so it needs no account or real credentials.
 To run the same checks against Rust, pass `target/debug/goodflows` to
 `check_runner.py` after building the Rust CLI.
 

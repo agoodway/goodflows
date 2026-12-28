@@ -1,0 +1,82 @@
+namespace goodflows
+
+priv fn valid_project(slug: str) -> bool {
+    if slug.is_empty() || slug.len() > 64 { return false }
+    for i in 0..slug.len() {
+        let b = slug.byte(i)
+        if std.text.is_ascii_lower(b) || std.text.is_ascii_digit(b) { continue }
+        if i == 0 || (b != '-' && b != '_') { return false }
+    }
+    true
+}
+
+priv fn publish_origin(origin: str) -> str {
+    let url = std.url.parse(origin) ?? return ""
+    if url.scheme != "https" && url.scheme != "http" { return "" }
+    // Require an actual origin, not a path or userinfo normalized away by the parser.
+    let base = url.origin()
+    let raw = std.text.ascii_lower_str(origin)
+    let port = if url.scheme == "https" { "443" } else { "80" }
+    if raw != base && raw != "$base/" && raw != "$base:$port" && raw != "$base:$port/" { return "" }
+    if url.port is .Some(0) { return "" }
+    if url.scheme == "http" && url.host != "localhost" && url.host != "[::1]" {
+        let ip = std.sys.IpAddr.parse(url.host) ?? return ""
+        if !(ip is .V4(_)) || !url.host.starts_with("127.") { return "" }
+    }
+    base
+}
+
+priv fn publish_result(output: str, history: bool, id: str) -> str {
+    if output.len() < 3 || output.len() > 65539 { return "pending" }
+    let end = output.len() - 3
+    let code = output[end..output.len()]
+    if code == "400" || code == "409" || code == "415" || (!history && (code == "413" || code == "422")) {
+        return "rejected"
+    }
+    if code != "200" && code != "201" { return "pending" }
+    // PipeChild decodes invalid UTF-8 lossily. Never accept a repaired acknowledgement.
+    if output.contains("�") { return "pending" }
+    let ack = std.json.Value.parse(output[0..end]) ?? return "pending"
+    let data = ack.get("data") ?? return "pending"
+    let _ = std.Uuid.parse(field(data, "id")) ?? return "pending"
+    let _ = (data.get("duplicate") ?? .Null).as_bool() ?? return "pending"
+    if history {
+        if field(data, "run_id") != id { return "pending" }
+    } else {
+        let status = field(data, "status")
+        if field(data, "report_id") != id || (status != "complete" && status != "incomplete") { return "pending" }
+    }
+    "acknowledged"
+}
+
+priv fn publish(origin: str, project: str, token: str, history: bool, id: str, body: str) -> str needs { std.sys.Process } {
+    let base = publish_origin(origin)
+    if base.is_empty() || !valid_project(project) || token.is_empty() || id.is_empty() { return "pending" }
+    for i in 0..token.len() {
+        let b = token.byte(i)
+        if b < 33 || b > 126 || b == '"' || b == '\\' { return "pending" }
+    }
+    // One stdin stream carries both values. Quoted data-raw preserves the frozen
+    // bytes and, unlike data-binary, never interprets a leading @ as a filename.
+    if body.contains("\0") { return "pending" }
+    let escaped = body.replace("\\", "\\\\").replace("\"", "\\\"").replace("\r", "\\r").replace("\n", "\\n")
+    let input = "header = \"Authorization: Bearer $token\"\ndata-raw = \"$escaped\"\n"
+    // Stay below curl's 10 MiB line limit even after escaping.
+    if input.len() >= 10 * 1024 * 1024 { return "pending" }
+    let collection = if history { "workflow-runs" } else { "test-reports" }
+    let cmd = std.sys.command("/usr/bin/curl")
+    cmd.env = .Some([])
+    cmd.timeout_ns = 12000000000
+    cmd.args = ["--disable", "--silent", "--globoff", "--noproxy", "*", "--max-redirs", "0",
+        "--connect-timeout", "3", "--max-time", "10", "--max-filesize", "65536",
+        "--user-agent", "goodflows/blood test-reports/1 workflow-runs/1",
+        "--header", "Content-Type: application/json", "--header", "Accept: application/json",
+        "--write-out", "%{http_code}", "--config", "-", "--url", "$base/api/v1/projects/$project/$collection"]
+    let child = std.sys.spawn_stdin(cmd) ?? return "pending"
+    try { child.write_all(input)? } catch {
+        std.sys.IoError { .. } => { child.abort(); return "pending" }
+    }
+    let out = child.close() ?? return "pending"
+    if !(out.status is .Code(0)) { return "pending" }
+    publish_result(out.stdout, history, id)
+}

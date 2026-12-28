@@ -1,0 +1,220 @@
+namespace goodflows
+
+priv struct Reporting {
+    enabled: bool, project: str, project_key: str, url_key: str, token_key: str,
+    origin: str, token: str, history: bool, spool: str,
+}
+
+priv fn reporting(root: toml.Value, dir: str) -> Reporting needs { std.sys.Env } fails { Invalid } {
+    let enabled = root.get("reporting").is_some()
+    let table = root.get_table("reporting") ?? toml.Value.Table([])
+    let url_key = table.get_str("url_env") ?? "GOODFLOWS_URL"
+    let token_key = table.get_str("token_env") ?? "GOODFLOWS_API_KEY"
+    let project_key = table.get_str("project_env") ?? ""
+    if enabled && table.get("project").is_some() == table.get("project_env").is_some() { fail Invalid { message: "reporting needs either project or project_env" } }
+    let reserved: Vec<str> = [url_key.clone(), token_key.clone(), "GOODFLOWS_API_KEY", "GOODFLOWS_CACHE_KEY", "SPRITES_TOKEN", "SPRITE_TOKEN", "OP_SERVICE_ACCOUNT_TOKEN"]
+    if url_key == token_key || reserved.contains(project_key) {
+        fail Invalid { message: "conflicting reporting variables" }
+    }
+    for key in [url_key.clone(), token_key.clone(), table.get_str("project_env") ?? "unused"] {
+        if !valid_env_key(key) { fail Invalid { message: "invalid reporting variable" } }
+    }
+    let project = if project_key.is_empty() { table.get_str("project") ?? "" } else { std.sys.Env.var(project_key) ?? "" }
+    if enabled && (!project.is_empty() || project_key.is_empty()) && !valid_project(project) { fail Invalid { message: "invalid reporting project" } }
+    let spool = ""
+    if !project.is_empty() {
+        let base = table.get_str("spool_dir") ?? ".goodflows"
+        if base.trim().is_empty() || base.contains("\0") { fail Invalid { message: "invalid spool_dir" } }
+        spool = std.path.normalize(std.path.join(dir, "$base/blood-reports"))
+    }
+    let origin = if enabled { std.sys.Env.var(url_key) ?? "" } else { "" }
+    let token = if enabled { std.sys.Env.var(token_key) ?? "" } else { "" }
+    Reporting { enabled, project, project_key, url_key, token_key, origin, token, spool, history: table.get_bool("history") ?? false }
+}
+
+@derive(std.Json)
+priv struct Snapshot { history: bool, id: str, digest: str, status: str = "pending" }
+@derive(std.Json)
+priv struct Manifest { project: str, run_id: str, workflow: str, environment: Option<str>, items: Vec<Snapshot> }
+
+priv fn freeze(path: str, body: str) needs { std.sys.Fs } fails { Invalid } {
+    let file = std.sys.AtomicFile.create(path, 384) ?? fail Invalid { message: "cannot create snapshot" }
+    try { file.write_all(body)? } catch {
+        std.sys.IoError { .. } => { file.abort(); fail Invalid { message: "cannot write snapshot" } }
+    }
+    file.commit() ?? fail Invalid { message: "cannot commit snapshot" }
+}
+
+priv fn snapshot(dir: str, mut manifest: Manifest, history: bool, id: str, body: str) needs { std.sys.Fs } fails { Invalid } {
+    if body.len() > 33554432 || manifest.items.len() >= 1024 { fail Invalid { message: "report limit exceeded" } }
+    freeze("$dir/${manifest.items.len()}.json", body)?
+    manifest.items.push(Snapshot { history, id: id.clone(), digest: cache_hash(body) })
+}
+
+priv fn check_timing(row: std.json.Value, event: str) fails { Invalid } {
+    let fields: Vec<str> = match event {
+        "suite_started" => ["format", "started_at", "runner", "partition", "partition_count", "seed", "filters"],
+        "suite_finished" => ["aborted", "unfinished_tests", "unfinished_groups", "counts", "duration_us"],
+        "group_started" | "group_finished" => ["group", "file", "execution_id", "started_offset_us"],
+        "test_started" | "test_finished" => ["group", "path", "name", "file", "line", "execution_id", "started_offset_us"],
+        _ => fail Invalid { message: "unknown timing event" },
+    }
+    if event == "test_finished" || event == "group_finished" { fields.push("duration_us"); fields.push("outcome") }
+    if event == "group_finished" { fields.push("counts") }
+    for key in ["event", "suite_id", "report_id", "received_offset_us"] { fields.push(key.clone()) }
+    for key in fields { if row.get_view(key).is_none() { fail Invalid { message: "missing timing field" } } }
+    let .Object { keys, .. } = row else { fail Invalid { message: "expected timing object" } }
+    let seen = Set.new<str>()
+    for i in 0..keys.len() {
+        let key = keys[i]
+        if !seen.insert(key.clone()) || (key != "meta" && !fields.contains(key)) { fail Invalid { message: "unexpected timing field" } }
+    }
+}
+
+priv fn timing(path: str, manifest: Manifest, job: Job, status: str, masks: Vec<str>) -> (str, str) needs { std.sys.Fs } fails { Invalid } {
+    let data = std.sys.Fs.read_regular_bounded_nofollow(path, 33554432) ?? fail Invalid { message: "cannot read timing report" }
+    let text = std.text.from_utf8_slice(data) ?? fail Invalid { message: "invalid timing encoding" }
+    let records = Vec.new<std.json.Value>()
+    let id = ""
+    let suite = ""
+    for line in text.lines() {
+        let row = std.json.Value.parse(line) ?? fail Invalid { message: "invalid timing JSON" }
+        let event = field(row, "event")
+        check_timing(row, event)?
+        if records.is_empty() {
+            id = field(row, "report_id")
+            suite = field(row, "suite_id")
+            for name in [id.clone(), suite.clone()] {
+                if name.is_empty() || name.len() > 128 || !std.text.is_ascii_alnum(name.byte(0)) { fail Invalid { message: "invalid timing identifier" } }
+                for i in 0..name.len() {
+                    let b = name.byte(i)
+                    if !std.text.is_ascii_alnum(b) && b != '_' && b != '-' && b != '.' { fail Invalid { message: "invalid timing identifier" } }
+                }
+            }
+            if event != "suite_started" || field(row, "format") != "test-timings/1" { fail Invalid { message: "invalid timing header" } }
+            if job.partition is .Some(p) && row is .Object { keys, values } {
+                let header = std.json.object()
+                for i in 0..keys.len() {
+                    if keys[i] != "partition" && keys[i] != "partition_count" { header.push(keys[i].clone(), values[i].clone()) }
+                }
+                header.push("partition", .Str("${p.index}"))
+                header.push("partition_count", std.json.Value.from_u64(p.count))
+                row = header.finish()
+            }
+        } else if event == "suite_started" || field(records[records.len()-1], "event") == "suite_finished" {
+            fail Invalid { message: "invalid timing event" }
+        }
+        if records.len() >= 100000 || field(row, "report_id") != id || field(row, "suite_id") != suite { fail Invalid { message: "inconsistent timing records" } }
+        records.push(move row)
+    }
+    if records.is_empty() { fail Invalid { message: "empty timing report" } }
+    let report = std.json.object()
+    for key in ["suite_id", "report_id", "partition", "partition_count"] { report.push(key.clone(), records[0].get(key) ?? .Null) }
+    report.push("truncated", .Bool(false))
+    report.push("records", as_value(records))
+    let doc = std.json.object()
+    doc.push("format", .Str("test-timings/1"))
+    doc.push("workflow_run_id", .Str(manifest.run_id.clone()))
+    doc.push("workflow", .Str(manifest.workflow.clone()))
+    doc.push("environment", as_value(manifest.environment))
+    doc.push("job", .Str(job.name.clone()))
+    doc.push("job_status", .Str(status.clone()))
+    doc.push("source", std.json.Value.parse("{\"commit\":null,\"branch\":null,\"dirty\":null}") ?? .Null)
+    doc.push("report", report.finish())
+    let body = std.json.encode(doc.finish())
+    for mask in masks {
+        let encoded = std.json.encode(mask)
+        if body.contains(mask) || body.contains(encoded[1..encoded.len()-1]) { fail Invalid { message: "sensitive timing report" } }
+    }
+    (id, body)
+}
+
+priv fn collect_run(remote: Reporting, summary: Summary, plan: Plan, masks: Vec<str>, dir: str, id: str) -> Manifest needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.os.Libc } fails { Invalid } {
+    let manifest = Manifest { project: remote.project.clone(), run_id: id.clone(), workflow: summary.workflow.clone(), environment: summary.environment.clone(), items: [] }
+    let results = summary.event.get("results") ?? .Null
+    for i in 0..plan.jobs.len() {
+        let folder = "$dir/input/$i"
+        if !plan.jobs[i].reports || !cache_dir(folder, false)? { continue }
+        let files = std.sys.Fs.list(folder) ?? fail Invalid { message: "cannot list reports" }
+        let status = field(results.at(i) ?? .Null, "status")
+        for file in files {
+            if !file.name.ends_with(".jsonl") { continue }
+            let parsed = try timing("$folder/${file.name}", manifest, plan.jobs[i], status, masks)
+            if move parsed is .Ok(pair) { snapshot(dir, mut manifest, false, pair.0, pair.1)? }
+            else { std.sys.Stdio.eprintln("Warning: skipped invalid or sensitive timing report") }
+        }
+    }
+    if remote.history {
+        let _ = cache_dir(dir, true)?
+        let body = try history_body(summary, plan, masks)
+        if body is .Ok(text) { snapshot(dir, mut manifest, true, id, text)? }
+        else { std.sys.Stdio.eprintln("Warning: cannot encode run history") }
+    }
+    if !manifest.items.is_empty() { freeze("$dir/manifest.json", std.json.encode(manifest))? }
+    manifest
+}
+
+priv fn deliver(remote: Reporting, dir: str, mut manifest: Manifest) -> str needs { std.sys.Fs, std.sys.Clock, std.sys.Process } fails { Invalid } {
+    if remote.project.is_empty() || remote.project != manifest.project || manifest.items.is_empty() || manifest.run_id != (std.path.file_name(dir) ?? "") { fail Invalid { message: "report manifest mismatch" } }
+    let outcome = "acknowledged"
+    let start = std.sys.Clock.now()
+    for i in 0..manifest.items.len() {
+        let item = manifest.items[i].clone()
+        if item.status == "acknowledged" { continue }
+        if item.status == "rejected" { outcome = "rejected"; continue }
+        let data = std.sys.Fs.read_regular_bounded_nofollow("$dir/$i.json", 33554432) ?? fail Invalid { message: "missing snapshot" }
+        let body = std.text.from_utf8_slice(data) ?? fail Invalid { message: "invalid snapshot" }
+        let doc = std.json.Value.parse(body) ?? fail Invalid { message: "invalid snapshot" }
+        let run_key = if item.history { "run_id" } else { "workflow_run_id" }
+        let id = if item.history { manifest.run_id.clone() } else { field(doc.get("report") ?? .Null, "report_id") }
+        if cache_hash(body) != item.digest || field(doc, run_key) != manifest.run_id || field(doc, "workflow") != manifest.workflow || field(doc, "environment") != (manifest.environment ?? "") || id != item.id { fail Invalid { message: "invalid snapshot identity" } }
+        if std.sys.Clock.now() - start >= 30000000000 { return "pending" }
+        let status = publish(remote.origin, remote.project, remote.token, item.history, id, body)
+        if status != "acknowledged" { outcome = status.clone() }
+        if status != "pending" {
+            manifest.items[i].status = status
+            freeze("$dir/manifest.json", std.json.encode(manifest))?
+        }
+    }
+    outcome
+}
+
+priv fn report_status(json: bool, dir: str, status: str) needs { std.sys.Stdio } {
+    if json {
+        let event = std.json.object()
+        event.push("schema_version", std.json.Value.from_u64(1))
+        if status == "project_unset" {
+            event.push("type", .Str("reporting_skipped"))
+            event.push("reason", .Str(status.clone()))
+        } else {
+            event.push("type", .Str("reporting_finished"))
+            event.push("status", .Str(status.clone()))
+            event.push("run_dir", .Str(dir.clone()))
+        }
+        if (try std.sys.Stdio.write_out_no_sigpipe("${std.json.encode(event.finish())}\n")).is_err() { std.sys.Stdio.eprintln("Warning: could not write report status") }
+    } else { std.sys.Stdio.eprintln("Reports: $status ${std.text.escape_term_hazards(dir)}") }
+}
+
+priv fn report_runs(project: Project, record: Record, masks: Vec<str>, json: bool) needs { std.sys.Fs, std.sys.Clock, std.sys.Env, std.sys.Process, std.sys.Stdio, std.os.Libc } {
+    let remote = project.remote
+    if remote.project.is_empty() { report_status(json, "", "project_unset"); return }
+    for summary in record.summaries {
+        let .Some(plan) = project.plans.get_view(summary.workflow) else { continue }
+        let id = (summary.event.get("run_id") ?? .Null).as_str() ?? ""
+        let dir = "${remote.spool}/$id"
+        let collected = try collect_run(remote, summary, plan, masks, dir, id)
+        let .Ok(manifest) = move collected else { report_status(json, dir, "invalid"); continue }
+        if manifest.items.is_empty() { continue }
+        let status = if summary.interrupted { "pending" } else { deliver(remote, dir, mut manifest) ?? "invalid" }
+        report_status(json, dir, status)
+    }
+}
+
+priv fn retry_reports(remote: Reporting, dir: str, json: bool) -> u8 needs { std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Stdio } fails { std.sys.IoError } {
+    if remote.spool.is_empty() || (std.path.parent(dir) ?? "") != remote.spool || !(cache_dir(dir, false) ?? false) { return error(json, "upload_failed", "expected a Blood run directory for this project", "")? }
+    let data = std.sys.Fs.read_regular_bounded_nofollow("$dir/manifest.json", 1048576) ?? return error(json, "upload_failed", "cannot read report manifest", "")?
+    let manifest = std.json.decode_bytes<Manifest>(data) ?? return error(json, "upload_failed", "invalid report manifest", "")?
+    let status = deliver(remote, dir, mut manifest) ?? "invalid"
+    report_status(json, dir, status)
+    if status == "acknowledged" { 0 } else { 1 }
+}

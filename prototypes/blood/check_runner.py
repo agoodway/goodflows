@@ -438,4 +438,36 @@ paths=['deps']
     shutil.rmtree(root / 'deps')
     assert any(e['type'] == 'cache_restored' and e['result'] == 'miss' for e in run())
 
+profile = check('''
+[settings.env]
+BASE='base'
+MODE='root'
+[workflows.suite.settings.env]
+MODE='suite'
+[environments.small.settings]
+parallelism=1
+env={MODE='profile'}
+[environments.small.partitions]
+test=2
+[[jobs]]
+name='call'
+workflow='suite'
+[[workflows.suite.jobs]]
+name='test'
+partitions=3
+command='test "$BASE:$MODE:$GOODFLOWS_ENVIRONMENT:$GOODFLOWS_PARTITION_COUNT" = base:profile:small:2'
+''', ['passed'], '--env', 'small', '--parallelism', '3')
+assert profile['environment'] == 'small' and profile['parallelism'] == 3
+check('''
+[environments.small.partitions]
+test=2
+[[jobs]]
+name='call'
+workflow='suite'
+condition='false'
+[[workflows.suite.jobs]]
+name='test'
+command='touch escaped'
+''', [], '--env=small', code=2)
+
 print(f'{binary}: runner checks passed')

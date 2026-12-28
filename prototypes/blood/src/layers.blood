@@ -54,7 +54,15 @@ priv fn check_layer(table: toml.Value, kind: str, prefix: str) fails { Invalid }
         let path = "$prefix$key"
         let value = entry.value
         let expected = match (kind, key) {
-            ("root", "workflows") => "workflows",
+            ("root", "workflows" | "environments" | "reporting") => key.clone(),
+            ("environments", _) => "profile",
+            ("profile", "settings" | "cache") => key.clone(),
+            ("profile", "partitions") => "counts",
+            ("counts", _) => "integer",
+            ("reporting", "project" | "project_env" | "url_env" | "token_env" | "spool_dir") => "string",
+            ("reporting", "history") => "boolean",
+            ("settings", "secrets") => "strings",
+            ("jobs", "secrets" | "reports") => "list",
             ("workflows", _) => "workflow",
             ("root" | "workflow", "settings" | "jobs" | "cache") => key.clone(),
             ("settings", "parallelism") | ("jobs" | "caches", "timeout_secs") | ("partitions", "count") => "integer",
@@ -93,10 +101,12 @@ priv fn merge_layer(base: toml.Value, over: toml.Value, kind: str) -> toml.Value
     let .Table(before) = base else { return over.clone() }
     let .Table(after) = over else { return over.clone() }
     let replaces_action = kind == "job" && (over.get("command").is_some() || over.get("workflow").is_some() || over.get("steps").is_some())
+    let replaces_project = kind == "reporting" && (over.get("project").is_some() || over.get("project_env").is_some())
     let entries = Vec.new<toml.Entry>()
     for entry in before {
         let key = entry.key
         let .Some(next) = over.get(key) else {
+            if replaces_project && (key == "project" || key == "project_env") { continue }
             if replaces_action && (key == "command" || key == "steps" || key == "workflow") { continue }
             entries.push(entry.clone())
             continue

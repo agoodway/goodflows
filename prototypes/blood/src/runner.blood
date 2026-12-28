@@ -55,7 +55,7 @@ priv fn poll_job(mut task: Running, mut state: Instance, job: Job, mut live: Liv
                 } else if code != 0 {
                     Instance.complete(mut state, job, mut live, "failed", .Some(code), .Some("exited with $code"), empty)
                 } else {
-                    let values = try read_outputs(task.file.path())
+                    let values = try read_outputs(task.file.path(), live.masks)
                     match values {
                         .Ok(obj) => Instance.complete(mut state, job, mut live, "passed", .Some(0), .None, obj),
                         .Err(e) => Instance.complete(mut state, job, mut live, "failed", .Some(0), .Some(e.message.clone()), empty),
@@ -89,6 +89,19 @@ priv fn advance(index: u64, mut state: Instance, job: Job, plan: Plan, base: Map
             return
         }
         let .Some(command) = script else { return }
+        if !state.checking {
+            for key in job.secrets.keys_view() {
+                let reference = job.secrets.get(key) ?? ""
+                env.insert(key.clone(), live.values.get(reference) ?? "")
+            }
+            if job.reports && !live.spool.is_empty() {
+                let folder = "${live.spool}/${live.run_id}/input/$index"
+                if cache_dir(folder, true) ?? false {
+                    env.insert("GOODFLOWS_REPORT_DIR", folder)
+                    env.insert("GOODFLOWS_RUN_ID", live.run_id.clone())
+                }
+            }
+        }
         let outputs = !state.checking && (pos > 0 || job.partition.is_none())
         let launched = try launch(live.scope, index, command, plan.dir, env, outputs)
         if move launched is .Ok(task) {
@@ -107,8 +120,9 @@ priv fn mark_failed(mut scopes: Vec<Scope>, s: u64) {
 priv fn schedule(project: Project, workflow: str, watcher: std.sys.SignalWatcher, mut live: Live) -> Record needs { std.sys.Clock, std.sys.Signals, std.sys.Process, std.sys.Env, std.sys.Fs, std.sys.Stdio, std.sys.Random, std.os.Libc } {
     let base = Map.new<str, str>()
     for pair in std.sys.Env.vars() {
-        if !pair.0.starts_with("GOODFLOWS_") { base.insert(pair.0.clone(), pair.1.clone()) }
+        if !pair.0.starts_with("GOODFLOWS_") && pair.0 != project.remote.token_key { base.insert(pair.0.clone(), pair.1.clone()) }
     }
+    if project.profile is .Some(name) { base.insert("GOODFLOWS_ENVIRONMENT", name.clone()) }
     let active = Vec.new<Running>()
     let signal_fd = if std.sys.Signals.poll_fd(watcher) is .Some(fd) { fd.raw_fd() } else { -1i32 }
     let scopes = Vec.new<Scope>()

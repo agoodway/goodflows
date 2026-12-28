@@ -22,12 +22,13 @@ priv fn save_record(path: str, record: Record) needs { std.sys.Fs } fails { std.
 
 priv struct Scope {
     workflow: str, id: str, invocation: Option<Invocation>, caller: Option<(u64, u64)>,
-    lineage: Vec<u64>, states: Vec<Instance>, remaining: u64, start: u64,
+    lineage: Vec<u64>, states: Vec<Instance>, remaining: u64, start: u64, started_at: str,
     slots: u64 = 0, peak: u64 = 0, limit: u64, fail_fast: bool, failed: bool = false, stopped: bool = false,
 }
 
 priv fn select_scope(mut live: Live, scopes: Vec<Scope>, s: u64) {
     live.scope = s
+    live.run_id = scopes[s].id.clone()
     live.workflow = scopes[s].workflow.clone()
     live.invocation = scopes[s].invocation.clone()
 }
@@ -48,12 +49,12 @@ priv fn activate(mut scopes: Vec<Scope>, plan: Plan, workflow: str, caller: Opti
     let states = Vec.new<Instance>()
     for job in plan.jobs {
         calls = calls || job.target.is_some()
-        let command: Option<str> = if job.units.len() == 1 && job.target.is_none() { .Some(job.units[0].command.clone()) } else { .None }
+        let command: Option<str> = if job.units.len() == 1 && job.target.is_none() { .Some(mask_text(job.units[0].command, live.masks)) } else { .None }
         let result = JobResult { name: job.name.clone(), workflow: job.target.clone(), command, partition: job.partition, steps: [], outputs: std.json.object().finish() }
         states.push(Instance { result, hits: Map.new(), steps: Map.new(), needs_outputs: Map.new(), stdout: Channel { bytes: std.bytes.Bytes.new() }, stderr: Channel { bytes: std.bytes.Bytes.new() } })
     }
     let invocation: Option<Invocation> = if calls { .Some(Invocation { id: id.clone(), parent }) } else { .None }
-    scopes.push(Scope { workflow: workflow.clone(), id, invocation, caller, lineage, states, remaining: plan.jobs.len(), start: std.sys.Clock.now(), limit: plan.limit, fail_fast: plan.fail_fast })
+    scopes.push(Scope { workflow: workflow.clone(), id, invocation, caller, lineage, states, remaining: plan.jobs.len(), start: std.sys.Clock.now(), started_at: std.time.format_rfc3339(std.sys.Clock.wall()), limit: plan.limit, fail_fast: plan.fail_fast })
     select_scope(mut live, scopes, s)
     if live.json {
         let begin = event_fields(live, "run_started")
@@ -74,6 +75,7 @@ priv fn summarize(scope: Scope, project: Project, root_id: str, code: u8, droppe
     event.insert("success", .Bool(code == 0))
     event.insert("exit_code", std.json.Value.from_u64(code.to_u64()))
     event.insert("run_id", .Str(scope.id.clone()))
+    event.insert("started_at", .Str(scope.started_at.clone()))
     let execution = std.json.object()
     execution.push("root_run_id", .Str(root_id.clone()))
     execution.push("config_mode", .Str(project.mode.clone()))
@@ -92,18 +94,33 @@ priv fn summarize(scope: Scope, project: Project, root_id: str, code: u8, droppe
         event.insert(status.clone(), std.json.Value.from_u64(count))
     }
     event.insert("results", as_value(results))
-    Summary { workflow: scope.workflow.clone(), environment: .None, invocation: scope.invocation.clone(), interrupted, event }
+    Summary { workflow: scope.workflow.clone(), environment: project.profile.clone(), invocation: scope.invocation.clone(), interrupted, event }
 }
 
 priv fn execute(project: Project, workflow: str, path: str, json: bool, stream: bool) -> u8 needs { std.sys.Stdio, std.sys.Process, std.sys.Clock, std.sys.Signals, std.sys.Env, std.sys.Fs, std.sys.Random, std.os.Libc } fails { std.sys.IoError } {
-    let live = Live { workflow: workflow.clone(), json, stream, queue: std.bytes.Bytes.new() }
+    let values = try { resolve_secrets(project.refs)? } catch {
+        Invalid { code, message } => return error(json, code, message, "")?,
+    }
+    let masks = Vec.new<str>()
+    for reference in project.refs {
+        let value = values.get(reference) ?? ""
+        if value.len() >= 4 { masks.push(move value) }
+        else { std.sys.Stdio.eprintln("Warning: secret shorter than 4 bytes will not be masked") }
+    }
+    if !project.remote.token.is_empty() { masks.push(project.remote.token.clone()) }
+    let live = Live { workflow: workflow.clone(), json, stream, queue: std.bytes.Bytes.new(), values, masks, profile: project.profile.clone(), spool: project.remote.spool.clone() }
+    if !live.spool.is_empty() && (cache_dir(live.spool, true) ?? false) {
+        let ignore = "${live.spool}/.gitignore"
+        if !(std.sys.Fs.exists(ignore) ?? true) && (try freeze(ignore, "*\n")).is_err() { std.sys.Stdio.eprintln("Warning: could not ignore report files") }
+    }
     let watcher = std.sys.Signals.open([.Int, .Term])?
     let record = schedule(project, workflow, watcher, mut live)
     watcher.close()?
     let saved = try save_record(path, record)
     if saved.is_err() { std.sys.Stdio.eprintln("Warning: could not save the last run at ${std.text.escape_term_hazards(path)}") }
-    if live.dropped { std.sys.Stdio.eprintln("Warning: slow reader, some live output was dropped") }
     std.sys.Stdio.write_out_no_sigpipe(live.queue)?
+    if project.remote.enabled { report_runs(project, record, live.masks, json) }
+    if live.dropped { std.sys.Stdio.eprintln("Warning: slow reader, some live output was dropped") }
     try { replay(move record, json, false)? } catch {
         std.Malformed { .. } => error(json, "internal", "could not render run", "")?,
         _ => ?

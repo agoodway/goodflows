@@ -1,6 +1,12 @@
 [settings]
 parallelism = 2
 
+[environments.small.settings]
+parallelism = 1
+
+[environments.small.partitions]
+test = 2
+
 [[jobs]]
 name = "detect"
 outputs = { changed = "steps.scan.outputs.changed" }

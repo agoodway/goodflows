@@ -1,0 +1,146 @@
+namespace goodflows
+
+priv fn history_name(name: str, masks: Vec<str>) -> std.json.Value fails { Invalid } {
+    if name.trim().is_empty() || name.len() > 64 || mask_text(name, masks) != name {
+        fail Invalid { message: "invalid or sensitive run history name" }
+    }
+    for i in 0..name.len() {
+        let b = name.byte(i)
+        if b < 32 || b == 127 || (b == 194 && name.byte(i + 1) < 160) {
+            fail Invalid { message: "control character in run history name" }
+        }
+    }
+    .Str(name.clone())
+}
+
+priv fn history_text(text: str, masks: Vec<str>, upload: bool) -> std.json.Value {
+    if !upload { return .Str(text.clone()) }
+    let safe = mask_text(text, masks).replace("\0", "�")
+    if safe.len() <= 1024 { return .Str(move safe) }
+    .Str(safe[0..std.text.floor_char_boundary(safe, 1024)].clone())
+}
+
+priv fn history_condition(condition: Condition, masks: Vec<str>, upload: bool) -> std.json.Value {
+    let obj = std.json.object()
+    match condition {
+        .Always => return .Null,
+        .Shell(script) => {
+            obj.push("kind", .Str("shell"))
+            obj.push("text", history_text(script, masks, upload))
+        },
+        .Expression(expr) => {
+            obj.push("kind", .Str("expression"))
+            obj.push("text", history_text(expr, masks, upload))
+        }
+    }
+    obj.finish()
+}
+
+// Hash the full graph in history.rs field order, but send only masked, bounded text.
+priv fn history_graph(plan: Plan, masks: Vec<str>, upload: bool) -> std.json.Value fails { Invalid } {
+    let jobs = Vec.new<std.json.Value>()
+    for job in plan.jobs {
+        if job.partition is .Some(p) && p.index != 1 { continue }
+        let row = std.json.object()
+        row.push("name", history_name(job.name, masks)?)
+        if job.units.len() == 1 && job.target.is_none() {
+            row.push("command", history_text(job.units[0].command, masks, upload))
+        } else { row.push("command", .Null) }
+        let deps = Vec.new<str>()
+        for index in job.deps {
+            let dep = plan.jobs[index]
+            if dep.partition is .Some(p) && p.index != 1 { continue }
+            deps.push(dep.name.clone())
+        }
+        if deps.len() > 1024 || job.units.len() > 1025 || jobs.len() >= 1024 || job.timeout > 9007199254740991 {
+            fail Invalid { message: "run graph exceeds history limits" }
+        }
+        row.push("depends_on", as_value(deps))
+        if job.partition is .Some(p) {
+            let parts = std.json.object()
+            parts.push("count", std.json.Value.from_u64(p.count))
+            parts.push("strategy", .Str("index"))
+            row.push("partitions", parts.finish())
+        } else { row.push("partitions", .Null) }
+        if job.timeout > 0 { row.push("timeout_secs", std.json.Value.from_u64(job.timeout)) }
+        else { row.push("timeout_secs", .Null) }
+        row.push("shell", .Bool(true))
+        row.push("condition", history_condition(job.units[0].condition, masks, upload))
+        let steps = Vec.new<std.json.Value>()
+        for i in 1..job.units.len() {
+            let part = job.units[i]
+            let step = std.json.object()
+            step.push("id", history_name(part.id, masks)?)
+            step.push("command", history_text(part.command, masks, upload))
+            step.push("shell", .Null)
+            step.push("condition", history_condition(part.condition, masks, upload))
+            steps.push(step.finish())
+        }
+        row.push("steps", as_value(steps))
+        // A single Plan has no child graph. Include the target in the digest
+        // but omit the optional call object rather than invent a child hash.
+        if !upload && job.target is .Some(target) { row.push("workflow", history_name(target, masks)?) }
+        jobs.push(row.finish())
+    }
+    let graph = std.json.object()
+    graph.push("jobs", as_value(jobs))
+    graph.finish()
+}
+
+priv fn history_id(id: str) -> std.json.Value fails { Invalid } {
+    let uuid = std.Uuid.parse(id) ?? fail Invalid { message: "missing UUID for run history" }
+    .Str(uuid.text())
+}
+
+priv fn history_body(summary: Summary, plan: Plan, masks: Vec<str>) -> str needs { std.sys.Env, std.os.Libc } fails { Invalid } {
+    let doc = std.json.object()
+    doc.push("schema_version", std.json.Value.from_u64(1))
+    doc.push("workflow", history_name(summary.workflow, masks)?)
+    if summary.environment is .Some(env) { doc.push("environment", history_name(env, masks)?) }
+    if summary.invocation is .Some(call) && call.parent is .Some(pair) {
+        doc.push("parent_run_id", history_id(pair[0])?)
+        doc.push("caller_job", history_name(pair[1], masks)?)
+    }
+    doc.push("run_id", history_id((summary.event.get("run_id") ?? std.json.Value.Null).as_str() ?? "")?)
+    let start = (summary.event.get("started_at") ?? std.json.Value.Null).as_str() ?? ""
+    if start.len() < 20 || !start.ends_with("Z") { fail Invalid { message: "expected UTC run start" } }
+    doc.push("started_at", .Str("${start[0..19]}Z"))
+    for key in ["outcome", "duration_ms", "parallelism", "max_in_flight", "execution"] {
+        let .Some(value) = summary.event.get_view(key) else { fail Invalid { message: "missing history field $key" } }
+        doc.push(key, value)
+    }
+    if plan.limit > 9007199254740991 { fail Invalid { message: "parallelism exceeds history limit" } }
+    let host = std.json.object()
+    let arch = std.os.host_arch() ?? fail Invalid { message: "unknown host architecture" }
+    let os = if std.os.target() is .MacOs { "macos" } else if std.os.target() is .Windows { "windows" } else { "linux" }
+    host.push("os", .Str(os))
+    host.push("arch", .Str(if arch is .X86_64 { "x86_64" } else { "aarch64" }))
+    let cpus = std.os.cpu_count()
+    host.push("logical_cpus", std.json.Value.from_u64(cpus))
+    doc.push("host", host.finish())
+    let .Some(results) = summary.event.get_view("results") else { fail Invalid { message: "missing run history results" } }
+    let rows = Vec.new<std.json.Value>()
+    for i in 0..results.len() {
+        let .Some(result) = results.at_view(i) else { fail Invalid { message: "invalid run history result" } }
+        let row = std.json.object()
+        if result.get_view("child_run_id").is_some() { row.push("child_run_id", history_id(field(result, "child_run_id"))?) }
+        for key in ["name", "workflow", "partition", "status", "exit_code", "duration_ms", "started", "executed"] {
+            if result.get_view(key) is .Some(value) { row.push(key, value) }
+        }
+        for key in ["command", "error"] {
+            if (result.get(key) ?? std.json.Value.Null).as_str() is .Some(text) {
+                row.push(key, history_text(text, masks, true))
+            } else { row.push(key, .Null) }
+        }
+        for key in ["blocked_ms", "queued_ms"] { row.push(key, result.get(key) ?? std.json.Value.from_u64(0)) }
+        rows.push(row.finish())
+    }
+    doc.push("results", as_value(rows))
+    let bytes = std.bytes.Bytes.new()
+    bytes.push_str(std.json.encode(history_graph(plan, masks, false)?))
+    doc.push("graph_sha256", .Str(std.enc.hex_32(std.crypto.sha256(bytes.view_of()))))
+    doc.push("graph", history_graph(plan, masks, true)?)
+    let body = std.json.encode(doc.finish())
+    if body.len() > 4194304 { fail Invalid { message: "run history exceeds 4 MiB" } }
+    body
+}

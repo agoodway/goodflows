@@ -7,6 +7,11 @@ priv struct Live {
     json: bool,
     stream: bool,
     queue: std.bytes.Bytes,
+    masks: Vec<str> = Vec.new(),
+    values: Map<str, str>,
+    profile: Option<str>,
+    spool: str,
+    run_id: str = "",
     dropped: bool = false,
 }
 
@@ -14,6 +19,7 @@ priv fn event_fields(live: Live, kind: str) -> Map<str, std.json.Value> {
     let e = Map.new<str, std.json.Value>()
     e.insert("type", .Str(kind.clone()))
     e.insert("workflow", .Str(live.workflow.clone()))
+    if live.profile is .Some(name) { e.insert("environment", .Str(name.clone())) }
     e.insert("schema_version", std.json.Value.from_u64(1))
     if live.invocation is .Some(call) {
         e.insert("invocation_id", .Str(call.id.clone()))
@@ -77,6 +83,7 @@ priv fn as_value<T: std.Json>(x: T) -> std.json.Value {
 }
 
 priv struct Channel {
+    // Masked tail up to sent, then only raw bytes still awaiting a decision.
     bytes: std.bytes.Bytes,
     sent: u64 = 0,
 }
@@ -94,13 +101,25 @@ pub fn Channel.publish(mut channel: Channel, mut live: Live, job: Job, step: str
         let size: u64 = if data[i] >= 240 { 4 } else if data[i] >= 224 { 3 } else if data[i] >= 192 { 2 } else { 1 }
         if end - i < size { end = i }
     }
-    if end > channel.sent {
-        let text = std.text.from_utf8_lossy(channel.bytes.view_range(channel.sent, end))
-        live.event("job_output", job, step, .Null, stream, text)
-        channel.sent = end
+    if end == channel.sent { return }
+    let (text, consumed) = scan_masks(channel.bytes.view_range(channel.sent, end), live.masks, eof)
+    if consumed == 0 { return }
+    live.event("job_output", job, step, .Null, stream, text)
+    if live.masks.is_empty() { channel.sent = end }
+    else {
+        let pending = channel.bytes.view_range(channel.sent + consumed, channel.bytes.len())
+        let next = std.bytes.Bytes.new()
+        next.push_bytes(channel.bytes.view_range(0, channel.sent))
+        next.push_str(text)
+        next.push_bytes(pending)
+        channel.sent += text.len()
+        channel.bytes = move next
     }
     if channel.sent > 8192 {
-        channel.bytes.consume(channel.sent - 8192)
-        channel.sent = 8192
+        let cut = channel.sent - 8192
+        let data = channel.bytes.view_of()
+        while cut < channel.sent && data[cut] >= 128 && data[cut] < 192 { cut += 1 }
+        channel.bytes.consume(cut)
+        channel.sent = channel.sent - cut
     }
 }

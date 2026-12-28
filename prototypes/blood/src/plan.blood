@@ -13,10 +13,12 @@ priv struct Job {
     outputs: Map<str, str>,
     deps: Vec<u64>,
     timeout: u64,
+    secrets: Map<str, str>,
+    reports: bool,
     partition: Option<Partition> = .None,
 }
 priv struct Plan { jobs: Vec<Job>, limit: u64, fail_fast: bool, dir: str, write: bool, local: bool }
-priv struct Project { plans: Map<str, Plan>, mode: str, layers: std.json.Value }
+priv struct Project { plans: Map<str, Plan>, mode: str, layers: std.json.Value, profile: Option<str>, refs: Vec<str>, remote: Reporting }
 
 priv fn check_keys(table: toml.Value, allowed: Vec<str>) fails { Invalid } {
     let .Table(entries) = table else { fail Invalid { message: "expected a TOML table" } }
@@ -25,12 +27,23 @@ priv fn check_keys(table: toml.Value, allowed: Vec<str>) fails { Invalid } {
     }
 }
 
+priv fn valid_env_key(name: str) -> bool {
+    if name.is_empty() || std.text.is_ascii_digit(name.byte(0)) { return false }
+    for i in 0..name.len() {
+        if name.byte(i) != '_' && !std.text.is_ascii_alnum(name.byte(i)) { return false }
+    }
+    match name {
+        "GOODFLOWS_OUTPUT" | "GOODFLOWS_PARTITION" | "GOODFLOWS_PARTITION_COUNT" | "GOODFLOWS_ENVIRONMENT" | "GOODFLOWS_RUN_ID" | "GOODFLOWS_REPORT_DIR" | "GOODFLOWS_SPRITE_STATE_DIR" => false,
+        _ => true,
+    }
+}
+
 priv fn strings(row: toml.Value, key: str, mut values: Map<str, str>) fails { Invalid } {
     let .Some(table) = row.get(key) else { return }
     let .Table(entries) = table else { fail Invalid { message: "$key must be a table" } }
     for item in entries {
         let .Str(value) = item.value else { fail Invalid { message: "$key values must be strings" } }
-        if key == "env" && (item.key.is_empty() || item.key.contains("=") || item.key == "GOODFLOWS_OUTPUT" || item.key == "GOODFLOWS_PARTITION" || item.key == "GOODFLOWS_PARTITION_COUNT") {
+        if key != "outputs" && (!valid_env_key(item.key) || value.contains("\0") || (key == "secrets" && item.key.starts_with("GOODFLOWS_"))) {
             fail Invalid { message: "invalid or reserved environment key '${item.key}'" }
         }
         values.insert(item.key.clone(), value.clone())
@@ -61,16 +74,33 @@ priv fn unit(row: toml.Value, id: str, inherited: Map<str, str>) -> Unit fails {
     Unit { id: id.clone(), command, condition, env }
 }
 
-priv fn project(layers: Layers, mode: str, dir: str, workflow: str, limit: u64, keep_going: bool) -> Project fails { Invalid } {
+priv fn project(layers: Layers, mode: str, dir: str, workflow: str, limit: u64, keep_going: bool, profile: Option<str>) -> Project needs { std.sys.Env } fails { Invalid } {
     let root = layers.root
-    check_keys(root, ["settings", "jobs", "workflows", "cache"])?
+    let remote = reporting(root, dir)?
+    let profiles = root.get_table("environments") ?? toml.Value.Table([])
+    let selected = if profile is .Some(name) { profiles.get_table(name) ?? fail Invalid { message: "unknown environment '$name'" } } else { toml.Value.Table([]) }
+    let defined = Map.new<str, str>()
+    let sources: Vec<toml.Value> = [root.clone()]
+    if root.get("workflows") is .Some(.Table(named)) { for entry in named { sources.push(entry.value.clone()) } }
+    for source in sources { check_settings(source, remote, mut defined, false)? }
+    if profiles is .Table(entries) {
+        for entry in entries {
+            if entry.key.trim().is_empty() { fail Invalid { message: "empty environment name" } }
+            check_settings(entry.value, remote, mut defined, true)?
+            if entry.value.get("partitions") is .Some(.Table(counts)) {
+                for item in counts {
+                    if item.value is .Int(n) && (n < 1 || n > 64) { fail Invalid { message: "profile partition count must be from 1 to 64" } }
+                }
+            }
+        }
+    }
     let plans = Map.new<str, Plan>()
-    if root.get("jobs").is_some() { plans.insert("default", plan_workflow(root, "default", dir, limit, keep_going)?) }
+    if root.get("jobs").is_some() { plans.insert("default", plan_workflow(root, "default", dir, limit, keep_going, selected, remote)?) }
     if root.get("workflows") is .Some(named) {
         let .Table(entries) = named else { fail Invalid { message: "workflows must be a table" } }
         for entry in entries {
             if entry.key.trim().is_empty() { fail Invalid { message: "empty workflow name" } }
-            plans.insert(entry.key.clone(), plan_workflow(root, entry.key, dir, limit, keep_going)?)
+            plans.insert(entry.key.clone(), plan_workflow(root, entry.key, dir, limit, keep_going, selected, remote)?)
         }
     }
     if !plans.contains(workflow) { fail Invalid { message: "unknown workflow '$workflow'" } }
@@ -91,10 +121,43 @@ priv fn project(layers: Layers, mode: str, dir: str, workflow: str, limit: u64, 
         }
         if checked.len() == before { fail Invalid { message: "workflow call cycle" } }
     }
-    Project { plans, mode: mode.clone(), layers: layers.states.clone() }
+    let reachable: Vec<str> = [workflow.clone()]
+    let refs = Vec.new<str>()
+    let i = 0u64
+    while i < reachable.len() {
+        let name = reachable[i].clone()
+        i += 1
+        let .Some(plan) = plans.get_view(name) else { continue }
+        for job in plan.jobs {
+            if job.target is .Some(target) && !reachable.contains(target) { reachable.push(target.clone()) }
+            if job.partition.is_none() && selected.get_table("partitions") is .Some(counts) && counts.get(job.name).is_some() { fail Invalid { message: "${job.name} is not partitioned in $name" } }
+            for key in job.secrets.keys_view() {
+                let reference = job.secrets.get(key) ?? ""
+                if !refs.contains(reference) { refs.push(move reference) }
+            }
+        }
+    }
+    Project { plans, mode: mode.clone(), layers: layers.states.clone(), profile: profile.clone(), refs, remote }
 }
 
-priv fn plan_workflow(root: toml.Value, workflow: str, dir: str, limit: u64, keep_going: bool) -> Plan fails { Invalid } {
+priv fn check_settings(source: toml.Value, remote: Reporting, mut defined: Map<str, str>, profile: bool) fails { Invalid } {
+    let .Some(settings) = source.get_table("settings") else { return }
+    if (settings.get_int("parallelism") ?? 1) <= 0 { fail Invalid { message: "parallelism must be positive" } }
+    let env = Map.new<str, str>()
+    let secrets = Map.new<str, str>()
+    strings(settings, "env", mut env)?
+    strings(settings, "secrets", mut secrets)?
+    if env.contains(remote.token_key) || env.contains(remote.project_key) { fail Invalid { message: "reserved reporting variable in env" } }
+    for key in secrets.keys_view() {
+        if env.contains(key) || key == remote.token_key || key == remote.url_key || key == remote.project_key { fail Invalid { message: "conflicting secret '$key'" } }
+        let reference = secrets.get(key) ?? ""
+        validate_reference(reference)?
+        if profile && !defined.contains(key) { fail Invalid { message: "profile cannot introduce secret '$key'" } }
+        if !profile { defined.insert(key.clone(), reference) }
+    }
+}
+
+priv fn plan_workflow(root: toml.Value, workflow: str, dir: str, limit: u64, keep_going: bool, profile: toml.Value, remote: Reporting) -> Plan fails { Invalid } {
     let named = root.get_table("workflows") ?? toml.Value.Table([])
     let selected = if workflow == "default" && root.get("jobs").is_some() {
         if named.get("default").is_some() { fail Invalid { message: "duplicate default workflow" } }
@@ -109,16 +172,24 @@ priv fn plan_workflow(root: toml.Value, workflow: str, dir: str, limit: u64, kee
     let workdir = dir.clone()
     let write = true
     let local = true
-    for table in [root.get("cache"), selected.get("cache")] {
+    for table in [root.get("cache"), selected.get("cache"), profile.get("cache")] {
         let .Some(policy) = table else { continue }
         check_keys(policy, ["write", "local"])?
         write = cache_flag(policy, "write", write)?
         local = cache_flag(policy, "local", local)?
     }
     let env = Map.new<str, str>()
-    for table in [root.get("settings"), selected.get("settings")] {
+    let secrets = Map.new<str, str>()
+    for source in [root.get_table("settings"), selected.get_table("settings")] {
+        if source is .Some(settings) { strings(settings, "secrets", mut secrets)? }
+    }
+    if profile.get_table("settings") is .Some(settings) && settings.get("secrets") is .Some(.Table(entries)) {
+        for entry in entries {
+            if secrets.contains(entry.key) && entry.value is .Str(reference) { secrets.insert(entry.key.clone(), reference.clone()) }
+        }
+    }
+    for table in [root.get("settings"), selected.get("settings"), profile.get("settings")] {
         let .Some(settings) = table else { continue }
-        check_keys(settings, ["parallelism", "fail_fast", "env", "workdir"])?
         if settings.get("workdir").is_some() {
             let .Some(path) = settings.get_str("workdir") else { fail Invalid { message: "workdir must be a string" } }
             workdir = std.path.normalize(std.path.join(dir, path))
@@ -144,7 +215,7 @@ priv fn plan_workflow(root: toml.Value, workflow: str, dir: str, limit: u64, kee
             check_keys(row, ["name", "workflow", "depends_on", "condition"])?
             if target.is_none() { fail Invalid { message: "workflow must be a string" } }
         } else {
-            check_keys(row, ["name", "command", "depends_on", "timeout_secs", "condition", "steps", "partitions", "env", "outputs", "caches"])?
+            check_keys(row, ["name", "command", "depends_on", "timeout_secs", "condition", "steps", "partitions", "env", "outputs", "caches", "secrets", "reports"])?
         }
         let name = row.get_str("name") ?? ""
         if name.trim().is_empty() { fail Invalid { message: "each job needs a name" } }
@@ -162,6 +233,27 @@ priv fn plan_workflow(root: toml.Value, workflow: str, dir: str, limit: u64, kee
                 let part = unit(step, id, units[0].env)?
                 units.push(move part)
             }
+        }
+        let requested = Map.new<str, str>()
+        for item in row.get_array("secrets") ?? [] {
+            let .Str(key) = item else { continue }
+            let reference = secrets.get(key) ?? fail Invalid { message: "undefined secret '$key'" }
+            if requested.contains(key) { fail Invalid { message: "duplicate secret '$key'" } }
+            requested.insert(key.clone(), reference)
+        }
+        let parts = row.get_array("steps") ?? []
+        parts.push(row.clone())
+        for part in parts {
+            if part.get("env") is .Some(.Table(vars)) {
+                for pair in vars {
+                    if requested.contains(pair.key) || pair.key == remote.token_key || pair.key == remote.project_key { fail Invalid { message: "conflicting job environment '${pair.key}'" } }
+                }
+            }
+        }
+        let reports = false
+        for item in row.get_array("reports") ?? [] {
+            if reports || !remote.enabled || !(item is .Str("test-timings")) { fail Invalid { message: "expected test-timings with [reporting]" } }
+            reports = true
         }
         let outputs = Map.new<str, str>()
         strings(row, "outputs", mut outputs)?
@@ -182,9 +274,10 @@ priv fn plan_workflow(root: toml.Value, workflow: str, dir: str, limit: u64, kee
                 value.get_int("count") ?? 0
             }
             if count < 1 || count > 64 { fail Invalid { message: "partitions count must be from 1 to 64" } }
+            if profile.get_table("partitions") is .Some(counts) { count = counts.get_int(name) ?? count }
             partition = .Some(Partition { index: 1, count: count.to_u64() })
         }
-        jobs.push(Job { name, target, units, outputs, deps: [], timeout, partition, caches: [] })
+        jobs.push(Job { name, target, units, outputs, deps: [], timeout, partition, caches: [], secrets: requested, reports })
     }
     for i in 0..rows.len() {
         let value = rows[i].get("depends_on") ?? toml.Value.Array([])
