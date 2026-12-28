@@ -195,19 +195,30 @@ priv fn report_status(json: bool, dir: str, status: str) needs { std.sys.Stdio }
     } else { std.sys.Stdio.eprintln("Reports: $status ${std.text.escape_term_hazards(dir)}") }
 }
 
-priv fn report_runs(project: Project, record: Record, masks: Vec<str>, json: bool) needs { std.sys.Fs, std.sys.Clock, std.sys.Env, std.sys.Process, std.sys.Stdio, std.os.Libc } {
+priv fn report_runs(project: Project, record: Record, masks: Vec<str>, json: bool) -> str needs { std.sys.Fs, std.sys.Clock, std.sys.Env, std.sys.Process, std.sys.Stdio, std.os.Libc } {
     let remote = project.remote
-    if remote.project.is_empty() { report_status(json, "", "project_unset"); return }
+    if remote.project.is_empty() { report_status(json, "", "project_unset"); return "disabled" }
+    let delivery = if remote.history { "acknowledged" } else { "disabled" }
     for summary in record.summaries {
         let .Some(plan) = project.plans.get_view(summary.workflow) else { continue }
         let id = (summary.event.get("run_id") ?? .Null).as_str() ?? ""
         let dir = "${remote.spool}/$id"
         let collected = try collect_run(remote, summary, plan, masks, dir, id)
-        let .Ok(manifest) = move collected else { report_status(json, dir, "invalid"); continue }
-        if manifest.items.is_empty() { continue }
-        let status = if summary.interrupted { "pending" } else { deliver(remote, dir, mut manifest) ?? "invalid" }
+        let .Ok(manifest) = move collected else {
+            report_status(json, dir, "invalid")
+            if remote.history && delivery != "rejected" { delivery = "error" }
+            continue
+        }
+        let status = if manifest.items.is_empty() { "invalid" } else if summary.interrupted { "pending" } else { deliver(remote, dir, mut manifest) ?? "invalid" }
+        if remote.history {
+            let history = for item in manifest.items { if item.history { break item.status.clone() } } else { "error" }
+            if history == "rejected" { delivery = "rejected" }
+            else if delivery != "rejected" && (history == "error" || status == "invalid") { delivery = "error" }
+            else if delivery == "acknowledged" && history == "pending" { delivery = "pending" }
+        } else if manifest.items.is_empty() { continue }
         report_status(json, dir, status)
     }
+    delivery
 }
 
 priv fn retry_reports(remote: Reporting, dir: str, json: bool) -> u8 needs { std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Stdio } fails { std.sys.IoError } {

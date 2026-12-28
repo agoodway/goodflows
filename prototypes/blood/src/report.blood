@@ -91,6 +91,16 @@ priv fn report(s: Summary, results: std.json.Value, cmd: str) -> str {
     }
     if !totals.is_empty() { out.push(std.text.join(totals, ", ")); out.push("\n") }
     out.push(details)
+    if s.event.get_view("requirements") is .Some(req) {
+        if !(req.get("enforced") ?? .Null).as_bool().unwrap_or(false) { out.push("Requirements: diagnostic only\n") }
+        let unmet = req.get("unmet") ?? .Null
+        for i in 0..unmet.len() {
+            let row = unmet.at(i) ?? .Null
+            let name = std.text.escape_term_hazards(field(row, "job"))
+            let reason = std.text.escape_term_hazards(field(row, "reason"))
+            out.push("Required job $name: $reason\n")
+        }
+    }
     if !cmd.is_empty() { out.push("\nRerun failed: ${std.text.escape_term_hazards(cmd)}\n") }
     out
 }

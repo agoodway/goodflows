@@ -183,6 +183,7 @@ priv fn schedule(project: Project, workflow: str, watcher: std.sys.SignalWatcher
                     if blocked || stopped {
                         if stopped && !blocked { scopes[s].stopped = true }
                         scopes[s].states[i].result.status = "skipped"
+                        scopes[s].states[i].skip_reason = if blocked { "skipped_dependency" } else { "skipped_fail_fast" }
                         scopes[s].states[i].result.error = .Some(if blocked { "dependency did not pass" } else { "fail_fast: previous job failed" })
                     } else if status == "pending" {
                         let slot = job.target.is_none() || job.units[0].condition is .Shell(_)
@@ -242,8 +243,12 @@ priv fn schedule(project: Project, workflow: str, watcher: std.sys.SignalWatcher
                 busy = true
             }
             if scopes[s].remaining != 0 { continue }
+            let (requirements, met) = assess(plan, scopes[s].states, project.scope)
+            if !met { mark_failed(mut scopes, s) }
             let code: u8 = if signal != 0 { signal } else if scopes[s].failed { 1 } else { 0 }
-            summaries.push(summarize(scopes[s], project, scopes[0].id, code, live.dropped))
+            let summary = summarize(scopes[s], project, scopes[0].id, code, live.dropped)
+            if !requirements.is_null() { summary.event.insert("requirements", requirements) }
+            summaries.push(move summary)
             if scopes[s].caller is .Some(pair) {
                 let (owner, index) = pair
                 let executed = for state in scopes[s].states { if state.result.executed { break true } } else { false }
@@ -257,6 +262,7 @@ priv fn schedule(project: Project, workflow: str, watcher: std.sys.SignalWatcher
                 } else if scopes[s].stopped {
                     scopes[owner].stopped = true
                     scopes[owner].states[index].result.status = "skipped"
+                    scopes[owner].states[index].skip_reason = "skipped_fail_fast"
                     scopes[owner].states[index].result.error = .Some("fail_fast: previous job failed")
                 } else { scopes[owner].states[index].result.status = "passed" }
             }
@@ -264,5 +270,8 @@ priv fn schedule(project: Project, workflow: str, watcher: std.sys.SignalWatcher
         pause = if busy || signal != 0 { 0 } else { 5000000 }
     }
     let code: u8 = if signal != 0 { signal } else if scopes[0].failed { 1 } else { 0 }
-    Record { config: .None, enforcement: .None, exit_code: .Some(code), summaries }
+    let flags = std.json.object()
+    flags.push("require_reporting", .Bool(project.require_reporting))
+    flags.push("require_complete", .Bool(project.require_complete))
+    Record { config: .None, enforcement: .Some(flags.finish()), exit_code: .Some(code), summaries }
 }

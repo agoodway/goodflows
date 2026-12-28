@@ -133,6 +133,14 @@ command='exit 1'
     assert run('run', '--env', 'ci')[-2]['reason'] == 'project_unset'
     assert len(requests) == 4 and [d for d in folder.parent.iterdir() if d.is_dir()] == [folder]
     assert run('run', code=1)[0]['code'] == 'secret_unavailable'
+    env['PROJECT'] = 'demo'
+    server.offline = True
+    pending = run('run', '--jobs=plain', '--require-passed=plain', '--require-reporting', code=1)[-1]
+    assert pending['delivery'] == 'pending' and pending['success'] and pending['exit_code'] == 1
+    assert run('last', code=1) == [pending]
+    assert json.loads(requests[-1][2])['requirements'] == pending['requirements']
+    server.offline = False
+    assert run('run', '--jobs=plain', '--require-reporting')[-1]['delivery'] == 'acknowledged'
     server.shutdown()
 
 print('Blood secret and reporting checks passed')

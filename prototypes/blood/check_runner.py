@@ -470,4 +470,86 @@ name='test'
 command='touch escaped'
 ''', [], '--env=small', code=2)
 
+selection = '''
+[workflows.ci]
+require_passed=['unselected','test']
+[[workflows.ci.jobs]]
+name='unselected'
+command='touch escaped'
+[[workflows.ci.jobs]]
+name='finish'
+depends_on=['test']
+command='test -f ready1 && test -f ready2'
+[[workflows.ci.jobs]]
+name='test'
+partitions=2
+depends_on=['prep']
+command='test -f setup && touch ready$GOODFLOWS_PARTITION'
+[[workflows.ci.jobs]]
+name='prep'
+command='touch setup'
+'''
+selected = check(selection, ['passed'] * 4, 'ci', '--jobs=finish', '--require-passed', 'prep,test', '--require-passed=prep')
+assert selected['execution']['scope'] == 'selected'
+assert selected['requirements'] == dict(enforced=True, complete=False, met=True,
+    sources=dict(config=['unselected', 'test'], cli=['prep', 'test']),
+    required=['unselected', 'test', 'prep'], passed=['test', 'prep'],
+    out_of_scope=[dict(job='unselected', reason='not_selected')], unmet=[])
+for flags in [('--jobs', 'finish', '--require-complete'), ('--jobs', 'test', '--require-passed', 'finish'),
+              ('--jobs=missing',), ('--require-passed=missing',), ('--require-reporting',)]:
+    check(selection, [], 'ci', *flags, code=2)
+
+policy = '''
+[workflows.ci]
+require_passed=['test','empty']
+[[workflows.ci.jobs]]
+name='test'
+partitions=2
+condition='test "$GOODFLOWS_PARTITION" = 1'
+command='true'
+[[workflows.ci.jobs]]
+name='empty'
+steps=[{id='only', condition='false', command='touch escaped'}]
+'''
+floor = check(policy, ['passed', 'skipped', 'passed'], 'ci', '--require-complete', code=1)
+assert floor['failed'] == 0 and floor['requirements']['complete']
+assert floor['requirements']['unmet'] == [
+    dict(job='test', status='skipped', reason='skipped_condition', partition=dict(index=2, count=2)),
+    dict(job='empty', status='passed', reason='no_command_executed')]
+call = policy + "[[jobs]]\nname='checks'\nworkflow='ci'\n"
+check(call, ['failed'], '--jobs', 'checks', code=1)
+diagnostic = check(call, ['passed'], '--no-require-passed')
+assert diagnostic['execution']['scope'] == 'diagnostic' and diagnostic['requirements']['met'] is None
+
+with TemporaryDirectory() as tmp:
+    root = Path(tmp)
+    config = root / 'goodflows.toml'
+    config.write_text('''require_passed=['test']
+[environments.small.settings]
+parallelism=1
+[[jobs]]
+name='once'
+command='mkdir once'
+[[jobs]]
+name='test'
+condition='test -f ready'
+command='test "$GOODFLOWS_ENVIRONMENT" = small'
+''')
+    def retry(*args, code=0):
+        p = subprocess.run([binary, 'run', '--json', *args], cwd=root, capture_output=True, text=True, timeout=5)
+        assert p.returncode == code, p
+        return json.loads(p.stdout.splitlines()[-1])
+
+    retry('--base-only', '--env=small', '--require-passed=once', code=1)
+    (root / 'ready').touch()
+    previous = config.read_text()
+    config.write_text(previous.replace("require_passed=['test']", 'require_passed=[]'))
+    assert retry('--failed', code=2)['code'] == 'required_jobs_changed'
+    config.write_text(previous)
+    retried = retry('--failed')
+    assert retried['execution']['scope'] == 'retry' and retried['execution']['config_mode'] == 'base_only'
+    assert retried['requirements']['out_of_scope'] == [dict(job='once', reason='not_selected')]
+    assert [r['name'] for r in retried['results']] == ['test']
+    assert retry('--failed', code=2)['code'] == 'no_failed_jobs'
+
 print(f'{binary}: runner checks passed')

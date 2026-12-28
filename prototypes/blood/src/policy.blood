@@ -1,0 +1,152 @@
+namespace goodflows
+
+priv struct Selection {
+    jobs: Vec<str> = [], cli: Vec<str> = [], inherited: Vec<str> = [],
+    previous: Option<Vec<str>> = .None, retry: bool = false,
+    diagnostic: bool = false, complete: bool = false, reporting: bool = false,
+}
+
+priv fn retry_selection(path: str, mut selection: Selection, mut workflow: str, mut profile: Option<str>, mut mode: str) needs { std.sys.Fs } fails { Invalid } {
+    if !selection.jobs.is_empty() || selection.complete { fail Invalid { code: "usage", message: "--failed conflicts with --jobs and --require-complete" } }
+    let bytes = std.sys.Fs.read_regular_bounded_nofollow(path, 67108864) ?? fail Invalid { code: "no_last_run", message: "no previous Blood run" }
+    let record = std.json.decode_bytes<Record>(bytes) ?? fail Invalid { code: "invalid_record", message: "invalid last run" }
+    if record.summaries.is_empty() { fail Invalid { code: "invalid_record", message: "missing root summary" } }
+    let root = record.summaries[record.summaries.len()-1]
+    if (!workflow.is_empty() && workflow != root.workflow) || (profile.is_some() && profile != root.environment) { fail Invalid { code: "no_last_run", message: "workflow or environment differs from last run" } }
+    workflow = root.workflow.clone()
+    profile = root.environment.clone()
+    let execution = root.event.get("execution") ?? .Null
+    let original = field(execution, "config_mode")
+    if mode != "layered" && mode != original { fail Invalid { code: "usage", message: "--failed keeps the previous config mode" } }
+    if original != "layered" && original != "base_only" && original != "reject_overrides" { fail Invalid { code: "invalid_record", message: "invalid config mode" } }
+    mode = original
+    selection.diagnostic = selection.diagnostic || field(execution, "scope") == "diagnostic"
+    let req = root.event.get("requirements") ?? .Null
+    let sources = req.get("sources") ?? .Null
+    if record.enforcement is .Some(flags) {
+        selection.reporting = selection.reporting || ((flags.get("require_reporting") ?? .Null).as_bool() ?? false)
+        let prior = Vec.new<str>()
+        for source in ["config", "cli"] {
+            let names = sources.get(source) ?? .Null
+            for i in 0..names.len() {
+                let name = (names.at(i) ?? .Null).as_str() ?? fail Invalid { code: "invalid_record", message: "invalid requirement" }
+                if source == "config" { prior.push(move name) } else { selection.inherited.push(move name) }
+            }
+        }
+        selection.previous = .Some(move prior)
+    }
+    let unmet = req.get("unmet") ?? .Null
+    if (root.event.get("outcome") ?? .Null).as_str() is .Some("failed") {
+        for i in 0..unmet.len() { selection.jobs.push(field(unmet.at(i) ?? .Null, "job")) }
+    }
+    let results = root.event.get("results") ?? .Null
+    let failed = !selection.jobs.is_empty()
+    for i in 0..results.len() {
+        let row = results.at(i) ?? .Null
+        let status = field(row, "status")
+        if status == "failed" || status == "timed_out" { failed = true }
+        else if field(row, "error") != "dependency did not pass" { continue }
+        selection.jobs.push(field(row, "name"))
+    }
+    if !failed { fail Invalid { code: "no_failed_jobs", message: "the last run has no failed jobs to rerun" } }
+}
+
+priv fn select_jobs(mut plan: Plan, selection: Selection) -> str fails { Invalid } {
+    if selection.diagnostic && (selection.complete || !selection.cli.is_empty()) { fail Invalid { code: "usage", message: "diagnostic runs cannot enforce jobs" } }
+    if selection.previous is .Some(before) && before != plan.required { fail Invalid { code: "required_jobs_changed", message: "configured requirements changed; rerun the whole workflow" } }
+    if selection.complete && (!selection.jobs.is_empty() || (plan.required.is_empty() && selection.cli.is_empty())) {
+        fail Invalid { code: "usage", message: "--require-complete needs a full run with required jobs" }
+    }
+    let defined = Set.new<str>()
+    for job in plan.jobs { let _ = defined.insert(job.name.clone()) }
+    for source in [selection.inherited.clone(), selection.cli.clone()] {
+        for name in source {
+            if !defined.contains(name) { fail Invalid { code: "unknown_required_job", message: "unknown required job '$name'" } }
+            if !plan.cli.contains(name) { plan.cli.push(name.clone()) }
+        }
+    }
+    if !selection.jobs.is_empty() {
+        let wanted = Set.new<str>()
+        for name in selection.jobs {
+            if !defined.contains(name) { fail Invalid { code: "unknown_job", message: "unknown job '$name'" } }
+            let _ = wanted.insert(name.clone())
+        }
+        loop {
+            let before = wanted.len()
+            for job in plan.jobs {
+                if !wanted.contains(job.name) { continue }
+                for dep in job.deps { let _ = wanted.insert(plan.jobs[dep].name.clone()) }
+            }
+            if wanted.len() == before { break }
+        }
+        for name in selection.cli {
+            if !wanted.contains(name) { fail Invalid { code: "usage", message: "required job '$name' is not selected" } }
+        }
+        // Keep declaration order and remap forward edges as well as partition fan-in.
+        let offsets = Vec.new<u64>()
+        let jobs = Vec.new<Job>()
+        for job in plan.jobs {
+            offsets.push(jobs.len())
+            if wanted.contains(job.name) { jobs.push(job.clone()) }
+        }
+        for i in 0..jobs.len() {
+            for j in 0..jobs[i].deps.len() {
+                let old = jobs[i].deps[j]
+                jobs[i].deps[j] = offsets[old]
+            }
+        }
+        plan.jobs = move jobs
+    }
+    if selection.diagnostic { "diagnostic" } else if selection.retry { "retry" } else if !selection.jobs.is_empty() { "selected" } else { "full" }
+}
+
+priv fn assess(plan: Plan, states: Vec<Instance>, scope: str) -> (std.json.Value, bool) {
+    let enforced = scope != "diagnostic"
+    let required = plan.required.clone()
+    for name in plan.cli { if !required.contains(name) { required.push(name.clone()) } }
+    if enforced && required.is_empty() { return (.Null, true) }
+    let passed = Vec.new<str>()
+    let outside = Vec.new<std.json.Value>()
+    let unmet = Vec.new<std.json.Value>()
+    for name in required {
+        if !enforced { break }
+        let seen = false
+        let before = unmet.len()
+        for state in states {
+            let result = state.result
+            if result.name != name { continue }
+            seen = true
+            if result.status == "passed" && result.executed { continue }
+            let reason = match result.status {
+                "passed" => if result.workflow.is_some() { "call_no_evidence" } else { "no_command_executed" },
+                "skipped" => state.skip_reason.clone(),
+                _ => result.status.clone(),
+            }
+            let row = std.json.object()
+            row.push("job", .Str(name.clone()))
+            row.push("status", .Str(result.status.clone()))
+            row.push("reason", .Str(reason))
+            if result.partition is .Some(p) { row.push("partition", as_value(p)) }
+            unmet.push(row.finish())
+        }
+        if !seen {
+            let row = std.json.object()
+            row.push("job", .Str(name.clone()))
+            row.push("reason", .Str("not_selected"))
+            outside.push(row.finish())
+        } else if unmet.len() == before { passed.push(name.clone()) }
+    }
+    let sources = std.json.object()
+    sources.push("config", as_value(plan.required))
+    sources.push("cli", as_value(plan.cli))
+    let doc = std.json.object()
+    doc.push("sources", sources.finish())
+    doc.push("required", as_value(required))
+    doc.push("enforced", .Bool(enforced))
+    doc.push("complete", .Bool(scope == "full" && outside.is_empty()))
+    doc.push("met", if enforced { .Bool(unmet.is_empty()) } else { .Null })
+    doc.push("passed", as_value(passed))
+    doc.push("out_of_scope", as_value(outside))
+    doc.push("unmet", as_value(unmet))
+    (doc.finish(), unmet.is_empty())
+}

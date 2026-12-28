@@ -145,7 +145,8 @@ priv fn error(json: bool, code: str, message: str, hint: str) -> u8 needs { std.
 }
 
 priv fn run(args: Vec<str>) -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sys.FsSys, std.sys.Process, std.sys.Clock, std.sys.Signals, std.sys.Env, std.sys.Random, std.os.Libc } fails { std.sys.IoError } {
-    let usage = "Usage: goodflows last [--json] [--config PATH]\n       goodflows run [WORKFLOW] [--env NAME] [--parallelism N] [--no-fail-fast] [--output stream|failures] [--json] [--config PATH] [--base-only|--reject-overrides]\n       goodflows reports upload RUN_DIR [--config PATH] [--json]"
+    let usage = "Usage: goodflows last [--json] [--config PATH]\n       goodflows run [WORKFLOW] [--jobs A,B|--failed] [--require-passed A,B|--no-require-passed] [--require-complete] [--require-reporting] [--env NAME] [--parallelism N] [--no-fail-fast] [--output stream|failures] [--json] [--config PATH] [--base-only|--reject-overrides]\n       goodflows reports upload RUN_DIR [--config PATH] [--json]"
+    let selection = Selection {}
     let mode = "layered"
     let profile: Option<str> = .None
     let retry = ""
@@ -181,6 +182,23 @@ priv fn run(args: Vec<str>) -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sys.FsS
             profile = .Some(move name)
             continue
         }
+        if arg == "--jobs" || arg.starts_with("--jobs=") || arg == "--require-passed" || arg.starts_with("--require-passed=") {
+            let parts = std.text.splitn(arg, "=", 2)
+            let value = if parts.len() == 2 { parts[1].clone() } else {
+                if i == args.len() || args[i].starts_with("--") { return error(json, "usage", usage, "")? }
+                i += 1
+                args[i-1].clone()
+            }
+            for name in std.text.split(value, ",") {
+                if name.trim().is_empty() { return error(json, "usage", "expected a job name", "")? }
+                if parts[0] == "--jobs" { selection.jobs.push(name.clone()) } else { selection.cli.push(name.clone()) }
+            }
+            continue
+        }
+        if arg == "--failed" { selection.retry = true; continue }
+        if arg == "--no-require-passed" { selection.diagnostic = true; continue }
+        if arg == "--require-complete" { selection.complete = true; continue }
+        if arg == "--require-reporting" { selection.reporting = true; continue }
         if arg == "--no-fail-fast" { keep_going = true; continue }
         if arg == "--base-only" || arg == "--reject-overrides" {
             if mode != "layered" { return error(json, "usage", usage, "")? }
@@ -218,7 +236,8 @@ priv fn run(args: Vec<str>) -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sys.FsS
         if action == "run" && workflow.is_empty() && !arg.starts_with("-") { workflow = arg.clone(); continue }
         return error(json, "usage", usage, "")?
     }
-    if action.is_empty() || (action != "run" && (limit != 0 || keep_going || !output.is_empty() || profile.is_some())) || (action == "last" && mode != "layered") { return error(json, "usage", usage, "")? }
+    let selecting = !selection.jobs.is_empty() || !selection.cli.is_empty() || selection.retry || selection.complete || selection.diagnostic || selection.reporting
+    if action.is_empty() || (action != "run" && (selecting || limit != 0 || keep_going || !output.is_empty() || profile.is_some())) || (action == "last" && mode != "layered") { return error(json, "usage", usage, "")? }
     if config.is_empty() {
         if std.sys.Fs.exists("goodflows.toml")? { config = "goodflows.toml" }
         else if std.sys.Fs.exists(".goodflows.toml")? { config = ".goodflows.toml" }
@@ -236,8 +255,11 @@ priv fn run(args: Vec<str>) -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sys.FsS
         return retry_reports(settings, std.path.normalize(std.path.join(std.sys.cwd()?, retry)), json)?
     }
     if action == "run" {
-        if workflow.is_empty() { workflow = "default" }
-        let plan = try { project(load_layers(full, mode)?, mode, dir, workflow, limit, keep_going, profile)? } catch {
+        let plan = try {
+            if selection.retry { retry_selection(saved, mut selection, mut workflow, mut profile, mut mode)? }
+            if workflow.is_empty() { workflow = "default" }
+            project(load_layers(full, mode)?, mode, dir, workflow, limit, keep_going, profile, selection)?
+        } catch {
             Invalid { code, message } => return error(json, code, message, "")?,
         }
         let stream = output == "stream" || (output.is_empty() && std.sys.Stdio.is_tty(1))

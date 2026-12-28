@@ -34,6 +34,7 @@ priv struct JobResult {
 // Unit zero is the job condition and (for a single-command job) its command.
 priv struct Instance {
     result: JobResult,
+    skip_reason: str = "skipped_condition",
     hits: Map<str, bool>,
     entries: Vec<Option<CacheEntry>> = [],
     slot: bool = false,

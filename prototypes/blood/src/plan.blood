@@ -17,8 +17,8 @@ priv struct Job {
     reports: bool,
     partition: Option<Partition> = .None,
 }
-priv struct Plan { jobs: Vec<Job>, limit: u64, fail_fast: bool, dir: str, write: bool, local: bool }
-priv struct Project { plans: Map<str, Plan>, mode: str, layers: std.json.Value, profile: Option<str>, refs: Vec<str>, remote: Reporting }
+priv struct Plan { jobs: Vec<Job>, limit: u64, fail_fast: bool, dir: str, write: bool, local: bool, required: Vec<str>, cli: Vec<str> = [] }
+priv struct Project { plans: Map<str, Plan>, mode: str, layers: std.json.Value, profile: Option<str>, refs: Vec<str>, remote: Reporting, scope: str, require_reporting: bool, require_complete: bool }
 
 priv fn check_keys(table: toml.Value, allowed: Vec<str>) fails { Invalid } {
     let .Table(entries) = table else { fail Invalid { message: "expected a TOML table" } }
@@ -74,9 +74,13 @@ priv fn unit(row: toml.Value, id: str, inherited: Map<str, str>) -> Unit fails {
     Unit { id: id.clone(), command, condition, env }
 }
 
-priv fn project(layers: Layers, mode: str, dir: str, workflow: str, limit: u64, keep_going: bool, profile: Option<str>) -> Project needs { std.sys.Env } fails { Invalid } {
+priv fn project(layers: Layers, mode: str, dir: str, workflow: str, limit: u64, keep_going: bool, profile: Option<str>, selection: Selection) -> Project needs { std.sys.Env } fails { Invalid } {
     let root = layers.root
     let remote = reporting(root, dir)?
+    if selection.reporting && (!remote.history || remote.project.is_empty() || remote.token.is_empty() || remote.origin.is_empty()) {
+        fail Invalid { code: "reporting_unavailable", message: "--require-reporting needs history, project, URL and token" }
+    }
+    if root.get("jobs").is_none() && !(root.get_array("require_passed") ?? []).is_empty() { fail Invalid { message: "top-level require_passed needs top-level jobs" } }
     let profiles = root.get_table("environments") ?? toml.Value.Table([])
     let selected = if profile is .Some(name) { profiles.get_table(name) ?? fail Invalid { message: "unknown environment '$name'" } } else { toml.Value.Table([]) }
     let defined = Map.new<str, str>()
@@ -121,6 +125,9 @@ priv fn project(layers: Layers, mode: str, dir: str, workflow: str, limit: u64, 
         }
         if checked.len() == before { fail Invalid { message: "workflow call cycle" } }
     }
+    let .Some(root_plan) = plans.remove(workflow) else { fail Invalid { message: "missing workflow" } }
+    let scope = select_jobs(mut root_plan, selection)?
+    plans.insert(workflow.clone(), move root_plan)
     let reachable: Vec<str> = [workflow.clone()]
     let refs = Vec.new<str>()
     let i = 0u64
@@ -137,7 +144,7 @@ priv fn project(layers: Layers, mode: str, dir: str, workflow: str, limit: u64, 
             }
         }
     }
-    Project { plans, mode: mode.clone(), layers: layers.states.clone(), profile: profile.clone(), refs, remote }
+    Project { plans, mode: mode.clone(), layers: layers.states.clone(), profile: profile.clone(), refs, remote, scope, require_reporting: selection.reporting, require_complete: selection.complete }
 }
 
 priv fn check_settings(source: toml.Value, remote: Reporting, mut defined: Map<str, str>, profile: bool) fails { Invalid } {
@@ -164,7 +171,7 @@ priv fn plan_workflow(root: toml.Value, workflow: str, dir: str, limit: u64, kee
         root.clone()
     } else {
         let .Some(w) = named.get_table(workflow) else { fail Invalid { message: "unknown workflow '$workflow'" } }
-        check_keys(w, ["settings", "jobs", "cache"])?
+        check_keys(w, ["settings", "jobs", "cache", "require_passed"])?
         w
     }
     let parallelism: u64 = 4
@@ -279,6 +286,12 @@ priv fn plan_workflow(root: toml.Value, workflow: str, dir: str, limit: u64, kee
         }
         jobs.push(Job { name, target, units, outputs, deps: [], timeout, partition, caches: [], secrets: requested, reports })
     }
+    let required = Vec.new<str>()
+    for item in selected.get_array("require_passed") ?? [] {
+        let .Str(name) = item else { fail Invalid { message: "expected required job name" } }
+        if name.trim().is_empty() || required.contains(name) || !names.contains(name) { fail Invalid { code: "config_invalid", message: "invalid or duplicate required job '$name' in $workflow" } }
+        required.push(name.clone())
+    }
     for i in 0..rows.len() {
         let value = rows[i].get("depends_on") ?? toml.Value.Array([])
         let .Array(deps) = value else { fail Invalid { message: "depends_on must be an array" } }
@@ -336,5 +349,5 @@ priv fn plan_workflow(root: toml.Value, workflow: str, dir: str, limit: u64, kee
             }
         } else { instances.push(move job) }
     }
-    Plan { jobs: move instances, limit: if limit > 0 { limit } else { parallelism }, fail_fast: fail_fast && !keep_going, dir: workdir, write, local }
+    Plan { jobs: move instances, limit: if limit > 0 { limit } else { parallelism }, fail_fast: fail_fast && !keep_going, dir: workdir, write, local, required }
 }

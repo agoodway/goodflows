@@ -109,6 +109,7 @@ priv fn history_body(summary: Summary, plan: Plan, masks: Vec<str>) -> str needs
         let .Some(value) = summary.event.get_view(key) else { fail Invalid { message: "missing history field $key" } }
         doc.push(key, value)
     }
+    if summary.event.get_view("requirements") is .Some(req) { doc.push("requirements", req) }
     if plan.limit > 9007199254740991 { fail Invalid { message: "parallelism exceeds history limit" } }
     let host = std.json.object()
     let arch = std.os.host_arch() ?? fail Invalid { message: "unknown host architecture" }
