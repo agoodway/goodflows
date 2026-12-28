@@ -18,15 +18,6 @@ priv fn cache_flag(table: toml.Value, key: str, fallback: bool) -> bool fails { 
     flag
 }
 
-priv fn cache_list(table: toml.Value, key: str) -> Vec<str> fails { Invalid } {
-    let items = Vec.new<str>()
-    for item in table.get_array(key) ?? [] {
-        let .Str(text) = item else { fail Invalid { message: "expected strings in $key" } }
-        items.push(text.clone())
-    }
-    items
-}
-
 priv fn parse_caches(row: toml.Value, available: Map<str, std.json.Value>) -> Vec<Cache> fails { Invalid } {
     let caches = Vec.new<Cache>()
     let seen = Set.new<str>()
@@ -35,14 +26,14 @@ priv fn parse_caches(row: toml.Value, available: Map<str, std.json.Value>) -> Ve
         if timeout <= 0 { fail Invalid { message: "cache timeout_secs must be positive" } }
         let name = table.get_str("name") ?? ""
         if name.trim().is_empty() || name.len() > 64 || !seen.insert(name.clone()) { fail Invalid { message: "invalid or duplicate cache '$name'" } }
-        let paths = cache_list(table, "paths")?
+        let paths = string_list(table, "paths")?
         if paths.is_empty() { fail Invalid { message: "cache '$name' needs paths" } }
         for path in paths { check_cache_path(path)? }
         let key = table.get_table("key") ?? toml.Value.Table([])
-        let files = cache_list(key, "files")?
+        let files = string_list(key, "files")?
         for file in files { check_cache_path(file.replace("*", "x"))? }
-        let values = cache_list(key, "values")?
-        let unique = cache_list(key, "unique")?
+        let values = string_list(key, "values")?
+        let unique = string_list(key, "unique")?
         for expr in values { check_expression(expr, Map.new(), available, Map.new())? }
         for expr in unique { check_expression(expr, Map.new(), available, Map.new())? }
         let save = table.get_str("save") ?? "passed"

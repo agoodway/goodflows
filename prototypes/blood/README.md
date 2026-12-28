@@ -13,6 +13,7 @@ and Clang (tested with Clang 19 on Linux x86-64). From the repository root:
 prototypes/blood/goodflows run ci --config prototypes/blood/demo.toml --output stream
 prototypes/blood/goodflows last --config prototypes/blood/demo.toml --json
 python3 prototypes/blood/check_runner.py
+python3 prototypes/blood/check_timings.py
 python3 prototypes/blood/check_reporting.py
 python3 prototypes/blood/check_remote_cache.py
 ```
@@ -68,6 +69,41 @@ Each instance gets a one-based `GOODFLOWS_PARTITION` and a shared
 `GOODFLOWS_PARTITION_COUNT`. It holds one slot and one timeout across its
 conditions and steps. Step outputs stay within the instance. Dependents
 wait for every partition to pass.
+
+## Balance test files by past duration
+
+`goodflows timings first.jsonl second.jsonl --json` analyzes local
+`test-timings/1` reports without a config or server. Omit `--json` for a
+list of the ten slowest test executions and average time per file. Blood
+sums timed tests in each file, then averages those sums over the reports
+that measured that file. It counts finished tests in incomplete reports
+and skips byte-identical reports. Each input can contain up to 100,000
+records and 32 MiB. Use reports from the same suite and checkout layout.
+
+The `timings` strategy is a Blood extension. Give it the current file list
+and optional report paths relative to the job's working directory:
+
+```toml
+[[jobs]]
+name = "test"
+command = '''python3 -c 'import json, os; os.execvp("pytest", ["pytest", "--", *json.loads(os.environ["GOODFLOWS_PARTITION_FILES"])])' '''
+
+[jobs.partitions]
+strategy = "timings"
+count = 2
+files = ["tests/test_api.py", "tests/test_cli.py", "tests/test_db.py"]
+timings = ["first.jsonl", "second.jsonl"]
+```
+
+The command must read `GOODFLOWS_PARTITION_FILES`, a JSON array of at most
+64 KiB. Blood assigns each listed file once, longest first, to the partition
+with the lowest estimated total. File names must match the report exactly.
+New files get the upper median of known durations. With no matching history,
+each file gets one unit and Blood distributes them by name in round-robin
+order. Omit `timings` for the first run. A missing or invalid input, duplicate
+file or fewer files than partitions stops planning before any command runs.
+Use `last --json` to inspect each result's `assignment.files` and
+`assignment.estimated_us`. These estimates exclude runner startup time.
 
 ## Select jobs and enforce requirements
 
@@ -203,6 +239,18 @@ If a slow reader backs up the queue to 1 MiB, Blood drops live output chunks
 and sets `output_dropped` in the summary. Failed jobs retain the last 8 KiB
 of each stream. Avoid printing secrets or putting them in output values.
 
+`run --log-dir logs --log-runs 5` saves separate stdout and stderr files
+for each started command job and partition. Steps append to the same files.
+Blood masks secrets before writing raw bytes, independently of the live
+output queue. Each invocation has its own `log_dir`. The JSON results list
+`stdout_log` and `stderr_log`, and `last` shows the same paths. Relative
+log roots start at the caller's current directory. Ignore them in Git.
+
+Blood keeps ten completed runs per workflow by default. Set `log_runs` in
+settings or override it with `--log-runs`. Blood prunes only marked Blood
+runs. It leaves active runs alone, so overlapping runs can temporarily
+exceed the limit and a hard crash can leave a directory for manual cleanup.
+
 Blood atomically replaces `.goodflows/blood-last/<config filename>.json`
 beside the config. `last` returns the saved summary and exit code, even
 after cancellation. It reads Rust's `.goodflows/last/` only when there is
@@ -218,7 +266,7 @@ in both directions.
 
 Compare `--json` with Rust by parsing each line as a JSON object. The order
 of keys can differ. The prototype restores invocation IDs and ordinary rerun
-hints, but omits derived log paths, requirement-only retries and the second
+hints, but omits requirement-only retry hints and the second
 full-workflow hint for `--require-complete`. Text mode lists partitions
 separately and omits some requirement, log and timing details. Config paths
 do not resolve symlinks. Use Rust for production and enforcement decisions.

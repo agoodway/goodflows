@@ -16,8 +16,12 @@ priv struct Job {
     secrets: Map<str, str>,
     reports: bool,
     partition: Option<Partition> = .None,
+    assignment: Option<Assignment> = .None,
 }
-priv struct Plan { jobs: Vec<Job>, limit: u64, fail_fast: bool, dir: str, write: bool, local: bool, required: Vec<str>, cli: Vec<str> = [] }
+priv struct Plan {
+    jobs: Vec<Job>, limit: u64, fail_fast: bool, dir: str, write: bool, local: bool,
+    required: Vec<str>, cli: Vec<str> = [], log_runs: u64, balanced: Map<str, toml.Value>,
+}
 priv struct Project { plans: Map<str, Plan>, mode: str, layers: std.json.Value, profile: Option<str>, refs: Vec<str>, remote: Reporting, scope: str, require_reporting: bool, require_complete: bool }
 
 priv fn check_keys(table: toml.Value, allowed: Vec<str>) fails { Invalid } {
@@ -33,7 +37,7 @@ priv fn valid_env_key(name: str) -> bool {
         if name.byte(i) != '_' && !std.text.is_ascii_alnum(name.byte(i)) { return false }
     }
     match name {
-        "GOODFLOWS_OUTPUT" | "GOODFLOWS_PARTITION" | "GOODFLOWS_PARTITION_COUNT" | "GOODFLOWS_ENVIRONMENT" | "GOODFLOWS_RUN_ID" | "GOODFLOWS_REPORT_DIR" | "GOODFLOWS_SPRITE_STATE_DIR" => false,
+        "GOODFLOWS_OUTPUT" | "GOODFLOWS_PARTITION" | "GOODFLOWS_PARTITION_COUNT" | "GOODFLOWS_PARTITION_FILES" | "GOODFLOWS_ENVIRONMENT" | "GOODFLOWS_RUN_ID" | "GOODFLOWS_REPORT_DIR" | "GOODFLOWS_SPRITE_STATE_DIR" => false,
         _ => true,
     }
 }
@@ -74,7 +78,7 @@ priv fn unit(row: toml.Value, id: str, inherited: Map<str, str>) -> Unit fails {
     Unit { id: id.clone(), command, condition, env }
 }
 
-priv fn project(layers: Layers, mode: str, dir: str, workflow: str, limit: u64, keep_going: bool, profile: Option<str>, selection: Selection) -> Project needs { std.sys.Env } fails { Invalid } {
+priv fn project(layers: Layers, mode: str, dir: str, workflow: str, limit: u64, keep_going: bool, profile: Option<str>, selection: Selection) -> Project needs { std.sys.Env, std.sys.Fs } fails { Invalid } {
     let root = layers.root
     let remote = reporting(root, dir)?
     if selection.reporting && (!remote.history || remote.project.is_empty() || remote.token.is_empty() || remote.origin.is_empty()) {
@@ -134,7 +138,13 @@ priv fn project(layers: Layers, mode: str, dir: str, workflow: str, limit: u64, 
     while i < reachable.len() {
         let name = reachable[i].clone()
         i += 1
-        let .Some(plan) = plans.get_view(name) else { continue }
+        let .Some(plan) = plans.remove(name) else { continue }
+        for j in 0..plan.jobs.len() {
+            let .Some(spec) = plan.balanced.remove(plan.jobs[j].name) else { continue }
+            let .Some(p) = plan.jobs[j].partition else { continue }
+            let assignments = balance_files(spec, plan.dir, p.count)?
+            for k in 0..p.count { plan.jobs[j+k].assignment = .Some(assignments[k].clone()) }
+        }
         for job in plan.jobs {
             if job.target is .Some(target) && !reachable.contains(target) { reachable.push(target.clone()) }
             if job.partition.is_none() && selected.get_table("partitions") is .Some(counts) && counts.get(job.name).is_some() { fail Invalid { message: "${job.name} is not partitioned in $name" } }
@@ -143,6 +153,7 @@ priv fn project(layers: Layers, mode: str, dir: str, workflow: str, limit: u64, 
                 if !refs.contains(reference) { refs.push(move reference) }
             }
         }
+        plans.insert(name.clone(), move plan)
     }
     Project { plans, mode: mode.clone(), layers: layers.states.clone(), profile: profile.clone(), refs, remote, scope, require_reporting: selection.reporting, require_complete: selection.complete }
 }
@@ -150,6 +161,7 @@ priv fn project(layers: Layers, mode: str, dir: str, workflow: str, limit: u64, 
 priv fn check_settings(source: toml.Value, remote: Reporting, mut defined: Map<str, str>, profile: bool) fails { Invalid } {
     let .Some(settings) = source.get_table("settings") else { return }
     if (settings.get_int("parallelism") ?? 1) <= 0 { fail Invalid { message: "parallelism must be positive" } }
+    if (settings.get_int("log_runs") ?? 10) <= 0 { fail Invalid { message: "log_runs must be positive" } }
     let env = Map.new<str, str>()
     let secrets = Map.new<str, str>()
     strings(settings, "env", mut env)?
@@ -175,6 +187,8 @@ priv fn plan_workflow(root: toml.Value, workflow: str, dir: str, limit: u64, kee
         w
     }
     let parallelism: u64 = 4
+    let log_runs: u64 = 10
+    let balanced = Map.new<str, toml.Value>()
     let fail_fast = true
     let workdir = dir.clone()
     let write = true
@@ -196,6 +210,7 @@ priv fn plan_workflow(root: toml.Value, workflow: str, dir: str, limit: u64, kee
     }
     for table in [root.get("settings"), selected.get("settings"), profile.get("settings")] {
         let .Some(settings) = table else { continue }
+        if settings.get_int("log_runs") is .Some(n) { log_runs = n.to_u64() }
         if settings.get("workdir").is_some() {
             let .Some(path) = settings.get_str("workdir") else { fail Invalid { message: "workdir must be a string" } }
             workdir = std.path.normalize(std.path.join(dir, path))
@@ -275,8 +290,11 @@ priv fn plan_workflow(root: toml.Value, workflow: str, dir: str, limit: u64, kee
         let partition: Option<Partition> = .None
         if row.get("partitions") is .Some(value) {
             let count = if value is .Int(n) { n } else {
-                check_keys(value, ["count", "strategy"])?
-                if value.get("strategy").is_some() && (value.get_str("strategy") ?? "") != "index" { fail Invalid { message: "expected index strategy" } }
+                let strategy = value.get_str("strategy") ?? "index"
+                if strategy == "timings" {
+                    balanced.insert(name.clone(), value.clone())
+                } else if strategy == "index" { check_keys(value, ["count", "strategy"])? }
+                else { fail Invalid { message: "expected index or timings strategy" } }
                 value.get_int("count") ?? 0
             }
             if count < 1 || count > 64 { fail Invalid { message: "partitions count must be from 1 to 64" } }
@@ -348,5 +366,5 @@ priv fn plan_workflow(root: toml.Value, workflow: str, dir: str, limit: u64, kee
             }
         } else { instances.push(move job) }
     }
-    Plan { jobs: move instances, limit: if limit > 0 { limit } else { parallelism }, fail_fast: fail_fast && !keep_going, dir: workdir, write, local, required }
+    Plan { jobs: move instances, limit: if limit > 0 { limit } else { parallelism }, fail_fast: fail_fast && !keep_going, dir: workdir, write, local, required, log_runs, balanced }
 }

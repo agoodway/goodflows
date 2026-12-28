@@ -107,6 +107,10 @@ priv fn replay(move record: Record, json: bool, rust: bool) -> u8 needs { std.sy
     for s in move record.summaries {
         index = index + 1
         let results = s.event.get("results") ?? std.json.Value.Null
+        if rust && (s.event.get("log_dir") ?? .Null).as_str() is .Some(dir) {
+            results = replay_logs(dir, results)
+            s.event.insert("results", results.clone())
+        }
         let cmd = if rust && index == count { rerun(s, record.config, record.enforcement, results) } else { "" }
         if json {
             s.event.insert("schema_version", std.json.Value.from_u64(1))
@@ -145,12 +149,27 @@ priv fn error(json: bool, code: str, message: str, hint: str) -> u8 needs { std.
 }
 
 priv fn run(args: Vec<str>) -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sys.FsSys, std.sys.Process, std.sys.Clock, std.sys.Signals, std.sys.Env, std.sys.Random, std.os.Libc } fails { std.sys.IoError } {
-    let usage = "Usage: goodflows last [--json] [--config PATH]\n       goodflows run [WORKFLOW] [--jobs A,B|--failed] [--require-passed A,B|--no-require-passed] [--require-complete] [--require-reporting] [--env NAME] [--parallelism N] [--no-fail-fast] [--output stream|failures] [--json] [--config PATH] [--base-only|--reject-overrides]\n       goodflows reports upload RUN_DIR [--config PATH] [--json]"
+    let usage = "Usage: goodflows last [--json] [--config PATH]\n       goodflows run [WORKFLOW] [--jobs A,B|--failed] [--require-passed A,B|--no-require-passed] [--require-complete] [--require-reporting] [--env NAME] [--parallelism N] [--no-fail-fast] [--output stream|failures] [--log-dir DIR] [--log-runs N] [--json] [--config PATH] [--base-only|--reject-overrides]\n       goodflows reports upload RUN_DIR [--config PATH] [--json]\n       goodflows timings REPORT.jsonl... [--json]"
+    let logs = LogOptions {}
     let selection = Selection {}
     let mode = "layered"
     let profile: Option<str> = .None
     let retry = ""
     let json = args.contains("--json")
+    if !args.is_empty() && args[0] == "timings" && !args.contains("--help") && !args.contains("-h") {
+        let paths = Vec.new<str>()
+        for i in 1..args.len() {
+            if args[i] == "--json" { continue }
+            if args[i].starts_with("-") { return error(json, "usage", usage, "")? }
+            paths.push(args[i].clone())
+        }
+        if paths.is_empty() { return error(json, "usage", usage, "")? }
+        let analysis = try { analyze_timings(paths)? } catch {
+            Invalid { message, .. } => return error(json, "invalid_timings", message, "")?,
+        }
+        std.sys.Stdio.write_out("${show_timings(analysis, json)}\n")?
+        return 0
+    }
     let action = ""
     let workflow = ""
     let limit: u64 = 0
@@ -214,6 +233,23 @@ priv fn run(args: Vec<str>) -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sys.FsS
             if output != "stream" && output != "failures" { return error(json, "usage", usage, "")? }
             continue
         }
+        if arg == "--log-dir" || arg.starts_with("--log-dir=") || arg == "--log-runs" || arg.starts_with("--log-runs=") {
+            let parts = std.text.splitn(arg, "=", 2)
+            let value = if parts.len() == 2 { parts[1].clone() } else {
+                if i == args.len() || args[i].starts_with("--") { return error(json, "usage", usage, "")? }
+                i += 1
+                args[i-1].clone()
+            }
+            if parts[0] == "--log-dir" {
+                if value.trim().is_empty() || !logs.base.is_empty() { return error(json, "usage", usage, "")? }
+                logs.base = std.path.normalize(std.path.join(std.sys.cwd()?, value))
+            } else {
+                if logs.keep != 0 { return error(json, "usage", usage, "")? }
+                logs.keep = std.num.parse_u64(value) ?? 0
+                if logs.keep == 0 { return error(json, "usage", "log-runs must be positive", "")? }
+            }
+            continue
+        }
         if arg == "--parallelism" || arg.starts_with("--parallelism=") {
             let value = if arg == "--parallelism" {
                 if i == args.len() { return error(json, "usage", usage, "")? }
@@ -236,7 +272,7 @@ priv fn run(args: Vec<str>) -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sys.FsS
         if action == "run" && workflow.is_empty() && !arg.starts_with("-") { workflow = arg.clone(); continue }
         return error(json, "usage", usage, "")?
     }
-    let selecting = !selection.jobs.is_empty() || !selection.cli.is_empty() || selection.retry || selection.complete || selection.diagnostic || selection.reporting
+    let selecting = !selection.jobs.is_empty() || !selection.cli.is_empty() || selection.retry || selection.complete || selection.diagnostic || selection.reporting || !logs.base.is_empty() || logs.keep != 0
     if action.is_empty() || (action != "run" && (selecting || limit != 0 || keep_going || !output.is_empty() || profile.is_some())) || (action == "last" && mode != "layered") { return error(json, "usage", usage, "")? }
     if config.is_empty() {
         if std.sys.Fs.exists("goodflows.toml")? { config = "goodflows.toml" }
@@ -263,7 +299,7 @@ priv fn run(args: Vec<str>) -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sys.FsS
             Invalid { code, message } => return error(json, code, message, "")?,
         }
         let stream = output == "stream" || (output.is_empty() && std.sys.Stdio.is_tty(1))
-        return execute(plan, workflow, saved, json, stream)?
+        return execute(plan, workflow, saved, json, stream, logs)?
     }
     let rust = !std.sys.Fs.exists(saved)?
     let path = if rust { std.path.join(dir, ".goodflows/last/$name.json") } else { saved.clone() }

@@ -1,7 +1,10 @@
 namespace goodflows
 
+priv struct LogOptions { base: str = "", keep: u64 = 0 }
+
 priv struct Live {
     workflow: str,
+    logs: LogOptions,
     scope: u64 = 0,
     invocation: Option<Invocation> = .None,
     json: bool,
@@ -87,9 +90,18 @@ priv struct Channel {
     // Masked tail up to sent, then only raw bytes still awaiting a decision.
     bytes: std.bytes.Bytes,
     sent: u64 = 0,
+    log_failed: bool = false,
 }
 
-pub fn Channel.publish(mut channel: Channel, mut live: Live, job: Job, step: str, stream: str, eof: bool) {
+priv fn append_log(path: str, data: [u8]) -> bool needs { std.sys.Fs, std.os.Libc } {
+    let flags = std.os.O_WRONLY | std.os.O_APPEND | std.os.O_CLOEXEC | std.os.O_NONBLOCK | std.os.o_nofollow()
+    let fd = std.os.open(path, flags, 0) ?? return false
+    let written = try std.sys.Fs.write_all(fd, data)
+    let closed = try std.sys.Fs.close(move fd)
+    written.is_ok() && closed.is_ok()
+}
+
+pub fn Channel.publish(mut channel: Channel, mut live: Live, job: Job, step: str, stream: str, eof: bool, log: Option<str>) needs { std.sys.Fs, std.os.Libc } {
     let end = channel.bytes.len()
     if !eof && end > channel.sent {
         // Hold an incomplete UTF-8 scalar for the next pipe read.
@@ -103,8 +115,10 @@ pub fn Channel.publish(mut channel: Channel, mut live: Live, job: Job, step: str
         if end - i < size { end = i }
     }
     if end == channel.sent { return }
-    let (text, consumed) = scan_masks(channel.bytes.view_range(channel.sent, end), live.masks, eof)
+    let (masked, consumed) = scan_masks(channel.bytes.view_range(channel.sent, end), live.masks, eof)
     if consumed == 0 { return }
+    if log is .Some(path) && !channel.log_failed { channel.log_failed = !append_log(path, masked.view_of()) }
+    let text = std.text.from_utf8_lossy(masked.view_of())
     live.event("job_output", job, step, .Null, stream, text)
     if live.masks.is_empty() { channel.sent = end }
     else {

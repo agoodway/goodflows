@@ -1,0 +1,48 @@
+namespace goodflows
+
+@derive(std.Json)
+priv struct Assignment { files: Vec<str> = [], estimated_us: u64 = 0 }
+priv struct WeightedFile { path: str, weight: u64 }
+
+priv fn longest_first(a: WeightedFile, b: WeightedFile) -> std.Ordering {
+    if a.weight > b.weight { return .Less }
+    if a.weight < b.weight { return .Greater }
+    std.bytes.cmp(a.path, b.path)
+}
+
+priv fn balance_files(spec: toml.Value, dir: str, count: u64) -> Vec<Assignment> needs { std.sys.Fs } fails { Invalid } {
+    let files = string_list(spec, "files")?
+    if files.len() < count { fail Invalid { message: "timings partitions need at least one file per partition" } }
+    let paths = Vec.new<str>()
+    for path in string_list(spec, "timings")? { paths.push(std.path.normalize(std.path.join(dir, path))) }
+    let weights = if paths.is_empty() { Map.new<str, u64>() } else { analyze_timings(paths)?.weights }
+    let seen = Set.new<str>()
+    let known = Vec.new<u64>()
+    for file in files {
+        if file.trim().is_empty() || file.contains("\0") || !seen.insert(file.clone()) { fail Invalid { message: "empty or duplicate partition file" } }
+        let us = weights.get(file) ?? continue
+        known.push(us)
+    }
+    known.sort()
+    let estimate = if known.is_empty() { 1u64 } else { known[known.len()/2] }
+    let queue = Vec.new<WeightedFile>()
+    for file in files {
+        queue.push(WeightedFile { path: file.clone(), weight: std.num.max(1u64, weights.get(file) ?? estimate) })
+    }
+    queue.sort_by(longest_first)
+    let bins = Vec.new<Assignment>()
+    for _ in 0..count { bins.push(Assignment {}) }
+    for item in queue {
+        let lightest = 0u64
+        for i in 1..count {
+            if bins[i].estimated_us < bins[lightest].estimated_us { lightest = i }
+        }
+        let total = bins[lightest].estimated_us.checked_add(item.weight) ?? fail Invalid { message: "partition duration overflow" }
+        bins[lightest].estimated_us = total
+        bins[lightest].files.push(item.path.clone())
+    }
+    for bin in bins {
+        if std.json.encode(bin.files).len() > 65536 { fail Invalid { message: "partition file list exceeds 64 KiB" } }
+    }
+    bins
+}

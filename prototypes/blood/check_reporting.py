@@ -102,10 +102,12 @@ command='exit 1'
         assert p.returncode == code, (p.stdout, p.stderr)
         return [json.loads(line) for line in p.stdout.splitlines()]
 
-    events = run('run', '--env=ci')
+    events = run('run', '--env=ci', '--log-dir=logs')
     summary = events[-1]
     assert [r['status'] for r in summary['results']] == ['passed', 'passed', 'skipped']
     assert summary['results'][0]['outputs'] == {'key': '[redacted]'}
+    for stream in ('stdout_log', 'stderr_log'):
+        assert Path(summary['results'][0][stream]).read_bytes() == b'[redacted]\n'
     assert ''.join(e['data'] for e in events if e['type'] == 'job_output').count('[redacted]') == 2
     assert (root / 'reads').read_text().splitlines() == ['read --no-newline op://ci/demo/key']
     assert run('last') == [summary]

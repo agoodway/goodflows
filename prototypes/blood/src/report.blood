@@ -78,6 +78,8 @@ priv fn report(s: Summary, results: std.json.Value, cmd: str) -> str {
             if !value.is_empty() { details.push("  $key: ${std.text.escape_term_hazards(value)}\n") }
         }
         for stream in ["stdout", "stderr"] {
+            let path = field(row, "${stream}_log")
+            if !path.is_empty() { details.push("  $stream log: ${std.text.escape_term_hazards(path)}\n") }
             let tail = field(row, "${stream}_tail")
             if tail.is_empty() { continue }
             details.push("  $stream:\n")
@@ -90,6 +92,7 @@ priv fn report(s: Summary, results: std.json.Value, cmd: str) -> str {
         if n > 0 { totals.push("$n $key") }
     }
     if !totals.is_empty() { out.push(std.text.join(totals, ", ")); out.push("\n") }
+    if (s.event.get("log_dir") ?? .Null).as_str() is .Some(dir) { out.push("Logs: ${std.text.escape_term_hazards(dir)}\n") }
     out.push(details)
     if s.event.get_view("requirements") is .Some(req) {
         if !(req.get("enforced") ?? .Null).as_bool().unwrap_or(false) { out.push("Requirements: diagnostic only\n") }

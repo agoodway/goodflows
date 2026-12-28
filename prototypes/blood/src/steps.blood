@@ -19,6 +19,9 @@ priv struct JobResult {
     @std.Json(omit_empty) caches: Vec<CacheReport> = [],
     command: Option<str>,
     @std.Json(omit_empty) partition: Option<Partition>,
+    @std.Json(omit_empty) assignment: Option<Assignment> = .None,
+    @std.Json(omit_empty) stdout_log: Option<str> = .None,
+    @std.Json(omit_empty) stderr_log: Option<str> = .None,
     @std.Json(omit_empty) steps: Vec<StepResult>,
     outputs: std.json.Value,
     status: str = "pending",
@@ -97,6 +100,7 @@ priv fn environment(job: Job, position: u64, base: Map<str, str>) -> Map<str, st
     if job.partition is .Some(p) {
         env.insert("GOODFLOWS_PARTITION", "${p.index}")
         env.insert("GOODFLOWS_PARTITION_COUNT", "${p.count}")
+        if job.assignment is .Some(bin) { env.insert("GOODFLOWS_PARTITION_FILES", std.json.encode(bin.files)) }
     }
     env
 }

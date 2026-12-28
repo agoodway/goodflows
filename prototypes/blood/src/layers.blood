@@ -2,6 +2,15 @@ namespace goodflows
 
 priv struct Layers { root: toml.Value, states: std.json.Value }
 
+priv fn string_list(table: toml.Value, key: str) -> Vec<str> fails { Invalid } {
+    let items = Vec.new<str>()
+    for item in table.get_array(key) ?? [] {
+        let .Str(text) = item else { fail Invalid { message: "expected strings in $key" } }
+        items.push(text.clone())
+    }
+    items
+}
+
 priv fn local_in_ci() -> bool needs { std.sys.Env } {
     // A non-UTF-8 CI value is still set.
     let ci = (std.sys.Env.var_strict("CI") ?? return true) ?? ""
@@ -67,7 +76,8 @@ priv fn check_layer(table: toml.Value, kind: str, prefix: str) fails { Invalid }
             ("root" | "workflow", "settings" | "jobs" | "cache") => key.clone(),
             ("root" | "workflow", "require_passed") => "list",
             ("cache", "remote" | "token_env" | "scope") if prefix == "cache." => "string",
-            ("settings", "parallelism") | ("jobs" | "caches", "timeout_secs") | ("partitions", "count") => "integer",
+            ("settings", "parallelism" | "log_runs") | ("jobs" | "caches", "timeout_secs") | ("partitions", "count") => "integer",
+            ("partitions", "files" | "timings") => "list",
             ("settings", "fail_fast") | ("cache", "local" | "write") | ("caches", "fallback") => "boolean",
             ("jobs", "steps" | "caches" | "partitions") | ("jobs" | "steps", "condition") | ("caches", "key") => key.clone(),
             ("settings" | "jobs" | "steps", "env") | ("jobs", "outputs") => "strings",

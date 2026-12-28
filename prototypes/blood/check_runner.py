@@ -552,4 +552,39 @@ command='test "$GOODFLOWS_ENVIRONMENT" = small'
     assert [r['name'] for r in retried['results']] == ['test']
     assert retry('--failed', code=2)['code'] == 'no_failed_jobs'
 
+with TemporaryDirectory() as tmp:
+    root = Path(tmp)
+    (root / 'goodflows.toml').write_text(r'''
+[settings]
+log_runs=1
+[[jobs]]
+name='call'
+workflow='suite'
+[[workflows.suite.jobs]]
+name='test / unit'
+partitions=2
+steps=[{id='one',command='printf %s "$GOODFLOWS_PARTITION"; head -c 20000 /dev/zero'},
+       {id='two',command='printf "\377end"; printf err >&2'}]
+''')
+    def logged(*args):
+        p = subprocess.run([binary, *args, '--json'], cwd=root, capture_output=True, timeout=6, check=True)
+        return [e for e in map(json.loads, p.stdout.splitlines()) if e['type'] == 'summary']
+
+    logs = root / 'logs'
+    first, parent = logged('run', '--log-dir', logs)
+    assert 'stdout_log' not in parent['results'][0] and parent['log_dir'] != first['log_dir']
+    for i, row in enumerate(first['results'], 1):
+        path = Path(row['stdout_log'])
+        assert path.name == f'001-test___unit.p0{i}.stdout.log', path
+        assert path.read_bytes() == str(i).encode() + bytes(20000) + b'\xffend'
+        assert Path(row['stderr_log']).read_bytes() == b'err'
+    assert logged('last')[0]['results'][0]['stdout_log'] == first['results'][0]['stdout_log']
+    sibling = Path(first['log_dir']).parent / 'unrelated'
+    sibling.mkdir()
+    second = logged('run', f'--log-dir={logs}', '--log-runs=2')[0]
+    assert Path(first['log_dir']).exists()
+    third = logged('run', f'--log-dir={logs}')[0]
+    assert not Path(first['log_dir']).exists() and not Path(second['log_dir']).exists()
+    assert Path(third['log_dir']).exists() and sibling.exists()
+
 print(f'{binary}: runner checks passed')

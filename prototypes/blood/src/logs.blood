@@ -1,0 +1,92 @@
+namespace goodflows
+
+priv fn log_stem(dir: str, number: u64, name: str, index: u64) -> str {
+    let safe = ""
+    for c in std.text.chars(name) {
+        if safe.len() == 60 { break }
+        if c < 128 && (std.text.is_ascii_alnum(c.to_u8()) || c == 45) { std.text.push_char(mut safe, c) }
+        else { safe.push("_") }
+    }
+    let pad = if number < 10 { "00" } else if number < 100 { "0" } else { "" }
+    let stem = std.path.join(dir, "$pad$number-$safe")
+    if index > 0 {
+        let zero = if index < 10 { "0" } else { "" }
+        stem.push(".p$zero$index")
+    }
+    stem
+}
+
+// Rust stores only the directory. Its file numbers count distinct selected jobs.
+priv fn replay_logs(dir: str, results: std.json.Value) -> std.json.Value {
+    let rows = Vec.new<std.json.Value>()
+    let number = 0u64
+    let previous = ""
+    for i in 0..results.len() {
+        let row = results.at(i) ?? .Null
+        let name = field(row, "name")
+        if i == 0 || name != previous { number += 1; previous = name.clone() }
+        if !((row.get("started") ?? .Null).as_bool() ?? false) || !(row.get("workflow") ?? .Null).is_null() {
+            rows.push(move row)
+            continue
+        }
+        let part = row.get("partition") ?? .Null
+        let stem = log_stem(dir, number, name, (part.get("index") ?? .Null).as_u64() ?? 0)
+        let obj = std.json.object()
+        if row is .Object { keys, values } {
+            for j in 0..keys.len() {
+                if keys[j] != "stdout_log" && keys[j] != "stderr_log" { obj.push(keys[j].clone(), values[j].clone()) }
+            }
+        }
+        obj.push("stdout_log", .Str("$stem.stdout.log"))
+        obj.push("stderr_log", .Str("$stem.stderr.log"))
+        rows.push(obj.finish())
+    }
+    as_value(rows)
+}
+
+priv fn log_id(id: str) -> bool {
+    let uuid = std.Uuid.parse(id) ?? return false
+    uuid.text() == id
+}
+
+priv fn start_logs(base: str, workflow: str, id: str) -> str needs { std.sys.Fs } fails { Invalid } {
+    if !log_id(id) { fail Invalid { message: "expected a run UUID for logs" } }
+    let group = "$base/blood-${cache_hash(workflow)}"
+    let _ = cache_dir(group, true)?
+    let dir = "$group/$id"
+    std.sys.Fs.create_dir_mode(dir, 448) ?? fail Invalid { message: "cannot create log directory $dir" }
+    freeze("$dir/.blood-active", id)?
+    dir
+}
+
+priv struct CompletedLog { path: str, started: i64 }
+
+priv fn finish_logs(dir: str, keep: u64) needs { std.sys.Fs } fails { Invalid } {
+    if keep == 0 { fail Invalid { message: "log retention must be positive" } }
+    let group = std.path.parent(dir) ?? fail Invalid { message: "missing log directory parent" }
+    if !cache_dir(dir, false)? { fail Invalid { message: "missing log directory $dir" } }
+    // Snapshot before publishing completion so two concurrent finishers cannot prune each other.
+    let items = std.sys.Fs.list(group) ?? fail Invalid { message: "cannot list logs in $group" }
+    let older: Vec<CompletedLog> = []
+    for item in items {
+        if !(item.kind is .Dir) || !log_id(item.name) { continue }
+        let path = "$group/${item.name}"
+        if path == dir || cache_stat("$path/.blood-active")?.is_some() { continue }
+        let marker = "$path/.blood-complete"
+        let data = std.sys.Fs.read_regular_bounded_nofollow(marker, 36) ?? continue
+        if (std.text.from_utf8_slice(data) ?? "") != item.name { continue }
+        if cache_stat(marker)? is .Some(info) { older.push(CompletedLog { path, started: info.modified.ns }) }
+    }
+    // Rename preserves the start timestamp. Crashed runs stay unmarked and are never pruned.
+    std.sys.Fs.rename("$dir/.blood-active", "$dir/.blood-complete") ?? fail Invalid { message: "cannot mark logs complete in $dir" }
+    older.sort_by { a, b =>
+        if a.started == b.started { std.bytes.cmp(b.path, a.path) } else { b.started.cmp(a.started) }
+    }
+    for i in (keep - 1)..older.len() {
+        let path = older[i].path
+        try { std.sys.Fs.remove_tree(path)? } catch {
+            std.sys.IoError { kind: .NotFound, .. } => continue,
+            _ => fail Invalid { message: "cannot prune logs in $path" }
+        }
+    }
+}

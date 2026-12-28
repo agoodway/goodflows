@@ -22,7 +22,18 @@ priv fn launch(scope: u64, index: u64, script: str, dir: str, env: Map<str, str>
     Running { scope, index, child, file }
 }
 
-priv fn drain(mut task: Running, mut state: Instance, job: Job, mut live: Live, eof: bool) -> bool {
+priv fn job_logs(dir: str, number: u64, mut result: JobResult) needs { std.sys.Fs } fails { Invalid } {
+    let index = if result.partition is .Some(p) { p.index } else { 0u64 }
+    let stem = log_stem(dir, number, result.name, index)
+    for stream in ["stdout", "stderr"] {
+        let path = "$stem.$stream.log"
+        let fd = std.sys.Fs.open_mode_os(std.path.OsPath.from_str(path), .CreateNew, 384) ?? fail Invalid { message: "cannot create log file" }
+        std.sys.Fs.close(move fd) ?? fail Invalid { message: "cannot close log file" }
+        if stream == "stdout" { result.stdout_log = .Some(path.clone()) } else { result.stderr_log = .Some(path.clone()) }
+    }
+}
+
+priv fn drain(mut task: Running, mut state: Instance, job: Job, mut live: Live, eof: bool) -> bool needs { std.sys.Fs, std.os.Libc } {
     let busy = false
     for _ in 0..8 {
         let a = task.child.read_stdout_within(mut state.stdout.bytes, 0) ?? 0
@@ -31,12 +42,12 @@ priv fn drain(mut task: Running, mut state: Instance, job: Job, mut live: Live, 
         busy = true
     }
     let step = job.units[state.position].id
-    Channel.publish(mut state.stdout, mut live, job, step, "stdout", eof)
-    Channel.publish(mut state.stderr, mut live, job, step, "stderr", eof)
+    Channel.publish(mut state.stdout, mut live, job, step, "stdout", eof, state.result.stdout_log)
+    Channel.publish(mut state.stderr, mut live, job, step, "stderr", eof, state.result.stderr_log)
     busy
 }
 
-priv fn poll_job(mut task: Running, mut state: Instance, job: Job, mut live: Live, cancelled: bool) -> bool needs { std.sys.Clock, std.sys.Fs } {
+priv fn poll_job(mut task: Running, mut state: Instance, job: Job, mut live: Live, cancelled: bool) -> bool needs { std.sys.Clock, std.sys.Fs, std.os.Libc } {
     let elapsed = std.sys.Clock.now() - state.start
     let timeout = job.timeout > 0 && elapsed / 1000000000 >= job.timeout
     let exit = task.child.try_wait() ?? Option.Some(std.sys.Exit.Unknown)
@@ -46,6 +57,7 @@ priv fn poll_job(mut task: Running, mut state: Instance, job: Job, mut live: Liv
     let empty = std.json.object().finish()
     if cancelled { Instance.complete(mut state, job, mut live, "cancelled", .None, .Some("cancelled by signal"), empty) }
     else if timeout { Instance.complete(mut state, job, mut live, "timed_out", .None, .Some("timed out after ${job.timeout}s"), empty) }
+    else if state.stdout.log_failed || state.stderr.log_failed { Instance.complete(mut state, job, mut live, "failed", .None, .Some("cannot write job log"), empty) }
     else if exit is .Some(status) {
         match status {
             .Code(code) => {
@@ -160,7 +172,9 @@ priv fn schedule(project: Project, workflow: str, watcher: std.sys.SignalWatcher
             let .Some(plan) = project.plans.get_view(scopes[s].workflow) else { continue }
             select_scope(mut live, scopes, s)
             let lineage = scopes[s].lineage.clone()
+            let number = 0u64
             for i in 0..plan.jobs.len() {
+                if i == 0 || plan.jobs[i].name != plan.jobs[i-1].name { number += 1 }
                 let status = scopes[s].states[i].result.status.clone()
                 if scopes[s].states[i].done || status == "running" || status == "calling" { continue }
                 let job = plan.jobs[i]
@@ -204,6 +218,13 @@ priv fn schedule(project: Project, workflow: str, watcher: std.sys.SignalWatcher
                             }
                         }
                         Live.event(mut live, "job_started", job, "")
+                        if job.target.is_none() && !scopes[s].log_dir.is_empty() {
+                            let dir = scopes[s].log_dir.clone()
+                            if (try job_logs(dir, number, mut scopes[s].states[i].result)) is .Err(err) {
+                                scopes[s].states[i].result.status = "failed"
+                                scopes[s].states[i].result.error = .Some(err.message.clone())
+                            }
+                        }
                     }
                 }
                 if scopes[s].states[i].result.status == "ready" {
@@ -248,6 +269,10 @@ priv fn schedule(project: Project, workflow: str, watcher: std.sys.SignalWatcher
             if !met { mark_failed(mut scopes, s) }
             let code: u8 = if signal != 0 { signal } else if scopes[s].failed { 1 } else { 0 }
             let summary = summarize(scopes[s], project, scopes[0].id, code, live.dropped)
+            if !scopes[s].log_dir.is_empty() {
+                let keep = if live.logs.keep == 0 { plan.log_runs } else { live.logs.keep }
+                if (try finish_logs(scopes[s].log_dir, keep)).is_err() { std.sys.Stdio.eprintln("Warning: cannot prune run logs") }
+            }
             if !requirements.is_null() { summary.event.insert("requirements", requirements) }
             summaries.push(move summary)
             if scopes[s].caller is .Some(pair) {

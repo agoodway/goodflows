@@ -21,6 +21,7 @@ priv fn save_record(path: str, record: Record) needs { std.sys.Fs } fails { std.
 }
 
 priv struct Scope {
+    log_dir: str,
     workflow: str, id: str, invocation: Option<Invocation>, caller: Option<(u64, u64)>,
     lineage: Vec<u64>, states: Vec<Instance>, remaining: u64, start: u64, started_at: str,
     slots: u64 = 0, peak: u64 = 0, limit: u64, fail_fast: bool, failed: bool = false, stopped: bool = false,
@@ -33,9 +34,10 @@ priv fn select_scope(mut live: Live, scopes: Vec<Scope>, s: u64) {
     live.invocation = scopes[s].invocation.clone()
 }
 
-priv fn activate(mut scopes: Vec<Scope>, plan: Plan, workflow: str, caller: Option<(u64, u64)>, mut live: Live) needs { std.sys.Clock, std.sys.Random } {
+priv fn activate(mut scopes: Vec<Scope>, plan: Plan, workflow: str, caller: Option<(u64, u64)>, mut live: Live) needs { std.sys.Clock, std.sys.Random, std.sys.Fs } {
     let s = scopes.len()
     let id = if (try std.Uuid.v4()) is .Ok(uuid) { uuid.text() } else { "${std.sys.Clock.now()}-$s" }
+    let log_dir = if live.logs.base.is_empty() { "" } else { start_logs(live.logs.base, workflow, id) ?? "" }
     let lineage = Vec.new<u64>()
     let parent: Option<Vec<str>> = .None
     let calls = caller.is_some()
@@ -51,10 +53,15 @@ priv fn activate(mut scopes: Vec<Scope>, plan: Plan, workflow: str, caller: Opti
         calls = calls || job.target.is_some()
         let command: Option<str> = if job.units.len() == 1 && job.target.is_none() { .Some(mask_text(job.units[0].command, live.masks)) } else { .None }
         let result = JobResult { name: job.name.clone(), workflow: job.target.clone(), command, partition: job.partition, steps: [], outputs: std.json.object().finish() }
+        result.assignment = job.assignment.clone()
+        if !live.logs.base.is_empty() && log_dir.is_empty() {
+            result.status = "failed"
+            result.error = .Some("cannot create run log directory")
+        }
         states.push(Instance { result, hits: Map.new(), steps: Map.new(), needs_outputs: Map.new(), stdout: Channel { bytes: std.bytes.Bytes.new() }, stderr: Channel { bytes: std.bytes.Bytes.new() } })
     }
     let invocation: Option<Invocation> = if calls { .Some(Invocation { id: id.clone(), parent }) } else { .None }
-    scopes.push(Scope { workflow: workflow.clone(), id, invocation, caller, lineage, states, remaining: plan.jobs.len(), start: std.sys.Clock.now(), started_at: std.time.format_rfc3339(std.sys.Clock.wall()), limit: plan.limit, fail_fast: plan.fail_fast })
+    scopes.push(Scope { workflow: workflow.clone(), id, invocation, caller, lineage, states, log_dir, remaining: plan.jobs.len(), start: std.sys.Clock.now(), started_at: std.time.format_rfc3339(std.sys.Clock.wall()), limit: plan.limit, fail_fast: plan.fail_fast })
     select_scope(mut live, scopes, s)
     if live.json {
         let begin = event_fields(live, "run_started")
@@ -76,6 +83,7 @@ priv fn summarize(scope: Scope, project: Project, root_id: str, code: u8, droppe
     event.insert("success", .Bool(code == 0))
     event.insert("exit_code", std.json.Value.from_u64(code.to_u64()))
     event.insert("run_id", .Str(scope.id.clone()))
+    if !scope.log_dir.is_empty() { event.insert("log_dir", .Str(scope.log_dir.clone())) }
     event.insert("started_at", .Str(scope.started_at.clone()))
     let execution = std.json.object()
     execution.push("root_run_id", .Str(root_id.clone()))
@@ -98,7 +106,7 @@ priv fn summarize(scope: Scope, project: Project, root_id: str, code: u8, droppe
     Summary { workflow: scope.workflow.clone(), environment: project.profile.clone(), invocation: scope.invocation.clone(), interrupted, event }
 }
 
-priv fn execute(project: Project, workflow: str, path: str, json: bool, stream: bool) -> u8 needs { std.sys.Stdio, std.sys.Process, std.sys.Clock, std.sys.Signals, std.sys.Env, std.sys.Fs, std.sys.Random, std.os.Libc } fails { std.sys.IoError } {
+priv fn execute(project: Project, workflow: str, path: str, json: bool, stream: bool, logs: LogOptions) -> u8 needs { std.sys.Stdio, std.sys.Process, std.sys.Clock, std.sys.Signals, std.sys.Env, std.sys.Fs, std.sys.Random, std.os.Libc } fails { std.sys.IoError } {
     let values = try { resolve_secrets(project.refs)? } catch {
         Invalid { code, message } => return error(json, code, message, "")?,
     }
@@ -110,7 +118,7 @@ priv fn execute(project: Project, workflow: str, path: str, json: bool, stream: 
     }
     if !project.remote.token.is_empty() { masks.push(project.remote.token.clone()) }
     let cache = RemoteCache { origin: project.remote.origin.clone(), project: project.remote.project.clone(), token: "", scope: "", disabled: true }
-    let live = Live { workflow: workflow.clone(), json, stream, queue: std.bytes.Bytes.new(), values, masks, profile: project.profile.clone(), spool: project.remote.spool.clone(), cache }
+    let live = Live { workflow: workflow.clone(), json, stream, queue: std.bytes.Bytes.new(), values, masks, profile: project.profile.clone(), spool: project.remote.spool.clone(), cache, logs: logs.clone() }
     if !live.spool.is_empty() && (cache_dir(live.spool, true) ?? false) {
         let ignore = "${live.spool}/.gitignore"
         if !(std.sys.Fs.exists(ignore) ?? true) && (try freeze(ignore, "*\n")).is_err() { std.sys.Stdio.eprintln("Warning: could not ignore report files") }
