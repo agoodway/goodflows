@@ -1,0 +1,218 @@
+namespace goodflows
+
+priv fn cancel_requested(worker: str) -> bool needs { std.os.Libc } {
+    !worker.is_empty() && (try std.os.lstat("$worker/cancel")).is_ok()
+}
+
+@derive(std.Json)
+priv struct RunInfo { run_id: str, workflow: str, environment: Option<str>, jobs: u64, started_ms: i64 }
+
+@derive(std.Json)
+priv struct Progress {
+    running: Vec<str> = [], passed: Vec<str> = [], failed: Vec<str> = [],
+    timed_out: Vec<str> = [], skipped: Vec<str> = [], cancelled: Vec<str> = [],
+}
+
+// Snapshot transitions so status never has to scan a potentially large output log.
+priv fn save_progress(mut live: Live, scopes: Vec<Scope>) needs { std.sys.Fs } {
+    if live.worker.is_empty() || !live.progress_changed { return }
+    let p = Progress {}
+    for scope in scopes {
+        for state in scope.states {
+            let job = state.result
+            if !state.done && !job.started { continue }
+            let name = label(job.name, job.partition)
+            if scope.caller.is_some() { name = "${std.text.escape_term_hazards(scope.workflow)} [${short_id(scope.id)}] $name" }
+            if !state.done { p.running.push(move name) }
+            else if job.status == "passed" { p.passed.push(move name) }
+            else if job.status == "failed" { p.failed.push(move name) }
+            else if job.status == "timed_out" { p.timed_out.push(move name) }
+            else if job.status == "skipped" { p.skipped.push(move name) }
+            else if job.status == "cancelled" { p.cancelled.push(move name) }
+        }
+    }
+    live.progress_changed = (try freeze("${live.worker}/progress.json", std.json.encode(p))).is_err()
+}
+
+priv fn run_info(dir: str, id: str) -> RunInfo needs { std.sys.Fs } fails { Invalid } {
+    let missing = Invalid { code: "unknown_run", message: "unknown detached run $id" }
+    if !log_id(id) || !cache_dir(dir, false)? { fail missing }
+    let data = std.sys.Fs.read_regular_bounded_nofollow("$dir/run.json", 65536) ?? fail missing
+    let info = std.json.decode_bytes<RunInfo>(data) ?? fail missing
+    if info.run_id != id { fail missing }
+    info
+}
+
+priv fn prune_runs(group: str, current: str) needs { std.sys.Fs } fails { Invalid } {
+    let items = std.sys.Fs.list(group) ?? fail Invalid { message: "cannot list detached runs" }
+    let older: Vec<CompletedLog> = []
+    for item in items {
+        if !(item.kind is .Dir) || item.name == current || !log_id(item.name) { continue }
+        let path = "$group/${item.name}"
+        let info = run_info(path, item.name) ?? continue
+        if cache_stat("$path/exit_code")?.is_some() { older.push(CompletedLog { path, started: info.started_ms }) }
+    }
+    older.sort_by { a, b => b.started.cmp(a.started) }
+    for i in 9..older.len() {
+        std.sys.Fs.remove_tree(older[i].path) ?? fail Invalid { message: "cannot prune detached run" }
+    }
+}
+
+priv fn start_detached(args: Vec<str>, group: str, config: str, workflow: str, project: Project, json: bool) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Process, std.sys.Clock, std.sys.Random } fails { Invalid, std.sys.IoError } {
+    let uuid = std.Uuid.v4() ?? fail Invalid { message: "cannot generate detached run id" }
+    let id = uuid.text()
+    let dir = "$group/$id"
+    let _ = cache_dir(group, true)?
+    std.sys.Fs.create_dir_mode(dir, 448)?
+    let plan = project.plans.get_view(workflow) ?? fail Invalid { message: "missing workflow" }
+    let info = RunInfo { run_id: id.clone(), workflow: workflow.clone(), environment: project.profile.clone(), jobs: plan.jobs.len(), started_ms: std.sys.Clock.wall().ns / 1000000 }
+    freeze("$dir/run.json", std.json.encode(info))?
+    freeze("$dir/.gitignore", "*\n")?
+    let cmd = std.sys.command(std.sys.Process.self_path()?)
+    std.sys.arg(mut cmd, "--blood-worker")
+    std.sys.arg(mut cmd, dir)
+    for arg in args { std.sys.arg(mut cmd, arg) }
+    let child = std.sys.spawn_io(cmd, std.sys.SpawnOptions {
+        stdin: .Null, stdout: .File { path: "$dir/events.jsonl" }, stderr: .File { path: "$dir/stderr.log" },
+        own_group: false, reset_sigpipe: true, detached: true,
+    })?
+    // Keep ownership until the worker has taken its lifetime lock.
+    let start = std.sys.Clock.now()
+    while !(std.sys.Fs.exists("$dir/pid") ?? false) {
+        if std.sys.Clock.now() - start > 5000000000 {
+            child.abort()
+            fail Invalid { code: "runtime", message: "worker $id did not start; see $dir/stderr.log" }
+        }
+        std.sys.Clock.sleep(std.time.millis(5))
+    }
+    let detached = child.detach()
+    let pid = match move detached {
+        .Ok(value) => value,
+        .Err(std.sys.IoDetachError { child: remaining, error: reason }) => { remaining.abort(); fail reason },
+    }
+    if (try prune_runs(group, id)).is_err() { std.sys.Stdio.eprintln("Warning: could not prune detached runs") }
+    if json {
+        let event = std.json.object()
+        event.push("type", .Str("run_detached"))
+        event.push("schema_version", std.json.Value.from_u64(1))
+        event.push("run_id", .Str(id.clone()))
+        event.push("pid", std.json.Value.from_u64(pid.to_u64()))
+        event.push("run_dir", .Str(dir.clone()))
+        std.sys.Stdio.write_out("${std.json.encode(event.finish())}\n")?
+    } else {
+        std.sys.Stdio.write_out("$id\n")?
+        let suffix = if config == "goodflows.toml" || config == ".goodflows.toml" { "" } else { " --config ${quote(std.text.escape_term_hazards(config))}" }
+        std.sys.Stdio.eprintln("Check with `goodflows status $id$suffix`, wait with `goodflows wait $id$suffix`, or stop with `goodflows cancel $id$suffix`.")
+    }
+    0
+}
+
+priv fn detached_worker(args: Vec<str>) -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sys.FsSys, std.sys.Process, std.sys.Clock, std.sys.Signals, std.sys.Env, std.sys.Random, std.os.Libc } fails { std.sys.IoError } {
+    let dir = args[1]
+    let id = std.path.file_name(dir) ?? return 2
+    if (try run_info(dir, id)).is_err() { return 2 }
+    let lock = std.sys.Fs.lock_path("$dir/lock")?
+    defer lock.release()
+    if std.sys.Fs.exists("$dir/pid")? { return 2 }
+    std.sys.Fs.write_atomic("$dir/pid", "${std.sys.Process.pid()}\n")?
+    let forwarded = Vec.new<str>()
+    for i in 2..args.len() { forwarded.push(args[i].clone()) }
+    let code = run(forwarded, dir)?
+    std.sys.Fs.write_atomic("$dir/exit_code", "$code\n")?
+    code
+}
+
+priv fn control_run(action: str, dir: str, id: str, timeout: Option<u64>, json: bool) -> u8 needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio } fails { Invalid, std.sys.IoError } {
+    let info = run_info(dir, id)?
+    let start = std.sys.Clock.now()
+    let requested = false
+    let state = "running"
+    let code = 0u8
+    loop {
+        // Check completion after probing the lock: the worker publishes before releasing it.
+        let idle = if (std.sys.Fs.try_lock_path("$dir/lock", .Shared)?) is .Some(lock) { lock.release(); true } else { false }
+        if std.sys.Fs.exists("$dir/exit_code")? {
+            let data = std.sys.Fs.read_regular_bounded_nofollow("$dir/exit_code", 8)?
+            code = std.json.decode_bytes<u8>(data) ?? fail Invalid { message: "invalid detached exit code" }
+            state = "finished"
+            break
+        }
+        if idle { state = "lost"; break }
+        if action == "status" { break }
+        if action == "cancel" && !requested { freeze("$dir/cancel", id)?; requested = true }
+        let limit = if requested { Option.Some(30u64) } else { timeout }
+        if limit is .Some(seconds) && (std.sys.Clock.now() - start) / 1000000000 >= seconds { break }
+        std.sys.Clock.sleep(std.time.millis(25))
+    }
+    if action == "wait" && state == "lost" {
+        let _ = error(json, "runtime", "detached run $id stopped without a result; see $dir/stderr.log", "")?
+        return 1
+    }
+    let event = Map.new<str, std.json.Value>()
+    let text = "Run $id: $state"
+    let end = std.sys.Clock.wall().ns
+    if state == "finished" {
+        end = std.sys.Fs.lstat("$dir/exit_code")?.modified.ns
+        event.insert("exit_code", std.json.Value.from_u64(code.to_u64()))
+        text.push(" (exit $code)")
+        if std.sys.Fs.exists("$dir/record.json")? {
+            let data = std.sys.Fs.read_regular_bounded_nofollow("$dir/record.json", 268435456)?
+            let record = std.json.decode_bytes<Record>(data) ?? fail Invalid { message: "invalid detached record" }
+            if record.summaries.is_empty() { fail Invalid { message: "empty detached record" } }
+            if action == "wait" {
+                try { return replay(move record, json, false)? } catch {
+                    std.Malformed { .. } => fail Invalid { message: "invalid detached summary" },
+                    _ => ?
+                }
+            }
+            let root = record.summaries[record.summaries.len()-1]
+            for key in ["success", "outcome", "delivery"] {
+                if root.event.get_view(key) is .Some(value) {
+                    event.insert(key.clone(), value.to_owned())
+                    if value.as_str() is .Some(s) { text.push("\n$key: ${std.text.escape_term_hazards(s)}") }
+                }
+            }
+        } else if action == "wait" {
+            let data = std.sys.Fs.read_regular_bounded_nofollow("$dir/events.jsonl", 1048576)?
+            let failure = std.json.Value.parse_bytes(data.view_of()) ?? fail Invalid { message: "missing detached summary" }
+            let _ = error(json, field(failure, "code"), field(failure, "message"), field(failure, "hint"))?
+            return code
+        }
+    }
+    let progress = if std.sys.Fs.exists("$dir/progress.json")? {
+        let data = std.sys.Fs.read_regular_bounded_nofollow("$dir/progress.json", 16777216)?
+        std.json.decode_bytes<Progress>(data) ?? fail Invalid { message: "invalid detached progress" }
+    } else { Progress {} }
+    let elapsed = std.num.max(0i64, end / 1000000 - info.started_ms).to_u64()
+    event.insert("type", .Str("run_status"))
+    event.insert("schema_version", std.json.Value.from_u64(1))
+    event.insert("run_id", .Str(id.clone()))
+    event.insert("state", .Str(state.clone()))
+    event.insert("workflow", .Str(info.workflow.clone()))
+    if info.environment is .Some(env) { event.insert("environment", .Str(env.clone())) }
+    event.insert("elapsed_ms", std.json.Value.from_u64(elapsed))
+    event.insert("jobs", std.json.Value.from_u64(info.jobs))
+    if action == "cancel" {
+        let stopped = requested && code == 143
+        event.insert("was_running", .Bool(stopped))
+        if stopped { text = "Cancelled run $id.\n$text" }
+        else if !requested { text = "Run $id had already stopped; nothing to cancel.\n$text" }
+    }
+    text.push("\nworkflow: ${std.text.escape_term_hazards(info.workflow)}  elapsed: ${elapsed/1000}s  jobs: ${info.jobs}")
+    let groups = as_value(progress)
+    for key in ["running", "passed", "failed", "timed_out", "skipped", "cancelled"] {
+        let names = groups.get(key) ?? .Null
+        if !json && names.len() > 0 {
+            let labels = Vec.new<str>()
+            for i in 0..names.len() { labels.push(std.text.escape_term_hazards((names.at(i) ?? .Null).as_str() ?? "")) }
+            let heading = "${std.text.upper(key[0..1])}${key[1..key.len()].clone().replace("_", " ")}"
+            text.push("\n$heading: ${std.text.join(labels, ", ")}")
+        }
+        event.insert(key.clone(), names)
+    }
+    if state == "running" && action != "status" { text.push("\nStill running; use `wait` again with the same run ID and config.") }
+    if state == "lost" { text.push("\nThe run stopped without a result; see ${std.text.escape_term_hazards(dir)}/stderr.log") }
+    if json { text = std.json.encode(event) }
+    std.sys.Stdio.write_out("$text\n")?
+    if state == "running" && action != "status" { 75 } else { 0 }
+}

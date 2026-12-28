@@ -4,6 +4,8 @@ priv struct LogOptions { base: str = "", keep: u64 = 0 }
 
 priv struct Live {
     workflow: str,
+    worker: str = "",
+    progress_changed: bool = true,
     logs: LogOptions,
     scope: u64 = 0,
     invocation: Option<Invocation> = .None,
@@ -54,6 +56,7 @@ pub fn Live.flush(mut live: Live) needs { std.os.Libc, std.sys.Stdio } {
 
 pub fn Live.event(mut live: Live, kind: str, job: Job, step: str, result: std.json.Value = .Null, stream: str = "", data: str = "") {
     if !live.json && !live.stream { return }
+    if kind == "job_started" || kind == "job_finished" { live.progress_changed = true }
     if kind == "job_output" && live.queue.len() >= 1048576 { live.dropped = true; return }
     if live.json {
         let e = event_fields(live, kind)

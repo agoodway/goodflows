@@ -7,7 +7,7 @@ from pathlib import Path
 import subprocess
 import sys
 from tempfile import TemporaryDirectory
-from threading import Thread
+from threading import Event, Thread
 from urllib.parse import parse_qs, urlsplit
 
 
@@ -34,6 +34,11 @@ class CacheStore(BaseHTTPRequestHandler):
         url = urlsplit(self.path)
         requests.append((self.command, url.path, self.headers.get('Authorization')))
         if url.path == '/object':
+            if self.server.stall:
+                self.server.downloading.set()
+                self.connection.settimeout(5)
+                self.connection.recv(1)
+                return
             data = self.server.data
             return self.respond(200, data if not self.server.corrupt else b'!' + data[1:])
         query = parse_qs(url.query)
@@ -79,6 +84,8 @@ class CacheStore(BaseHTTPRequestHandler):
 with HTTPServer(('127.0.0.1', 0), CacheStore) as server:
     origin = f'http://127.0.0.1:{server.server_port}'
     server.corrupt = False
+    server.stall = False
+    server.downloading = Event()
     Thread(target=server.serve_forever, daemon=True).start()
 
     def run(binary, lock, expected, content, *, readonly=False, credentials=True, dual=False):
@@ -113,6 +120,16 @@ key.values=['env.PLATFORM']
             if credentials:
                 env['CACHE_AUTH'] = token
             args = ['--env=ro'] if readonly else []
+            if server.stall:
+                def command(*argv):
+                    return json.loads(subprocess.check_output([binary, *argv, '--json'], env=env, cwd=root, timeout=4))
+
+                uid = command('run', '--detach')['run_id']
+                assert server.downloading.wait(3)
+                assert command('status', uid)['running'] == ['build']
+                assert command('cancel', uid)['cancelled'] == ['build']
+                assert not (root / 'deps/built').exists()
+                return
             p = subprocess.run([binary, 'run', '--json', *args], env=env, cwd=root,
                                capture_output=True, text=True, timeout=10)
             assert token not in p.stdout + p.stderr and 'sig=test' not in p.stdout + p.stderr
@@ -145,6 +162,8 @@ key.values=['env.PLATFORM']
     count = len(requests)
     offline = run(blood, 'second', 'miss', 'second', credentials=False)
     assert len(requests) == count and any(e['type'] == 'cache_remote_unavailable' for e in offline)
+    server.stall = True
+    run(blood, 'first', None, None)
     for _, path, auth in requests:
         assert auth == ('Bearer ' + token if path.startswith(api) else None)
     server.shutdown()

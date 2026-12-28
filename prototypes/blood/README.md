@@ -13,6 +13,7 @@ and Clang (tested with Clang 19 on Linux x86-64). From the repository root:
 prototypes/blood/goodflows run ci --config prototypes/blood/demo.toml --output stream
 prototypes/blood/goodflows last --config prototypes/blood/demo.toml --json
 python3 prototypes/blood/check_runner.py
+python3 prototypes/blood/check_detach.py
 python3 prototypes/blood/check_timings.py
 python3 prototypes/blood/check_history.py
 python3 prototypes/blood/check_reporting.py
@@ -159,6 +160,38 @@ and published outputs. It warns about shorter values. Keep secrets out of
 config text, files and caches. Masking cannot protect transformed values or
 files that jobs write, including the original timing reports.
 
+## Run in the background
+
+`run --detach` checks the config and job selection, starts a worker in a
+separate session and prints its run ID. With `--json` or `--json=summary`,
+it prints a `run_detached` event with `run_id`, `pid` and `run_dir`.
+
+```sh
+id=$(goodflows run ci --detach)
+goodflows status "$id"
+goodflows wait "$id" --timeout 90
+```
+
+Pass the same `--config PATH` to each command. `status` groups jobs by state
+and distinguishes partitions and repeated calls to the same workflow.
+`wait` replays that run's summaries and returns its exit code, even if another
+run has replaced `last`. Without a timeout it waits indefinitely. A timeout
+prints progress and returns 75. Stopping `wait` leaves the worker running.
+
+`goodflows cancel "$id"` asks the worker to stop running process groups and
+cancel queued jobs. The scheduler and cache transfers check a request file
+instead of signalling a stored PID. Secret lookup and final report delivery
+can delay the response. After 30 seconds `cancel` returns 75 if the worker
+is still busy. Otherwise it returns 0 and reports the result. A cancelled
+run returns 143 from `wait`. Cancelling a finished run leaves it unchanged.
+
+The worker keeps events, stderr, progress, the record and exit code under
+`.goodflows/blood-runs/<config hash>/<run ID>/` beside the config. Only Blood
+can control these runs. Starting a run keeps the nine newest finished runs
+of that config plus all active runs. If the worker dies without an exit code,
+`status` reports `lost` and `wait` exits 1. Check `stderr.log` before removing
+a lost run's directory. A hard kill can leave job processes behind.
+
 ## Compare local runs
 
 Run the same workflow at least four times with `--history` to check for a
@@ -303,8 +336,9 @@ no Blood record. With neither record it reports `no_last_run` and exits 2.
 
 Use `demo.toml` rather than this repo's CI config. The reporting and remote
 cache checks use loopback servers and synthetic credentials. After building
-the Rust CLI, pass `target/debug/goodflows` to `check_runner.py` to run the
-same cases against Rust, or to `check_remote_cache.py` to exchange archives
+the Rust CLI, pass `target/debug/goodflows` to `check_runner.py` or
+`check_detach.py` to run the same cases against Rust, or to
+`check_remote_cache.py` to exchange archives
 in both directions.
 
 Compare `--json` with Rust by parsing each line as a JSON object. The order

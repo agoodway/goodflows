@@ -148,8 +148,14 @@ priv fn schedule(project: Project, workflow: str, watcher: std.sys.SignalWatcher
     if project.plans.get_view(workflow) is .Some(root) { activate(mut scopes, root, workflow, .None, mut live) }
     let signal: u8 = 0
     let pause: u64 = 0
+    let check_cancel = 0u64
     loop {
         Live.flush(mut live)
+        save_progress(mut live, scopes)
+        if !live.worker.is_empty() && signal == 0 && std.sys.Clock.now() >= check_cancel {
+            if cancel_requested(live.worker) { signal = 143 }
+            check_cancel = std.sys.Clock.now() + 20000000
+        }
         if scopes[0].remaining == 0 {
             for task in move active { task.child.abort(); task.file.remove() }
             break
@@ -232,6 +238,7 @@ priv fn schedule(project: Project, workflow: str, watcher: std.sys.SignalWatcher
                             }
                         }
                         Live.event(mut live, "job_started", job, "")
+                        if !job.caches.is_empty() { save_progress(mut live, scopes) }
                         if job.target.is_none() && !scopes[s].log_dir.is_empty() {
                             let dir = scopes[s].log_dir.clone()
                             if (try job_logs(dir, number, mut scopes[s].states[i].result)) is .Err(err) {
@@ -242,6 +249,7 @@ priv fn schedule(project: Project, workflow: str, watcher: std.sys.SignalWatcher
                     }
                 }
                 if scopes[s].states[i].result.status == "ready" {
+                    if cancel_requested(live.worker) { signal = 143; break }
                     if (std.sys.Signals.try_recv(watcher) ?? Option.Some(std.sys.Signal.Term)) is .Some(sig) {
                         signal = if sig is .Int { 130 } else { 143 }
                         break
@@ -278,6 +286,7 @@ priv fn schedule(project: Project, workflow: str, watcher: std.sys.SignalWatcher
                 }
                 Instance.finish(mut scopes[s].states[i], job, mut live)
                 if !scopes[s].states[i].entries.is_empty() {
+                    save_progress(mut live, scopes)
                     save_all(mut scopes[s].states[i], job, plan, mut live, signal_fd)
                     if (std.sys.Signals.try_recv(watcher) ?? Option.Some(std.sys.Signal.Term)) is .Some(sig) {
                         signal = if sig is .Int { 130 } else { 143 }

@@ -5,12 +5,11 @@ priv struct CacheEntry {
     remote_key: str, partial: str, warning: str = "",
 }
 
-@derive(Copy)
-priv struct CacheBudget { start: u64, seconds: u64, signal_fd: i32 }
+priv struct CacheBudget { start: u64, seconds: u64, signal_fd: i32, worker: str }
 
 priv fn check_budget(budget: CacheBudget) needs { std.sys.Clock, std.os.Libc } fails { Invalid } {
     if (std.sys.Clock.now() - budget.start) / 1000000000 >= budget.seconds { fail Invalid { message: "cache operation timed out" } }
-    if budget.signal_fd >= 0 && std.os.term_poll(budget.signal_fd, 1, 0) > 0 { fail Invalid { message: "cache operation cancelled" } }
+    if (budget.signal_fd >= 0 && std.os.term_poll(budget.signal_fd, 1, 0) > 0) || cancel_requested(budget.worker) { fail Invalid { message: "cache operation cancelled" } }
 }
 
 priv fn check_cache_path(path: str) fails { Invalid } {
@@ -41,7 +40,12 @@ priv fn cache_dir(path: str, create: bool) -> bool needs { std.sys.Fs } fails { 
         if cache_stat(current)? is .Some(info) {
             if !(info.kind is .Dir) { fail Invalid { message: "not a directory or is a symlink: $current" } }
         } else if create {
-            std.sys.Fs.create_dir_mode(current, 448) ?? fail Invalid { message: "cannot create $current" }
+            try { std.sys.Fs.create_dir_mode(current, 448)? } catch {
+                std.sys.IoError { kind: .Exists, .. } => {
+                    if !(cache_stat(current)? is .Some(info) && info.kind is .Dir) { fail Invalid { message: "not a directory: $current" } }
+                },
+                _ => fail Invalid { message: "cannot create $current" }
+            }
         } else { return false }
     }
     true

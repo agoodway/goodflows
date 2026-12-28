@@ -128,7 +128,7 @@ priv fn restore_all(mut state: Instance, job: Job, plan: Plan, env: Map<str, str
             try {
                 let values = cache_inputs(cache.values, env, state)?
                 let unique = cache_inputs(cache.unique, env, state)?
-                let budget = CacheBudget { start, seconds: cache.timeout, signal_fd }
+                let budget = CacheBudget { start, seconds: cache.timeout, signal_fd, worker: live.worker.clone() }
                 let restored = restore_cache(plan.dir, cache.name, cache.paths, cache.files, values, unique, cache.fallback, budget, plan.local, mut live.cache)?
                 if !restored.warning.is_empty() { cache_event(mut live, job, report, "cache_warning", restored.warning, start) }
                 report.result = restored.result.clone()
@@ -154,7 +154,7 @@ priv fn save_all(mut state: Instance, job: Job, plan: Plan, mut live: Live, sign
         let bytes: u64 = 0
         let result = if status != "passed" && !(status == "failed" && cache.always) { "not_passed" }
         else if state.entries[i] is .Some(entry) {
-            let budget = CacheBudget { start, seconds: cache.timeout, signal_fd }
+            let budget = CacheBudget { start, seconds: cache.timeout, signal_fd, worker: live.worker.clone() }
             try {
                 let local = save_cache(plan.dir, cache.paths, entry, plan.write, budget, mut bytes)?
                 if local == "saved" { state.result.caches[i].saved.push("local") }

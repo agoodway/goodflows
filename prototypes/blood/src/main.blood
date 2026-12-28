@@ -145,12 +145,15 @@ priv fn error(json: bool, code: str, message: str, hint: str) -> u8 needs { std.
         std.sys.Stdio.eprintln("Error: ${std.text.escape_term_hazards(message)}")
         if !hint.is_empty() { std.sys.Stdio.eprintln("Hint: $hint") }
     }
-    if code == "secret_unavailable" || code == "upload_failed" { 1 } else { 2 }
+    if code == "secret_unavailable" || code == "upload_failed" || code == "runtime" { 1 } else { 2 }
 }
 
-priv fn run(args: Vec<str>) -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sys.FsSys, std.sys.Process, std.sys.Clock, std.sys.Signals, std.sys.Env, std.sys.Random, std.os.Libc } fails { std.sys.IoError } {
+priv fn run(args: Vec<str>, worker: str = "") -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sys.FsSys, std.sys.Process, std.sys.Clock, std.sys.Signals, std.sys.Env, std.sys.Random, std.os.Libc } fails { std.sys.IoError } {
     let usage = "Usage: goodflows last [--json] [--config PATH]\n       goodflows run [WORKFLOW] [--jobs A,B|--failed] [--require-passed A,B|--no-require-passed] [--require-complete] [--require-reporting] [--env NAME] [--parallelism N] [--no-fail-fast] [--output stream|failures] [--log-dir DIR] [--log-runs N] [--json] [--config PATH] [--base-only|--reject-overrides]\n       goodflows reports upload RUN_DIR [--config PATH] [--json]\n       goodflows timings REPORT.jsonl... [--json]"
     usage.push("\n       run options: [--history|--no-history] [--history-dir DIR] [--history-runs N] [--history-bytes N]\n       goodflows history [WORKFLOW] [--config PATH] [--env NAME] [--history-dir DIR] [--regression-percent N] [--min-delta-ms N] [--fail-on-regression] [--json]")
+    usage.push("\n       goodflows run [WORKFLOW] --detach [run options]\n       goodflows status|wait|cancel RUN_ID [--config PATH] [--json] (wait accepts --timeout SECONDS)")
+    let detach = false
+    let timeout: Option<u64> = .None
     let history = HistoryOptions {}
     let percent: Option<u64> = .None
     let minimum: Option<u64> = .None
@@ -160,7 +163,7 @@ priv fn run(args: Vec<str>) -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sys.FsS
     let mode = "layered"
     let profile: Option<str> = .None
     let retry = ""
-    let json = args.contains("--json")
+    let json = !worker.is_empty() || args.contains("--json") || args.contains("--json=summary")
     if !args.is_empty() && args[0] == "timings" && !args.contains("--help") && !args.contains("-h") {
         let paths = Vec.new<str>()
         for i in 1..args.len() {
@@ -187,7 +190,19 @@ priv fn run(args: Vec<str>) -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sys.FsS
         let arg = args[i]
         i = i + 1
         if arg == "--help" || arg == "-h" { std.sys.Stdio.write_out("$usage\n")?; return 0 }
-        if arg == "--json" { continue }
+        if arg == "--json" || arg == "--json=summary" { continue }
+        if action.is_empty() && (arg == "status" || arg == "wait" || arg == "cancel") { action = arg.clone(); continue }
+        if arg == "--detach" && !detach { detach = true; continue }
+        if arg == "--timeout" || arg.starts_with("--timeout=") {
+            if timeout.is_some() { return error(json, "usage", usage, "")? }
+            let value = if arg == "--timeout" {
+                if i == args.len() { return error(json, "usage", usage, "")? }
+                i += 1
+                args[i-1].clone()
+            } else { arg[10..arg.len()].clone() }
+            timeout = .Some(std.num.parse_u64(value) ?? return error(json, "usage", "expected timeout seconds", "")?)
+            continue
+        }
         if action.is_empty() && (arg == "last" || arg == "run" || arg == "history") { action = arg.clone(); continue }
         if action.is_empty() && arg == "reports" && i + 1 < args.len() && args[i] == "upload" {
             action = "reports"
@@ -288,12 +303,15 @@ priv fn run(args: Vec<str>) -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sys.FsS
             config = arg[9..arg.len()].clone()
             continue
         }
-        if (action == "run" || action == "history") && workflow.is_empty() && !arg.starts_with("-") { workflow = arg.clone(); continue }
+        if (action == "run" || action == "history" || action == "status" || action == "wait" || action == "cancel") && workflow.is_empty() && !arg.starts_with("-") { workflow = arg.clone(); continue }
         return error(json, "usage", usage, "")?
     }
     let selecting = !selection.jobs.is_empty() || !selection.cli.is_empty() || selection.retry || selection.complete || selection.diagnostic || selection.reporting || !logs.base.is_empty() || logs.keep != 0
     let run_only = selecting || limit != 0 || keep_going || !output.is_empty() || history.enabled.is_some() || history.runs != 0 || history.bytes != 0
-    if action.is_empty() || (action != "run" && run_only) || (action != "history" && (percent.is_some() || minimum.is_some() || gate)) ||
+    let control = action == "status" || action == "wait" || action == "cancel"
+    if (control && (mode != "layered" || !log_id(workflow))) || (timeout.is_some() && action != "wait") ||
+        (!worker.is_empty() && !detach) || (args.contains("--json=summary") && action == "run" && !detach) ||
+        action.is_empty() || (action != "run" && (run_only || detach)) || (action != "history" && (percent.is_some() || minimum.is_some() || gate)) ||
         (action != "run" && action != "history" && (profile.is_some() || !history.dir.is_empty())) || (action == "last" && mode != "layered") { return error(json, "usage", usage, "")? }
     if config.is_empty() {
         if std.sys.Fs.exists("goodflows.toml")? { config = "goodflows.toml" }
@@ -305,6 +323,13 @@ priv fn run(args: Vec<str>) -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sys.FsS
     let dir = std.path.parent(full) ?? "."
     let name = std.path.file_name(full) ?? ""
     let saved = std.path.join(dir, ".goodflows/blood-last/$name.json")
+    let group = "$dir/.goodflows/blood-runs/${cache_hash(name)}"
+    if control {
+        try { return control_run(action, "$group/$workflow", workflow, timeout, json)? } catch {
+            Invalid { code, message } => return error(json, code, message, "")?,
+            _ => ?
+        }
+    }
     if action == "history" {
         if workflow.is_empty() { workflow = "default" }
         let (text, regressed) = try {
@@ -331,8 +356,15 @@ priv fn run(args: Vec<str>) -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sys.FsS
         } catch {
             Invalid { code, message } => return error(json, code, message, "")?,
         }
+        if detach && worker.is_empty() {
+            try { return start_detached(args, group, config, workflow, plan, json)? } catch {
+                Invalid { code, message } => return error(json, code, message, "")?,
+                _ => ?
+            }
+        }
+        if !worker.is_empty() && (std.path.parent(worker) ?? "") != group { return error(json, "usage", usage, "")? }
         let stream = output == "stream" || (output.is_empty() && std.sys.Stdio.is_tty(1))
-        return execute(plan, workflow, saved, json, stream, logs)?
+        return execute(plan, workflow, saved, json, stream, logs, worker)?
     }
     let rust = !std.sys.Fs.exists(saved)?
     let path = if rust { std.path.join(dir, ".goodflows/last/$name.json") } else { saved.clone() }
@@ -350,5 +382,9 @@ priv fn run(args: Vec<str>) -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sys.FsS
 }
 
 pub fn main() -> u8 fails { std.sys.IoError } {
-    provide { std.sys.Host, std.sys.FsSys, std.os.Libc } { run(std.os.args())? }
+    provide { std.sys.Host, std.sys.FsSys, std.os.Libc } {
+        let args = std.os.args()
+        if args.len() > 2 && args[0] == "--blood-worker" { return detached_worker(args)? }
+        run(args)?
+    }
 }
