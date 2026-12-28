@@ -749,7 +749,9 @@ regrade_merge_result = true
 [review]
 carry = "identical_diff"
 
-# One entry per sensitive path; version 0 has none.
+# One entry per sensitive path; version 0 has none. Built in, with no
+# entry: glob goodflows.toml, outcome needs_review. An entry whose glob is
+# exactly "goodflows.toml" replaces it; other globs add to it.
 # [[paths]]
 # glob = "migrations/**"
 # outcome = "needs_review"
@@ -764,7 +766,8 @@ carry = "identical_diff"
         "evidence.required_jobs: optional; a table with one entry per required workflow it covers, the workflow's name as the key and a list of its job names, such as backend = [\"lint\", \"test\"]. A covered workflow counts only a full, enforced run whose required jobs (its require_passed plus --require-passed) include every listed name. A run without requirements, from an older goodflows, does not count, and neither does a selected, retry or diagnostic run; a partial pass never clears a full failure. A required workflow without an entry keeps the required_workflows rule. Set the same names in the workflow's require_passed so local runs fail the same way.",
         "evidence.ignore_paths: up to 100 globs of files that can change without changing what a verify run tested. A run on an earlier commit still counts when every later commit changes only these files, and these files are left out of the feature mapping. They still count toward size and still match paths. Never list a file the build embeds, ships or tests.",
         "claims.one_way_door and claims.open_items: needs_review, blocked or ignore. claims.min_proof_level: stated, pointed, walked or ran, the weakest proof a claim's fact may have.",
-        "paths: up to 100 [[paths]] entries of only glob and outcome (needs_review, blocked or ignore), with distinct globs. A changed file matching a glob adds that outcome.",
+        "paths: up to 100 [[paths]] entries of only glob and outcome (needs_review, blocked or ignore), with distinct globs. A changed file matching a glob adds that outcome; a renamed file matches by its old or its new path. The list as written is the whole authored list: it replaces version 0's empty list, and a later version's list replaces the earlier one.",
+        "paths built-in rule: every project, new or existing, has glob goodflows.toml with outcome needs_review, even with no [[paths]] or only unrelated ones. It matches only the goodflows config at the repository root, and a rename matches when its old or new path is goodflows.toml. It is in neither the document nor the --effective document, does not count toward the 100 entries, and policy get lists it apart, as builtin_paths. An entry whose glob is exactly goodflows.toml replaces it with that entry's outcome, needs_review, blocked or ignore, and matches renames the same way; any other glob that matches goodflows.toml, such as *.toml or **, adds its outcome alongside the built-in rule.",
         "size.max_changed_files and size.max_changed_lines: positive integers; a head over either needs review. Lines are additions plus deletions.",
         "coverage.unmapped_areas and coverage.undriven_features: needs_review, blocked or ignore. Anything but ignore needs a feature index from goodflows features sync; without one every change request stays pending.",
         "coverage.ignore_paths: up to 100 globs, under the same rules as evidence.ignore_paths, of files left out of the feature mapping only. They never change which runs count, which paths match, or what size counts.",
@@ -775,9 +778,10 @@ carry = "identical_diff"
     let body = lines(&[
         "Comments start with # and are not stored; put the reason for a version in policy set --note.",
         "Write only the settings the project changes from version 0, plus any it decided to keep on purpose, so the stored version records the decision.",
+        "Leave goodflows.toml out of [[paths]] unless the project wants an outcome other than the built-in needs_review.",
     ]);
     let handling = lines(&[
-        "goodflows policy get prints the current version as TOML, ready to edit; --effective prints every setting with the defaults filled in, and active_settings names the settings this server applies.",
+        "goodflows policy get prints the current version as TOML, ready to edit; --effective prints every setting with the defaults filled in, and active_settings names the settings this server applies. Neither document holds the built-in goodflows.toml rule: the server lists it in builtin_paths, which --json carries and the text output names in a # built-in paths comment, marking one an exact entry replaces as replaced by an entry. Edit and set the document policy get prints, not the --effective one, so a get and set round trip adds no entry.",
         "Writing needs an sk_ key of an account owner or admin. Run goodflows policy set <file> --previous-version <the version you read> --note <why>; a 409 means another write landed first, so read it again and redo the change.",
         "policy set writes nothing when the file equals the current version. goodflows policy calibration shows which rules fired on merged change requests and which had defects, to tune a policy later.",
     ]);

@@ -10,7 +10,8 @@ Usage:
   replay.py --sizes [--branch origin/main] [--limit 200]
 
 With a policy it prints:
-  - each landing that a size or paths rule would have flagged, and why;
+  - each landing that a size or paths rule would have flagged, and why,
+    including the built-in goodflows.toml rule unless an entry replaces it;
   - each landing that changes only evidence.ignore_paths files, which an
     earlier verify run would therefore cover (read every one of these);
   - each landing that version 0's ignore_paths would cover but this
@@ -27,6 +28,9 @@ import sys
 
 VERSION_0_IGNORE = ["docs/**", "**/*.md"]
 VERSION_0_SIZE = {"max_changed_files": 40, "max_changed_lines": 1500}
+# Every project has this rule without an entry; an entry with exactly this
+# glob replaces it, and any other glob adds to it.
+BUILTIN_PATH = {"glob": "goodflows.toml", "outcome": "needs_review"}
 
 
 def glob_match(glob, path):
@@ -107,6 +111,7 @@ def replay(policy, rows):
     ignore = policy.get("evidence", {}).get("ignore_paths", VERSION_0_IGNORE)
     size = {**VERSION_0_SIZE, **policy.get("size", {})}
     paths = policy.get("paths", [])
+    builtin = not any(entry["glob"] == BUILTIN_PATH["glob"] for entry in paths)
     covered, let_through, fired = [], [], {}
     print(f"== rules that fire, over {len(rows)} landings")
     for sha, subject, files, lines in rows:
@@ -115,9 +120,15 @@ def replay(policy, rows):
             rules.append(f"max_changed_files ({len(files)})")
         if lines > size["max_changed_lines"]:
             rules.append(f"max_changed_lines ({lines})")
+        # A paths glob matches a rename by its old or its new path.
+        def touched(glob):
+            return any(glob_match(glob, p) or (old is not None and glob_match(glob, old)) for p, old in files)
+
         for entry in paths:
-            if any(glob_match(entry["glob"], p) for p, _ in files):
+            if touched(entry["glob"]):
                 rules.append(f"paths {entry['glob']} ({entry['outcome']})")
+        if builtin and touched(BUILTIN_PATH["glob"]):
+            rules.append(f"paths {BUILTIN_PATH['glob']} ({BUILTIN_PATH['outcome']}, built in)")
         for rule in rules:
             fired[rule.split(" (")[0]] = fired.get(rule.split(" (")[0], 0) + 1
         if rules:

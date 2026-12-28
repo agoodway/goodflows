@@ -2707,6 +2707,72 @@ fn policy_set_skips_writing_the_current_document_again() {
 }
 
 #[test]
+fn policy_get_then_set_adds_no_goodflows_toml_entry() {
+    // The server lists the built-in goodflows.toml rule in builtin_paths,
+    // outside both documents, or, when older, not at all. Either way the
+    // authored document round-trips as written, with or without an exact
+    // entry replacing the rule.
+    let builtin = json!([{"glob": "goodflows.toml", "outcome": "needs_review"}]);
+    let plain = json!({"format": "review-policy/1", "size": {"max_changed_files": 20}});
+    let exact = json!({"format": "review-policy/1", "paths": [
+        {"glob": "goodflows.toml", "outcome": "ignore"},
+        {"glob": "*.toml", "outcome": "needs_review"}]});
+    for (authored, builtin_paths) in [
+        (plain.clone(), Some(builtin.clone())),
+        (plain, None),
+        (exact.clone(), Some(builtin)),
+        (exact, None),
+    ] {
+        let p = checkout();
+        let effective = json!({"format": "review-policy/1",
+            "size": {"max_changed_files": 20, "max_changed_lines": 1500},
+            "paths": authored.get("paths").cloned().unwrap_or(json!([]))});
+        let mut data = json!({"version": 3, "previous_version": 2, "inserted_at": "2026-12-28T00:00:00Z",
+            "written_by": {"user_id": "u1"}, "active_settings": ["paths"],
+            "policy": authored, "effective": effective});
+        if let Some(rules) = &builtin_paths {
+            data["builtin_paths"] = rules.clone();
+        }
+        let reply = json!({"data": data});
+        let mock = Mock::start(move |r, _| match r.method.as_str() {
+            "GET" => ok(reply.clone()),
+            _ => created(json!({"data": {"version": 4, "previous_version": 3}})),
+        });
+        let header = if authored.get("paths").is_some() {
+            "# built-in paths, not in this document: goodflows.toml (needs_review, replaced by an entry)\n"
+        } else {
+            "# built-in paths, not in this document: goodflows.toml (needs_review)\n"
+        };
+        for (args, document) in [
+            (&["policy", "get"][..], &authored),
+            (&["policy", "get", "--effective"][..], &effective),
+        ] {
+            let got = run(&p, &mock, args);
+            success(&got);
+            let text = stdout(&got);
+            assert_eq!(text.contains(header), builtin_paths.is_some(), "{text}");
+            let printed: toml::Value = toml::from_str(&text).unwrap();
+            assert_eq!(&serde_json::to_value(&printed).unwrap(), document);
+        }
+        let json = run(&p, &mock, &["policy", "get", "--json"]);
+        success(&json);
+        assert_eq!(
+            last_event(&json)["policy"].get("builtin_paths"),
+            builtin_paths.as_ref()
+        );
+        std::fs::write(
+            p.dir.join("policy.toml"),
+            stdout(&run(&p, &mock, &["policy", "get"])),
+        )
+        .unwrap();
+        let set = run(&p, &mock, &["policy", "set", "policy.toml", "--json"]);
+        success(&set);
+        assert_eq!(last_event(&set)["written"], false, "{authored}");
+        assert!(mock.requests().iter().all(|r| r.method == "GET"), "no PUT");
+    }
+}
+
+#[test]
 fn lease_acquire_names_the_holder_of_a_taken_slot() {
     let p = checkout();
     let mock = Mock::start(|_, _| {

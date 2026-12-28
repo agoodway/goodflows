@@ -1366,6 +1366,36 @@ fn policy(event: &Value, out: &mut impl Write) -> Result<()> {
             list(&policy["active_settings"])
         )?;
     }
+    // Rules every project has without an entry; neither document holds
+    // them. An authored entry with the same glob replaces one.
+    let authored = policy["policy"]["paths"].as_array();
+    let builtin: Vec<String> = policy["builtin_paths"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .map(|rule| match (&rule["glob"], &rule["outcome"]) {
+            (Value::String(glob), Value::String(_)) => {
+                let replaced = authored
+                    .into_iter()
+                    .flatten()
+                    .any(|entry| entry["glob"].as_str() == Some(glob));
+                let state = if replaced {
+                    ", replaced by an entry"
+                } else {
+                    ""
+                };
+                format!("{} ({}{state})", s(&rule["glob"]), s(&rule["outcome"]))
+            }
+            _ => s(rule),
+        })
+        .collect();
+    if !builtin.is_empty() {
+        writeln!(
+            out,
+            "# built-in paths, not in this document: {}",
+            builtin.join(", ")
+        )?;
+    }
     let document = if event["effective"] == true {
         &policy["effective"]
     } else {

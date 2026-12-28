@@ -403,6 +403,28 @@ carry = "identical_diff"
         }
     }
     assert!(rules.contains("[[paths]] entries of only glob and outcome"));
+    // goodflows.toml is sensitive by default, yet version 0 stays without
+    // an authored entry, so a round trip never writes one.
+    assert!(printed.get("paths").is_none());
+    let builtin = fields
+        .iter()
+        .filter_map(Value::as_str)
+        .find(|f| f.starts_with("paths built-in rule:"))
+        .expect("a field rule for the built-in paths rule");
+    for fact in [
+        "glob goodflows.toml with outcome needs_review",
+        "new or existing",
+        "repository root",
+        "old or new path",
+        "does not count toward the 100 entries",
+        "exactly goodflows.toml replaces it",
+        "blocked or ignore",
+        "adds its outcome alongside the built-in rule",
+        "neither the document nor the --effective document",
+        "builtin_paths",
+    ] {
+        assert!(builtin.contains(fact), "{fact}: {builtin}");
+    }
     assert!(
         rules.contains("scenarios, evidence, claims, paths, size, coverage, merge and review"),
         "{rules}"

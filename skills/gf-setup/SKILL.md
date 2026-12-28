@@ -69,7 +69,9 @@ List the workflows in the goodflows config. A workflow belongs here only when a 
 
 ### paths
 
-Sensitive paths depend on the language and layout. Look for database migrations, CI definitions (`.github/workflows/**`, the goodflows config itself), auth, permissions and crypto modules, payment and billing code, release and deploy scripts, infrastructure definitions, and dependency lockfiles. Always propose `goodflows/review-policy.toml` with `needs_review`, so a policy change goes through a person.
+Sensitive paths depend on the language and layout. Look for database migrations, CI definitions (`.github/workflows/**`, goodflows configs below the root), auth, permissions and crypto modules, payment and billing code, release and deploy scripts, infrastructure definitions, and dependency lockfiles. Always propose `goodflows/review-policy.toml` with `needs_review`, so a policy change goes through a person.
+
+The root `goodflows.toml` needs no entry: every project has a built-in `needs_review` rule for it, renames included, that counts toward none of the 100 entries. Propose an entry with exactly `glob = "goodflows.toml"` only when the user wants another outcome; it replaces the built-in rule, so `ignore` turns it off and `blocked` makes it stricter. Other globs that match the file, such as `*.toml`, add to the built-in rule instead.
 
 Recommend `needs_review` for each; `blocked` only when the user asks for it. For each glob, say how often it would fire; the replay in step 5 counts it per landing. Check every glob against the syntax `schema show` prints: no `[ ] { } \`, and `**` only as a whole segment.
 
