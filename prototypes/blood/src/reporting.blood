@@ -3,6 +3,7 @@ namespace goodflows
 priv struct Reporting {
     enabled: bool, project: str, project_key: str, url_key: str, token_key: str,
     origin: str, token: str, history: bool, spool: str,
+    cache_key: str, cache_scope: str, shared: bool, dir: str,
 }
 
 priv fn reporting(root: toml.Value, dir: str) -> Reporting needs { std.sys.Env } fails { Invalid } {
@@ -29,7 +30,14 @@ priv fn reporting(root: toml.Value, dir: str) -> Reporting needs { std.sys.Env }
     }
     let origin = if enabled { std.sys.Env.var(url_key) ?? "" } else { "" }
     let token = if enabled { std.sys.Env.var(token_key) ?? "" } else { "" }
-    Reporting { enabled, project, project_key, url_key, token_key, origin, token, spool, history: table.get_bool("history") ?? false }
+    let cache = root.get_table("cache") ?? toml.Value.Table([])
+    let shared = cache.get("remote").is_some()
+    if shared && (!enabled || (cache.get_str("remote") ?? "") != "goodflows") { fail Invalid { message: "remote cache needs remote = 'goodflows' and [reporting]" } }
+    let cache_key = cache.get_str("token_env") ?? "GOODFLOWS_CACHE_KEY"
+    if !valid_env_key(cache_key) || cache_key == url_key || cache_key == project_key { fail Invalid { message: "invalid cache token_env" } }
+    let cache_scope = cache.get_str("scope") ?? ""
+    if cache.get("scope").is_some() { check_expression(cache_scope, Map.new(), Map.new(), Map.new())? }
+    Reporting { enabled, project, project_key, url_key, token_key, origin, token, spool, history: table.get_bool("history") ?? false, cache_key, cache_scope, shared, dir: dir.clone() }
 }
 
 @derive(std.Json)

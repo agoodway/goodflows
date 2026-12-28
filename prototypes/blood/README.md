@@ -3,7 +3,7 @@
 This prototype runs local shell jobs, saves the latest summary and can replay
 records from the Rust CLI. Remote reporting requires `[reporting]`. Only run
 trusted configs. Jobs execute with your privileges and inherit your environment
-except for `GOODFLOWS_*` variables and the configured reporting token.
+except for `GOODFLOWS_*` variables and the configured reporting and cache tokens.
 
 Install [Blood 0.0.26](https://github.com/anomalyco/blood/releases/tag/v0.0.26)
 and Clang (tested with Clang 19 on Linux x86-64). From the repository root:
@@ -14,6 +14,7 @@ prototypes/blood/goodflows run ci --config prototypes/blood/demo.toml --output s
 prototypes/blood/goodflows last --config prototypes/blood/demo.toml --json
 python3 prototypes/blood/check_runner.py
 python3 prototypes/blood/check_reporting.py
+python3 prototypes/blood/check_remote_cache.py
 ```
 
 The [repo layer](demo.repo.toml) adds `ci` to the [base file](demo.toml).
@@ -67,6 +68,29 @@ Each instance gets a one-based `GOODFLOWS_PARTITION` and a shared
 `GOODFLOWS_PARTITION_COUNT`. It holds one slot and one timeout across its
 conditions and steps. Step outputs stay within the instance. Dependents
 wait for every partition to pass.
+
+## Select jobs and enforce requirements
+
+`run ci --jobs checks` runs `checks` and its dependency `prepare` in the demo.
+Use comma-separated names to select several jobs. Each selected job runs all
+its partitions. A workflow call still runs the child workflow in full.
+
+Set `require_passed = ["prepare"]` under `[workflows.ci]` or add
+`--require-passed prepare` to the command. A required job must run work and
+pass every partition. A skipped partition or a job that skipped every step
+can make the run exit 1 even when no command failed. A selected run lists
+omitted configured requirements in `out_of_scope`. It rejects an explicit
+CLI requirement outside the selection.
+
+Use `--require-complete` for a full run with required jobs. Use
+`--no-require-passed` for a diagnostic run that skips enforcement, including
+in called workflows. With history enabled, `--require-reporting` makes an
+otherwise successful run exit 1 if the server does not acknowledge delivery.
+
+`run --failed` retries failures, timeouts and unmet jobs from the last Blood
+record, including blocked dependents and prerequisites. It keeps the previous
+profile, config mode and reporting requirement. If the configured required
+jobs changed, run the full workflow again. Rust records support replay only.
 
 ## Select a profile and supply credentials
 
@@ -140,7 +164,35 @@ Avoid concurrent writes to cached paths. Blood refuses symlinks during copies.
 The store keeps uncompressed copies per working directory under
 `$XDG_CACHE_HOME/goodflows-blood-v1` (default `~/.cache/goodflows-blood-v1`).
 It has no eviction or cross-checkout sharing. Keep credentials out of cached
-directories. Blood does not read Rust cache archives or contact a remote cache.
+directories.
+
+## Share caches across checkouts
+
+Add this to the base config alongside the job cache declarations:
+
+```toml
+[reporting]
+project = "my-project"
+
+[cache]
+remote = "goodflows"
+token_env = "GOODFLOWS_CACHE_KEY"
+scope = "env.CI_BRANCH"
+```
+
+Blood uses the reporting URL and falls back to the reporting token if the
+cache token is empty. Without a scope value, Blood tries the current Git
+branch. With neither, it reads without a scope and skips uploads. Blood
+checks local and remote exact matches before local and remote fallbacks.
+Set `local = false` for remote only or `write = false` to prevent saves to
+both stores.
+
+Blood verifies the download size, SHA-256 digest and archive contents before
+restoring directories. It supports single-object gzip v1 archives with a
+64 MiB limit on both compressed and unpacked data. Tar names must fit in
+100 bytes. Blood requires explicit directories and rejects links. Transfers
+block the scheduler. For Rust interoperability, set `GOODFLOWS_CACHE_COMPRESSION=gzip`
+on the Rust side. Blood does not support zstd or multipart uploads.
 
 ## Watch and replay a run
 
@@ -158,11 +210,11 @@ no Blood record. With neither record it reports `no_last_run` and exits 2.
 
 ## Compare with Rust
 
-Use `demo.toml` rather than this repo's CI config. The prototype lacks
-production enforcement options. `check_reporting.py` uses a fake `op` and
-a loopback receiver, so it needs no account or real credentials.
-To run the same checks against Rust, pass `target/debug/goodflows` to
-`check_runner.py` after building the Rust CLI.
+Use `demo.toml` rather than this repo's CI config. The reporting and remote
+cache checks use loopback servers and synthetic credentials. After building
+the Rust CLI, pass `target/debug/goodflows` to `check_runner.py` to run the
+same cases against Rust, or to `check_remote_cache.py` to exchange archives
+in both directions.
 
 Compare `--json` with Rust by parsing each line as a JSON object. The order
 of keys can differ. The prototype restores invocation IDs and ordinary rerun

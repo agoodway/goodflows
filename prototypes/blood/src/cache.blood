@@ -81,17 +81,65 @@ priv fn cache_event(mut live: Live, job: Job, report: CacheReport, kind: str, de
     }
 }
 
-priv fn restore_all(mut state: Instance, job: Job, plan: Plan, env: Map<str, str>, mut live: Live, signal_fd: i32) needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.os.Libc } {
+priv fn configure_cache(settings: Reporting, mut live: Live) needs { std.sys.Env, std.sys.Process, std.sys.Stdio } {
+    let token = std.sys.Env.var(settings.cache_key) ?? ""
+    if token.is_empty() { token = settings.token.clone() }
+    if !token.is_empty() && !live.masks.contains(token) { live.masks.push(token.clone()) }
+    let reason = if settings.project.is_empty() { "project_unset" }
+        else if settings.origin.is_empty() || token.is_empty() { "credentials_unavailable" }
+        else if publish_origin(settings.origin).is_empty() { "invalid_url" }
+        else if token.starts_with("pk_") { "public_key" } else { "" }
+    if !reason.is_empty() {
+        if live.json {
+            let event = event_fields(live, "cache_remote_unavailable")
+            event.insert("reason", .Str(reason.clone()))
+            live.queue.push_str("${std.json.encode(event)}\n")
+        } else { std.sys.Stdio.eprintln("Warning: remote cache unavailable ($reason)") }
+        return
+    }
+    let scope = ""
+    if !settings.cache_scope.is_empty() {
+        let env = Map.new<str, str>()
+        for pair in std.sys.Env.vars() {
+            if pair.0 != settings.cache_key && pair.0 != settings.token_key { env.insert(pair.0.clone(), pair.1.clone()) }
+        }
+        let value = evaluate_scalar(settings.cache_scope, env, Map.new(), Map.new(), Map.new()) ?? .Bool(false)
+        scope = value.as_str() ?? ""
+        let control = for c in std.text.chars(scope) { if c < 32 || (c >= 127 && c <= 159) { break true } } else { false }
+        if (!value.is_str() && !value.is_null()) || scope.len() > 256 || control {
+            std.sys.Stdio.eprintln("Warning: invalid cache scope, using Git branch")
+            scope = ""
+        }
+    }
+    if scope.is_empty() {
+        let git = std.sys.command("git")
+        git.args = ["symbolic-ref", "--quiet", "--short", "HEAD"]
+        git.env = .Some([])
+        git.stderr = .Null
+        git.timeout_ns = 2000000000
+        std.sys.in_dir(mut git, settings.dir)
+        if (try std.sys.run_bytes(git, 257)) is .Ok(out) && out.status is .Code(0) && !out.truncated {
+            let branch = std.text.from_utf8(out.stdout) ?? ""
+            if branch.trim().len() <= 256 { scope = branch.trim().clone() }
+        }
+    }
+    live.cache.scope = scope
+    live.cache.token = token
+    live.cache.disabled = false
+}
+
+priv fn restore_all(mut state: Instance, job: Job, plan: Plan, env: Map<str, str>, mut live: Live, signal_fd: i32) needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.os.Libc, std.sys.Process } {
     for cache in job.caches {
         let start = std.sys.Clock.now()
         let report = CacheReport { name: cache.name.clone() }
         let entry: Option<CacheEntry> = .None
-        if plan.local {
+        if plan.local || !live.cache.disabled {
             try {
                 let values = cache_inputs(cache.values, env, state)?
                 let unique = cache_inputs(cache.unique, env, state)?
                 let budget = CacheBudget { start, seconds: cache.timeout, signal_fd }
-                let restored = restore_cache(plan.dir, cache.name, cache.paths, cache.files, values, unique, cache.fallback, budget)?
+                let restored = restore_cache(plan.dir, cache.name, cache.paths, cache.files, values, unique, cache.fallback, budget, plan.local, mut live.cache)?
+                if !restored.warning.is_empty() { cache_event(mut live, job, report, "cache_warning", restored.warning, start) }
                 report.result = restored.result.clone()
                 if !restored.tier.is_empty() { report.tier = .Some(restored.tier.clone()) }
                 entry = .Some(move restored)
@@ -107,7 +155,7 @@ priv fn restore_all(mut state: Instance, job: Job, plan: Plan, env: Map<str, str
     }
 }
 
-priv fn save_all(mut state: Instance, job: Job, plan: Plan, mut live: Live, signal_fd: i32) needs { std.sys.Fs, std.sys.Clock, std.os.Libc } {
+priv fn save_all(mut state: Instance, job: Job, plan: Plan, mut live: Live, signal_fd: i32) needs { std.sys.Fs, std.sys.Clock, std.os.Libc, std.sys.Process } {
     let status = state.result.status
     for i in 0..state.entries.len() {
         let start = std.sys.Clock.now()
@@ -116,16 +164,24 @@ priv fn save_all(mut state: Instance, job: Job, plan: Plan, mut live: Live, sign
         let result = if status != "passed" && !(status == "failed" && cache.always) { "not_passed" }
         else if state.entries[i] is .Some(entry) {
             let budget = CacheBudget { start, seconds: cache.timeout, signal_fd }
-            try { save_cache(plan.dir, cache.paths, entry, plan.write, budget, mut bytes)? } catch {
+            try {
+                let local = save_cache(plan.dir, cache.paths, entry, plan.write, budget, mut bytes)?
+                if local == "saved" { state.result.caches[i].saved.push("local") }
+                if !live.cache.disabled && plan.write && entry.result != "exact" && entry.warning.is_empty() {
+                    let remote = save_remote(plan.dir, cache, entry, mut live.cache, budget, mut bytes)?
+                    if remote == "saved" { state.result.caches[i].saved.push("remote") }
+                    remote
+                } else { local }
+            } catch {
                 Invalid { message, .. } => {
                     cache_event(mut live, job, state.result.caches[i], "cache_warning", message, start)
                     "error"
                 },
             }
         } else { "error" }
-        if result == "saved" {
-            state.result.caches[i].saved.push("local")
-            cache_event(mut live, job, state.result.caches[i], "cache_saved", "local", start, bytes)
+        if !state.result.caches[i].saved.is_empty() {
+            let tiers = std.text.join(state.result.caches[i].saved, ", ")
+            cache_event(mut live, job, state.result.caches[i], "cache_saved", tiers, start, bytes)
         } else {
             state.result.caches[i].skipped = .Some(result.clone())
             cache_event(mut live, job, state.result.caches[i], "cache_save_skipped", result, start)

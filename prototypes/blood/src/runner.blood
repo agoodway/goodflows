@@ -120,13 +120,14 @@ priv fn mark_failed(mut scopes: Vec<Scope>, s: u64) {
 priv fn schedule(project: Project, workflow: str, watcher: std.sys.SignalWatcher, mut live: Live) -> Record needs { std.sys.Clock, std.sys.Signals, std.sys.Process, std.sys.Env, std.sys.Fs, std.sys.Stdio, std.sys.Random, std.os.Libc } {
     let base = Map.new<str, str>()
     for pair in std.sys.Env.vars() {
-        if !pair.0.starts_with("GOODFLOWS_") && pair.0 != project.remote.token_key { base.insert(pair.0.clone(), pair.1.clone()) }
+        if !pair.0.starts_with("GOODFLOWS_") && pair.0 != project.remote.token_key && pair.0 != project.remote.cache_key { base.insert(pair.0.clone(), pair.1.clone()) }
     }
     if project.profile is .Some(name) { base.insert("GOODFLOWS_ENVIRONMENT", name.clone()) }
     let active = Vec.new<Running>()
     let signal_fd = if std.sys.Signals.poll_fd(watcher) is .Some(fd) { fd.raw_fd() } else { -1i32 }
     let scopes = Vec.new<Scope>()
     let summaries = Vec.new<Summary>()
+    if project.remote.shared { configure_cache(project.remote, mut live) }
     if project.plans.get_view(workflow) is .Some(root) { activate(mut scopes, root, workflow, .None, mut live) }
     let signal: u8 = 0
     let pause: u64 = 0

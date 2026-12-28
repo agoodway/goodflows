@@ -109,7 +109,8 @@ priv fn execute(project: Project, workflow: str, path: str, json: bool, stream: 
         else { std.sys.Stdio.eprintln("Warning: secret shorter than 4 bytes will not be masked") }
     }
     if !project.remote.token.is_empty() { masks.push(project.remote.token.clone()) }
-    let live = Live { workflow: workflow.clone(), json, stream, queue: std.bytes.Bytes.new(), values, masks, profile: project.profile.clone(), spool: project.remote.spool.clone() }
+    let cache = RemoteCache { origin: project.remote.origin.clone(), project: project.remote.project.clone(), token: "", scope: "", disabled: true }
+    let live = Live { workflow: workflow.clone(), json, stream, queue: std.bytes.Bytes.new(), values, masks, profile: project.profile.clone(), spool: project.remote.spool.clone(), cache }
     if !live.spool.is_empty() && (cache_dir(live.spool, true) ?? false) {
         let ignore = "${live.spool}/.gitignore"
         if !(std.sys.Fs.exists(ignore) ?? true) && (try freeze(ignore, "*\n")).is_err() { std.sys.Stdio.eprintln("Warning: could not ignore report files") }

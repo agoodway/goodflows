@@ -11,6 +11,7 @@ priv struct Live {
     values: Map<str, str>,
     profile: Option<str>,
     spool: str,
+    cache: RemoteCache,
     run_id: str = "",
     dropped: bool = false,
 }

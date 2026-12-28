@@ -154,9 +154,9 @@ priv fn check_settings(source: toml.Value, remote: Reporting, mut defined: Map<s
     let secrets = Map.new<str, str>()
     strings(settings, "env", mut env)?
     strings(settings, "secrets", mut secrets)?
-    if env.contains(remote.token_key) || env.contains(remote.project_key) { fail Invalid { message: "reserved reporting variable in env" } }
+    if env.contains(remote.token_key) || env.contains(remote.project_key) || env.contains(remote.cache_key) { fail Invalid { message: "reserved credential variable in env" } }
     for key in secrets.keys_view() {
-        if env.contains(key) || key == remote.token_key || key == remote.url_key || key == remote.project_key { fail Invalid { message: "conflicting secret '$key'" } }
+        if env.contains(key) || key == remote.token_key || key == remote.url_key || key == remote.project_key || key == remote.cache_key { fail Invalid { message: "conflicting secret '$key'" } }
         let reference = secrets.get(key) ?? ""
         validate_reference(reference)?
         if profile && !defined.contains(key) { fail Invalid { message: "profile cannot introduce secret '$key'" } }
@@ -181,7 +181,6 @@ priv fn plan_workflow(root: toml.Value, workflow: str, dir: str, limit: u64, kee
     let local = true
     for table in [root.get("cache"), selected.get("cache"), profile.get("cache")] {
         let .Some(policy) = table else { continue }
-        check_keys(policy, ["write", "local"])?
         write = cache_flag(policy, "write", write)?
         local = cache_flag(policy, "local", local)?
     }
@@ -253,7 +252,7 @@ priv fn plan_workflow(root: toml.Value, workflow: str, dir: str, limit: u64, kee
         for part in parts {
             if part.get("env") is .Some(.Table(vars)) {
                 for pair in vars {
-                    if requested.contains(pair.key) || pair.key == remote.token_key || pair.key == remote.project_key { fail Invalid { message: "conflicting job environment '${pair.key}'" } }
+                    if requested.contains(pair.key) || pair.key == remote.token_key || pair.key == remote.project_key || pair.key == remote.cache_key { fail Invalid { message: "conflicting job environment '${pair.key}'" } }
                 }
             }
         }

@@ -1,0 +1,210 @@
+namespace goodflows
+
+priv struct RemoteCache {
+    origin: str, project: str, token: str, scope: str,
+    read_only: bool = false, scope_dropped: bool = false, disabled: bool = false
+}
+
+priv struct CacheReply { status: str, body: std.bytes.Bytes }
+
+priv fn remote_digest(s: str) -> bool {
+    if s.len() != 64 { return false }
+    for i in 0..s.len() {
+        if !std.text.is_ascii_hexdigit(s.byte(i)) || std.text.is_ascii_upper(s.byte(i)) { return false }
+    }
+    true
+}
+
+priv fn curl_quote(value: str) -> str fails { Invalid } {
+    for i in 0..value.len() {
+        if value.byte(i) < 32 || value.byte(i) == 127 { fail Invalid { message: "invalid cache request" } }
+    }
+    value.replace("\\", "\\\\").replace("\"", "\\\"")
+}
+
+// Keep the original signed path and query, but check the literal authority as
+// well as the parsed origin so curl cannot interpret it as another host.
+priv fn object_config(url: str) -> str fails { Invalid } {
+    let parsed = std.url.parse(url) ?? fail Invalid { message: "invalid cache object URL" }
+    let start = std.text.find(url, "://") ?? fail Invalid { message: "invalid cache object URL" }
+    let end = std.text.find_from(url, "/", start + 3) ?? fail Invalid { message: "invalid cache object URL" }
+    let base = publish_origin(url[0..end])
+    if base.is_empty() || base != parsed.origin() || url.contains("\\") || url.contains("#") {
+        fail Invalid { message: "invalid cache object URL" }
+    }
+    "url = \"${curl_quote(url)?}\"\n"
+}
+
+// Only stdin carries the URL and headers. No curlrc, inherited environment,
+// proxies or redirects. Poll even during a stalled transfer for cancellation.
+priv fn cache_request(config: str, upload: str, limit: u64, budget: CacheBudget) -> CacheReply needs { std.sys.Process, std.sys.Clock, std.os.Libc } fails { Invalid } {
+    check_budget(budget)?
+    if config.len() > 1048576 { fail Invalid { message: "cache request too large" } }
+    let cmd = std.sys.command("/usr/bin/curl")
+    cmd.env = .Some([])
+    cmd.stderr = .Null
+    cmd.timeout_ns = 32000000000
+    cmd.args = ["--disable", "--silent", "--globoff", "--path-as-is", "--noproxy", "*", "--max-redirs", "0",
+        "--connect-timeout", "5", "--max-time", "30", "--max-filesize", "$limit", "--write-out", "%{http_code}", "--config", "-"]
+    if !upload.is_empty() {
+        cmd.args.push("--upload-file")
+        cmd.args.push(upload.clone())
+    }
+    let start = std.sys.Clock.now()
+    let child = std.sys.spawn_stdin(cmd) ?? fail Invalid { message: "cannot start cache request" }
+    let body = std.bytes.Bytes.new()
+    try {
+        child.write_all(config)?
+        child.close_stdin()
+        loop {
+            check_budget(budget)?
+            if std.sys.Clock.now() - start >= cmd.timeout_ns { fail Invalid { message: "cache request timed out" } }
+            let n = try { child.read_within(mut body, 100000000)? } catch {
+                std.sys.IoError { kind: .TimedOut, .. } => continue,
+                _ => fail Invalid { message: "cannot read cache response" }
+            }
+            if body.len() > limit + 3 { fail Invalid { message: "cache response too large" } }
+            if n == 0 { break }
+        }
+    } catch {
+        Invalid { message } => { child.abort(); fail Invalid { message } },
+        _ => { child.abort(); fail Invalid { message: "cannot send cache request" } }
+    }
+    let exit = child.close_exit() ?? fail Invalid { message: "cache request failed" }
+    if !(exit is .Code(0)) || body.len() < 3 { fail Invalid { message: "cache request failed" } }
+    let end = body.len() - 3
+    let status = body.to_str_range(end, body.len()) ?? fail Invalid { message: "invalid cache status" }
+    body.truncate(end)
+    CacheReply { status, body }
+}
+
+priv fn cache_api(mut remote: RemoteCache, path: str, post: bool, body: str, budget: CacheBudget) -> CacheReply needs { std.sys.Process, std.sys.Clock, std.os.Libc } fails { Invalid } {
+    let base = publish_origin(remote.origin)
+    if base.is_empty() || !valid_project(remote.project) || remote.token.is_empty() { fail Invalid { message: "invalid cache target" } }
+    let config = "url = \"${curl_quote(base)?}/api/v1/projects/${remote.project}/caches/$path\"\nheader = \"Accept: application/json\"\nheader = \"Authorization: Bearer ${curl_quote(remote.token)?}\"\n"
+    if post { config.push("request = POST\n") }
+    if !body.is_empty() { config.push("header = \"Content-Type: application/json\"\ndata-raw = \"${curl_quote(body)?}\"\n") }
+    let reply = try { cache_request(config, "", 1048576, budget)? } catch {
+        Invalid { message } => {
+            check_budget(budget)?
+            remote.disabled = true
+            fail Invalid { message }
+        }
+    }
+    if reply.status == "401" || reply.status == "503" { remote.disabled = true }
+    reply
+}
+
+priv fn cache_data(reply: CacheReply) -> std.json.Value fails { Invalid } {
+    let doc = std.json.Value.parse_bytes(reply.body.view_of()) ?? fail Invalid { message: "invalid cache response" }
+    doc.get("data") ?? fail Invalid { message: "missing cache response data" }
+}
+
+priv fn fetch_cache(mut remote: RemoteCache, key: str, partial: str, file: str, budget: CacheBudget) -> str needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.os.Libc } fails { Invalid } {
+    if remote.disabled { return "" }
+    if key.is_empty() && partial.is_empty() { fail Invalid { message: "missing cache identity" } }
+    if !key.is_empty() && !remote_digest(key) { fail Invalid { message: "invalid cache key" } }
+    if !partial.is_empty() && !remote_digest(partial) { fail Invalid { message: "invalid cache partial" } }
+    let path = if key.is_empty() { "entries?partial=$partial" } else { "entries/$key" }
+    let scoped = path.clone()
+    if !remote.scope_dropped && !remote.scope.is_empty() {
+        scoped.push(if key.is_empty() { "&scope=" } else { "?scope=" })
+        std.url.encode_component(mut scoped, remote.scope)
+    }
+    let reply = cache_api(mut remote, scoped, false, "", budget)?
+    if reply.status == "403" && scoped != path {
+        remote.scope_dropped = true
+        reply = cache_api(mut remote, path, false, "", budget)?
+    }
+    if reply.status == "404" { return "" }
+    if reply.status == "403" { remote.disabled = true }
+    if reply.status != "200" { fail Invalid { message: "cache lookup failed (HTTP ${reply.status})" } }
+    let data = cache_data(reply)?
+    let found = field(data, "key")
+    let group = field(data, "partial")
+    let size = (data.get("size") ?? .Null).as_u64() ?? 0
+    let digest = field(data, "sha256")
+    if !remote_digest(found) || !remote_digest(group) || (!key.is_empty() && key != found) || (!partial.is_empty() && partial != group) || size == 0 || size > 67108864 || !remote_digest(digest) {
+        fail Invalid { message: "invalid cache lookup response" }
+    }
+    let object = cache_request(object_config(field(data, "download_url"))?, "", size, budget)?
+    if object.status != "200" || object.body.len() != size || std.enc.hex_32(std.crypto.sha256(object.body.view_of())) != digest {
+        fail Invalid { message: "cache download failed size or sha256 check" }
+    }
+    check_budget(budget)?
+    let fd = std.sys.Fs.open_mode_os(std.path.OsPath.from_str(file), .CreateNew, 384) ?? fail Invalid { message: "cannot create cache download" }
+    let written = try std.sys.Fs.write_all(fd, object.body.view_of())
+    std.sys.Fs.close(move fd) ?? fail Invalid { message: "cannot close cache download" }
+    if written.is_err() { fail Invalid { message: "cannot write cache download" } }
+    check_budget(budget)?
+    found
+}
+
+priv fn upload_config(data: std.json.Value, size: u64) -> str fails { Invalid } {
+    let url = field(data, "upload_url")
+    let config = object_config(url)?
+    // With --upload-file curl appends the local filename to a directory URL.
+    if url.ends_with("/") || url.contains("/?") { fail Invalid { message: "expected a cache object URL" } }
+    if !(data.get("upload_parts") ?? .Null).is_null() { fail Invalid { message: "unexpected multipart cache reservation" } }
+    let headers = data.get("upload_headers") ?? fail Invalid { message: "missing cache upload headers" }
+    if headers is .Object { keys, values } {
+        for i in 0..keys.len() {
+            let name = std.text.ascii_lower_str(keys[i])
+            let value = values[i].as_str() ?? fail Invalid { message: "invalid cache upload header" }
+            if name.is_empty() || name == "authorization" || name == "proxy-authorization" || name == "host" || name == "transfer-encoding" { fail Invalid { message: "unsafe cache upload header" } }
+            for j in 0..name.len() {
+                if !std.text.is_ascii_alnum(name.byte(j)) && name.byte(j) != '-' && name.byte(j) != '_' { fail Invalid { message: "invalid cache upload header name" } }
+            }
+            if name == "content-length" {
+                if value != "$size" { fail Invalid { message: "invalid cache upload length" } }
+                continue
+            }
+            if name == "content-type" {
+                let media = value[0..(std.text.find(value, ";") ?? value.len())]
+                if std.text.ascii_lower_str(std.text.trim(media)) != "application/gzip" { fail Invalid { message: "invalid cache upload type" } }
+            }
+            config.push("header = \"$name: ${curl_quote(value)?}\"\n")
+        }
+    } else { fail Invalid { message: "invalid cache upload headers" } }
+    config
+}
+
+priv fn upload_cache(mut remote: RemoteCache, name: str, entry: CacheEntry, file: str, budget: CacheBudget) -> str needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.os.Libc } fails { Invalid } {
+    let key = entry.remote_key
+    let partial = entry.partial
+    if remote.disabled { return "unavailable" }
+    if remote.read_only { return "read_only" }
+    if remote.scope.is_empty() { return "no_scope" }
+    if !remote_digest(key) || !remote_digest(partial) { fail Invalid { message: "invalid cache identity" } }
+    check_budget(budget)?
+    let info = std.sys.Fs.lstat(file) ?? fail Invalid { message: "missing cache archive" }
+    if info.len > 67108864 { return "too_large" }
+    if !(info.kind is .File) || info.len == 0 || file == "-" || file == "." { fail Invalid { message: "invalid cache archive" } }
+    let bytes = std.sys.Fs.read_regular_bounded_nofollow(file, info.len) ?? fail Invalid { message: "cannot read cache archive" }
+    let doc = std.json.object()
+    doc.push("name", .Str(name.clone()))
+    doc.push("partial", .Str(partial.clone()))
+    doc.push("scope", .Str(remote.scope.clone()))
+    doc.push("size", .from_u64(info.len))
+    doc.push("sha256", .Str(std.enc.hex_32(std.crypto.sha256(bytes.view_of()))))
+    let reply = cache_api(mut remote, "entries/$key", true, std.json.encode(doc.finish()), budget)?
+    if reply.status == "409" { return "exists" }
+    if reply.status == "403" { remote.read_only = true; return "read_only" }
+    if reply.status == "413" { return "too_large" }
+    if reply.status == "507" { return "quota" }
+    if reply.status != "201" { fail Invalid { message: "cache reservation failed (HTTP ${reply.status})" } }
+    let data = cache_data(reply)?
+    let id = field(data, "upload_id")
+    if id.is_empty() { fail Invalid { message: "missing cache upload id" } }
+    for i in 0..id.len() {
+        if !std.text.is_ascii_alnum(id.byte(i)) && id.byte(i) != '-' && id.byte(i) != '_' { fail Invalid { message: "invalid cache upload id" } }
+    }
+    let config = upload_config(data, info.len)?
+    let current = std.sys.Fs.lstat(file) ?? fail Invalid { message: "missing cache archive" }
+    if current.inode != info.inode || current.len != info.len || !(current.kind is .File) { fail Invalid { message: "cache archive changed before upload" } }
+    let put = cache_request(config, file, 1048576, budget)?
+    if !put.status.starts_with("2") { fail Invalid { message: "cache upload failed (HTTP ${put.status})" } }
+    let commit = cache_api(mut remote, "uploads/$id/commit", true, "", budget)?
+    if commit.status != "200" { fail Invalid { message: "cache commit failed (HTTP ${commit.status})" } }
+    "saved"
+}

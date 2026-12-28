@@ -66,6 +66,7 @@ priv fn check_layer(table: toml.Value, kind: str, prefix: str) fails { Invalid }
             ("workflows", _) => "workflow",
             ("root" | "workflow", "settings" | "jobs" | "cache") => key.clone(),
             ("root" | "workflow", "require_passed") => "list",
+            ("cache", "remote" | "token_env" | "scope") if prefix == "cache." => "string",
             ("settings", "parallelism") | ("jobs" | "caches", "timeout_secs") | ("partitions", "count") => "integer",
             ("settings", "fail_fast") | ("cache", "local" | "write") | ("caches", "fallback") => "boolean",
             ("jobs", "steps" | "caches" | "partitions") | ("jobs" | "steps", "condition") | ("caches", "key") => key.clone(),
