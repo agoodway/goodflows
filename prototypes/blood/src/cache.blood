@@ -1,0 +1,134 @@
+namespace goodflows
+
+priv struct Cache {
+    name: str, paths: Vec<str>, files: Vec<str>, values: Vec<str>, unique: Vec<str>,
+    fallback: bool, always: bool, timeout: u64,
+}
+
+@derive(std.Json)
+priv struct CacheReport {
+    name: str, result: str = "miss", tier: Option<str> = .None,
+    @std.Json(omit_empty) saved: Vec<str> = [],
+    @std.Json(omit_empty) skipped: Option<str> = .None,
+}
+
+priv fn cache_flag(table: toml.Value, key: str, fallback: bool) -> bool fails { Invalid } {
+    let .Some(value) = table.get(key) else { return fallback }
+    let .Bool(flag) = value else { fail Invalid { message: "$key must be a boolean" } }
+    flag
+}
+
+priv fn cache_list(table: toml.Value, key: str) -> Vec<str> fails { Invalid } {
+    let items = Vec.new<str>()
+    for item in table.get_array(key) ?? [] {
+        let .Str(text) = item else { fail Invalid { message: "expected strings in $key" } }
+        items.push(text.clone())
+    }
+    items
+}
+
+priv fn parse_caches(row: toml.Value, available: Map<str, std.json.Value>) -> Vec<Cache> fails { Invalid } {
+    let caches = Vec.new<Cache>()
+    let seen = Set.new<str>()
+    for table in row.get_array("caches") ?? [] {
+        let timeout = table.get_int("timeout_secs") ?? 300
+        if timeout <= 0 { fail Invalid { message: "cache timeout_secs must be positive" } }
+        let name = table.get_str("name") ?? ""
+        if name.trim().is_empty() || name.len() > 64 || !seen.insert(name.clone()) { fail Invalid { message: "invalid or duplicate cache '$name'" } }
+        let paths = cache_list(table, "paths")?
+        if paths.is_empty() { fail Invalid { message: "cache '$name' needs paths" } }
+        for path in paths { check_cache_path(path)? }
+        let key = table.get_table("key") ?? toml.Value.Table([])
+        let files = cache_list(key, "files")?
+        for file in files { check_cache_path(file.replace("*", "x"))? }
+        let values = cache_list(key, "values")?
+        let unique = cache_list(key, "unique")?
+        for expr in values { check_expression(expr, Map.new(), available, Map.new())? }
+        for expr in unique { check_expression(expr, Map.new(), available, Map.new())? }
+        let save = table.get_str("save") ?? "passed"
+        if save != "passed" && save != "always" { fail Invalid { message: "cache save must be passed or always" } }
+        caches.push(Cache { name, paths, files, values, unique, fallback: cache_flag(table, "fallback", true)?, always: save == "always", timeout: timeout.to_u64() })
+    }
+    caches
+}
+
+priv fn cache_inputs(expressions: Vec<str>, env: Map<str, str>, state: Instance) -> str fails { Invalid } {
+    let inputs = Vec.new<std.json.Value>()
+    for expr in expressions {
+        inputs.push(evaluate_scalar(expr, env, state.steps, state.needs_outputs, state.hits)?)
+    }
+    std.json.encode(inputs)
+}
+
+priv fn cache_event(mut live: Live, job: Job, report: CacheReport, kind: str, detail: str, start: u64, bytes: u64 = 0) needs { std.sys.Clock } {
+    if live.json {
+        let e = event_fields(live, kind)
+        e.insert("job", .Str(job.name.clone()))
+        e.insert("cache", .Str(report.name.clone()))
+        if kind == "cache_restored" || kind == "cache_saved" { e.insert("bytes", std.json.Value.from_u64(bytes)) }
+        if job.partition is .Some(p) { e.insert("partition", as_value(p)) }
+        e.insert("duration_ms", std.json.Value.from_u64((std.sys.Clock.now() - start) / 1000000))
+        if kind == "cache_restored" {
+            e.insert("result", .Str(report.result.clone()))
+            e.insert("tier", as_value(report.tier))
+        } else if kind == "cache_saved" { e.insert("tiers", as_value(report.saved)) }
+        else if kind == "cache_warning" { e.insert("message", .Str(detail.clone())) }
+        else { e.insert("reason", .Str(detail.clone())) }
+        live.queue.push_str("${std.json.encode(e)}\n")
+    } else if live.stream || kind == "cache_warning" {
+        let text = std.text.escape_term_hazards("${report.name}: $kind ($detail)")
+        live.queue.push_str("${label(job.name, job.partition)} cache $text\n")
+    }
+}
+
+priv fn restore_all(mut state: Instance, job: Job, plan: Plan, env: Map<str, str>, mut live: Live, signal_fd: i32) needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.os.Libc } {
+    for cache in job.caches {
+        let start = std.sys.Clock.now()
+        let report = CacheReport { name: cache.name.clone() }
+        let entry: Option<CacheEntry> = .None
+        if plan.local {
+            try {
+                let values = cache_inputs(cache.values, env, state)?
+                let unique = cache_inputs(cache.unique, env, state)?
+                let budget = CacheBudget { start, seconds: cache.timeout, signal_fd }
+                let restored = restore_cache(plan.dir, cache.name, cache.paths, cache.files, values, unique, cache.fallback, budget)?
+                report.result = restored.result.clone()
+                if !restored.tier.is_empty() { report.tier = .Some(restored.tier.clone()) }
+                entry = .Some(move restored)
+            } catch {
+                Invalid { message, .. } => cache_event(mut live, job, report, "cache_warning", message, start),
+            }
+        }
+        let bytes = if entry is .Some(restored) { restored.bytes } else { 0u64 }
+        cache_event(mut live, job, report, "cache_restored", report.result, start, bytes)
+        state.hits.insert(cache.name.clone(), report.result == "exact")
+        state.entries.push(move entry)
+        state.result.caches.push(move report)
+    }
+}
+
+priv fn save_all(mut state: Instance, job: Job, plan: Plan, mut live: Live, signal_fd: i32) needs { std.sys.Fs, std.sys.Clock, std.os.Libc } {
+    let status = state.result.status
+    for i in 0..state.entries.len() {
+        let start = std.sys.Clock.now()
+        let cache = job.caches[i]
+        let bytes: u64 = 0
+        let result = if status != "passed" && !(status == "failed" && cache.always) { "not_passed" }
+        else if state.entries[i] is .Some(entry) {
+            let budget = CacheBudget { start, seconds: cache.timeout, signal_fd }
+            try { save_cache(plan.dir, cache.paths, entry, plan.write, budget, mut bytes)? } catch {
+                Invalid { message, .. } => {
+                    cache_event(mut live, job, state.result.caches[i], "cache_warning", message, start)
+                    "error"
+                },
+            }
+        } else { "error" }
+        if result == "saved" {
+            state.result.caches[i].saved.push("local")
+            cache_event(mut live, job, state.result.caches[i], "cache_saved", "local", start, bytes)
+        } else {
+            state.result.caches[i].skipped = .Some(result.clone())
+            cache_event(mut live, job, state.result.caches[i], "cache_save_skipped", result, start)
+        }
+    }
+}

@@ -14,6 +14,9 @@ priv struct StepResult {
 @derive(std.Json)
 priv struct JobResult {
     name: str,
+    @std.Json(omit_empty) workflow: Option<str>,
+    @std.Json(omit_empty) child_run_id: Option<str> = .None,
+    @std.Json(omit_empty) caches: Vec<CacheReport> = [],
     command: Option<str>,
     @std.Json(omit_empty) partition: Option<Partition>,
     @std.Json(omit_empty) steps: Vec<StepResult>,
@@ -31,6 +34,9 @@ priv struct JobResult {
 // Unit zero is the job condition and (for a single-command job) its command.
 priv struct Instance {
     result: JobResult,
+    hits: Map<str, bool>,
+    entries: Vec<Option<CacheEntry>> = [],
+    slot: bool = false,
     position: u64 = 0,
     checking: bool = true,
     start: u64 = 0,
@@ -99,7 +105,9 @@ priv fn next_script(mut state: Instance, job: Job, mut live: Live, env: Map<str,
         let mapped = std.json.object()
         for key in job.outputs.keys_view() {
             let expr = job.outputs.get(key) ?? ""
-            mapped.push(key, evaluate_scalar(expr, env, state.steps, state.needs_outputs)?)
+            let value = evaluate_scalar(expr, env, state.steps, state.needs_outputs, state.hits)?
+            if value.is_null() { fail Invalid { message: "job output '$key' cannot be null" } }
+            mapped.push(key, value)
         }
         state.result.outputs = mapped.finish()
         state.result.status = "passed"
@@ -112,13 +120,14 @@ priv fn next_script(mut state: Instance, job: Job, mut live: Live, env: Map<str,
         if state.position > 0 { Live.event(mut live, "step_started", job, part.id) }
         if part.condition is .Shell(script) { return .Some(script.clone()) }
         if part.condition is .Expression(expr) {
-            if !evaluate_condition(expr, env, state.steps, state.needs_outputs)? {
+            if !expr_bool(evaluate_scalar(expr, env, state.steps, state.needs_outputs, state.hits)?)? {
                 state.complete(job, mut live, "skipped", .None, .Some("condition expression was false"), std.json.object().finish())
                 return .None
             }
         }
         state.checking = false
     }
+    if job.target.is_some() { state.result.status = "calling"; return .None }
     if part.command.is_empty() {
         state.position = 1
         state.checking = true

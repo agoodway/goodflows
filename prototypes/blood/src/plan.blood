@@ -1,19 +1,22 @@
 namespace goodflows
 
-priv struct Invalid { message: str }
+priv struct Invalid { message: str, code: str = "invalid_config" }
 @derive(std.Json, Copy)
 priv struct Partition { index: u64, count: u64 }
 priv enum Condition { Always, Shell(str), Expression(str) }
 priv struct Unit { id: str, command: str, condition: Condition, env: Map<str, str> }
 priv struct Job {
     name: str,
+    target: Option<str>,
+    caches: Vec<Cache>,
     units: Vec<Unit>,
     outputs: Map<str, str>,
     deps: Vec<u64>,
     timeout: u64,
     partition: Option<Partition> = .None,
 }
-priv struct Plan { jobs: Vec<Job>, limit: u64, fail_fast: bool }
+priv struct Plan { jobs: Vec<Job>, limit: u64, fail_fast: bool, dir: str, write: bool, local: bool }
+priv struct Project { plans: Map<str, Plan>, mode: str, layers: std.json.Value }
 
 priv fn check_keys(table: toml.Value, allowed: Vec<str>) fails { Invalid } {
     let .Table(entries) = table else { fail Invalid { message: "expected a TOML table" } }
@@ -58,24 +61,68 @@ priv fn unit(row: toml.Value, id: str, inherited: Map<str, str>) -> Unit fails {
     Unit { id: id.clone(), command, condition, env }
 }
 
-priv fn plan_workflow(source: str, workflow: str, limit: u64, keep_going: bool) -> Plan fails { Invalid, toml.Error } {
-    let root = toml.parse(source)?
-    check_keys(root, ["settings", "jobs", "workflows"])?
+priv fn project(layers: Layers, mode: str, dir: str, workflow: str, limit: u64, keep_going: bool) -> Project fails { Invalid } {
+    let root = layers.root
+    check_keys(root, ["settings", "jobs", "workflows", "cache"])?
+    let plans = Map.new<str, Plan>()
+    if root.get("jobs").is_some() { plans.insert("default", plan_workflow(root, "default", dir, limit, keep_going)?) }
+    if root.get("workflows") is .Some(named) {
+        let .Table(entries) = named else { fail Invalid { message: "workflows must be a table" } }
+        for entry in entries {
+            if entry.key.trim().is_empty() { fail Invalid { message: "empty workflow name" } }
+            plans.insert(entry.key.clone(), plan_workflow(root, entry.key, dir, limit, keep_going)?)
+        }
+    }
+    if !plans.contains(workflow) { fail Invalid { message: "unknown workflow '$workflow'" } }
+    let checked = Set.new<str>()
+    while checked.len() < plans.len() {
+        let before = checked.len()
+        for name in plans.keys_view() {
+            if checked.contains(name) { continue }
+            let .Some(plan) = plans.get_view(name) else { continue }
+            let ready = true
+            for job in plan.jobs {
+                if job.target is .Some(target) {
+                    if !plans.contains(target) { fail Invalid { message: "unknown workflow '$target' called by '$name'" } }
+                    if !checked.contains(target) { ready = false }
+                }
+            }
+            if ready { let _ = checked.insert(name.clone()) }
+        }
+        if checked.len() == before { fail Invalid { message: "workflow call cycle" } }
+    }
+    Project { plans, mode: mode.clone(), layers: layers.states.clone() }
+}
+
+priv fn plan_workflow(root: toml.Value, workflow: str, dir: str, limit: u64, keep_going: bool) -> Plan fails { Invalid } {
     let named = root.get_table("workflows") ?? toml.Value.Table([])
     let selected = if workflow == "default" && root.get("jobs").is_some() {
         if named.get("default").is_some() { fail Invalid { message: "duplicate default workflow" } }
         root.clone()
     } else {
         let .Some(w) = named.get_table(workflow) else { fail Invalid { message: "unknown workflow '$workflow'" } }
-        check_keys(w, ["settings", "jobs"])?
+        check_keys(w, ["settings", "jobs", "cache"])?
         w
     }
     let parallelism: u64 = 4
     let fail_fast = true
+    let workdir = dir.clone()
+    let write = true
+    let local = true
+    for table in [root.get("cache"), selected.get("cache")] {
+        let .Some(policy) = table else { continue }
+        check_keys(policy, ["write", "local"])?
+        write = cache_flag(policy, "write", write)?
+        local = cache_flag(policy, "local", local)?
+    }
     let env = Map.new<str, str>()
     for table in [root.get("settings"), selected.get("settings")] {
         let .Some(settings) = table else { continue }
-        check_keys(settings, ["parallelism", "fail_fast", "env"])?
+        check_keys(settings, ["parallelism", "fail_fast", "env", "workdir"])?
+        if settings.get("workdir").is_some() {
+            let .Some(path) = settings.get_str("workdir") else { fail Invalid { message: "workdir must be a string" } }
+            workdir = std.path.normalize(std.path.join(dir, path))
+        }
         strings(settings, "env", mut env)?
         if settings.get("parallelism") is .Some(value) {
             let .Int(n) = value else { fail Invalid { message: "parallelism must be an integer" } }
@@ -92,10 +139,16 @@ priv fn plan_workflow(source: str, workflow: str, limit: u64, keep_going: bool) 
     let names = Map.new<str, u64>()
     let jobs = Vec.new<Job>()
     for row in rows {
-        check_keys(row, ["name", "command", "depends_on", "timeout_secs", "condition", "steps", "partitions", "env", "outputs"])?
+        let target = row.get_str("workflow")
+        if row.get("workflow").is_some() {
+            check_keys(row, ["name", "workflow", "depends_on", "condition"])?
+            if target.is_none() { fail Invalid { message: "workflow must be a string" } }
+        } else {
+            check_keys(row, ["name", "command", "depends_on", "timeout_secs", "condition", "steps", "partitions", "env", "outputs", "caches"])?
+        }
         let name = row.get_str("name") ?? ""
         if name.trim().is_empty() { fail Invalid { message: "each job needs a name" } }
-        if row.get("command").is_some() == row.get("steps").is_some() { fail Invalid { message: "'$name' needs either command or steps" } }
+        if target.is_none() && row.get("command").is_some() == row.get("steps").is_some() { fail Invalid { message: "'$name' needs command, steps or workflow" } }
         let units = Vec.new<Unit>()
         units.push(unit(row, "", env)?)
         if row.get("steps").is_some() {
@@ -131,7 +184,7 @@ priv fn plan_workflow(source: str, workflow: str, limit: u64, keep_going: bool) 
             if count < 1 || count > 64 { fail Invalid { message: "partitions count must be from 1 to 64" } }
             partition = .Some(Partition { index: 1, count: count.to_u64() })
         }
-        jobs.push(Job { name, units, outputs, deps: [], timeout, partition })
+        jobs.push(Job { name, target, units, outputs, deps: [], timeout, partition, caches: [] })
     }
     for i in 0..rows.len() {
         let value = rows[i].get("depends_on") ?? toml.Value.Array([])
@@ -140,16 +193,19 @@ priv fn plan_workflow(source: str, workflow: str, limit: u64, keep_going: bool) 
         for dep in deps {
             let .Str(name) = dep else { fail Invalid { message: "expected a dependency name" } }
             let .Some(index) = names.lookup(name) else { fail Invalid { message: "unknown dependency '$name'" } }
-            if jobs[index].partition.is_none() { available.insert(name.clone(), .Null) }
+            if jobs[index].partition.is_none() && jobs[index].target.is_none() { available.insert(name.clone(), .Null) }
             jobs[i].deps.push(index)
         }
+        jobs[i].caches = parse_caches(rows[i], available)?
         let prior = Map.new<str, std.json.Value>()
+        let hits = Map.new<str, bool>()
         for part in jobs[i].units {
-            if part.condition is .Expression(expr) { check_expression(expr, prior, available)? }
+            if part.condition is .Expression(expr) { check_expression(expr, prior, available, hits)? }
+            if part.id.is_empty() { for cache in jobs[i].caches { hits.insert(cache.name.clone(), false) } }
             if !part.id.is_empty() { prior.insert(part.id.clone(), .Null) }
         }
         for key in jobs[i].outputs.keys_view() {
-            check_expression(jobs[i].outputs.get(key) ?? "", prior, available)?
+            check_expression(jobs[i].outputs.get(key) ?? "", prior, available, hits)?
         }
     }
     // Check the entire graph before running even an unrelated command.
@@ -187,5 +243,5 @@ priv fn plan_workflow(source: str, workflow: str, limit: u64, keep_going: bool) 
             }
         } else { instances.push(move job) }
     }
-    Plan { jobs: move instances, limit: if limit > 0 { limit } else { parallelism }, fail_fast: fail_fast && !keep_going }
+    Plan { jobs: move instances, limit: if limit > 0 { limit } else { parallelism }, fail_fast: fail_fast && !keep_going, dir: workdir, write, local }
 }

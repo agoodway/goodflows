@@ -2,10 +2,27 @@ namespace goodflows
 
 priv struct Live {
     workflow: str,
+    scope: u64 = 0,
+    invocation: Option<Invocation> = .None,
     json: bool,
     stream: bool,
     queue: std.bytes.Bytes,
     dropped: bool = false,
+}
+
+priv fn event_fields(live: Live, kind: str) -> Map<str, std.json.Value> {
+    let e = Map.new<str, std.json.Value>()
+    e.insert("type", .Str(kind.clone()))
+    e.insert("workflow", .Str(live.workflow.clone()))
+    e.insert("schema_version", std.json.Value.from_u64(1))
+    if live.invocation is .Some(call) {
+        e.insert("invocation_id", .Str(call.id.clone()))
+        if call.parent is .Some(pair) {
+            e.insert("parent_run_id", .Str(pair[0].clone()))
+            e.insert("caller_job", .Str(pair[1].clone()))
+        }
+    }
+    e
 }
 
 priv fn label(name: str, partition: Option<Partition>) -> str {
@@ -29,10 +46,7 @@ pub fn Live.event(mut live: Live, kind: str, job: Job, step: str, result: std.js
     if !live.json && !live.stream { return }
     if kind == "job_output" && live.queue.len() >= 1048576 { live.dropped = true; return }
     if live.json {
-        let e = Map.new<str, std.json.Value>()
-        e.insert("type", .Str(kind.clone()))
-        e.insert("workflow", .Str(live.workflow.clone()))
-        e.insert("schema_version", std.json.Value.from_u64(1))
+        let e = event_fields(live, kind)
         if kind != "job_finished" {
             e.insert("name", .Str(job.name.clone()))
             if job.partition is .Some(p) { e.insert("partition", as_value(p)) }
@@ -46,6 +60,7 @@ pub fn Live.event(mut live: Live, kind: str, job: Job, step: str, result: std.js
         live.queue.push_str("${std.json.encode(e)}\n")
     } else {
         let name = label(job.name, job.partition)
+        if live.invocation is .Some(call) { name = "${std.text.escape_term_hazards(live.workflow)} [${short_id(call.id)}] $name" }
         if !step.is_empty() { name.push("/${std.text.escape_term_hazards(step)}") }
         if kind == "job_output" {
             for line in data.lines() { live.queue.push_str("[$name $stream] ${std.text.escape_term_hazards(line)}\n") }

@@ -1,8 +1,8 @@
 namespace goodflows
 
-priv struct Running { index: u64, child: std.sys.IoChild, file: std.fs_ops.TempFile }
+priv struct Running { scope: u64, index: u64, child: std.sys.IoChild, file: std.fs_ops.TempFile }
 
-priv fn launch(index: u64, script: str, dir: str, env: Map<str, str>, outputs: bool) -> Running needs { std.sys.Process, std.sys.Fs, std.sys.Env } fails { std.sys.IoError } {
+priv fn launch(scope: u64, index: u64, script: str, dir: str, env: Map<str, str>, outputs: bool) -> Running needs { std.sys.Process, std.sys.Fs, std.sys.Env } fails { std.sys.IoError } {
     let cmd = std.sys.command("sh")
     std.sys.arg(mut cmd, "-c")
     std.sys.arg(mut cmd, script)
@@ -19,7 +19,7 @@ priv fn launch(index: u64, script: str, dir: str, env: Map<str, str>, outputs: b
     let child = std.sys.spawn_io(cmd, std.sys.SpawnOptions {
         stdin: .Null, stdout: .Capture, stderr: .Capture, own_group: true, reset_sigpipe: true,
     })?
-    Running { index, child, file }
+    Running { scope, index, child, file }
 }
 
 priv fn drain(mut task: Running, mut state: Instance, job: Job, mut live: Live, eof: bool) -> bool {
@@ -69,7 +69,7 @@ priv fn poll_job(mut task: Running, mut state: Instance, job: Job, mut live: Liv
     true
 }
 
-priv fn advance(index: u64, mut state: Instance, job: Job, dir: str, base: Map<str, str>, mut live: Live, mut active: Vec<Running>) needs { std.sys.Clock, std.sys.Process, std.sys.Fs, std.sys.Env } {
+priv fn advance(index: u64, mut state: Instance, job: Job, plan: Plan, base: Map<str, str>, mut live: Live, mut active: Vec<Running>, signal_fd: i32) needs { std.sys.Clock, std.sys.Process, std.sys.Fs, std.sys.Env, std.os.Libc } {
     let pos = if state.position < job.units.len() { state.position } else { 0 }
     let env = environment(job, pos, base)
     let next = try next_script(mut state, job, mut live, env)
@@ -81,9 +81,16 @@ priv fn advance(index: u64, mut state: Instance, job: Job, dir: str, base: Map<s
         return
     }
     if next is .Ok(script) {
+        if pos == 0 && state.result.status == "ready" && (!state.checking || state.position == 1) && !job.caches.is_empty() && state.entries.is_empty() {
+            let before = std.sys.Clock.now()
+            restore_all(mut state, job, plan, env, mut live, signal_fd)
+            state.start += std.sys.Clock.now() - before
+            // Return to the signal check before launching the first command.
+            return
+        }
         let .Some(command) = script else { return }
         let outputs = !state.checking && (pos > 0 || job.partition.is_none())
-        let launched = try launch(index, command, dir, env, outputs)
+        let launched = try launch(live.scope, index, command, plan.dir, env, outputs)
         if move launched is .Ok(task) {
             active.push(move task)
             state.result.status = "running"
@@ -92,21 +99,26 @@ priv fn advance(index: u64, mut state: Instance, job: Job, dir: str, base: Map<s
     }
 }
 
-priv fn schedule(plan: Plan, dir: str, watcher: std.sys.SignalWatcher, mut states: Vec<Instance>, mut live: Live) -> (u8, u64) needs { std.sys.Clock, std.sys.Signals, std.sys.Process, std.sys.Env, std.sys.Fs, std.sys.Stdio, std.os.Libc } {
+priv fn mark_failed(mut scopes: Vec<Scope>, s: u64) {
+    let lineage = scopes[s].lineage.clone()
+    for owner in lineage { scopes[owner].failed = true }
+}
+
+priv fn schedule(project: Project, workflow: str, watcher: std.sys.SignalWatcher, mut live: Live) -> Record needs { std.sys.Clock, std.sys.Signals, std.sys.Process, std.sys.Env, std.sys.Fs, std.sys.Stdio, std.sys.Random, std.os.Libc } {
     let base = Map.new<str, str>()
     for pair in std.sys.Env.vars() {
         if !pair.0.starts_with("GOODFLOWS_") { base.insert(pair.0.clone(), pair.1.clone()) }
     }
     let active = Vec.new<Running>()
-    let slots: u64 = 0
-    let peak: u64 = 0
+    let signal_fd = if std.sys.Signals.poll_fd(watcher) is .Some(fd) { fd.raw_fd() } else { -1i32 }
+    let scopes = Vec.new<Scope>()
+    let summaries = Vec.new<Summary>()
+    if project.plans.get_view(workflow) is .Some(root) { activate(mut scopes, root, workflow, .None, mut live) }
     let signal: u8 = 0
-    let failed = false
-    let remaining = plan.jobs.len()
     let pause: u64 = 0
     loop {
         Live.flush(mut live)
-        if remaining == 0 {
+        if scopes[0].remaining == 0 {
             for task in move active { task.child.abort(); task.file.remove() }
             break
         }
@@ -116,71 +128,127 @@ priv fn schedule(plan: Plan, dir: str, watcher: std.sys.SignalWatcher, mut state
         let running = Vec.new<Running>()
         for task in move active {
             let i = task.index
-            if poll_job(mut task, mut states[i], plan.jobs[i], mut live, signal != 0) { busy = true }
-            let status = states[i].result.status
+            let s = task.scope
+            select_scope(mut live, scopes, s)
+            if project.plans.get_view(live.workflow) is .Some(plan) {
+                if poll_job(mut task, mut scopes[s].states[i], plan.jobs[i], mut live, signal != 0) { busy = true }
+            }
+            let status = scopes[s].states[i].result.status
             if status == "running" { running.push(move task); continue }
             task.child.abort()
             task.file.remove()
-            if status == "failed" || status == "timed_out" { failed = true }
+            if status == "failed" || status == "timed_out" { mark_failed(mut scopes, s) }
         }
         active = move running
-        for i in 0..plan.jobs.len() {
-            if states[i].done || states[i].result.status == "running" { continue }
-            let job = plan.jobs[i]
-            let pending = states[i].result.status == "pending"
-            if signal != 0 && (pending || states[i].result.status == "ready") {
-                states[i].result.status = "cancelled"
-                states[i].result.error = .Some("cancelled by signal")
-            } else if pending && failed && plan.fail_fast {
-                states[i].result.status = "skipped"
-                states[i].result.error = .Some("fail_fast: previous job failed")
-            } else if pending {
-                let waiting = false
-                let blocked = false
-                for dep in job.deps {
-                    if !states[dep].done { waiting = true; break }
-                    if states[dep].result.status != "passed" { blocked = true }
-                }
-                if waiting { continue }
-                if blocked {
-                    states[i].result.status = "skipped"
-                    states[i].result.error = .Some("dependency did not pass")
-                } else {
-                    if slots >= plan.limit { continue }
+        for s in 0..scopes.len() {
+            if scopes[s].remaining == 0 { continue }
+            let .Some(plan) = project.plans.get_view(scopes[s].workflow) else { continue }
+            select_scope(mut live, scopes, s)
+            let lineage = scopes[s].lineage.clone()
+            for i in 0..plan.jobs.len() {
+                let status = scopes[s].states[i].result.status.clone()
+                if scopes[s].states[i].done || status == "running" || status == "calling" { continue }
+                let job = plan.jobs[i]
+                if signal != 0 && (status == "pending" || status == "ready") {
+                    scopes[s].states[i].result.status = "cancelled"
+                    scopes[s].states[i].result.error = .Some("cancelled by signal")
+                } else if status == "pending" || (status == "ready" && job.target.is_some()) {
+                    let stopped = false
+                    let full = false
+                    for owner in lineage {
+                        if scopes[owner].failed && scopes[owner].fail_fast { stopped = true }
+                        if scopes[owner].slots >= scopes[owner].limit { full = true }
+                    }
+                    let waiting = false
+                    let blocked = false
                     for dep in job.deps {
-                        if plan.jobs[dep].partition.is_none() {
-                            let value = states[dep].result.outputs.clone()
-                            states[i].needs_outputs.insert(plan.jobs[dep].name.clone(), move value)
+                        if !scopes[s].states[dep].done { waiting = true; break }
+                        if scopes[s].states[dep].result.status != "passed" { blocked = true }
+                    }
+                    if waiting { continue }
+                    if blocked || stopped {
+                        if stopped && !blocked { scopes[s].stopped = true }
+                        scopes[s].states[i].result.status = "skipped"
+                        scopes[s].states[i].result.error = .Some(if blocked { "dependency did not pass" } else { "fail_fast: previous job failed" })
+                    } else if status == "pending" {
+                        let slot = job.target.is_none() || job.units[0].condition is .Shell(_)
+                        if slot && full { continue }
+                        for dep in job.deps {
+                            let value = scopes[s].states[dep].result.outputs.clone()
+                            scopes[s].states[i].needs_outputs.insert(plan.jobs[dep].name.clone(), move value)
+                        }
+                        scopes[s].states[i].result.status = "ready"
+                        scopes[s].states[i].result.started = true
+                        scopes[s].states[i].start = std.sys.Clock.now()
+                        scopes[s].states[i].slot = slot
+                        if slot {
+                            for owner in lineage {
+                                scopes[owner].slots += 1
+                                scopes[owner].peak = std.num.max(scopes[owner].peak, scopes[owner].slots)
+                            }
+                        }
+                        Live.event(mut live, "job_started", job, "")
+                    }
+                }
+                if scopes[s].states[i].result.status == "ready" {
+                    if (std.sys.Signals.try_recv(watcher) ?? Option.Some(std.sys.Signal.Term)) is .Some(sig) {
+                        signal = if sig is .Int { 130 } else { 143 }
+                        break
+                    }
+                    if job.timeout > 0 && (std.sys.Clock.now() - scopes[s].states[i].start) / 1000000000 >= job.timeout {
+                        scopes[s].states[i].result.status = "timed_out"
+                        scopes[s].states[i].result.error = .Some("timed out after ${job.timeout}s")
+                    } else { advance(i, mut scopes[s].states[i], job, plan, base, mut live, mut active, signal_fd) }
+                    busy = true
+                    if scopes[s].states[i].result.status == "ready" || scopes[s].states[i].result.status == "running" { continue }
+                }
+                if scopes[s].states[i].slot {
+                    for owner in lineage { scopes[owner].slots -= 1 }
+                    scopes[s].states[i].slot = false
+                }
+                let outcome = scopes[s].states[i].result.status.clone()
+                if outcome == "calling" {
+                    if job.target is .Some(target) {
+                        if project.plans.get_view(target) is .Some(child) {
+                            activate(mut scopes, child, target.clone(), .Some((s, i)), mut live)
+                            select_scope(mut live, scopes, s)
                         }
                     }
-                    states[i].result.status = "ready"
-                    states[i].result.started = true
-                    states[i].start = std.sys.Clock.now()
-                    slots = slots + 1
-                    peak = std.num.max(peak, slots)
-                    Live.event(mut live, "job_started", job, "")
+                    continue
                 }
-            }
-            if states[i].result.status == "ready" {
-                if (std.sys.Signals.try_recv(watcher) ?? Option.Some(std.sys.Signal.Term)) is .Some(sig) {
-                    signal = if sig is .Int { 130 } else { 143 }
-                    break
+                if outcome == "failed" || outcome == "timed_out" { mark_failed(mut scopes, s) }
+                Instance.finish(mut scopes[s].states[i], job, mut live)
+                if !scopes[s].states[i].entries.is_empty() {
+                    save_all(mut scopes[s].states[i], job, plan, mut live, signal_fd)
+                    if (std.sys.Signals.try_recv(watcher) ?? Option.Some(std.sys.Signal.Term)) is .Some(sig) {
+                        signal = if sig is .Int { 130 } else { 143 }
+                    }
                 }
-                if job.timeout > 0 && (std.sys.Clock.now() - states[i].start) / 1000000000 >= job.timeout {
-                    states[i].result.status = "timed_out"
-                    states[i].result.error = .Some("timed out after ${job.timeout}s")
-                } else { advance(i, mut states[i], job, dir, base, mut live, mut active) }
+                scopes[s].remaining -= 1
                 busy = true
-                if states[i].result.status == "ready" || states[i].result.status == "running" { continue }
             }
-            if states[i].result.status == "failed" || states[i].result.status == "timed_out" { failed = true }
-            if states[i].result.started { slots = slots - 1 }
-            Instance.finish(mut states[i], job, mut live)
-            remaining = remaining - 1
-            busy = true
+            if scopes[s].remaining != 0 { continue }
+            let code: u8 = if signal != 0 { signal } else if scopes[s].failed { 1 } else { 0 }
+            summaries.push(summarize(scopes[s], project, scopes[0].id, code, live.dropped))
+            if scopes[s].caller is .Some(pair) {
+                let (owner, index) = pair
+                let executed = for state in scopes[s].states { if state.result.executed { break true } } else { false }
+                scopes[owner].states[index].result.executed = executed
+                if signal != 0 {
+                    scopes[owner].states[index].result.status = "cancelled"
+                    scopes[owner].states[index].result.error = .Some("cancelled by signal")
+                } else if code != 0 {
+                    scopes[owner].states[index].result.status = "failed"
+                    scopes[owner].states[index].result.error = .Some("workflow '${live.workflow}' failed")
+                } else if scopes[s].stopped {
+                    scopes[owner].stopped = true
+                    scopes[owner].states[index].result.status = "skipped"
+                    scopes[owner].states[index].result.error = .Some("fail_fast: previous job failed")
+                } else { scopes[owner].states[index].result.status = "passed" }
+            }
         }
         pause = if busy || signal != 0 { 0 } else { 5000000 }
     }
-    let code: u8 = if signal != 0 { signal } else if failed { 1 } else { 0 }
-    (code, peak)
+    let code: u8 = if signal != 0 { signal } else if scopes[0].failed { 1 } else { 0 }
+    Record { config: .None, enforcement: .None, exit_code: .Some(code), summaries }
 }

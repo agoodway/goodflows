@@ -20,29 +20,52 @@ priv fn save_record(path: str, record: Record) needs { std.sys.Fs } fails { std.
     file.commit()?
 }
 
-priv fn execute(plan: Plan, workflow: str, dir: str, path: str, json: bool, stream: bool) -> u8 needs { std.sys.Stdio, std.sys.Process, std.sys.Clock, std.sys.Signals, std.sys.Env, std.sys.Fs, std.os.Libc } fails { std.sys.IoError } {
+priv struct Scope {
+    workflow: str, id: str, invocation: Option<Invocation>, caller: Option<(u64, u64)>,
+    lineage: Vec<u64>, states: Vec<Instance>, remaining: u64, start: u64,
+    slots: u64 = 0, peak: u64 = 0, limit: u64, fail_fast: bool, failed: bool = false, stopped: bool = false,
+}
+
+priv fn select_scope(mut live: Live, scopes: Vec<Scope>, s: u64) {
+    live.scope = s
+    live.workflow = scopes[s].workflow.clone()
+    live.invocation = scopes[s].invocation.clone()
+}
+
+priv fn activate(mut scopes: Vec<Scope>, plan: Plan, workflow: str, caller: Option<(u64, u64)>, mut live: Live) needs { std.sys.Clock, std.sys.Random } {
+    let s = scopes.len()
+    let id = if (try std.Uuid.v4()) is .Ok(uuid) { uuid.text() } else { "${std.sys.Clock.now()}-$s" }
+    let lineage = Vec.new<u64>()
+    let parent: Option<Vec<str>> = .None
+    let calls = caller.is_some()
+    if caller is .Some(pair) {
+        let (owner, index) = pair
+        lineage = scopes[owner].lineage.clone()
+        parent = .Some([scopes[owner].id.clone(), scopes[owner].states[index].result.name.clone()])
+        scopes[owner].states[index].result.child_run_id = .Some(id.clone())
+    }
+    lineage.push(s)
     let states = Vec.new<Instance>()
     for job in plan.jobs {
-        let command: Option<str> = if job.units.len() == 1 { .Some(job.units[0].command.clone()) } else { .None }
-        let result = JobResult { name: job.name.clone(), command, partition: job.partition, steps: [], outputs: std.json.object().finish() }
-        states.push(Instance { result, steps: Map.new(), needs_outputs: Map.new(), stdout: Channel { bytes: std.bytes.Bytes.new() }, stderr: Channel { bytes: std.bytes.Bytes.new() } })
+        calls = calls || job.target.is_some()
+        let command: Option<str> = if job.units.len() == 1 && job.target.is_none() { .Some(job.units[0].command.clone()) } else { .None }
+        let result = JobResult { name: job.name.clone(), workflow: job.target.clone(), command, partition: job.partition, steps: [], outputs: std.json.object().finish() }
+        states.push(Instance { result, hits: Map.new(), steps: Map.new(), needs_outputs: Map.new(), stdout: Channel { bytes: std.bytes.Bytes.new() }, stderr: Channel { bytes: std.bytes.Bytes.new() } })
     }
-    let live = Live { workflow: workflow.clone(), json, stream, queue: std.bytes.Bytes.new() }
-    if json {
-        let begin = Map.new<str, std.json.Value>()
-        begin.insert("type", .Str("run_started"))
-        begin.insert("schema_version", std.json.Value.from_u64(1))
-        begin.insert("workflow", .Str(workflow.clone()))
-        begin.insert("workdir", .Str(dir.clone()))
+    let invocation: Option<Invocation> = if calls { .Some(Invocation { id: id.clone(), parent }) } else { .None }
+    scopes.push(Scope { workflow: workflow.clone(), id, invocation, caller, lineage, states, remaining: plan.jobs.len(), start: std.sys.Clock.now(), limit: plan.limit, fail_fast: plan.fail_fast })
+    select_scope(mut live, scopes, s)
+    if live.json {
+        let begin = event_fields(live, "run_started")
+        begin.insert("workdir", .Str(plan.dir.clone()))
         begin.insert("jobs", std.json.Value.from_u64(plan.jobs.len()))
         begin.insert("parallelism", std.json.Value.from_u64(plan.limit))
         begin.insert("fail_fast", .Bool(plan.fail_fast))
         live.queue.push_str("${std.json.encode(begin)}\n")
     }
-    let start = std.sys.Clock.now()
-    let watcher = std.sys.Signals.open([.Int, .Term])?
-    let (code, peak) = schedule(plan, dir, watcher, mut states, mut live)
-    watcher.close()?
+}
+
+priv fn summarize(scope: Scope, project: Project, root_id: str, code: u8, dropped: bool) -> Summary needs { std.sys.Clock } {
     let interrupted = code >= 128
     let outcome = if interrupted { "cancelled" } else if code == 0 { "passed" } else { "failed" }
     let event = Map.new<str, std.json.Value>()
@@ -50,20 +73,33 @@ priv fn execute(plan: Plan, workflow: str, dir: str, path: str, json: bool, stre
     event.insert("outcome", .Str(outcome))
     event.insert("success", .Bool(code == 0))
     event.insert("exit_code", std.json.Value.from_u64(code.to_u64()))
-    event.insert("duration_ms", std.json.Value.from_u64((std.sys.Clock.now() - start) / 1000000))
-    event.insert("parallelism", std.json.Value.from_u64(plan.limit))
-    event.insert("max_in_flight", std.json.Value.from_u64(peak))
-    if live.dropped { event.insert("output_dropped", .Bool(true)) }
+    event.insert("run_id", .Str(scope.id.clone()))
+    let execution = std.json.object()
+    execution.push("root_run_id", .Str(root_id.clone()))
+    execution.push("config_mode", .Str(project.mode.clone()))
+    execution.push("config_layers", project.layers)
+    execution.push("scope", .Str("full"))
+    event.insert("execution", execution.finish())
+    event.insert("duration_ms", std.json.Value.from_u64((std.sys.Clock.now() - scope.start) / 1000000))
+    event.insert("parallelism", std.json.Value.from_u64(scope.limit))
+    event.insert("max_in_flight", std.json.Value.from_u64(scope.peak))
+    if dropped { event.insert("output_dropped", .Bool(true)) }
     let results = Vec.new<JobResult>()
-    for state in move states { results.push(move state.result) }
+    for state in scope.states { results.push(state.result.clone()) }
     for status in ["passed", "failed", "timed_out", "cancelled", "skipped"] {
         let count: u64 = 0
         for row in results { if row.status == status { count = count + 1 } }
         event.insert(status.clone(), std.json.Value.from_u64(count))
     }
     event.insert("results", as_value(results))
-    let summary = Summary { workflow: workflow.clone(), environment: .None, invocation: .None, interrupted, event }
-    let record = Record { config: .None, enforcement: .None, exit_code: .Some(code), summaries: [move summary] }
+    Summary { workflow: scope.workflow.clone(), environment: .None, invocation: scope.invocation.clone(), interrupted, event }
+}
+
+priv fn execute(project: Project, workflow: str, path: str, json: bool, stream: bool) -> u8 needs { std.sys.Stdio, std.sys.Process, std.sys.Clock, std.sys.Signals, std.sys.Env, std.sys.Fs, std.sys.Random, std.os.Libc } fails { std.sys.IoError } {
+    let live = Live { workflow: workflow.clone(), json, stream, queue: std.bytes.Bytes.new() }
+    let watcher = std.sys.Signals.open([.Int, .Term])?
+    let record = schedule(project, workflow, watcher, mut live)
+    watcher.close()?
     let saved = try save_record(path, record)
     if saved.is_err() { std.sys.Stdio.eprintln("Warning: could not save the last run at ${std.text.escape_term_hazards(path)}") }
     if live.dropped { std.sys.Stdio.eprintln("Warning: slow reader, some live output was dropped") }

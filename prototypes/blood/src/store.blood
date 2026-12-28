@@ -1,0 +1,223 @@
+namespace goodflows
+
+priv struct CacheEntry { result: str, tier: str, group: str, key: str, stamp: str, bytes: u64 = 0 }
+
+@derive(Copy)
+priv struct CacheBudget { start: u64, seconds: u64, signal_fd: i32 }
+
+priv fn check_budget(budget: CacheBudget) needs { std.sys.Clock, std.os.Libc } fails { Invalid } {
+    if (std.sys.Clock.now() - budget.start) / 1000000000 >= budget.seconds { fail Invalid { message: "cache operation timed out" } }
+    if budget.signal_fd >= 0 && std.os.term_poll(budget.signal_fd, 1, 0) > 0 { fail Invalid { message: "cache operation cancelled" } }
+}
+
+priv fn check_cache_path(path: str) fails { Invalid } {
+    for forbidden in ["\\", "\0", ":", "*", "?", "[", "]", "{", "}"] {
+        if path.contains(forbidden) { fail Invalid { message: "expected a literal workdir-relative cache path: $path" } }
+    }
+    for part in std.text.split(path, "/") {
+        if part.is_empty() || path.starts_with("~") || part == "." || part == ".." || part == ".git" || part == ".goodflows" {
+            fail Invalid { message: "unsafe cache path: $path" }
+        }
+    }
+}
+
+priv fn cache_stat(path: str) -> Option<std.sys.Stat> needs { std.sys.Fs } fails { Invalid } {
+    try { .Some(std.sys.Fs.lstat(path)?) } catch {
+        std.sys.IoError { kind: .NotFound, .. } => .None,
+        _ => fail Invalid { message: "cannot inspect $path" }
+    }
+}
+
+// Check each component before descending, including dangling links.
+priv fn cache_dir(path: str, create: bool) -> bool needs { std.sys.Fs } fails { Invalid } {
+    if !path.starts_with("/") { fail Invalid { message: "expected an absolute cache root" } }
+    let current = ""
+    for part in std.text.split(path, "/") {
+        if part.is_empty() { continue }
+        current = "$current/$part"
+        if cache_stat(current)? is .Some(info) {
+            if !(info.kind is .Dir) { fail Invalid { message: "not a directory or is a symlink: $current" } }
+        } else if create {
+            std.sys.Fs.create_dir_mode(current, 448) ?? fail Invalid { message: "cannot create $current" }
+        } else { return false }
+    }
+    true
+}
+
+priv fn cache_hash(text: str) -> str { std.enc.hex_32(std.hash.blake3(text)) }
+
+// Literal files, one '*' in a basename, and '**/' before a basename.
+priv fn key_matches(dir: str, base: str, leaf: str, recursive: bool, depth: u64, mut matches: Vec<str>, budget: CacheBudget) needs { std.sys.Fs, std.sys.Clock, std.os.Libc } fails { Invalid } {
+    check_budget(budget)?
+    if depth > 64 { fail Invalid { message: "cache key search too deep" } }
+    let items = std.sys.Fs.list("$dir/$base") ?? fail Invalid { message: "cannot list $base" }
+    for item in items {
+        if item.name == ".git" || item.name == ".goodflows" { continue }
+        let path = std.path.join(base, item.name)
+        if item.kind is .Dir {
+            if recursive { key_matches(dir, path, leaf, true, depth + 1, mut matches, budget)? }
+            continue
+        }
+        let hit = item.name == leaf
+        if (try std.text.split_once(leaf, "*")) is .Ok(pair) {
+            hit = item.name.len() >= pair.before.len() + pair.after.len() && item.name.starts_with(pair.before) && item.name.ends_with(pair.after)
+        }
+        if hit { matches.push(path) }
+    }
+}
+
+priv fn cache_files(dir: str, files: Vec<str>, budget: CacheBudget) -> str needs { std.sys.Fs, std.sys.Clock, std.os.Libc } fails { Invalid } {
+    let matches: Vec<str> = []
+    for pattern in files {
+        let leaf = std.path.file_name(pattern) ?? fail Invalid { message: "invalid cache key file: $pattern" }
+        let base = std.path.parent(pattern) ?? ""
+        let recursive = base == "**" || base.ends_with("/**")
+        if recursive { base = std.path.parent(base) ?? "" }
+        if !base.is_empty() { check_cache_path(base)? }
+        check_cache_path(std.text.replace(pattern, "*", "x"))?
+        if std.text.split(leaf, "*").len() > 2 { fail Invalid { message: "unsupported cache key pattern: $pattern" } }
+        if !cache_dir("$dir/$base", false)? { continue }
+        if recursive || leaf.contains("*") { key_matches(dir, base, leaf, recursive, 0, mut matches, budget)? }
+        else if cache_stat("$dir/$pattern")?.is_some() { matches.push(pattern.clone()) }
+    }
+    matches.sort()
+    let hash = std.hash.Blake3.new()
+    let previous = ""
+    for path in matches {
+        check_budget(budget)?
+        if previous == path { continue }
+        previous = path.clone()
+        let data = std.sys.Fs.read_regular_bounded_nofollow("$dir/$path", 67108864) ?? fail Invalid { message: "cannot read cache key file $path (regular files up to 64 MiB only)" }
+        hash.update(std.hash.blake3(path))
+        hash.update(std.hash.blake3(data))
+    }
+    std.enc.hex_32(hash.finish())
+}
+
+priv fn cache_copy(source: str, target: str, depth: u64, budget: CacheBudget) -> u64 needs { std.sys.Fs, std.sys.Clock, std.os.Libc } fails { Invalid } {
+    let bytes: u64 = 0
+    if depth > 64 { fail Invalid { message: "cache tree too deep" } }
+    std.sys.Fs.create_dir_mode(target, 448) ?? fail Invalid { message: "cannot create $target" }
+    let items = std.sys.Fs.list(source) ?? fail Invalid { message: "cannot list $source" }
+    for item in items {
+        check_budget(budget)?
+        let from = "$source/${item.name}"
+        let to = "$target/${item.name}"
+        if item.kind is .Dir { bytes += cache_copy(from, to, depth + 1, budget)? }
+        else if item.kind is .File {
+            bytes += std.sys.Fs.copy_file_with(from, to, std.sys.CopyOptions { overwrite: .FailIfExists }) ?? fail Invalid { message: "cannot copy $from" }
+        } else { fail Invalid { message: "symlink or special file in cache: $from" } }
+    }
+    bytes
+}
+
+priv fn cache_stage(root: str) -> str needs { std.sys.Fs, std.sys.Clock } fails { Invalid } {
+    let stage = "$root/.stage-${std.sys.Clock.now()}"
+    std.sys.Fs.create_dir_mode(stage, 448) ?? fail Invalid { message: "cannot stage cache at $root" }
+    stage
+}
+
+priv fn cache_stamp(dir: str, stamp: str, key: str) needs { std.sys.Fs } fails { Invalid } {
+    let _ = cache_dir("$dir/.goodflows/cache-stamps", true)?
+    if cache_stat(stamp)? is .Some(info) {
+        if !(info.kind is .File) { fail Invalid { message: "invalid cache stamp" } }
+    }
+    std.sys.Fs.write_atomic(stamp, key) ?? fail Invalid { message: "cannot write cache stamp" }
+}
+
+priv fn restore_cache(dir: str, name: str, paths: Vec<str>, files: Vec<str>, values: str, unique: str, fallback: bool, budget: CacheBudget) -> CacheEntry needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.os.Libc } fails { Invalid } {
+    let missing: Vec<u64> = []
+    for i in 0..paths.len() {
+        check_cache_path(paths[i])?
+        for j in 0..i {
+            if paths[i] == paths[j] || paths[i].starts_with("${paths[j]}/") || paths[j].starts_with("${paths[i]}/") {
+                fail Invalid { message: "overlapping cache paths" }
+            }
+        }
+        if !cache_dir("$dir/${paths[i]}", false)? { missing.push(i) }
+    }
+    let arch = std.os.host_arch() ?? fail Invalid { message: "unknown cache architecture" }
+    let cpu = if arch is .X86_64 { "x86_64" } else { "aarch64" }
+    let partial = cache_hash("${std.os.target_os()}:$cpu:${std.json.encode(name)}:${std.json.encode(paths)}:$values")
+    let key = cache_hash("$partial:${cache_files(dir, files, budget)?}:$unique")
+    check_budget(budget)?
+    let base = std.os.env("XDG_CACHE_HOME") ?? ""
+    if base.is_empty() {
+        let home = std.os.env("HOME") ?? fail Invalid { message: "no user cache directory" }
+        base = "$home/.cache"
+    }
+    let root = std.path.join(std.path.normalize(base), "goodflows-blood-v1")
+    if dir == "/" || root == dir || root.starts_with("$dir/") || dir.starts_with("$root/") { fail Invalid { message: "cache store overlaps workdir" } }
+    let group = "$root/${cache_hash(dir)}/$partial"
+    let stamps = "$dir/.goodflows/cache-stamps"
+    let stamp = "$stamps/blood-${cache_hash(name)}"
+    let entry = CacheEntry { result: "miss", tier: "", group, key, stamp }
+    if missing.is_empty() {
+        entry.result = "present"
+        entry.tier = "workdir"
+        if cache_dir(stamps, false)? && cache_stat(entry.stamp)?.is_some() {
+            let data = std.sys.Fs.read_regular_bounded_nofollow(entry.stamp, 64) ?? fail Invalid { message: "cannot read cache stamp" }
+            if (data.to_str() ?? "") == entry.key { entry.result = "exact" }
+        }
+        return entry
+    }
+    if cache_dir(stamps, false)? && cache_stat(entry.stamp)?.is_some() { cache_stamp(dir, entry.stamp, "")? }
+    if !cache_dir(entry.group, false)? { return entry }
+    let source = "${entry.group}/${entry.key}"
+    if cache_dir(source, false)? { entry.result = "exact" }
+    else if fallback {
+        let entries = std.sys.Fs.list(entry.group) ?? fail Invalid { message: "cannot list cache entries" }
+        let latest = 0i64
+        for item in entries {
+            if item.name.len() != 64 || !(item.kind is .Dir) || (try std.text.from_hex(item.name)).is_err() { continue }
+            let path = "${entry.group}/${item.name}"
+            if cache_stat(path)? is .Some(info) {
+                if info.modified.ns > latest { latest = info.modified.ns; source = path; entry.result = "fallback" }
+            }
+        }
+    }
+    if entry.result == "miss" { return entry }
+    let stage = cache_stage(dir)?
+    defer { let _ = try std.sys.Fs.remove_tree(stage) }
+    for i in missing {
+        if !cache_dir("$source/$i", false)? { fail Invalid { message: "incomplete cache entry" } }
+        entry.bytes += cache_copy("$source/$i", "$stage/$i", 0, budget)?
+    }
+    check_budget(budget)?
+    for i in missing {
+        let dest = "$dir/${paths[i]}"
+        let _ = cache_dir(std.path.parent(dest) ?? dir, true)?
+        std.sys.Fs.rename("$stage/$i", dest) ?? fail Invalid { message: "cannot restore $dest" }
+    }
+    // A retained directory may not match the key. Never skip work on that basis.
+    let found = std.path.file_name(source) ?? fail Invalid { message: "invalid cache source" }
+    if missing.len() != paths.len() {
+        entry.result = "fallback"
+        cache_stamp(dir, entry.stamp, "")?
+    } else { cache_stamp(dir, entry.stamp, found)? }
+    entry.tier = "local"
+    entry
+}
+
+priv fn save_cache(dir: str, paths: Vec<str>, entry: CacheEntry, write: bool, budget: CacheBudget, mut bytes: u64) -> str needs { std.sys.Fs, std.sys.Clock, std.os.Libc } fails { Invalid } {
+    check_budget(budget)?
+    cache_stamp(dir, entry.stamp, entry.key)?
+    if entry.result == "exact" { return "hit" }
+    if !write { return "read_only" }
+    let _ = cache_dir(entry.group, true)?
+    let target = "${entry.group}/${entry.key}"
+    if cache_dir(target, false)? { return "exists" }
+    let stage = cache_stage(entry.group)?
+    defer { let _ = try std.sys.Fs.remove_tree(stage) }
+    for i in 0..paths.len() {
+        let source = "$dir/${paths[i]}"
+        if !cache_dir(source, false)? { fail Invalid { message: "missing cache path $source" } }
+        bytes += cache_copy(source, "$stage/$i", 0, budget)?
+    }
+    check_budget(budget)?
+    if (try std.sys.Fs.rename(stage, target)).is_err() {
+        if cache_dir(target, false)? { return "exists" }
+        fail Invalid { message: "cannot publish cache entry" }
+    }
+    "saved"
+}

@@ -10,16 +10,38 @@ and Clang (tested with Clang 19 on Linux x86-64). From the repository root:
 
 ```sh
 (cd prototypes/blood && blood build --release -o goodflows)
-prototypes/blood/goodflows run --config prototypes/blood/demo.toml --output stream
+prototypes/blood/goodflows run ci --config prototypes/blood/demo.toml --output stream
 prototypes/blood/goodflows last --config prototypes/blood/demo.toml --json
 python3 prototypes/blood/check_runner.py
 ```
+
+The [repo layer](demo.repo.toml) adds `ci` to the [base file](demo.toml).
+Run `ci` twice. The second run skips `install`, checks the cached file and
+calls `default` again. Remove `prototypes/blood/demo-deps` between runs to
+see a restore from the local store instead of a hit in the working tree.
+
+## Resolve config layers and calls
+
+For `ci.toml`, Blood reads `ci.repo.toml` next, then `ci.local.toml` outside
+CI. Tables merge by key. Jobs merge by name and keep their order. Lists
+such as `steps` and `caches` replace the entire list. Changing the job's
+action replaces its previous `command`, `steps` or `workflow`. Use
+`--base-only` to ignore both siblings or `--reject-overrides` to exit 2
+before running if either would apply. Summaries record the layer decisions.
+
+A job with `workflow = "suite"` calls `suite` once its dependencies and
+condition pass. Each call gets its own run ID and settings. `settings.workdir`
+resolves relative to the config directory. Child jobs count against both
+their own parallelism limit and their ancestors' limits. A waiting call
+uses no slot. Blood checks all call targets and cycles before running,
+including calls behind false conditions. `last` replays child summaries
+before their callers.
 
 ## Run local jobs
 
 `run` selects `[[jobs]]` or `[[workflows.default.jobs]]`. Use `run ci` for
 `[[workflows.ci.jobs]]`. Each job runs its `command` through `sh -c` in the
-config directory once all jobs in `depends_on` pass. `timeout_secs` starts
+configured working directory once all jobs in `depends_on` pass. `timeout_secs` starts
 when the job launches. Ctrl-C and SIGTERM stop running process groups and
 cancel queued jobs. The CLI exits 130 and 143 respectively.
 
@@ -45,6 +67,27 @@ Each instance gets a one-based `GOODFLOWS_PARTITION` and a shared
 conditions and steps. Step outputs stay within the instance. Dependents
 wait for every partition to pass.
 
+## Cache local directories
+
+Declare `[[jobs.caches]]` with a `name` and literal workdir-relative directory
+`paths`. Blood restores missing directories after the job condition passes.
+Only exact hits set `caches.NAME.hit` to true in step conditions and outputs.
+`key.values` expressions group entries. Changes to `key.files` or `key.unique`
+can restore an older entry unless `fallback = false`. File patterns support
+one `*` in the filename and an optional `**/` before it.
+
+Blood saves after a pass, or also after a failure with `save = "always"`.
+Set `[cache] write = false` for read-only use or `local = false` to disable
+the store. A cache error warns without failing the job. Cache operations
+check their own `timeout_secs` (default 300) and cancellation between files.
+Copies run synchronously, so large files can delay other jobs and signals.
+Avoid concurrent writes to cached paths. Blood refuses symlinks during copies.
+
+The store keeps uncompressed copies per working directory under
+`$XDG_CACHE_HOME/goodflows-blood-v1` (default `~/.cache/goodflows-blood-v1`).
+It has no eviction or cross-checkout sharing. Keep credentials out of cached
+directories. Blood does not read Rust cache archives or contact a remote cache.
+
 ## Watch and replay a run
 
 `--output stream` labels live stdout and stderr by job, partition and step.
@@ -61,8 +104,8 @@ no Blood record. With neither record it reports `no_last_run` and exits 2.
 
 ## Compare with Rust
 
-Use `demo.toml` rather than this repo's CI config. The prototype reads a
-single config file and lacks config layers, caches and remote reporting.
+Use `demo.toml` rather than this repo's CI config. The prototype lacks
+environment profiles, remote reporting and production enforcement options.
 To run the same checks against Rust, pass `target/debug/goodflows` to
 `check_runner.py` after building the Rust CLI.
 

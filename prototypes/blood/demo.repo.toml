@@ -1,0 +1,21 @@
+[[workflows.ci.jobs]]
+name = "prepare"
+
+[[workflows.ci.jobs.caches]]
+name = "deps"
+paths = ["demo-deps"]
+key.files = ["package.lock"]
+
+[[workflows.ci.jobs.steps]]
+id = "install"
+condition = { expression = "!caches.deps.hit" }
+command = "mkdir -p demo-deps && cp package.lock demo-deps/installed.lock"
+
+[[workflows.ci.jobs.steps]]
+id = "verify"
+command = "cmp package.lock demo-deps/installed.lock"
+
+[[workflows.ci.jobs]]
+name = "checks"
+workflow = "default"
+depends_on = ["prepare"]

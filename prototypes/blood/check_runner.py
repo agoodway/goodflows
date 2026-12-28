@@ -1,7 +1,9 @@
 """Exercise a built CLI in disposable projects. Accepts the Blood or Rust binary."""
 
 import json
+import os
 from pathlib import Path
+import shutil
 import signal
 import subprocess
 import sys
@@ -30,14 +32,16 @@ def check(jobs, expected, *args, code=0, interrupt=None):
                 if proc.poll() is None:
                     proc.kill()
         assert proc.returncode == code, (proc.returncode, output)
-        event = json.loads(output.splitlines()[-1])
+        events = [json.loads(line) for line in output.splitlines()]
+        event = events[-1]
         if code == 2:
             assert event['type'] == 'error', event
         else:
             assert event['type'] == 'summary' and event['exit_code'] == code, event
             assert [row['status'] for row in event['results']] == expected, event
             last = subprocess.run([binary, 'last', '--json'], cwd=root, capture_output=True, text=True, timeout=3)
-            assert last.returncode == code and json.loads(last.stdout) == event, last
+            summaries = [e for e in events if e['type'] == 'summary']
+            assert last.returncode == code and [json.loads(line) for line in last.stdout.splitlines()] == summaries, last
         if interrupt or 'timed_out' in expected:
             time.sleep(0.5)
         assert not (root / 'escaped').exists(), 'a blocked or cancelled command ran'
@@ -259,5 +263,179 @@ command='echo ready >&2; until test -f ack; do sleep .01; done; echo done'
         assert proc.wait(timeout=3) == 0, events
         assert streams == {'stderr': 'ready\n', 'stdout': 'done\n'}, streams
         assert events == ['run_started', 'job_started', 'step_started', 'step_finished', 'job_finished', 'summary'], events
+
+# A call must not occupy the only slot. Two calls need independent identities.
+calls = check('''
+[[jobs]]
+name='one'
+workflow='suite'
+condition='true'
+[[jobs]]
+name='two'
+workflow='suite'
+depends_on=['one']
+[[jobs]]
+name='omit'
+workflow='suite'
+condition={expression='false'}
+[[jobs]]
+name='verify'
+depends_on=['two']
+command='test "$(cat seen)" = xx'
+[[workflows.suite.jobs]]
+name='inner'
+workflow='leaf'
+[[workflows.leaf.jobs]]
+name='write'
+command='printf x >> seen'
+''', ['passed', 'passed', 'skipped', 'passed'], '--parallelism=1')
+assert calls['max_in_flight'] == 1
+assert calls['results'][0]['child_run_id'] != calls['results'][1]['child_run_id']
+assert 'child_run_id' not in calls['results'][2]
+
+check('''
+[[jobs]]
+name='safe'
+command='touch escaped'
+[[workflows.unused.jobs]]
+name='cycle'
+condition='false'
+workflow='unused'
+''', [], code=2)
+
+child = check('''
+[[jobs]]
+name='call'
+workflow='child'
+[[jobs]]
+name='after'
+depends_on=['call']
+command='touch escaped'
+[[workflows.child.jobs]]
+name='failure'
+command='false'
+''', ['failed', 'skipped'], code=1)
+assert child['results'][0]['error'] == "workflow 'child' failed"
+
+stopped = check('''
+[[jobs]]
+name='call'
+workflow='child'
+[[jobs]]
+name='fail'
+command='until test -f started; do sleep .01; done; exit 1'
+timeout_secs=2
+[[workflows.child.jobs]]
+name='active'
+command='touch started; sleep .3'
+[[workflows.child.jobs]]
+name='pending'
+depends_on=['active']
+command='touch escaped'
+''', ['skipped', 'failed'], code=1)
+assert stopped['results'][0]['error'] == 'fail_fast: previous job failed'
+
+check('''
+[[jobs]]
+name='call'
+workflow='child'
+[[workflows.child.jobs]]
+name='running'
+command='touch ready; sleep .3; touch escaped'
+''', ['cancelled'], interrupt=signal.SIGTERM, code=143)
+
+with TemporaryDirectory() as tmp:
+    root = Path(tmp) / 'checkout'
+    root.mkdir()
+    env = dict(os.environ, CI='false', GITHUB_ACTIONS='false', XDG_CACHE_HOME=str(Path(tmp) / 'cache'))
+
+    def run(*args, code=0):
+        proc = subprocess.run([binary, 'run', '--json', '--config', 'ci.toml', *args],
+                              env=env, cwd=root, capture_output=True, text=True, timeout=6)
+        assert proc.returncode == code, proc
+        return [json.loads(line) for line in proc.stdout.splitlines()]
+
+    (root / 'ci.toml').write_text('''
+[settings.env]
+KEEP='base'
+MODE='base'
+[[jobs]]
+name='build'
+command='echo base > ran'
+[[workflows.pack.jobs]]
+name='compile'
+outputs={hit='caches.deps.hit'}
+[[workflows.pack.jobs.caches]]
+name='deps'
+paths=['deps']
+key.files=['**/mix.lock']
+key.values=['env.MODE']
+[[workflows.pack.jobs.steps]]
+id='install'
+condition={expression='!caches.deps.hit'}
+command='mkdir -p deps; cat mix.lock > deps/built; echo install >> installs'
+[[workflows.pack.jobs.steps]]
+id='check'
+command='cmp mix.lock deps/built && echo "$KEEP:$MODE" > ran'
+''')
+    (root / 'ci.repo.toml').write_text('''
+[settings.env]
+MODE='repo'
+[[jobs]]
+name='build'
+workflow='pack'
+[[jobs]]
+name='after'
+depends_on=['build']
+command='test -f ran'
+''')
+    (root / 'ci.local.toml').write_text("[settings.env]\nMODE='local'\n")
+    (root / 'mix.lock').write_text('v1')
+    assert run('--reject-overrides', code=2)[-1]['code'] == 'overrides_rejected'
+    assert not (root / 'ran').exists()
+    assert run('--base-only')[-1]['execution']['config_mode'] == 'base_only'
+    assert (root / 'ran').read_text() == 'base\n'
+
+    def cached(expected, tier):
+        events = run()
+        child, parent = [e for e in events if e['type'] == 'summary']
+        assert child['run_id'] == parent['results'][0]['child_run_id']
+        assert child['parent_run_id'] == parent['run_id'] and child['caller_job'] == 'build'
+        assert [r['name'] for r in parent['results']] == ['build', 'after']
+        report = child['results'][0]['caches'][0]
+        assert (report['result'], report['tier']) == (expected, tier), events
+        assert child['results'][0]['outputs']['hit'] == (expected == 'exact')
+        assert any(e['type'] == 'cache_restored' and e['result'] == expected for e in events)
+        return parent['execution']['config_layers']
+
+    assert cached('miss', None)['local'] == 'applied'
+    assert (root / 'ran').read_text() == 'base:local\n'
+    cached('exact', 'workdir')
+    shutil.rmtree(root / 'deps')
+    cached('exact', 'local')
+    assert (root / 'installs').read_text() == 'install\n'
+    shutil.rmtree(root / 'deps')
+    (root / 'mix.lock').write_text('v2')
+    cached('fallback', 'local')
+    assert (root / 'deps/built').read_text() == 'v2'
+    shutil.rmtree(root / 'deps')
+    env['CI'] = 'true'
+    assert cached('miss', None)['local'] == 'skipped_ci'
+    assert (root / 'ran').read_text() == 'base:repo\n'
+
+    shutil.rmtree(root / 'deps')
+    (root / 'ci.repo.toml').write_text('''
+[cache]
+write=false
+[[jobs]]
+name='build'
+command='mkdir deps; echo data > deps/value'
+[[jobs.caches]]
+name='readonly'
+paths=['deps']
+''')
+    assert any(e['type'] == 'cache_save_skipped' and e['reason'] == 'read_only' for e in run())
+    shutil.rmtree(root / 'deps')
+    assert any(e['type'] == 'cache_restored' and e['result'] == 'miss' for e in run())
 
 print(f'{binary}: runner checks passed')

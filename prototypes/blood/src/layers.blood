@@ -1,0 +1,131 @@
+namespace goodflows
+
+priv struct Layers { root: toml.Value, states: std.json.Value }
+
+priv fn local_in_ci() -> bool needs { std.sys.Env } {
+    // A non-UTF-8 CI value is still set.
+    let ci = (std.sys.Env.var_strict("CI") ?? return true) ?? ""
+    (!ci.is_empty() && ci != "0" && std.text.ascii_lower_str(ci) != "false") || (std.sys.Env.var("GITHUB_ACTIONS") ?? "") == "true"
+}
+
+priv fn load_layers(full: str, mode: str) -> Layers needs { std.sys.Fs, std.sys.Env } fails { Invalid } {
+    let name = std.path.file_name(full) ?? ""
+    let stem = if name.len() > 5 && name.ends_with(".toml") { name[0..name.len()-5].clone() } else { name.clone() }
+    let dir = std.path.parent(full) ?? "."
+    let root = read_layer(full, name)?
+    let states = std.json.object()
+    states.push("base", .Str("applied"))
+    for role in ["repo", "local"] {
+        let file = "$stem.$role.toml"
+        let path = std.path.join(dir, file)
+        let state = if mode == "base_only" { "skipped_base_only" }
+        else if !(std.sys.Fs.exists(path) ?? true) { "absent" }
+        else if role == "local" && local_in_ci() { "skipped_ci" }
+        else if mode == "reject_overrides" {
+            fail Invalid { code: "overrides_rejected", message: "--reject-overrides: the $role layer $file would apply" }
+        } else {
+            let layer = read_layer(path, file)?
+            root = merge_layer(root, layer, "root")
+            "applied"
+        }
+        states.push(role, .Str(state))
+    }
+    Layers { root: move root, states: states.finish() }
+}
+
+priv fn read_layer(path: str, file: str) -> toml.Value needs { std.sys.Fs } fails { Invalid } {
+    let source = std.sys.Fs.read_text(path) ?? fail Invalid { code: "missing_config", message: "cannot read $file" }
+    try {
+        let table = toml.parse(source)?
+        check_layer(table, "root", "")?
+        move table
+    } catch {
+        toml.Error { line, col, msg, .. } => fail Invalid { message: "$file:$line:$col: $msg" },
+        Invalid { message, .. } => fail Invalid { message: "$file: $message" },
+    }
+}
+
+// Check types before an override can hide a malformed field. Required fields,
+// exclusive choices and references belong to the merged workflow planner.
+priv fn check_layer(table: toml.Value, kind: str, prefix: str) fails { Invalid } {
+    let .Table(entries) = table else { fail Invalid { message: "expected a table at $prefix" } }
+    for entry in entries {
+        let key = entry.key
+        let path = "$prefix$key"
+        let value = entry.value
+        let expected = match (kind, key) {
+            ("root", "workflows") => "workflows",
+            ("workflows", _) => "workflow",
+            ("root" | "workflow", "settings" | "jobs" | "cache") => key.clone(),
+            ("settings", "parallelism") | ("jobs" | "caches", "timeout_secs") | ("partitions", "count") => "integer",
+            ("settings", "fail_fast") | ("cache", "local" | "write") | ("caches", "fallback") => "boolean",
+            ("jobs", "steps" | "caches" | "partitions") | ("jobs" | "steps", "condition") | ("caches", "key") => key.clone(),
+            ("settings" | "jobs" | "steps", "env") | ("jobs", "outputs") => "strings",
+            ("jobs", "depends_on") | ("caches", "paths") | ("key", "files" | "values" | "unique") => "list",
+            ("strings", _) | ("settings", "workdir") | ("jobs", "name" | "workflow") | ("jobs" | "steps", "command") |
+            ("steps", "id") | ("partitions", "strategy") | ("condition", "shell" | "expression") | ("caches", "name" | "save") => "string",
+            _ => fail Invalid { message: "Blood runner does not support '$path'" },
+        }
+        match (expected, value) {
+            ("string" | "condition", .Str(_)) | ("integer" | "partitions", .Int(_)) | ("boolean", .Bool(_)) => {},
+            ("list", .Array(items)) => {
+                for item in items {
+                    let .Str(_) = item else { fail Invalid { message: "$path must contain strings" } }
+                }
+            },
+            ("jobs" | "steps" | "caches", .Array(items)) => {
+                let names = Set.new<str>()
+                for i in 0..items.len() {
+                    if expected == "jobs" {
+                        let .Some(name) = items[i].get_str("name") else { fail Invalid { message: "$path entry ${i+1} has no name" } }
+                        if !names.insert(name.clone()) { fail Invalid { message: "$path entry ${i+1} repeats job name '$name'" } }
+                    }
+                    check_layer(items[i], expected, "$path.")?
+                }
+            },
+            ("integer" | "boolean" | "string" | "list" | "jobs" | "steps" | "caches", _) => fail Invalid { message: "invalid type for $path: expected $expected" },
+            _ => check_layer(value, expected, "$path.")?,
+        }
+    }
+}
+
+priv fn merge_layer(base: toml.Value, over: toml.Value, kind: str) -> toml.Value {
+    let .Table(before) = base else { return over.clone() }
+    let .Table(after) = over else { return over.clone() }
+    let replaces_action = kind == "job" && (over.get("command").is_some() || over.get("workflow").is_some() || over.get("steps").is_some())
+    let entries = Vec.new<toml.Entry>()
+    for entry in before {
+        let key = entry.key
+        let .Some(next) = over.get(key) else {
+            if replaces_action && (key == "command" || key == "steps" || key == "workflow") { continue }
+            entries.push(entry.clone())
+            continue
+        }
+        let value = if (kind == "root" || kind == "workflow") && key == "jobs" {
+            merge_layer_jobs(entry.value, next)
+        } else if kind == "job" && key == "condition" { next.clone() }
+        else {
+            let child = if kind == "workflows" { "workflow" } else { key.clone() }
+            merge_layer(entry.value, next, child)
+        }
+        entries.push(toml.Entry { key: key.clone(), value: move value })
+    }
+    for entry in after {
+        if base.get(entry.key).is_none() { entries.push(entry.clone()) }
+    }
+    .Table(move entries)
+}
+
+priv fn merge_layer_jobs(base: toml.Value, over: toml.Value) -> toml.Value {
+    let .Array(before) = base else { return over.clone() }
+    let .Array(after) = over else { return over.clone() }
+    let jobs = before.clone()
+    let indices = Map.new<str, u64>()
+    for i in 0..before.len() { indices.insert(before[i].get_str("name") ?? "", i) }
+    for job in after {
+        if indices.lookup(job.get_str("name") ?? "") is .Some(i) {
+            jobs[i] = merge_layer(before[i], job, "job")
+        } else { jobs.push(job.clone()) }
+    }
+    .Array(move jobs)
+}

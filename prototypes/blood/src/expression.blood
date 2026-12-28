@@ -3,22 +3,18 @@ namespace goodflows
 @derive(Copy)
 priv struct ExprParser {
     src: [u8], at: u64, validating: bool = false,
-    env: view Map<str, str>, steps: view Map<str, std.json.Value>, needs: view Map<str, std.json.Value>
+    env: view Map<str, str>, steps: view Map<str, std.json.Value>, needs: view Map<str, std.json.Value>, hits: view Map<str, bool>
 }
 
-priv fn check_expression(source: str, steps: Map<str, std.json.Value>, needs_outputs: Map<str, std.json.Value>) fails { Invalid } {
+priv fn check_expression(source: str, steps: Map<str, std.json.Value>, needs_outputs: Map<str, std.json.Value>, hits: Map<str, bool>) fails { Invalid } {
     let env = Map.new<str, str>()
-    let p = ExprParser { src: source, at: 0, env, steps, needs: needs_outputs, validating: true }
+    let p = ExprParser { src: source, at: 0, env, steps, needs: needs_outputs, hits, validating: true }
     let _ = p.parse_condition(false)?
 }
 
-priv fn evaluate_scalar(source: str, env: Map<str, str>, steps: Map<str, std.json.Value>, needs_outputs: Map<str, std.json.Value>) -> std.json.Value fails { Invalid } {
-    let p = ExprParser { src: source, at: 0, env, steps, needs: needs_outputs }
+priv fn evaluate_scalar(source: str, env: Map<str, str>, steps: Map<str, std.json.Value>, needs_outputs: Map<str, std.json.Value>, hits: Map<str, bool>) -> std.json.Value fails { Invalid } {
+    let p = ExprParser { src: source, at: 0, env, steps, needs: needs_outputs, hits }
     p.parse_condition(true)?
-}
-
-priv fn evaluate_condition(source: str, env: Map<str, str>, steps: Map<str, std.json.Value>, needs_outputs: Map<str, std.json.Value>) -> bool fails { Invalid } {
-    expr_bool(evaluate_scalar(source, env, steps, needs_outputs)?)?
 }
 
 priv fn expr_bool(v: std.json.Value) -> bool fails { Invalid } {
@@ -148,10 +144,15 @@ priv fn ExprParser.atom(mut p: ExprParser, active: bool) -> std.json.Value fails
     let root = p.name()?
     match root {
         "true" => return .Bool(true), "false" => return .Bool(false), "null" => return .Null,
-        "env" | "steps" | "needs" => (),
+        "env" | "steps" | "needs" | "caches" => (),
         _ => fail Invalid { message: "unknown expression namespace or literal" },
     }
     let id = p.component()?
+    if root == "caches" {
+        if p.component()? != "hit" { fail Invalid { message: "expected caches.NAME.hit" } }
+        let .Some(hit) = p.hits.lookup(id) else { fail Invalid { message: "cache '$id' unavailable here" } }
+        return .Bool(hit)
+    }
     if root == "env" {
         if active {
             if p.env.lookup(id) is .Some(s) { return .Str(s) }
