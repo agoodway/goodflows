@@ -1,0 +1,191 @@
+namespace goodflows
+
+priv struct Running {
+    index: u64,
+    child: std.sys.IoChild,
+    start: u64,
+    stdout: std.bytes.Bytes,
+    stderr: std.bytes.Bytes,
+}
+
+@derive(std.Json)
+priv struct JobResult {
+    name: str,
+    command: str,
+    status: str = "pending",
+    started: bool = false,
+    duration_ms: Option<u64> = .None,
+    exit_code: Option<u8> = .None,
+    error: Option<str> = .None,
+    stdout_tail: str = "",
+    stderr_tail: str = "",
+}
+
+priv fn start_job(job: Job, dir: str, env: Vec<str>) -> std.sys.IoChild needs { std.sys.Process } fails { std.sys.IoError } {
+    let cmd = std.sys.command("sh")
+    std.sys.arg(mut cmd, "-c")
+    std.sys.arg(mut cmd, job.command)
+    std.sys.in_dir(mut cmd, dir)
+    cmd.env = .Some(env.clone())
+    std.sys.spawn_io(cmd, std.sys.SpawnOptions {
+        stdin: .Null, stdout: .Capture, stderr: .Capture, own_group: true, reset_sigpipe: true,
+    })?
+}
+
+// Bound both memory and work per turn, even if a job writes continuously.
+priv fn drain(mut task: Running) -> bool {
+    let busy = false
+    for _ in 0..8 {
+        let a = task.child.read_stdout_within(mut task.stdout, 0) ?? 0
+        let b = task.child.read_stderr_within(mut task.stderr, 0) ?? 0
+        if a == 0 && b == 0 { break }
+        busy = true
+        if task.stdout.len() > 8192 { task.stdout.consume(task.stdout.len() - 8192) }
+        if task.stderr.len() > 8192 { task.stderr.consume(task.stderr.len() - 8192) }
+    }
+    busy
+}
+
+priv fn poll_job(mut task: Running, mut result: JobResult, timeout: u64, cancelled: bool) -> bool needs { std.sys.Clock } {
+    let busy = drain(mut task)
+    let elapsed = std.sys.Clock.now() - task.start
+    if cancelled {
+        result.status = "cancelled"
+        result.error = .Some("cancelled by signal")
+    } else if timeout > 0 && elapsed / 1000000000 >= timeout {
+        result.status = "timed_out"
+        result.error = .Some("timed out after ${timeout}s")
+    } else {
+        let exit = task.child.try_wait() ?? Option.Some(std.sys.Exit.Unknown)
+        let .Some(status) = exit else { return busy }
+        let _ = drain(mut task)
+        result.status = "failed"
+        match status {
+            .Code(code) => {
+                result.exit_code = .Some(code)
+                if code == 0 { result.status = "passed" }
+                else { result.error = .Some("exited with $code") }
+            },
+            .Signal(n) => { result.error = .Some("killed by signal $n") },
+            .Unknown => { result.error = .Some("could not read exit status") },
+        }
+    }
+    result.duration_ms = .Some(elapsed / 1000000)
+    true
+}
+
+priv fn schedule(plan: Plan, dir: str, watcher: std.sys.SignalWatcher, mut results: Vec<JobResult>) -> (u8, u64) needs { std.sys.Clock, std.sys.Signals, std.sys.Process, std.sys.Env } {
+    let env = Vec.new<str>()
+    for pair in std.sys.Env.vars() {
+        if !pair.0.starts_with("GOODFLOWS_") { env.push("${pair.0}=${pair.1}") }
+    }
+    let active = Vec.new<Running>()
+    let peak: u64 = 0
+    let signal: u8 = 0
+    let failed = false
+    let remaining = plan.jobs.len()
+    let pause: u64 = 0
+    loop {
+        if remaining == 0 {
+            for task in move active { task.child.abort() }
+            break
+        }
+        let received = std.sys.Signals.wait(watcher, .Some(pause)) ?? Option.Some(std.sys.Signal.Term)
+        if received is .Some(sig) { signal = if sig is .Int { 130 } else { 143 } }
+        let busy = false
+        let running = Vec.new<Running>()
+        for task in move active {
+            let i = task.index
+            if poll_job(mut task, mut results[i], plan.jobs[i].timeout, signal != 0) { busy = true }
+            if results[i].status == "running" { running.push(move task); continue }
+            // Abort closes the pipes, kills remaining group members and reaps the leader.
+            task.child.abort()
+            if results[i].status != "passed" {
+                failed = true
+                results[i].stdout_tail = task.stdout.into_str_lossy()
+                results[i].stderr_tail = task.stderr.into_str_lossy()
+            }
+            remaining = remaining - 1
+        }
+        active = move running
+        for i in 0..plan.jobs.len() {
+            if results[i].status != "pending" { continue }
+            let job = plan.jobs[i]
+            let waiting = false
+            let blocked = false
+            for dep in job.deps {
+                let status = results[dep].status
+                if status == "pending" || status == "running" { waiting = true }
+                else if status != "passed" { blocked = true }
+            }
+            if signal != 0 {
+                results[i].status = "cancelled"
+                results[i].error = .Some("cancelled by signal")
+            } else if failed && plan.fail_fast {
+                results[i].status = "skipped"
+                results[i].error = .Some("fail_fast: previous job failed")
+            } else if blocked {
+                results[i].status = "skipped"
+                results[i].error = .Some("dependency did not pass")
+            } else {
+                if waiting || active.len() >= plan.limit { continue }
+                if (std.sys.Signals.try_recv(watcher) ?? Option.Some(std.sys.Signal.Term)) is .Some(sig) {
+                    signal = if sig is .Int { 130 } else { 143 }
+                    break
+                }
+                let start = std.sys.Clock.now()
+                let launched = try start_job(job, dir, env)
+                if move launched is .Ok(child) {
+                    active.push(Running { index: i, child, start, stdout: std.bytes.Bytes.new(), stderr: std.bytes.Bytes.new() })
+                    peak = std.num.max(peak, active.len())
+                    results[i].status = "running"
+                    results[i].started = true
+                    continue
+                }
+                failed = true
+                results[i].status = "failed"
+                results[i].error = .Some("could not start command")
+            }
+            remaining = remaining - 1
+            busy = true
+        }
+        pause = if busy || signal != 0 { 0 } else { 5000000 }
+    }
+    let code: u8 = if signal != 0 { signal } else if failed { 1 } else { 0 }
+    (code, peak)
+}
+
+priv fn execute(plan: Plan, workflow: str, dir: str, json: bool) -> u8 needs { std.sys.Stdio, std.sys.Process, std.sys.Clock, std.sys.Signals, std.sys.Env } fails { std.sys.IoError } {
+    let results = Vec.new<JobResult>()
+    for job in plan.jobs { results.push(JobResult { name: job.name.clone(), command: job.command.clone() }) }
+    let start = std.sys.Clock.now()
+    let watcher = std.sys.Signals.open([.Int, .Term])?
+    let (code, peak) = schedule(plan, dir, watcher, mut results)
+    watcher.close()?
+    let interrupted = code >= 128
+    let outcome = if interrupted { "cancelled" } else if code == 0 { "passed" } else { "failed" }
+    let event = Map.new<str, std.json.Value>()
+    event.insert("type", .Str("summary"))
+    event.insert("outcome", .Str(outcome))
+    event.insert("success", .Bool(code == 0))
+    event.insert("exit_code", std.json.Value.from_u64(code.to_u64()))
+    event.insert("duration_ms", std.json.Value.from_u64((std.sys.Clock.now() - start) / 1000000))
+    event.insert("parallelism", std.json.Value.from_u64(plan.limit))
+    event.insert("max_in_flight", std.json.Value.from_u64(peak))
+    for status in ["passed", "failed", "timed_out", "cancelled", "skipped"] {
+        let count: u64 = 0
+        for row in results { if row.status == status { count = count + 1 } }
+        event.insert(status.clone(), std.json.Value.from_u64(count))
+    }
+    let rows = std.json.Value.parse(std.json.encode(results)) ?? return error(json, "internal", "cannot encode results", "")?
+    if json {
+        event.insert("schema_version", std.json.Value.from_u64(1))
+        event.insert("workflow", .Str(workflow.clone()))
+        event.insert("results", move rows)
+        std.sys.Stdio.write_out("${std.json.encode(event)}\n")?
+    } else {
+        let summary = Summary { workflow: workflow.clone(), environment: .None, invocation: .None, interrupted, event }
+        std.sys.Stdio.write_out(report(summary, rows, ""))?
+    }
+    code
+}

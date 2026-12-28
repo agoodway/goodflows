@@ -1,0 +1,83 @@
+namespace goodflows
+
+priv struct Invalid { message: str }
+priv struct Job { name: str, command: str, deps: Vec<u64>, timeout: u64 }
+priv struct Plan { jobs: Vec<Job>, limit: u64, fail_fast: bool }
+
+priv fn check_keys(table: toml.Value, allowed: Vec<str>) fails { Invalid } {
+    let .Table(entries) = table else { fail Invalid { message: "expected a TOML table" } }
+    for entry in entries {
+        if !allowed.contains(entry.key) { fail Invalid { message: "Blood runner does not support '${entry.key}'" } }
+    }
+}
+
+priv fn plan_workflow(source: str, workflow: str, limit: u64, keep_going: bool) -> Plan fails { Invalid, toml.Error } {
+    let root = toml.parse(source)?
+    check_keys(root, ["settings", "jobs", "workflows"])?
+    let named = root.get_table("workflows") ?? toml.Value.Table([])
+    let selected = if workflow == "default" && root.get("jobs").is_some() {
+        if named.get("default").is_some() { fail Invalid { message: "duplicate default workflow" } }
+        root.clone()
+    } else {
+        let .Some(w) = named.get_table(workflow) else { fail Invalid { message: "unknown workflow '$workflow'" } }
+        check_keys(w, ["settings", "jobs"])?
+        w
+    }
+    let parallelism: u64 = 4
+    let fail_fast = true
+    for table in [root.get("settings"), selected.get("settings")] {
+        let .Some(settings) = table else { continue }
+        check_keys(settings, ["parallelism", "fail_fast"])?
+        if settings.get("parallelism") is .Some(value) {
+            let .Int(n) = value else { fail Invalid { message: "parallelism must be an integer" } }
+            if n <= 0 { fail Invalid { message: "parallelism must be positive" } }
+            parallelism = n.to_u64()
+        }
+        if settings.get("fail_fast") is .Some(value) {
+            let .Bool(flag) = value else { fail Invalid { message: "fail_fast must be a boolean" } }
+            fail_fast = flag
+        }
+    }
+    let rows = selected.get_array("jobs") ?? []
+    if rows.is_empty() { fail Invalid { message: "workflow '$workflow' needs jobs" } }
+    let names = Map.new<str, u64>()
+    let jobs = Vec.new<Job>()
+    for row in rows {
+        check_keys(row, ["name", "command", "depends_on", "timeout_secs"])?
+        let name = row.get_str("name") ?? ""
+        let command = row.get_str("command") ?? ""
+        if name.trim().is_empty() || command.trim().is_empty() { fail Invalid { message: "each job needs a name and command" } }
+        if names.contains(name) { fail Invalid { message: "duplicate job '$name'" } }
+        names.insert(name.clone(), jobs.len())
+        let timeout: u64 = 0
+        if row.get("timeout_secs") is .Some(value) {
+            let .Int(seconds) = value else { fail Invalid { message: "timeout_secs must be an integer" } }
+            if seconds <= 0 { fail Invalid { message: "timeout_secs must be positive" } }
+            timeout = seconds.to_u64()
+        }
+        jobs.push(Job { name, command, deps: [], timeout })
+    }
+    for i in 0..rows.len() {
+        let .Some(value) = rows[i].get("depends_on") else { continue }
+        let .Array(deps) = value else { fail Invalid { message: "depends_on must be an array" } }
+        for dep in deps {
+            let .Str(name) = dep else { fail Invalid { message: "expected a dependency name" } }
+            let .Some(index) = names.lookup(name) else { fail Invalid { message: "unknown dependency '$name'" } }
+            jobs[i].deps.push(index)
+        }
+    }
+    // Check the entire graph before running even an unrelated command.
+    let ready = Set.new<u64>()
+    loop {
+        let before = ready.len()
+        for i in 0..jobs.len() {
+            let blocked = for dep in jobs[i].deps {
+                if !ready.contains(dep) { break true }
+            } else { false }
+            if !blocked { let _ = ready.insert(i) }
+        }
+        if ready.len() == jobs.len() { break }
+        if ready.len() == before { fail Invalid { message: "dependency cycle in '$workflow'" } }
+    }
+    Plan { jobs, limit: if limit > 0 { limit } else { parallelism }, fail_fast: fail_fast && !keep_going }
+}

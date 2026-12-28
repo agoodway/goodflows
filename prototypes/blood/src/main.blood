@@ -144,10 +144,13 @@ priv fn error(json: bool, code: str, message: str, hint: str) -> u8 needs { std.
     2
 }
 
-priv fn run(args: Vec<str>) -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sys.FsSys } fails { std.sys.IoError } {
-    let usage = "Usage: goodflows last [--json] [--config PATH]"
+priv fn run(args: Vec<str>) -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sys.FsSys, std.sys.Process, std.sys.Clock, std.sys.Signals, std.sys.Env } fails { std.sys.IoError } {
+    let usage = "Usage: goodflows last [--json] [--config PATH]\n       goodflows run [WORKFLOW] [--parallelism N] [--no-fail-fast] [--json] [--config PATH]"
     let json = args.contains("--json")
-    let last = false
+    let action = ""
+    let workflow = ""
+    let limit: u64 = 0
+    let keep_going = false
     let config = ""
     let i: u64 = 0
     loop {
@@ -156,7 +159,18 @@ priv fn run(args: Vec<str>) -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sys.FsS
         i = i + 1
         if arg == "--help" || arg == "-h" { std.sys.Stdio.write_out("$usage\n")?; return 0 }
         if arg == "--json" { continue }
-        if arg == "last" && !last { last = true; continue }
+        if action.is_empty() && (arg == "last" || arg == "run") { action = arg.clone(); continue }
+        if arg == "--no-fail-fast" { keep_going = true; continue }
+        if arg == "--parallelism" || arg.starts_with("--parallelism=") {
+            let value = if arg == "--parallelism" {
+                if i == args.len() { return error(json, "usage", usage, "")? }
+                i = i + 1
+                args[i - 1].clone()
+            } else { arg[14..arg.len()].clone() }
+            limit = std.num.parse_u64(value) ?? 0
+            if limit == 0 { return error(json, "usage", "parallelism must be positive", "")? }
+            continue
+        }
         if arg == "--config" && i < args.len() && config.is_empty() {
             config = args[i].clone()
             i = i + 1
@@ -166,9 +180,10 @@ priv fn run(args: Vec<str>) -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sys.FsS
             config = arg[9..arg.len()].clone()
             continue
         }
+        if action == "run" && workflow.is_empty() && !arg.starts_with("-") { workflow = arg.clone(); continue }
         return error(json, "usage", usage, "")?
     }
-    if !last { return error(json, "usage", usage, "")? }
+    if action.is_empty() || (action == "last" && (limit != 0 || keep_going)) { return error(json, "usage", usage, "")? }
     if config.is_empty() {
         if std.sys.Fs.exists("goodflows.toml")? { config = "goodflows.toml" }
         else if std.sys.Fs.exists(".goodflows.toml")? { config = ".goodflows.toml" }
@@ -177,6 +192,15 @@ priv fn run(args: Vec<str>) -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sys.FsS
     if !std.sys.Fs.exists(config)? { return error(json, "missing_config", "cannot read $config", "")? }
     let full = std.path.normalize(std.path.join(std.sys.cwd()?, config))
     let dir = std.path.parent(full) ?? "."
+    if action == "run" {
+        if workflow.is_empty() { workflow = "default" }
+        let source = std.sys.Fs.read_text(full) ?? return error(json, "invalid_config", "cannot read $config", "")?
+        let plan = try { plan_workflow(source, workflow, limit, keep_going)? } catch {
+            toml.Error { line, col, msg, .. } => return error(json, "invalid_config", "$config:$line:$col: $msg", "")?,
+            Invalid { message } => return error(json, "invalid_config", message, "")?,
+        }
+        return execute(plan, workflow, dir, json)?
+    }
     let name = std.path.file_name(full) ?? ""
     let path = std.path.join(dir, ".goodflows/last/$name.json")
     if !std.sys.Fs.exists(path)? {

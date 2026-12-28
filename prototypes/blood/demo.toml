@@ -1,0 +1,17 @@
+[settings]
+parallelism = 2
+
+[[jobs]]
+name = "first"
+command = "sleep 0.2"
+timeout_secs = 2
+
+[[jobs]]
+name = "second"
+command = "sleep 0.3"
+timeout_secs = 2
+
+[[jobs]]
+name = "join"
+command = "true"
+depends_on = ["first", "second"]

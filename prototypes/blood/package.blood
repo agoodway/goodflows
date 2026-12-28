@@ -1,5 +1,6 @@
 Package {
     name: "goodflows"
     entry: "goodflows.main"
+    deps: [Dep { name: "toml", source: .Blood }]
     ffi: Ffi { symbols: ["getcwd"] }
 }
