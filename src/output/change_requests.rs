@@ -23,6 +23,7 @@ fn change_approval_hint(reason: &Value) -> &'static str {
         Some("content_differs") => ": this file is not, byte for byte, the qa-scenarios.md of the linked change's approved version; upload that file, or push the change and approve it again by moving it to ready_for_agent with goodflows change move",
         Some("no_approved_change_version") => ": the linked change has no approved version; approve it by moving it to ready_for_agent with goodflows change move, then upload again",
         Some("digest_rejected") => ": this set's digest was rejected; upload a revised set",
+        Some("server_unsupported") => ": this server cannot record a change's approval of a set; the set still needs approval with goodflows cr scenarios approve",
         Some("approver_forbidden") => ": scenarios.approver no longer allows the person who approved the change, or their key is revoked or expired; approve the set with goodflows cr scenarios approve",
         _ => ": the set still needs approval; approve it with goodflows cr scenarios approve, or fix the cause and upload again",
     }

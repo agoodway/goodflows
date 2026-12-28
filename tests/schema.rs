@@ -720,6 +720,8 @@ fn the_agent_guide_documents_the_board_and_its_commands() {
         "`change_approval`",
         "`recorded` false",
         "`goodflows cr scenarios approve`",
+        "`server_unsupported`",
+        "answers `400` or `422` to an upload that carried `approval`",
         "`cr open --change <id>` needs the change in `ready_for_agent` or later",
     ] {
         assert!(section.contains(part), "{part}: {section}");

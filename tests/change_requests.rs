@@ -1578,6 +1578,248 @@ fn an_intent_upload_to_a_linked_change_request_asks_for_the_change_approval() {
     );
 }
 
+fn approval_server(with: u16, without: u16) -> Mock {
+    Mock::start(move |r, _| {
+        let path = r
+            .path
+            .strip_prefix("/api/v1/projects/goodcases/change-requests")
+            .unwrap();
+        match (r.method.as_str(), path.split('?').next().unwrap()) {
+            ("GET", "") if path.contains("state=draft") => {
+                ok(json!({"data": [cr(7, "draft", Some("add-login"))], "next_cursor": null}))
+            }
+            ("GET", "") => ok(json!({"data": [], "next_cursor": null})),
+            ("GET", "/8") => ok(json!({"data": full(cr(8, "draft", None), Value::Null)})),
+            ("POST", "/7/scenario-sets") | ("POST", "/8/scenario-sets") => {
+                let body = r.json();
+                let carried = body.get("approval").is_some();
+                let status = if carried { with } else { without };
+                if status < 300 {
+                    let content = body["content"].as_str().unwrap();
+                    Reply::Status(
+                        status,
+                        vec![],
+                        json!({"data": {"version": 3, "digest": sha256(content.as_bytes()),
+                            "source": "intent"}})
+                        .to_string(),
+                    )
+                } else {
+                    let field = if carried { "approval" } else { "content" };
+                    Reply::Status(
+                        status,
+                        vec![],
+                        json!({"errors": {field: [format!("refused {status}")]}}).to_string(),
+                    )
+                }
+            }
+            _ => Reply::Status(404, vec![], String::new()),
+        }
+    })
+}
+
+fn uploads(mock: &Mock) -> Vec<Value> {
+    mock.requests()
+        .iter()
+        .filter(|r| r.method == "POST")
+        .map(Request::json)
+        .collect()
+}
+
+/// QA scenario 1: a server that refuses `approval` with 422 or 400 gets
+/// the same upload once more without it, and the upload reports the change
+/// approval as not recorded with reason server_unsupported.
+#[test]
+fn an_intent_upload_refused_for_approval_goes_again_without_it() {
+    let p = checkout();
+    std::fs::write(p.dir.join("qa.md"), SET).unwrap();
+
+    let mock = approval_server(422, 201);
+    let output = run(&p, &mock, &["cr", "scenarios", "upload", "qa.md", "--json"]);
+    success(&output);
+    let sent = uploads(&mock);
+    assert_eq!(sent.len(), 2);
+    assert_eq!(sent[0]["approval"], "change");
+    assert_eq!(sent[1].get("approval"), None);
+    assert_eq!(sent[1]["content"].as_str().unwrap(), SET, "byte for byte");
+    assert_eq!(sent[0]["content"], sent[1]["content"]);
+    assert_eq!(sent[0]["sections"], sent[1]["sections"]);
+    let paths: Vec<_> = mock
+        .requests()
+        .into_iter()
+        .filter(|r| r.method == "POST")
+        .map(|r| r.path)
+        .collect();
+    assert_eq!(
+        paths,
+        ["/api/v1/projects/goodcases/change-requests/7/scenario-sets"; 2]
+    );
+    let event = last_event(&output);
+    assert_eq!(
+        event["change_approval"],
+        json!({"recorded": false, "reason": "server_unsupported"})
+    );
+    assert_eq!(event["version"], 3);
+    assert_eq!(event["duplicate"], false);
+    assert!(stderr(&output).is_empty(), "{}", stderr(&output));
+
+    let mock = approval_server(400, 201);
+    let text = run(&p, &mock, &["cr", "scenarios", "upload", "qa.md"]);
+    success(&text);
+    assert_eq!(uploads(&mock).len(), 2);
+    let shown = stdout(&text);
+    let lines: Vec<_> = shown.lines().collect();
+    assert_eq!(lines.len(), 2, "{shown}");
+    assert_eq!(
+        lines[0],
+        format!(
+            "Uploaded intent set of change request #7 as version 3 (digest {})",
+            sha256(SET.as_bytes())
+        )
+    );
+    assert!(lines[1].contains("server_unsupported"), "{shown}");
+    assert!(
+        lines[1].contains("goodflows cr scenarios approve"),
+        "{shown}"
+    );
+    assert!(
+        lines[1].contains("this server cannot record a change's approval of a set"),
+        "{shown}"
+    );
+    assert!(
+        !lines[1].contains("fix the cause and upload again"),
+        "{shown}"
+    );
+}
+
+/// QA scenario 2 (D3): a server that accepts `approval` is not asked again,
+/// and its own answer, or none, is what the upload reports.
+#[test]
+fn an_accepted_intent_upload_reports_the_server_change_approval_answer() {
+    let p = checkout();
+    std::fs::write(p.dir.join("qa.md"), SET).unwrap();
+    let digest = sha256(SET.as_bytes());
+    for answer in [
+        Some(json!({"recorded": false, "reason": "content_differs"})),
+        Some(Value::Null),
+        None,
+    ] {
+        let mut reply = json!({"data": {"version": 2, "digest": digest, "source": "intent"}});
+        if let Some(answer) = &answer {
+            reply["data"]["change_approval"] = answer.clone();
+        }
+        let answer = answer.unwrap_or(Value::Null);
+        let mock = Mock::start(move |r, _| match r.method.as_str() {
+            "GET" => ok(json!({"data": full(cr(7, "draft", Some("add-login")), Value::Null)})),
+            _ => created(reply.clone()),
+        });
+        let output = run(
+            &p,
+            &mock,
+            &["cr", "scenarios", "upload", "qa.md", "-n", "7", "--json"],
+        );
+        success(&output);
+        assert_eq!(uploads(&mock).len(), 1, "{answer}");
+        let event = last_event(&output);
+        assert_eq!(event.get("change_approval"), Some(&answer), "{event}");
+        assert!(!stdout(&output).contains("server_unsupported"));
+    }
+}
+
+/// QA scenario 3: a refusal other than 400 or 422 is not retried, a failed
+/// retry is the command's error, and an upload without `approval` is never
+/// retried.
+#[test]
+fn other_refusals_and_a_failed_retry_fail_the_intent_upload() {
+    let p = checkout();
+    std::fs::write(p.dir.join("qa.md"), SET).unwrap();
+
+    for status in [401, 403, 404, 409, 413, 500] {
+        let mock = approval_server(status, 201);
+        let output = run(&p, &mock, &["cr", "scenarios", "upload", "qa.md"]);
+        assert_eq!(output.status.code(), Some(1), "{status}");
+        assert_eq!(uploads(&mock).len(), 1, "{status}");
+        assert!(
+            stderr(&output).contains(&format!("HTTP {status}")),
+            "{status}: {}",
+            stderr(&output)
+        );
+        assert!(stdout(&output).is_empty(), "{}", stdout(&output));
+    }
+
+    for status in [400, 422] {
+        let mock = approval_server(422, status);
+        let output = run(&p, &mock, &["cr", "scenarios", "upload", "qa.md", "--json"]);
+        assert_eq!(output.status.code(), Some(1), "{status}");
+        assert_eq!(uploads(&mock).len(), 2, "{status}");
+        let shown = format!("{}{}", stdout(&output), stderr(&output));
+        let error = last_event(&output);
+        assert_eq!(error["type"], "error", "{shown}");
+        let message = error["message"].as_str().unwrap();
+        assert!(message.contains(&format!("HTTP {status}")), "{message}");
+        assert!(
+            message.contains(&format!("{{\"content\":[\"refused {status}\"]}}")),
+            "the second refusal is the error: {message}"
+        );
+        assert!(
+            message.starts_with(
+                "the server refused qa.md with approval \"change\" and again without it, so the set is not stored; fix what the server's errors name and upload it again: "
+            ),
+            "{message}"
+        );
+        assert!(!shown.contains("server_unsupported"), "{shown}");
+    }
+
+    let mock = approval_server(422, 503);
+    let output = run(&p, &mock, &["cr", "scenarios", "upload", "qa.md", "--json"]);
+    assert_eq!(output.status.code(), Some(1));
+    assert_eq!(uploads(&mock).len(), 2);
+    let message = last_event(&output)["message"].as_str().unwrap().to_owned();
+    assert!(message.contains("HTTP 503"), "{message}");
+    assert!(
+        !message.contains("not stored"),
+        "a retry that did not get a refusal may have stored the set: {message}"
+    );
+
+    let mock = approval_server(201, 422);
+    let output = run(
+        &p,
+        &mock,
+        &["cr", "scenarios", "upload", "qa.md", "-n", "8"],
+    );
+    assert_eq!(output.status.code(), Some(1));
+    let sent = uploads(&mock);
+    assert_eq!(sent.len(), 1);
+    assert_eq!(sent[0].get("approval"), None);
+
+    // A diff set to a change request linked to a change sends no approval,
+    // so its 400 or 422 is not retried either.
+    let head = git(&p, &["rev-parse", "--short", "HEAD"]);
+    let diff_set = format!("---\nformat: qa-scenarios/2\nsource: diff\nbranch: \"feat/login\"\nbase: \"main\"\nrevision: \"{head}\"\nreview: \"7\"\nscenarios:\n  - {{id: 1, name: Sign in, priority: must}}\nregressions: []\n---\n# QA: feat/login\n\n## Scenarios\n\n### 1. Sign in (Must)\n\n1. Click **Sign in**.\n");
+    std::fs::write(p.dir.join("qa-diff.md"), &diff_set).unwrap();
+    for status in [400, 422] {
+        let mock = approval_server(201, status);
+        let output = run(&p, &mock, &["cr", "scenarios", "upload", "qa-diff.md"]);
+        assert_eq!(output.status.code(), Some(1), "{status}");
+        let posts: Vec<_> = mock
+            .requests()
+            .into_iter()
+            .filter(|r| r.method == "POST")
+            .collect();
+        assert_eq!(posts.len(), 1, "{status}");
+        assert!(
+            posts[0].path.ends_with("/7/scenario-sets"),
+            "{}",
+            posts[0].path
+        );
+        assert_eq!(posts[0].json().get("approval"), None, "{status}");
+        assert!(
+            stderr(&output).contains(&format!("HTTP {status}")),
+            "{status}: {}",
+            stderr(&output)
+        );
+    }
+}
+
 /// A change request with only a diff set: the default set file, versions
 /// with the baseline, a comparison from the baseline, and approve pointing
 /// at the review.
