@@ -12,6 +12,12 @@ priv struct StepResult {
 }
 
 @derive(std.Json)
+priv struct CommandCost {
+    kind: str, wall_ms: u64,
+    @std.Json(omit_empty) step: Option<str> = .None,
+}
+
+@derive(std.Json)
 priv struct JobResult {
     name: str,
     @std.Json(omit_empty) workflow: Option<str>,
@@ -27,6 +33,9 @@ priv struct JobResult {
     status: str = "pending",
     started: bool = false,
     executed: bool = false,
+    blocked_ms: u64 = 0,
+    queued_ms: u64 = 0,
+    @std.Json(omit_empty) commands: Vec<CommandCost> = [],
     duration_ms: u64 = 0,
     exit_code: Option<u8> = .None,
     error: Option<str> = .None,
@@ -42,6 +51,8 @@ priv struct Instance {
     entries: Vec<Option<CacheEntry>> = [],
     slot: bool = false,
     position: u64 = 0,
+    ready_at: u64 = 0,
+    launched: u64 = 0,
     checking: bool = true,
     start: u64 = 0,
     unit_start: u64 = 0,

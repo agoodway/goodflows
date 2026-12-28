@@ -19,6 +19,7 @@ priv struct Job {
     assignment: Option<Assignment> = .None,
 }
 priv struct Plan {
+    history: HistoryOptions = HistoryOptions {},
     jobs: Vec<Job>, limit: u64, fail_fast: bool, dir: str, write: bool, local: bool,
     required: Vec<str>, cli: Vec<str> = [], log_runs: u64, balanced: Map<str, toml.Value>,
 }
@@ -78,7 +79,7 @@ priv fn unit(row: toml.Value, id: str, inherited: Map<str, str>) -> Unit fails {
     Unit { id: id.clone(), command, condition, env }
 }
 
-priv fn project(layers: Layers, mode: str, dir: str, workflow: str, limit: u64, keep_going: bool, profile: Option<str>, selection: Selection) -> Project needs { std.sys.Env, std.sys.Fs } fails { Invalid } {
+priv fn project(layers: Layers, mode: str, dir: str, workflow: str, limit: u64, keep_going: bool, profile: Option<str>, selection: Selection, history: HistoryOptions) -> Project needs { std.sys.Env, std.sys.Fs } fails { Invalid } {
     let root = layers.root
     let remote = reporting(root, dir)?
     if selection.reporting && (!remote.history || remote.project.is_empty() || remote.token.is_empty() || remote.origin.is_empty()) {
@@ -139,6 +140,7 @@ priv fn project(layers: Layers, mode: str, dir: str, workflow: str, limit: u64, 
         let name = reachable[i].clone()
         i += 1
         let .Some(plan) = plans.remove(name) else { continue }
+        plan.history = history_options(root, dir, name, profile, history)?
         for j in 0..plan.jobs.len() {
             let .Some(spec) = plan.balanced.remove(plan.jobs[j].name) else { continue }
             let .Some(p) = plan.jobs[j].partition else { continue }
@@ -162,6 +164,8 @@ priv fn check_settings(source: toml.Value, remote: Reporting, mut defined: Map<s
     let .Some(settings) = source.get_table("settings") else { return }
     if (settings.get_int("parallelism") ?? 1) <= 0 { fail Invalid { message: "parallelism must be positive" } }
     if (settings.get_int("log_runs") ?? 10) <= 0 { fail Invalid { message: "log_runs must be positive" } }
+    if (settings.get_int("history_runs") ?? 1) <= 0 || (settings.get_int("history_bytes") ?? 1) <= 0 { fail Invalid { message: "history limits must be positive" } }
+    if settings.get_str("history_dir") is .Some(path) && (path.trim().is_empty() || path.contains("\0")) { fail Invalid { message: "invalid history_dir" } }
     let env = Map.new<str, str>()
     let secrets = Map.new<str, str>()
     strings(settings, "env", mut env)?

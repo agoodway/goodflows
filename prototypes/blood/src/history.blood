@@ -92,7 +92,8 @@ priv fn history_id(id: str) -> std.json.Value fails { Invalid } {
     .Str(uuid.text())
 }
 
-priv fn history_body(summary: Summary, plan: Plan, masks: Vec<str>) -> str needs { std.sys.Env, std.os.Libc } fails { Invalid } {
+priv fn history_body(summary: Summary, plan: Plan, masks: Vec<str>, fingerprint: str = "") -> str needs { std.sys.Env, std.os.Libc } fails { Invalid } {
+    let local = !fingerprint.is_empty()
     let doc = std.json.object()
     doc.push("schema_version", std.json.Value.from_u64(1))
     doc.push("workflow", history_name(summary.workflow, masks)?)
@@ -134,13 +135,21 @@ priv fn history_body(summary: Summary, plan: Plan, masks: Vec<str>) -> str needs
             } else { row.push(key, .Null) }
         }
         for key in ["blocked_ms", "queued_ms"] { row.push(key, result.get(key) ?? std.json.Value.from_u64(0)) }
+        if local {
+            for key in ["commands", "caches"] {
+                if result.get_view(key) is .Some(value) { row.push(key, value) }
+            }
+        }
         rows.push(row.finish())
     }
     doc.push("results", as_value(rows))
-    let bytes = std.bytes.Bytes.new()
-    bytes.push_str(std.json.encode(history_graph(plan, masks, false)?))
-    doc.push("graph_sha256", .Str(std.enc.hex_32(std.crypto.sha256(bytes.view_of()))))
-    doc.push("graph", history_graph(plan, masks, true)?)
+    if local { doc.push("graph_sha256", .Str(fingerprint.clone())) }
+    else {
+        let bytes = std.bytes.Bytes.new()
+        bytes.push_str(std.json.encode(history_graph(plan, masks, false)?))
+        doc.push("graph_sha256", .Str(std.enc.hex_32(std.crypto.sha256(bytes.view_of()))))
+        doc.push("graph", history_graph(plan, masks, true)?)
+    }
     let body = std.json.encode(doc.finish())
     if body.len() > 4194304 { fail Invalid { message: "run history exceeds 4 MiB" } }
     body

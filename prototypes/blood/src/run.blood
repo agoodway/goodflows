@@ -127,6 +127,18 @@ priv fn execute(project: Project, workflow: str, path: str, json: bool, stream: 
     let record = schedule(project, workflow, watcher, mut live)
     watcher.close()?
     let flushed = try std.sys.Stdio.write_out_no_sigpipe(live.queue)
+    let keep_history = for summary in record.summaries {
+        if project.plans.get_view(summary.workflow) is .Some(plan) && plan.history.enabled == .Some(true) { break true }
+    } else { false }
+    if keep_history {
+        let fingerprints = Map.new<str, str>()
+        for i in 0..record.summaries.len() {
+            let .Some(plan) = project.plans.get_view(record.summaries[i].workflow) else { continue }
+            if (try save_history(mut record.summaries[i], plan, live.masks, mut fingerprints)) is .Err(err) {
+                std.sys.Stdio.eprintln("Warning: cannot save local history: ${std.text.escape_term_hazards(err.message)}")
+            }
+        }
+    }
     let delivery = if project.remote.enabled { report_runs(project, record, live.masks, json) } else { "disabled" }
     let root = record.summaries.len() - 1
     if project.require_reporting && delivery != "acknowledged" && record.exit_code is .Some(0) {

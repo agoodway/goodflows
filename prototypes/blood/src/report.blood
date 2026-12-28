@@ -93,6 +93,7 @@ priv fn report(s: Summary, results: std.json.Value, cmd: str) -> str {
     }
     if !totals.is_empty() { out.push(std.text.join(totals, ", ")); out.push("\n") }
     if (s.event.get("log_dir") ?? .Null).as_str() is .Some(dir) { out.push("Logs: ${std.text.escape_term_hazards(dir)}\n") }
+    if (s.event.get("history_file") ?? .Null).as_str() is .Some(path) { out.push("History: ${std.text.escape_term_hazards(path)}\n") }
     out.push(details)
     if s.event.get_view("requirements") is .Some(req) {
         if !(req.get("enforced") ?? .Null).as_bool().unwrap_or(false) { out.push("Requirements: diagnostic only\n") }

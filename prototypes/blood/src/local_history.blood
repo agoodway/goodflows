@@ -1,0 +1,127 @@
+namespace goodflows
+
+priv struct HistoryOptions {
+    enabled: Option<bool> = .None, dir: str = "", runs: u64 = 0, bytes: u64 = 0,
+}
+
+priv fn history_options(root: toml.Value, dir: str, workflow: str, profile: Option<str>, cli: HistoryOptions) -> HistoryOptions fails { Invalid } {
+    let named = root.get_table("workflows") ?? toml.Value.Table([])
+    let selected = named.get_table(workflow) ?? toml.Value.Table([])
+    let profiles = root.get_table("environments") ?? toml.Value.Table([])
+    let env = if profile is .Some(name) { profiles.get_table(name) ?? fail Invalid { message: "unknown environment '$name'" } } else { toml.Value.Table([]) }
+    let enabled = false
+    let base = "goodflows/history"
+    let runs = 1000i64
+    let bytes = 10485760i64
+    for source in [root.get_table("settings"), selected.get_table("settings"), env.get_table("settings")] {
+        let .Some(settings) = source else { continue }
+        enabled = settings.get_bool("history") ?? enabled
+        base = settings.get_str("history_dir") ?? base
+        runs = settings.get_int("history_runs") ?? runs
+        bytes = settings.get_int("history_bytes") ?? bytes
+    }
+    if runs < 1 || bytes < 1 || base.trim().is_empty() || base.contains("\0") { fail Invalid { message: "invalid history directory or retention limit" } }
+    let target = if cli.dir.is_empty() { std.path.normalize(std.path.join(dir, base)) } else { cli.dir.clone() }
+    // Match the Rust workflow component without letting names become paths.
+    let component = ""
+    for i in 0..workflow.len() {
+        let b = workflow.byte(i)
+        if std.text.is_ascii_digit(b) || std.text.is_ascii_lower(b) || b == 45 || b == 95 { component.push(workflow[i..i+1]) }
+        else {
+            let digits = "0123456789ABCDEF"
+            let hi = b.to_u64() / 16
+            let lo = b.to_u64() % 16
+            component.push("%${digits[hi..hi+1]}${digits[lo..lo+1]}")
+        }
+    }
+    HistoryOptions { enabled: .Some(cli.enabled ?? (enabled || !cli.dir.is_empty())), dir: std.path.join(target, component),
+        runs: if cli.runs == 0 { runs.to_u64() } else { cli.runs }, bytes: if cli.bytes == 0 { bytes.to_u64() } else { cli.bytes } }
+}
+
+priv struct HistoryFile { path: str, id: str, modified: i64, size: u64 }
+
+priv fn history_files(dir: str) -> Vec<HistoryFile> needs { std.sys.Fs } fails { Invalid } {
+    let files = Vec.new<HistoryFile>()
+    if !cache_dir(dir, false)? { return files }
+    let items = std.sys.Fs.list(dir) ?? fail Invalid { message: "cannot list local history" }
+    for item in items {
+        if !(item.kind is .File) || !item.name.starts_with("blood-") || !item.name.ends_with(".json") || item.name.len() != 47 { continue }
+        let id = item.name[6..42].clone()
+        let uuid = std.Uuid.parse(id) ?? continue
+        if uuid.text() != id { continue }
+        let path = std.path.join(dir, item.name)
+        let .Some(info) = cache_stat(path)? else { continue }
+        if info.kind is .File { files.push(HistoryFile { path, id, modified: info.modified.ns, size: info.len }) }
+    }
+    files.sort_by { a, b => if a.modified == b.modified { std.bytes.cmp(b.id, a.id) } else { b.modified.cmp(a.modified) } }
+    files
+}
+
+priv fn prune_history(options: HistoryOptions, older: Vec<HistoryFile>, size: u64) needs { std.sys.Fs } fails { Invalid } {
+    let left = options.runs - 1
+    let remaining = options.bytes - std.num.min(options.bytes, size)
+    for file in older {
+        if left > 0 && file.size <= remaining { left -= 1; remaining -= file.size; continue }
+        left = 0
+        try { std.sys.Fs.remove(file.path)? } catch {
+            std.sys.IoError { kind: .NotFound, .. } => continue,
+            _ => fail Invalid { message: "cannot prune local history" }
+        }
+    }
+}
+
+priv fn save_history(mut summary: Summary, plan: Plan, masks: Vec<str>, mut fingerprints: Map<str, str>) needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.os.Libc } fails { Invalid } {
+    let options = plan.history
+    let id = (summary.event.get("run_id") ?? .Null).as_str() ?? ""
+    // Summaries arrive child first, even when only the parent keeps history.
+    let bytes = std.bytes.Bytes.new()
+    bytes.push_str(std.json.encode(history_graph(plan, masks, false)?))
+    bytes.push_str(":${plan.limit}:")
+    for job in plan.jobs {
+        if job.assignment is .Some(bin) { bytes.push_str(std.json.encode(bin.files)) }
+    }
+    let results = summary.event.get_view("results") ?? fail Invalid { message: "missing history results" }
+    for i in 0..results.len() {
+        let row = results.at_view(i) ?? fail Invalid { message: "invalid history result" }
+        bytes.push_str("#$i:")
+        if row.get_view("child_run_id").is_some() {
+            bytes.push_str(fingerprints.get(field(row, "child_run_id")) ?? fail Invalid { message: "missing child history fingerprint" })
+        }
+        if row.get_view("commands") is .Some(commands) {
+            for j in 0..commands.len() {
+                let cost = commands.at_view(j) ?? continue
+                let unit: Vec<str> = [field(cost, "kind"), field(cost, "step")]
+                bytes.push_str(std.json.encode(unit))
+            }
+        }
+    }
+    let fingerprint = std.enc.hex_32(std.crypto.sha256(bytes.view_of()))
+    fingerprints.insert(id.clone(), fingerprint.clone())
+    if options.enabled != .Some(true) { return }
+    let body = history_body(summary, plan, masks, fingerprint)?
+    let _ = cache_dir(options.dir, true)?
+    let path = std.path.join(options.dir, "blood-$id.json")
+    let older = try history_files(options.dir)
+    freeze(path, "$body\n")?
+    summary.event.insert("history_file", .Str(path.clone()))
+    if older is .Ok(files) && (try prune_history(options, files, body.len()+1)).is_ok() { return }
+    std.sys.Stdio.eprintln("Warning: could not prune local history")
+}
+
+priv fn read_history(dir: str, workflow: str, profile: Option<str>) -> Vec<std.json.Value> needs { std.sys.Fs } fails { Invalid } {
+    let records = Vec.new<std.json.Value>()
+    let remaining = 67108864u64
+    for file in history_files(dir)? {
+        let data = std.sys.Fs.read_regular_bounded_nofollow(file.path, 4194305) ?? fail Invalid { message: "cannot read history file ${file.path}" }
+        let doc = std.json.Value.parse_bytes(data.view_of()) ?? fail Invalid { message: "invalid history file ${file.path}" }
+        if field(doc, "run_id") != file.id || field(doc, "workflow") != workflow || (doc.get("schema_version") ?? .Null).as_u64() != .Some(1) {
+            fail Invalid { message: "history record identity mismatch: ${file.path}" }
+        }
+        if (doc.get("environment") ?? .Null).as_str() != profile { continue }
+        if data.len() > remaining { fail Invalid { message: "local history analysis exceeds 64 MiB" } }
+        remaining -= data.len()
+        records.push(move doc)
+    }
+    if records.is_empty() { fail Invalid { code: "no_history", message: "no local history for this workflow and environment" } }
+    records
+}

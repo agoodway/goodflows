@@ -14,6 +14,7 @@ prototypes/blood/goodflows run ci --config prototypes/blood/demo.toml --output s
 prototypes/blood/goodflows last --config prototypes/blood/demo.toml --json
 python3 prototypes/blood/check_runner.py
 python3 prototypes/blood/check_timings.py
+python3 prototypes/blood/check_history.py
 python3 prototypes/blood/check_reporting.py
 python3 prototypes/blood/check_remote_cache.py
 ```
@@ -158,6 +159,48 @@ and published outputs. It warns about shorter values. Keep secrets out of
 config text, files and caches. Masking cannot protect transformed values or
 files that jobs write, including the original timing reports.
 
+## Compare local runs
+
+Run the same workflow at least four times with `--history` to check for a
+slowdown. The `history` command reads local files without contacting a server
+or changing `last`. Use the same config, workflow and `--env` on both commands.
+
+```sh
+goodflows run ci --history
+goodflows history ci
+goodflows history ci --regression-percent 20 --min-delta-ms 100 --fail-on-regression --json
+```
+
+Blood lists the ten most recent runs by file modification time and compares
+the latest pass against up to 20 earlier passes. It matches the workflow graph,
+called workflows, executed jobs and steps, partition assignments, execution
+scope, parallelism, OS, architecture and logical CPU count. Use the same machine
+when possible. Blood cannot tell whether other processes slowed it down.
+
+The report shows current wall time, baseline median and p95, and the change
+from the median. A workflow, job or partition must slow down by at least
+both 20% and 100 ms by default. Queue time and time waiting on dependencies
+help explain delays but never trigger the gate on their own. Blood records
+shell command and condition wall times. It does not measure CPU or peak memory.
+
+`--fail-on-regression` returns 1 for a regression. Without it, findings are
+advisory. Fewer than three comparable passes or a latest run that failed,
+was cancelled or executed no jobs yields no regression. Missing history or
+unreadable records return 2. Check the run's own exit code separately.
+
+Set `history = true` in `[settings]` to record every run. `--no-history`
+disables recording for one run. Blood writes private `blood-<uuid>.json`
+files under `goodflows/history/<workflow>/` beside the config. They include
+command text, so keep secrets out of commands. They exclude logs, output
+objects and environment values. Add the directory to `.gitignore` if needed.
+
+`history_dir` resolves from the config directory. `--history-dir DIR` resolves
+from the current directory and enables recording on `run`. `history_runs`
+and `history_bytes` default to 1,000 runs and 10 MiB per workflow across
+profiles. Override them with `--history-runs` and `--history-bytes`. Blood
+always keeps the newest record and leaves Rust files alone. A write failure
+prints a warning without changing the run outcome.
+
 ## Send timings and history
 
 Set `[reporting] project = "my-project"` or use `project_env` to name a
@@ -171,8 +214,8 @@ Jobs with `reports = ["test-timings"]` get a `GOODFLOWS_RUN_ID` and a
 in `[reporting]` also sends each invocation's graph, commands and results.
 History excludes output objects, logs and environment values. Blood checks
 timing fields and IDs but leaves detailed record types and event pairing to
-the server. It sends null Git metadata. Parent graph hashes use the child
-workflow name instead of a recursive digest. Queue and blocked times are zero.
+the server. It sends null Git metadata. Remote parent graph hashes use the
+child workflow name instead of the recursive digest used for local comparisons.
 
 Uploads never change job exit codes. Retry a pending upload with
 `goodflows reports upload .goodflows/blood-reports/<run-id>` using the same

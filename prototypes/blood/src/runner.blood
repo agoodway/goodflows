@@ -54,6 +54,10 @@ priv fn poll_job(mut task: Running, mut state: Instance, job: Job, mut live: Liv
     let done = cancelled || timeout || exit.is_some()
     let busy = drain(mut task, mut state, job, mut live, done)
     if !done { return busy }
+    let kind = if state.checking { "condition" } else { "command" }
+    let cost = CommandCost { kind, wall_ms: (std.sys.Clock.now() - state.launched) / 1000000 }
+    if state.position > 0 { cost.step = .Some(job.units[state.position].id.clone()) }
+    state.result.commands.push(move cost)
     let empty = std.json.object().finish()
     if cancelled { Instance.complete(mut state, job, mut live, "cancelled", .None, .Some("cancelled by signal"), empty) }
     else if timeout { Instance.complete(mut state, job, mut live, "timed_out", .None, .Some("timed out after ${job.timeout}s"), empty) }
@@ -115,6 +119,7 @@ priv fn advance(index: u64, mut state: Instance, job: Job, plan: Plan, base: Map
             }
         }
         let outputs = !state.checking && (pos > 0 || job.partition.is_none())
+        state.launched = std.sys.Clock.now()
         let launched = try launch(live.scope, index, command, plan.dir, env, outputs)
         if move launched is .Ok(task) {
             active.push(move task)
@@ -195,6 +200,10 @@ priv fn schedule(project: Project, workflow: str, watcher: std.sys.SignalWatcher
                         if scopes[s].states[dep].result.status != "passed" { blocked = true }
                     }
                     if waiting { continue }
+                    if status == "pending" && !blocked && scopes[s].states[i].ready_at == 0 {
+                        let ready = if job.deps.is_empty() { scopes[s].start } else { std.sys.Clock.now() }
+                        scopes[s].states[i].ready_at = ready
+                    }
                     if blocked || stopped {
                         if stopped && !blocked { scopes[s].stopped = true }
                         scopes[s].states[i].result.status = "skipped"
@@ -209,7 +218,12 @@ priv fn schedule(project: Project, workflow: str, watcher: std.sys.SignalWatcher
                         }
                         scopes[s].states[i].result.status = "ready"
                         scopes[s].states[i].result.started = true
-                        scopes[s].states[i].start = std.sys.Clock.now()
+                        let now = std.sys.Clock.now()
+                        let ready = scopes[s].states[i].ready_at
+                        let begin = scopes[s].start
+                        scopes[s].states[i].result.blocked_ms = (ready - begin) / 1000000
+                        scopes[s].states[i].result.queued_ms = (now - ready) / 1000000
+                        scopes[s].states[i].start = now
                         scopes[s].states[i].slot = slot
                         if slot {
                             for owner in lineage {
@@ -254,6 +268,14 @@ priv fn schedule(project: Project, workflow: str, watcher: std.sys.SignalWatcher
                     continue
                 }
                 if outcome == "failed" || outcome == "timed_out" { mark_failed(mut scopes, s) }
+                if !scopes[s].states[i].result.started {
+                    let now = std.sys.Clock.now()
+                    let begin = scopes[s].start
+                    let ready = scopes[s].states[i].ready_at
+                    let until = if ready > 0 { ready } else if job.deps.is_empty() { begin } else { now }
+                    scopes[s].states[i].result.blocked_ms = (until - begin) / 1000000
+                    scopes[s].states[i].result.queued_ms = (now - until) / 1000000
+                }
                 Instance.finish(mut scopes[s].states[i], job, mut live)
                 if !scopes[s].states[i].entries.is_empty() {
                     save_all(mut scopes[s].states[i], job, plan, mut live, signal_fd)

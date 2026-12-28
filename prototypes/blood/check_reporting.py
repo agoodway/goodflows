@@ -102,8 +102,11 @@ command='exit 1'
         assert p.returncode == code, (p.stdout, p.stderr)
         return [json.loads(line) for line in p.stdout.splitlines()]
 
-    events = run('run', '--env=ci', '--log-dir=logs')
+    events = run('run', '--env=ci', '--log-dir=logs', '--history')
     summary = events[-1]
+    local = Path(summary['history_file']).read_text()
+    assert secret not in local and token not in local
+    assert not {'outputs', 'stdout_log', 'stdout_tail', 'stderr_log', 'stderr_tail'} & json.loads(local)['results'][0].keys()
     assert [r['status'] for r in summary['results']] == ['passed', 'passed', 'skipped']
     assert summary['results'][0]['outputs'] == {'key': '[redacted]'}
     for stream in ('stdout_log', 'stderr_log'):

@@ -1,0 +1,174 @@
+namespace goodflows
+
+@derive(std.Json)
+priv struct RecentRun { run_id: str, started_at: str, outcome: str, duration_ms: u64 }
+
+@derive(std.Json, Copy)
+priv struct HistoryMetric {
+    current_ms: u64, median_ms: Option<f64> = .None, p95_ms: Option<u64> = .None,
+    delta_ms: Option<f64> = .None, regressed: bool = false,
+}
+
+@derive(std.Json)
+priv struct JobTrend {
+    name: str, partition: Option<Partition>, duration: HistoryMetric,
+    queued: HistoryMetric, blocked: HistoryMetric,
+}
+
+@derive(std.Json)
+priv struct HistoryAnalysis {
+    runs: u64, passed: u64 = 0, failed: u64 = 0, cancelled: u64 = 0, recent: Vec<RecentRun>,
+    percent: u64, minimum_ms: u64, baseline_runs: u64 = 0, status: str = "no_history",
+    workflow: Option<HistoryMetric> = .None, jobs: Vec<JobTrend>, regressed: bool = false,
+}
+
+priv fn history_number(row: std.json.Value, key: str) -> u64 fails { Invalid } {
+    let n = (row.get(key) ?? .Null).as_u64() ?? fail Invalid { message: "missing or invalid history $key" }
+    // Twice a measurement (including half-ms medians) must be exactly representable.
+    if n > 4503599627370495 { fail Invalid { message: "history $key out of range" } }
+    n
+}
+
+priv fn history_context(run: std.json.Value) -> str fails { Invalid } {
+    let host = run.get("host") ?? .Null
+    let scope = field(run.get("execution") ?? .Null, "scope")
+    let keys: Vec<str> = [scope, field(run, "graph_sha256"), field(host, "os"), field(host, "arch")]
+    if keys.contains("") { fail Invalid { message: "incomplete history context" } }
+    let cpus = history_number(host, "logical_cpus")?
+    let parallel = history_number(run, "parallelism")?
+    "${std.json.encode(keys)}:$cpus:$parallel"
+}
+
+priv struct JobSample { name: str, partition: Option<Partition>, duration: u64, queued: u64, blocked: u64 }
+
+priv fn history_samples(run: std.json.Value) -> Map<str, JobSample> fails { Invalid } {
+    let samples = Map.new<str, JobSample>()
+    let rows = run.get_view("results") ?? fail Invalid { message: "missing history results" }
+    for i in 0..rows.len() {
+        let row = rows.at_view(i) ?? fail Invalid { message: "invalid history result" }
+        let executed = (row.get("executed") ?? .Null).as_bool() ?? fail Invalid { message: "invalid history execution flag" }
+        if !executed { continue }
+        if !((row.get("started") ?? .Null).as_bool() ?? false) || field(row, "status") != "passed" {
+            fail Invalid { message: "inconsistent passing history result" }
+        }
+        let name = field(row, "name")
+        let part = row.get("partition") ?? .Null
+        let partition: Option<Partition> = .None
+        if !(part is .Null) {
+            let index = history_number(part, "index")?
+            let count = history_number(part, "count")?
+            if index == 0 || index > count { fail Invalid { message: "invalid history partition" } }
+            partition = .Some(Partition { index, count })
+        }
+        let key = "${std.json.encode(partition)}:$name"
+        if name.is_empty() || samples.contains(key) { fail Invalid { message: "missing or duplicate history job" } }
+        samples.insert(move key, JobSample { name, partition, duration: history_number(row, "duration_ms")?,
+            queued: history_number(row, "queued_ms")?, blocked: history_number(row, "blocked_ms")? })
+    }
+    samples
+}
+
+priv fn history_metric(current: u64, move prior: Vec<u64>, percent: u64, minimum_ms: u64, gate: bool) -> HistoryMetric {
+    let result = HistoryMetric { current_ms: current }
+    let n = prior.len()
+    if n == 0 { return result }
+    prior.sort()
+    let twice = prior[(n - 1) / 2] + prior[n / 2]
+    result.median_ms = .Some(twice.to_f64() / 2.0)
+    result.p95_ms = .Some(prior[(95 * n - 1) / 100])
+    result.delta_ms = .Some(current.to_f64() - twice.to_f64() / 2.0)
+    if gate && n >= 3 && current * 2 > twice {
+        let increase = current * 2 - twice
+        // Divide before comparing to user thresholds; neither threshold is multiplied.
+        result.regressed = increase / 2 >= minimum_ms && (twice == 0 || increase * 100 / twice >= percent)
+    }
+    result
+}
+
+priv fn history_comparison(records: Vec<std.json.Value>, mut report: HistoryAnalysis) fails { Invalid } {
+    let latest = records[0]
+    let current = history_samples(latest)?
+    if current.is_empty() { report.status = "no_work"; return }
+    let context = history_context(latest)?
+    let baseline = Vec.new<Map<str, JobSample>>()
+    let durations = Vec.new<u64>()
+    for i in 1..records.len() {
+        let run = records[i]
+        if field(run, "outcome") != "passed" || history_context(run)? != context { continue }
+        let jobs = history_samples(run)?
+        if jobs.len() != current.len() { continue }
+        let matches = for key in current.keys_view() { if !jobs.contains(key) { break false } } else { true }
+        if !matches { continue }
+        durations.push(history_number(run, "duration_ms")?)
+        baseline.push(move jobs)
+        if baseline.len() == 20 { break }
+    }
+    report.baseline_runs = baseline.len()
+    report.status = if baseline.len() < 3 { "insufficient_data" } else { "compared" }
+    let workflow = history_metric(report.recent[0].duration_ms, move durations, report.percent, report.minimum_ms, true)
+    report.regressed = workflow.regressed
+    report.workflow = .Some(move workflow)
+    for key in current.keys_view() {
+        let sample = current.get(key) ?? continue
+        let times = Vec.new<u64>()
+        let queues = Vec.new<u64>()
+        let blocks = Vec.new<u64>()
+        for jobs in baseline {
+            let previous = jobs.get(key) ?? continue
+            times.push(previous.duration)
+            queues.push(previous.queued)
+            blocks.push(previous.blocked)
+        }
+        let duration = history_metric(sample.duration, move times, report.percent, report.minimum_ms, true)
+        report.regressed = report.regressed || duration.regressed
+        report.jobs.push(JobTrend { name: sample.name.clone(), partition: sample.partition, duration,
+            queued: history_metric(sample.queued, move queues, 0, 0, false),
+            blocked: history_metric(sample.blocked, move blocks, 0, 0, false) })
+    }
+}
+
+priv fn history_line(metric: HistoryMetric) -> str {
+    let out = "${metric.current_ms}ms"
+    if metric.median_ms is .Some(median) && metric.p95_ms is .Some(p95) && metric.delta_ms is .Some(delta) {
+        let sign = if delta > 0.0 { "+" } else { "" }
+        out.push(" (median $median, p95 $p95, delta $sign$delta)")
+    }
+    if metric.regressed { out.push(" REGRESSION") }
+    out
+}
+
+priv fn analyze_history(records: Vec<std.json.Value>, percent: u64, minimum_ms: u64, json: bool) -> (str, bool) fails { Invalid } {
+    let report = HistoryAnalysis { runs: records.len(), percent, minimum_ms, recent: [], jobs: [] }
+    for run in records {
+        let outcome = field(run, "outcome")
+        if outcome == "passed" { report.passed += 1 }
+        else if outcome == "failed" { report.failed += 1 }
+        else if outcome == "cancelled" { report.cancelled += 1 }
+        else { fail Invalid { message: "invalid history outcome" } }
+        if report.recent.len() < 10 {
+            report.recent.push(RecentRun { run_id: field(run, "run_id"), started_at: field(run, "started_at"),
+                outcome, duration_ms: history_number(run, "duration_ms")? })
+        }
+    }
+    if !records.is_empty() {
+        if report.recent[0].outcome == "passed" { history_comparison(records, mut report)? }
+        else { report.status = "latest_${report.recent[0].outcome}" }
+    }
+    if json { return (std.json.encode(report), report.regressed) }
+    let out = "Runs: ${report.runs} (${report.passed} passed, ${report.failed} failed, ${report.cancelled} cancelled)"
+    for run in report.recent {
+        let id = std.text.escape_term_hazards(run.run_id)
+        let start = std.text.escape_term_hazards(run.started_at)
+        out.push("\n  $id  $start  ${run.duration_ms}ms  ${run.outcome}")
+    }
+    if report.workflow is .Some(workflow) {
+        out.push("\nBaseline: ${report.baseline_runs} comparable passes; thresholds: $percent% and ${minimum_ms}ms")
+        if report.baseline_runs < 3 { out.push(" (insufficient data: need 3)") }
+        out.push("\nWorkflow: ${history_line(workflow)}")
+        for job in report.jobs {
+            out.push("\n  ${label(job.name, job.partition)}: ${history_line(job.duration)}")
+            out.push("\n    queued ${history_line(job.queued)}  blocked ${history_line(job.blocked)}")
+        }
+    } else { out.push("\nNo comparison: ${report.status.replace("_", " ")}") }
+    (move out, report.regressed)
+}
