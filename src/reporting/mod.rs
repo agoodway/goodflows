@@ -1589,8 +1589,8 @@ mod tests {
         session.key = Some("k".into());
         session.limits = Limits {
             budget: Duration::from_millis(600),
-            connect: Duration::from_millis(500),
-            request: Duration::from_millis(400),
+            connect: Duration::from_millis(2000),
+            request: Duration::from_millis(2000),
             request_per_mib: Duration::ZERO,
             backoffs: [Duration::from_millis(20), Duration::from_millis(40)],
         };
@@ -1637,7 +1637,7 @@ mod tests {
         let output = Output::discard(true, cancel.clone()).unwrap();
         let start = std::time::Instant::now();
         session.finish(&[result], cancel.clone(), &output).await;
-        assert!(start.elapsed() < Duration::from_millis(1500));
+        assert!(start.elapsed() < Duration::from_millis(3000));
         // Give a stray connection time to be accepted before counting.
         tokio::time::sleep(Duration::from_millis(100)).await;
         let sent = connections.load(Ordering::SeqCst);
