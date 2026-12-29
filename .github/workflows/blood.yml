@@ -1,0 +1,79 @@
+name: Blood release checks
+
+on:
+  pull_request:
+  push:
+    branches: [main]
+    tags: ["v[0-9]*"]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  package:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: ubuntu-24.04
+            target: x86_64-unknown-linux-gnu
+          - os: ubuntu-24.04-arm
+            target: aarch64-unknown-linux-gnu
+          # Blood 0.0.26 only ships an ARM64 compiler for macOS.
+          - os: macos-15
+            target: x86_64-apple-darwin
+          - os: macos-15
+            target: aarch64-apple-darwin
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 40
+    env:
+      TARGET: ${{ matrix.target }}
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+      - name: Check release tag
+        if: github.ref_type == 'tag'
+        run: test "$GITHUB_REF_NAME" = "v$(cat prototypes/blood/VERSION)"
+      - name: Install Blood 0.0.26
+        run: |
+          case "$RUNNER_OS-$RUNNER_ARCH" in
+            Linux-X64) host=linux-x86_64; sha=48d8559540831112ae35d5699db990eec5176566eee8e3ac29505fd34e62c1e6 ;;
+            Linux-ARM64) host=linux-arm64; sha=5dfb7513c951b806aa32caf6c2bfedefd07e509571634624f5f27062ad219870 ;;
+            macOS-ARM64) host=macos-arm64; sha=d057a989731a975d68da322a5cee546b72dff5a0553ae9a7df0bf3cdbe2bf028 ;;
+            *) exit 1 ;;
+          esac
+          mkdir "$RUNNER_TEMP/blood"
+          cd "$RUNNER_TEMP/blood"
+          curl -fsSL --retry 5 -o compiler.tar.gz \
+            "https://github.com/anomalyco/blood/releases/download/v0.0.26/blood-0.0.26-$host.tar.gz"
+          echo "$sha  compiler.tar.gz" | shasum -a 256 -c -
+          tar xzf compiler.tar.gz
+          echo "$PWD" >> "$GITHUB_PATH"
+      - name: Build and smoke-test the packaged CLI
+        run: |
+          python3 prototypes/blood/package_release.py "$TARGET" dist
+          version=$(cat prototypes/blood/VERSION)
+          archive="goodflows-blood-v$version-$TARGET.tar.gz"
+          (cd dist && shasum -a 256 -c "$archive.sha256")
+          tar xzf "dist/$archive" -C prototypes/blood goodflows
+          test "$(prototypes/blood/goodflows --version)" = "goodflows $version"
+          prototypes/blood/goodflows schema list --json
+      - name: Verify Linux runner downloads and cache reuse
+        if: runner.os == 'Linux'
+        run: python3 prototypes/blood/check_sprite.py --release-dir dist
+      - name: Compare the Linux release and private fixtures with Rust contracts
+        if: matrix.target == 'x86_64-unknown-linux-gnu'
+        run: |
+          rustup toolchain install 1.88.0 --profile minimal
+          rustup override set 1.88.0
+          prototypes/blood/sprite-test/run.sh all
+          python3 prototypes/blood/check_bundle.py target/debug/goodflows
+          python3 prototypes/blood/check_mcp.py target/debug/goodflows
+          python3 prototypes/blood/check_sprite.py target/debug/goodflows
+      - uses: actions/upload-artifact@v7
+        with:
+          name: goodflows-blood-${{ matrix.target }}
+          path: dist/*
+          if-no-files-found: error

@@ -68,6 +68,19 @@ and its `.sha256` file. It never publishes them. The second command runs
 on Linux and tests the native archive with a local release server and fake
 Sprite. Neither command needs Cargo or a Rust executable.
 
+## Release checks in CI
+
+[Blood release checks](../../.github/workflows/blood.yml) runs on pull
+requests, pushes to `main`, version tags and manual dispatch. Each job
+verifies the compiler checksum, packages one target, checks the archive
+checksum and runs the extracted CLI. Both macOS builds use Apple Silicon
+hosts. Rosetta runs the Intel executable. Both Linux jobs test downloads
+and cache reuse with a local Sprite fixture.
+
+Download the archives and checksums from the workflow run. The workflow
+has read-only repository access and does not publish a GitHub release or
+gate the existing Rust release.
+
 ## Rust compatibility audit
 
 Blood passed 820 of 821 unchanged Rust integration tests on Linux. The
@@ -96,11 +109,22 @@ value in plaintext in `job_output`. Blood prints `[redacted]`. The release
 check in `check_sprite.py` compares a digest from the job with the original
 value's digest and checks that the output and collected files omit the value.
 
-Run `prototypes/blood/sprite-test/run.sh` with `sprite`, `remote_cache` or
-`secrets` from the repository root with Blood, Rust and `jq` installed.
-It compiles the selected Rust tests against a temporary Blood build with
-loopback-only runner downloads. The Sprite suite exits nonzero for the
-mismatch above. Normal builds ignore the fixture environment variables.
+To reproduce the Linux x86-64 parity job, build or extract the release
+binary at `prototypes/blood/goodflows`. With Blood, Rust 1.88.0 and `jq`
+installed, run these commands from the repository root:
+
+```sh
+prototypes/blood/sprite-test/run.sh all
+python3 prototypes/blood/check_bundle.py target/debug/goodflows
+python3 prototypes/blood/check_mcp.py target/debug/goodflows
+python3 prototypes/blood/check_sprite.py target/debug/goodflows
+```
+
+`all` discovers `tests/*.rs` and builds a temporary CLI for `sprite`,
+`remote_cache` and `secrets` only. It runs the redaction case separately
+and requires the exact mismatch above. A return to plaintext fails CI.
+Pass a single private suite name instead of `all` to see the unmodified
+Rust test result, including the nonzero exit for `sprite`.
 
 ## Read formats and install project skills offline
 
