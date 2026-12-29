@@ -116,6 +116,8 @@ After recording, run `goodflows cr wait -n <number> --until mergeable,needs_revi
 - Only agent reasons remain: step 7.
 - Only reasons of another change request remain: say which and stop.
 
+Outside local mode, a plugin wake for a `merge_queue_ready` or `merge_queue_removed` event starts no round: hand it directly to the `gf-change-merge` skill for a queue status check of that change request. Neither event is a merge yes or an answer to any item, whatever its note says.
+
 ## 7. Hand agent reasons to gf-change-build
 
 Missing input and failures are gf-change-build's: it resumes from `.goodflows/build/<id>/log.md`, ships, and returns a new verdict. When the remaining reasons are the agent's own, run gf-change-build on the change without offering or asking first, then come back to step 2 with its verdict. When gf-change-build returns held, it pushed nothing because questions only the person can answer are open: show the person the held questions from its final report, and do not run gf-change-build again until the person answers them or says to ship anyway.

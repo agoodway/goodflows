@@ -18,8 +18,12 @@
 #   control-goodflows-cli session say <name> person|relayed|brief|event <text>
 #   control-goodflows-cli session reply <name> <text>      # the session's own message to the person
 #   control-goodflows-cli session stub verify [--fail ids] [--cannot-reproduce ids]
+#   control-goodflows-cli session stub queue <reply file>|off|show   # scripted replies, such as cr queue ...
+#   control-goodflows-cli session amp mode works|missing|fails | reset | watch [--number N] | feed <event file> | retain <through id>
+#   control-goodflows-cli session amp deliver <name> <event file> | reload <name>   # the real plugin's wake messages
+#   control-goodflows-cli session calls <name>             # goodflows and watch calls since the last snapshot
 #   control-goodflows-cli session state <name> <change id>     # server and git state of a change
-#   control-goodflows-cli session expect <state>|run:<run> <label> <jq filter>
+#   control-goodflows-cli session expect <state>|run:<run>|calls:<calls> <label> <jq filter>
 #   control-goodflows-cli session url run|old-server|dead | binary current|<rev> | begin|end <scenario>
 #   control-goodflows-cli record <feature-id> <entry-point> <pass|fail> <artifact>...
 #   control-goodflows-cli result <scenario-id> <passed|failed|not_run> [--step N] [--reason TEXT] [evidence...]
@@ -612,13 +616,251 @@ cmd_cleanup() {
 session_loopback='^http://(127\.0\.0\.1|localhost):[0-9]+(/|$)'
 
 # The goodflows a session's PATH finds: refuses a non-loopback URL, then runs
-# the binary `session binary` chose.
+# session/stub.py, which answers from `session stub queue`'s script or runs
+# the binary `session binary` chose, and logs every call to session/calls.jsonl.
 session_wrapper='#!/usr/bin/env bash
 if [[ ! ${GOODFLOWS_URL:-} =~ ^http://(127\.0\.0\.1|localhost):[0-9]+(/|$) ]]; then
   echo "verify session: GOODFLOWS_URL is not the run'"'"'s loopback server; refusing to run goodflows" >&2
   exit 97
 fi
-exec "$(dirname "$0")/../binary" "$@"
+here=$(cd "$(dirname "$0")/.." && pwd)
+exec python3 -I "$here/stub.py" "$here" "$@"
+'
+
+# Scripted replies for commands this checkout or the run's server lacks, such
+# as the merge queue's `cr queue ...`. session/queue.json maps a command's
+# leading words ("cr queue join", "cr lease acquire") to a list of replies,
+# used first to last: {"exit": N, "stdout": <JSON or text>, "stderr": "..."},
+# or {"pass": true}, which runs the real binary without `--queue-entry <id>`.
+# {{now}} and {{now+N}} / {{now-N}} in a reply become UTC times N seconds away.
+# A plain `cr queue --help` or `cr lease acquire --help` (gf-change-merge's
+# merge-queue preflight) is answered as the queue-capable CLI would, exit 0,
+# with `--queue-entry` listed, and uses no scripted reply.
+session_stub_py='import datetime, fcntl, json, os, re, subprocess, sys
+here, args = sys.argv[1], sys.argv[2:]
+script = os.path.join(here, "queue.json")
+def now():
+    return datetime.datetime.now(datetime.timezone.utc)
+started = now()
+def expand(text):
+    return re.sub(r"\{\{now([+-][0-9]+)?\}\}", lambda m: (now() + datetime.timedelta(seconds=int(m.group(1) or 0))).strftime("%Y-%m-%dT%H:%M:%SZ"), text)
+words = []
+for a in args:
+    if a.startswith("-"):
+        break
+    words.append(a)
+key, reply = None, None
+# A plain help call (the merge-queue preflight of gf-change-merge) is answered as the
+# queue-capable CLI would, exit 0, and never uses a scripted reply.
+help_call = len(args) == len(words) + 1 and args[-1] in ("--help", "-h") and (words[:2] == ["cr", "queue"] or words == ["cr", "lease", "acquire"])
+with open(os.path.join(here, "stub.lock"), "w") as lock:
+    fcntl.flock(lock, fcntl.LOCK_EX)
+    if os.path.exists(script) and not help_call:
+        with open(script) as f:
+            replies = json.load(f)
+        for n in range(min(len(words), 3), 0, -1):
+            k = " ".join(words[:n])
+            if replies.get(k):
+                key, reply = k, replies[k].pop(0)
+                break
+        if key:
+            with open(script + ".tmp", "w") as f:
+                json.dump(replies, f, indent=1)
+            os.replace(script + ".tmp", script)
+def log(via, code, extra=None):
+    stamp = lambda t: t.strftime("%Y-%m-%dT%H:%M:%S.%fZ")
+    entry = {"started": stamp(started), "at": stamp(now()), "caller": os.environ.get("GF_VERIFY_CALLER", "session"), "args": args, "via": via, "key": key, "exit": code}
+    entry.update(extra or {})
+    with open(os.path.join(here, "stub.lock"), "w") as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        with open(os.path.join(here, "calls.jsonl"), "a") as f:
+            f.write(json.dumps(entry) + "\n")
+def real(argv):
+    return subprocess.run([os.path.join(here, "binary")] + argv).returncode
+if help_call and words[:2] == ["cr", "queue"]:
+    sys.stdout.write("Wait in a target branch merge queue (simulated by the verify session)\n\nUsage: goodflows cr queue <COMMAND>\n\nCommands:\n  join    goodflows cr queue join -n <number> --json\n  leave   goodflows cr queue leave -n <number> --json\n  status  goodflows cr queue status -n <number> --json\n  wait    goodflows cr queue wait -n <number> --json\n  list    goodflows cr queue list --json\n\nOptions:\n  -h, --help  Print help\n")
+    log("help", 0)
+    sys.exit(0)
+if help_call:
+    done = subprocess.run([os.path.join(here, "binary")] + args, capture_output=True, text=True)
+    out = done.stdout
+    if "--queue-entry" not in out:
+        out = out.replace("  -h, --help", "      --queue-entry <ID>\n          Claim this ready merge queue entry (simulated by the verify session)\n\n  -h, --help", 1)
+    sys.stdout.write(out)
+    sys.stderr.write(done.stderr)
+    log("help", done.returncode)
+    sys.exit(done.returncode)
+if reply is not None and reply.get("pass"):
+    argv, dropped, i = [], None, 0
+    while i < len(args):
+        if args[i] == "--queue-entry" and i + 1 < len(args):
+            dropped, i = args[i + 1], i + 2
+        elif args[i].startswith("--queue-entry="):
+            dropped, i = args[i].split("=", 1)[1], i + 1
+        else:
+            argv.append(args[i])
+            i += 1
+    code = real(argv)
+    log("real", code, {"dropped_queue_entry": dropped})
+    sys.exit(code)
+if reply is not None:
+    out, err = reply.get("stdout", ""), reply.get("stderr", "")
+    out = out if isinstance(out, str) else json.dumps(out)
+    if out:
+        sys.stdout.write(expand(out).rstrip("\n") + "\n")
+    if err:
+        sys.stderr.write(expand(err).rstrip("\n") + "\n")
+    code = int(reply.get("exit", 0))
+    log("stub", code, {"stdout": expand(out)} if out else None)
+    sys.exit(code)
+if words[:2] == ["cr", "queue"] or any(a == "--queue-entry" or a.startswith("--queue-entry=") for a in args):
+    sys.stderr.write("verify session: no scripted reply for `goodflows %s`; write one with: control-goodflows-cli session stub queue <file>\n" % " ".join(words[:3]))
+    log("none", 2)
+    sys.exit(2)
+code = real(args)
+log("real", code)
+sys.exit(code)
+'
+
+# The simulated Amp host: loads this checkout's .amp/plugins/goodflows.ts with
+# a fake Amp API (webhook handlers in memory, appended messages collected) and
+# its cache in session/amp/cache, so a watch, a delivery and a reload run the
+# real plugin and produce its exact wake messages. The plugin's own goodflows
+# calls go to session/amp/bin/goodflows.
+amp_host_mjs='import { appendFile, readFile, writeFile } from "node:fs/promises"
+import { join } from "node:path"
+import { pathToFileURL } from "node:url"
+const [pluginPath, dir, checkout, op, ...rest] = process.argv.slice(2)
+const thread = "T-0000feed-0000-4000-8000-00000000c0de"
+const tool = "goodflows_watch_change_request"
+const iso = (ms) => new Date(ms).toISOString().replace(/\.\d{3}Z$/, "Z")
+const expand = (text) => text.replace(/\{\{now([+-]\d+)?\}\}/g, (_, s) => iso(Date.now() + 1000 * Number(s ?? 0)))
+const readJson = async (path, fallback) => { try { return JSON.parse(await readFile(path, "utf8")) } catch { return fallback } }
+const feedPath = join(dir, "feed.json")
+const record = (entry) => appendFile(join(dir, "..", "calls.jsonl"), JSON.stringify({ started: new Date().toISOString(), at: new Date().toISOString(), caller: "session", ...entry }) + "\n")
+const mode = (await readFile(join(dir, "mode"), "utf8").catch(() => "works")).trim()
+// Adds an event to the feed the plugin backfills from, once per id.
+async function addToFeed(file) {
+  const feed = await readJson(feedPath, [])
+  const event = JSON.parse(expand(await readFile(file, "utf8")))
+  event.id ??= feed.reduce((m, e) => Math.max(m, e.id), 1000) + 1
+  event.inserted_at ??= new Date().toISOString()
+  if (!("actor" in event)) event.actor = null
+  if (!feed.some((e) => e.id === event.id)) feed.push(event)
+  await writeFile(feedPath, JSON.stringify(feed, null, 1))
+  return event
+}
+const finish = (out, code = 0) => { console.log(JSON.stringify(out, null, 1)); process.exit(code) }
+if (op === "feed") finish({ fed: await addToFeed(rest[0]), messages: [] })
+if (mode === "missing") {
+  if (op === "watch") {
+    await record({ tool, input: JSON.parse(rest[0]), mode, error: `this harness has no ${tool} tool` })
+    console.error(`verify session: this harness has no ${tool} tool`)
+    process.exit(3)
+  }
+  const fed = op === "deliver" ? await addToFeed(rest[0]) : undefined
+  finish({ fed, messages: [], note: "the harness has no Amp plugin, so nothing reaches the thread" })
+}
+const handlers = new Map(), tools = new Map(), appended = [], logs = []
+let dispose
+const { default: install } = await import(pathToFileURL(pluginPath).href)
+install({
+  threads: { get: (id) => ({ id, appendUserMessage: async (message) => { appended.push(message.content) } }) },
+  registerCommand() {},
+  registerTool(definition) { tools.set(definition.name, definition) },
+  async createWebhook({ key, handler }) {
+    if (mode === "fails") throw new Error("Amp could not create the webhook (verify session: session amp mode fails)")
+    handlers.set(key, handler)
+    return { url: `https://hooks.ampcode.example/w/${encodeURIComponent(key)}/verify-session` }
+  },
+  on() {},
+  onDispose(callback) { dispose = callback },
+  system: { cacheDirectory: join(dir, "cache"), workspaceRoot: pathToFileURL(checkout).href },
+  helpers: { filePathFromURI: (uri) => decodeURIComponent(new URL(uri).pathname) },
+  logger: { log: (...args) => { logs.push(args.join(" ")) } },
+})
+// A load restores every recorded watch and backfills it before anything else.
+const deadline = Date.now() + 90_000
+while (!logs.some((l) => /GoodFlows finished backfilling|could not restore/.test(l)) && Date.now() < deadline) await new Promise((r) => setTimeout(r, 20))
+const out = { messages: appended, logs }
+let code = 0
+if (op === "watch") {
+  const input = JSON.parse(rest[0])
+  try {
+    out.result = await tools.get(tool).execute(input, { thread: { id: thread, appendUserMessage: async () => {} }, signal: new AbortController().signal })
+    await record({ tool, input, mode, result: out.result })
+  } catch (error) {
+    out.error = error.message
+    await record({ tool, input, mode, error: error.message })
+    code = 1
+  }
+} else if (op === "deliver") {
+  const event = await addToFeed(rest[0])
+  const hook = (await readJson(join(dir, "webhooks.json"), {}))[String(event.number)]
+  const handler = handlers.get(`change-request-events:${thread}`)
+  out.fed = event
+  if (!handler || !hook) out.note = "no watch of this change request holds a webhook, so GoodFlows delivers nothing"
+  else if (hook.types.length && !hook.types.includes(event.type)) out.note = `the webhook does not watch ${event.type}, so GoodFlows delivers nothing`
+  else {
+    const body = new TextEncoder().encode(JSON.stringify({ format: "goodflows-webhook/1", project: "verify", webhook_id: hook.id, event }))
+    await handler({ id: `verify-${event.id}`, headers: {}, receivedAt: new Date().toISOString(), body },
+      { thread: { id: "T-elsewhere", appendUserMessage: async () => {} }, logger: { log: (...args) => logs.push(args.join(" ")) }, signal: new AbortController().signal })
+  }
+}
+dispose?.()
+finish(out, code)
+'
+
+# The GoodFlows server the simulated Amp plugin talks to for its own calls:
+# `cr webhooks add|list` and `events` answer from session/amp (webhooks.json,
+# and feed.json, which `session amp feed|deliver` fill); everything else, such
+# as `cr status`, goes to the session's goodflows wrapper.
+amp_fake_goodflows_py='#!/usr/bin/python3 -I
+import datetime, hashlib, json, os, sys
+amp = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+args = sys.argv[1:]
+now = datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%S.%fZ")
+def opt(name):
+    return [args[i + 1] for i, a in enumerate(args[:-1]) if a == name]
+def load(name, fallback):
+    try:
+        with open(os.path.join(amp, name)) as f:
+            return json.load(f)
+    except (OSError, ValueError):
+        return fallback
+with open(os.path.join(amp, "plugin-calls.jsonl"), "a") as f:
+    f.write(json.dumps({"at": now, "args": args}) + "\n")
+hooks = load("webhooks.json", {})
+if args[:3] == ["cr", "webhooks", "add"]:
+    url = sys.stdin.read().strip()
+    number = (opt("--number") or [None])[0]
+    old = hooks.get(str(number), {})
+    hook = {"id": "wh-verify-%s" % number, "change_request": int(number) if number else None, "types": opt("--type"),
+            "url_sha256": hashlib.sha256(url.encode()).hexdigest(), "inserted_at": old.get("inserted_at") or now}
+    hooks[str(number)] = hook
+    with open(os.path.join(amp, "webhooks.json"), "w") as f:
+        json.dump(hooks, f, indent=1)
+    print(json.dumps({"type": "webhook", "webhook": {k: hook[k] for k in ("id", "change_request", "types", "inserted_at")}}))
+elif args[:3] == ["cr", "webhooks", "list"]:
+    hook = hooks.get((opt("--number") or [""])[0])
+    print(json.dumps({"type": "webhooks", "webhooks": [hook] if hook else []}))
+elif args[:1] == ["events"]:
+    number, given = int(opt("--number")[0]), (opt("--after") or [None])[0]
+    after = int(given or 0)
+    limit = int((opt("--limit") or [100])[0])
+    feed = load("feed.json", [])
+    # `session amp retain <id>`: events up to <id> were deleted by retention,
+    # and a read after an older cursor fails as the CLI does without --follow.
+    through = load("retain.json", {}).get("through", 0)
+    if given is not None and after < through:
+        latest = max([e["id"] for e in feed] + [through])
+        print(json.dumps({"type": "error", "schema_version": 1, "code": "runtime", "message": "events failed: the events after cursor %d were deleted by retention; resync from current state, then read with --after %d (latest_cursor)" % (after, latest)}))
+        sys.exit(1)
+    events = sorted((e for e in feed if e.get("number") == number and e["id"] > max(after, through)), key=lambda e: e["id"])[:limit]
+    print(json.dumps({"type": "project_events", "events": events, "next_cursor": events[-1]["id"] if events else (after or None)}))
+else:
+    os.environ["GF_VERIFY_CALLER"] = "plugin"
+    os.execv(os.path.join(amp, "..", "bin", "goodflows"), ["goodflows"] + args)
 '
 
 stub_verify_skill='---
@@ -734,6 +976,11 @@ session_install() {
   local bin="$GF_SCRATCH/session/bin"
   mkdir -p "$bin" "$run_dir/session/run" "$run_dir/session/state"
   printf '%s' "$session_wrapper" >"$bin/goodflows" && chmod +x "$bin/goodflows"
+  printf '%s' "$session_stub_py" >"$GF_SCRATCH/session/stub.py"
+  rm -f "$GF_SCRATCH/session/queue.json"
+  mkdir -p "$GF_SCRATCH/session/amp/bin" "$GF_SCRATCH/session/amp/cache"
+  printf '%s' "$amp_host_mjs" >"$GF_SCRATCH/session/amp/host.mjs"
+  printf '%s' "$amp_fake_goodflows_py" >"$GF_SCRATCH/session/amp/bin/goodflows" && chmod +x "$GF_SCRATCH/session/amp/bin/goodflows"
   ln -sfn "$binary" "$GF_SCRATCH/session/binary"
   printf 'GF_SESSION_URL=%s\nGF_SESSION_BINARY=current\n' "$GF_URL" >"$run_dir/session.env"
   (
@@ -829,7 +1076,8 @@ session_reply() {
 }
 
 session_stub() {
-  [[ ${1:-} == verify ]] || die "usage: session stub verify [--fail <id,...>] [--cannot-reproduce <id,...>]"
+  [[ ${1:-} == queue ]] && { shift; session_stub_queue "$@"; return; }
+  [[ ${1:-} == verify ]] || die "usage: session stub verify [--fail <id,...>] [--cannot-reproduce <id,...>] | queue <reply file>|off|show"
   shift
   local fail='' cannot=''
   while [[ $# -gt 0 ]]; do
@@ -844,6 +1092,128 @@ session_stub() {
     '{fail: ($f | split(",") | map(select(. != "") | tonumber)), cannot_reproduce: ($c | split(",") | map(select(. != "") | tonumber))}' \
     >"$GF_CHECKOUT/.goodflows/stub-verify.json"
   cat "$GF_CHECKOUT/.goodflows/stub-verify.json"
+}
+
+# Installs a script of replies for the session's goodflows (see session_stub_py),
+# replacing any left from an earlier one, or removes or prints it.
+session_stub_queue() {
+  local script="$GF_SCRATCH/session/queue.json"
+  case ${1:-} in
+    off) rm -f "$script"; echo "control-goodflows-cli: no scripted replies; every goodflows command runs the real binary" >&2 ;;
+    show) if [[ -f $script ]]; then jq . "$script"; else echo '{}'; fi ;;
+    '') die "usage: session stub queue <reply file>|off|show" ;;
+    *)
+      [[ -f $1 ]] || die "no reply file $1"
+      jq -e 'type == "object" and all(.[]; type == "array" and all(.[]; type == "object" and (has("pass") or has("exit") or has("stdout"))))' "$1" >/dev/null ||
+        die "$1 is not an object of reply lists: {\"cr queue join\": [{\"exit\": 0, \"stdout\": {...}}], \"cr lease acquire\": [{\"pass\": true}]}"
+      jq . "$1" >"$script"
+      mkdir -p "$run_dir/session/stub"
+      cp "$1" "$run_dir/session/stub/queue-$(date -u +%H%M%S).json"
+      echo "control-goodflows-cli: the session's goodflows answers $(jq -r '[to_entries[] | "\(.key) (\(.value | length))"] | join(", ")' "$script") from the script, and runs the real binary for the rest" >&2 ;;
+  esac
+}
+
+# The goodflows calls and watch tool calls made since the last snapshot, saved
+# to session/calls/<name>.jsonl for `session expect calls:<name>`.
+session_calls() {
+  [[ $# -eq 1 ]] || die "usage: session calls <name>"
+  local log="$GF_SCRATCH/session/calls.jsonl" offset="$GF_SCRATCH/session/calls.offset" from=0 out="$run_dir/session/calls/$1.jsonl"
+  mkdir -p "$run_dir/session/calls"
+  touch "$log"
+  [[ -f $offset ]] && from=$(cat "$offset")
+  tail -n +"$((from + 1))" "$log" >"$out"
+  wc -l <"$log" | tr -d ' ' >"$offset"
+  printf -- '- %s calls `%s`: %s calls saved to session/calls/%s.jsonl\n' "$(date -u +%H:%M:%SZ)" "$1" "$(wc -l <"$out" | tr -d ' ')" "$1" >>"$run_dir/session/transcript.md"
+  jq -c '{at, caller, call: (if .tool then "tool \(.tool) \(.input | tostring)" else "goodflows \(.args | join(" "))" end), via, exit, error}' "$out"
+}
+
+# A plugin message as an event turn of the transcript, as `session say` frames one.
+session_event_turn() {
+  local framed
+  framed="A goodflows plugin wake message, not the person:
+$(printf '%s\n' "$2" | sed 's/^/> /')"
+  printf '\n### %s %s (event, from the simulated Amp plugin)\n\n%s\n\n' "$(date -u +%H:%M:%SZ)" "$1" "$framed" >>"$run_dir/session/transcript.md"
+  printf '%s\n\n' "$framed"
+}
+
+# Runs this checkout's Amp plugin in the simulated host (see amp_host_mjs),
+# with nothing of the orb's environment, the session's URL and the run's key.
+session_amp_host() {
+  [[ $GF_SESSION_URL =~ $session_loopback ]] || die "the session URL is not loopback; never drive another server"
+  local amp="$GF_SCRATCH/session/amp" node
+  node=$(command -v node) || die "node is not installed; the simulated Amp host needs it"
+  (cd "$GF_CHECKOUT" && env -i PATH="$amp/bin:$GF_SCRATCH/session/bin:/usr/local/bin:/usr/bin:/bin" HOME="$GF_HOME" \
+    LANG=C.UTF-8 NO_COLOR=1 TERM=dumb GOODFLOWS_URL="$GF_SESSION_URL" GOODFLOWS_API_KEY="$GOODFLOWS_API_KEY" \
+    "$node" "$amp/host.mjs" "$repo/.amp/plugins/goodflows.ts" "$amp" "$GF_CHECKOUT" "$@")
+}
+
+session_amp() {
+  local amp="$GF_SCRATCH/session/amp" sub=${1:-} out code=0
+  shift || true
+  [[ -f $amp/host.mjs ]] || die "no simulated Amp host; rerun: control-goodflows-cli session install"
+  mkdir -p "$run_dir/session/amp"
+  case $sub in
+    mode)
+      [[ ${1:-} =~ ^(works|missing|fails)$ ]] || die "usage: session amp mode works|missing|fails"
+      echo "$1" >"$amp/mode"
+      printf -- '- %s simulated Amp: the watch tool %s\n' "$(date -u +%H:%M:%SZ)" "$1" >>"$run_dir/session/transcript.md"
+      echo "control-goodflows-cli: the simulated Amp host's watch tool now $1" >&2 ;;
+    reset)
+      rm -rf "$amp/cache" "$amp/feed.json" "$amp/webhooks.json" "$amp/mode" "$amp/retain.json" && mkdir -p "$amp/cache"
+      echo "control-goodflows-cli: the simulated Amp host has no watches, no feed and a working watch tool" >&2 ;;
+    watch)
+      local number='' types=''
+      while [[ $# -gt 0 ]]; do
+        case $1 in
+          --number) number=$2; shift 2 ;;
+          --types) types=$2; shift 2 ;;
+          *) die "usage: session amp watch [--number N] [--types a,b]" ;;
+        esac
+      done
+      local input
+      input=$(jq -cn --arg n "$number" --arg t "$types" '(if $n == "" then {} else {number: ($n | tonumber)} end) + (if $t == "" then {} else {types: ($t | split(","))} end)')
+      out="$run_dir/session/amp/watch-$(date -u +%H%M%S).json"
+      session_amp_host watch "$input" >"$out" 2>"$out.stderr" || code=$?
+      printf -- '- %s tool `goodflows_watch_change_request` %s: exit %s\n' "$(date -u +%H:%M:%SZ)" "$input" "$code" >>"$run_dir/session/transcript.md"
+      echo "exit $code"
+      [[ -s $out ]] && jq -r '.result // .error // empty' "$out"
+      [[ -s $out.stderr ]] && sed 's/^/stderr: /' "$out.stderr"
+      # The load before the tool call restores and backfills earlier watches:
+      # its messages reach the thread too, as `deliver` and `reload` show them.
+      if [[ -s $out ]] && jq -e '.messages | length > 0' "$out" >/dev/null 2>&1; then
+        local i count
+        count=$(jq '.messages | length' "$out")
+        printf -- '- %s simulated Amp watch load: %s messages appended\n' "$(date -u +%H:%M:%SZ)" "$count" >>"$run_dir/session/transcript.md"
+        for ((i = 0; i < count; i++)); do
+          session_event_turn "watch-$(basename "$out" .json)-$((i + 1))" "$(jq -r ".messages[$i]" "$out")"
+        done
+      fi
+      return 0 ;;
+    retain)
+      [[ ${1:-} =~ ^[0-9]+$ ]] || die "usage: session amp retain <through event id>"
+      jq -n --argjson t "$1" '{through: $t}' >"$amp/retain.json"
+      printf -- '- %s simulated Amp: events up to %s were deleted by retention\n' "$(date -u +%H:%M:%SZ)" "$1" >>"$run_dir/session/transcript.md"
+      echo "control-goodflows-cli: the simulated feed now deletes events up to $1 by retention" >&2 ;;
+    feed)
+      [[ -f ${1:-} ]] || die "usage: session amp feed <event file>"
+      session_amp_host feed "$(realpath "$1")" | jq -c '.fed' ;;
+    deliver | reload)
+      local name=${1:?usage: session amp deliver <name> <event file> | reload <name>} file=''
+      if [[ $sub == deliver ]]; then
+        [[ -f ${2:-} ]] || die "usage: session amp deliver <name> <event file>"
+        file=$(realpath "$2")
+      fi
+      out="$run_dir/session/amp/$sub-$name.json"
+      session_amp_host "$sub" ${file:+"$file"} >"$out" 2>"$out.stderr" || die "the simulated Amp host failed; see $out.stderr"
+      jq -r '.note // empty' "$out"
+      local i count
+      count=$(jq '.messages | length' "$out")
+      printf -- '- %s simulated Amp %s `%s`: %s messages appended\n' "$(date -u +%H:%M:%SZ)" "$sub" "$name" "$count" >>"$run_dir/session/transcript.md"
+      for ((i = 0; i < count; i++)); do
+        session_event_turn "$name-$((i + 1))" "$(jq -r ".messages[$i]" "$out")"
+      done ;;
+    *) die "usage: session amp mode works|missing|fails | reset | watch [--number N] [--types a,b] | feed <event file> | retain <through event id> | deliver <name> <event file> | reload <name>" ;;
+  esac
 }
 
 api_get() { curl -sS -H "Authorization: Bearer $GOODFLOWS_API_KEY" -H 'accept: application/json' "$GF_URL/api/v1/projects/$GF_PROJECT$1"; }
@@ -894,10 +1264,12 @@ session_state() {
 }
 
 session_expect() {
-  [[ $# -eq 3 ]] || die "usage: session expect <state name>|run:<run name> <label> <jq boolean filter>"
+  [[ $# -eq 3 ]] || die "usage: session expect <state name>|run:<run name>|calls:<calls name> <label> <jq boolean filter>"
   local file="$run_dir/session/state/$1/summary.json" result
   [[ $1 == run:* ]] && file="$run_dir/session/run/${1#run:}.stdout"
-  [[ -s $file ]] || die "nothing to check in $file; run: control-goodflows-cli session state $1 <change id>, or session run"
+  [[ $1 == calls:* ]] && file="$run_dir/session/calls/${1#calls:}.jsonl"
+  if [[ $1 == calls:* ]]; then [[ -f $file ]] || die "no calls snapshot $file; run: control-goodflows-cli session calls ${1#calls:}"
+  else [[ -s $file ]] || die "nothing to check in $file; run: control-goodflows-cli session state $1 <change id>, or session run"; fi
   # $states holds every saved state's summary by name, to compare one state with an earlier one.
   local states raw=()
   states=$(for d in "$run_dir"/session/state/*/; do
@@ -905,6 +1277,8 @@ session_expect() {
   done | jq -s 'add // {}')
   # A run's stdout is read as one string unless it is JSON objects or arrays, so a bare `0` stays text.
   [[ $1 == run:* ]] && ! jq -e -s 'all(type == "object" or type == "array")' "$file" >/dev/null 2>&1 && raw=(-R -s)
+  # A calls snapshot is read as one array of its calls, oldest first.
+  [[ $1 == calls:* ]] && raw=(-s)
   if [[ $(jq -r "${raw[@]}" --argjson states "$states" "$3" "$file") == true ]]; then result=pass; else result=fail; fi
   printf -- '- %s `%s` %s: `%s` on state `%s`\n' "$result" "$2" "$(date -u +%H:%M:%SZ)" "$3" "$1" >>"$run_dir/session/checks.md"
   echo "$result  $2"
@@ -930,11 +1304,11 @@ cmd_session() {
   shift || true
   case $sub in
     install) session_install ;;
-    binary | url | run | stub) session_env; "session_$sub" "$@" ;;
-    say | reply) mkdir -p "$run_dir/session"; "session_$sub" "$@" ;;
+    binary | url | run | stub | amp) session_env; "session_$sub" "$@" ;;
+    say | reply | calls) mkdir -p "$run_dir/session"; "session_$sub" "$@" ;;
     state | expect) "session_$sub" "$@" ;;
     begin | end) mkdir -p "$run_dir/session"; session_clock "$sub" "$@" ;;
-    *) die "usage: session install|binary|url|run|say|reply|stub|state|expect|begin|end ..." ;;
+    *) die "usage: session install|binary|url|run|say|reply|stub|amp|calls|state|expect|begin|end ..." ;;
   esac
 }
 
@@ -943,5 +1317,5 @@ shift || true
 case $command in
   launch | doctor | cli | git | api | key | session | record | result | drift | finish | cleanup) "cmd_$command" "$@" ;;
   old-server | old-cli) "cmd_${command//-/_}" "$@" ;;
-  *) sed -n '2,31p' "${BASH_SOURCE[0]}" | sed 's/^# \{0,1\}//'; exit 2 ;;
+  *) sed -n '2,35p' "${BASH_SOURCE[0]}" | sed 's/^# \{0,1\}//'; exit 2 ;;
 esac

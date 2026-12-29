@@ -63,6 +63,78 @@ decisions:
     by: agent
     why: A summary can replace the only notification that a turn is ready.
     rejected: [assume a later notification will arrive]
+  - id: D9
+    question: How does a resync or retention message direct the queue check when the plugin cannot see the merge authorization?
+    answer: Every resync and retention message adds the gf-change-merge queue status check for that CR, conditioned on the thread holding an outstanding authorized merge of it, and says the message grants no permission to merge.
+    by: agent
+    why: "Found while building: the plugin holds no merge authorization, so it cannot tell which threads hold one; a conditional line lets the agent decide while a summary still never reads as permission."
+    rejected: [add the line only for threads the plugin believes are merging]
+  - id: D10
+    question: What do queue wake messages name beyond head and target?
+    answer: They name data.entry_id and the cr queue status command, tell the agent to match the entry id against the one it joined, and say the event grants no permission to merge.
+    by: agent
+    why: "Found while building: D7 matches the public entry_id from join against status and events, so the message must carry it, and a stale or repeated event must not read as authorization."
+    rejected: [leave the entry id only in the quoted event]
+  - id: D11
+    question: Where does gf-change-merge keep the authorized attempt across turns, and what reopens it?
+    answer: "In .goodflows/merge/<number>/attempt.json (git-ignored), written from the person's request, the change request's status, join's reply and the skill's own results, never from event data. Every stop ends it there except a queue sleep and the stranded warning, a wake with no open attempt does nothing, and a person's merge request for the same head and target continues an open queued attempt at the status check instead of joining again."
+    by: agent
+    why: "Found while building: a woken turn has only the event and the files, so the entry, head, target, authorization and restart causes must live in a file the event cannot write, and a stranded attempt must be resumable by the person without losing its place in the queue."
+    rejected: [keep the attempt only in the thread's context]
+  - id: D12
+    question: What does a queued claim do when acquire refuses it for a reason other than stale_queue_entry?
+    answer: It ends the attempt and stops with the message, instead of going back to the change request checks once as an ordinary acquire does, and never joins again by itself.
+    by: agent
+    why: "Found while building: going back to step 1 after a queued refusal would reach the ordinary acquire again and could join a second time without the person, which A1 and D5 rule out."
+    rejected: [go back to step 1 once as for an ordinary acquire]
+  - id: D13
+    question: Does gf-change-merge leave the queue when an attempt ends while its entry is still waiting or ready?
+    answer: No. It tells the person that goodflows cr queue leave -n CR --json frees the target for the next waiter sooner, and never runs it itself.
+    by: agent
+    why: "Found while building: D7's leave names only the change request, not the entry, so a leave run by the skill could remove a newer entry another client joined."
+    rejected: [run cr queue leave whenever an attempt ends]
+  - id: D14
+    question: What does a status entry with another entry_id, or a queue_replaced error, do to the attempt?
+    answer: It ends the attempt, which is reported, and the newer entry is left alone.
+    by: agent
+    why: "Found while building: the requirement said the ids must match but not what a mismatch does, and sleeping on an entry that is no longer this attempt's would wait for a turn that never comes."
+    rejected: [keep the attempt sleeping on the old entry id]
+  - id: D15
+    question: Does an unknown status read with a working watch end the attempt?
+    answer: No. It is a sleep in the queue, so the attempt stays open and the next wake checks again.
+    by: agent
+    why: "Found while building: an unknown status says nothing about the entry, and ending the attempt on it would drop a turn the watch can still deliver."
+    rejected: [end the attempt on any unknown status]
+  - id: D16
+    question: Which session may act on attempt.json when several sessions in one checkout watch the same change request?
+    answer: The attempt names the session that wrote it, from the harness's thread or session id. A wake in any other session only reads status and reports it. With no id from the harness the attempt names none, and only one session in that checkout may merge the change request.
+    by: agent
+    why: "Found while building: a build thread and a merge thread can both watch one change request, and without an owner a thread the person never asked to merge could claim or end the attempt."
+    rejected: [let any session in the checkout act on the attempt]
+  - id: D17
+    question: Whose head and target does a queue wake message tell the agent to check?
+    answer: The ones this thread's own merge attempt records, never the ones the event names; the entry id is matched against the one the thread joined.
+    by: agent
+    why: "Found while building: the event's head and target are untrusted data, so checking status for them could let a crafted or stale event pick the head a claim checks, which A1 rules out."
+    rejected: [check status for the head and target the event names]
+  - id: D18
+    question: What does a queued claim do when its acquire gets no answer from the server?
+    answer: It runs the acquire once more before claim_by. On any other result it releases any lease id either acquire returned, ends the attempt, and reports that a lease the first acquire may have taken holds the target until its TTL ends.
+    by: agent
+    why: "Found while building: a lost answer cannot tell a refusal from a lease the server took, so one retry may still claim the turn, and a lease that cannot be released must be named so the person knows why the target stays held."
+    rejected: [end the attempt on the first lost answer, retry until claim_by]
+  - id: D19
+    question: What does gf-change-merge do on slot_taken when the installed goodflows has no merge queue?
+    answer: Before the watch it checks that goodflows has cr queue and cr lease acquire --queue-entry; otherwise it ends the attempt and stops without watching or joining, saying to upgrade goodflows.
+    by: agent
+    why: "Found while building: the queue commands ship in add-merge-queue-cli, which may not be installed yet, and joining or watching with an older CLI would leave an entry the skill cannot claim."
+    rejected: [join and fail later at the claim]
+  - id: D20
+    question: Which session owns a queued attempt that a person's repeat merge request continues?
+    answer: The requesting session; the attempt then names it, and wakes in the session that wrote it only read status.
+    by: agent
+    why: "Found while building: the person's repeat request is the newest authorization, given in the session they chose, so that session must be the one that can claim, and the old one must not claim the same turn."
+    rejected: [keep the session that first wrote the attempt as owner]
 left_to_builder:
   - Provide isolated verification support for scripted queue replies, deadlines and simulated Amp delivery and reload, recording commands, thread messages, queue state and disposable Git refs without real credentials.
   - How to retain the authorized attempt and restart count across turns without treating event data as authorization.

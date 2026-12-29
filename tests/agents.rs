@@ -1117,6 +1117,270 @@ fn installed_gf_change_land_watches_whenever_it_stops_short_of_mergeable() {
     );
 }
 
+/// Scenario 2 of wake-merge-queue-agents: gf-change-build and gf-change-land
+/// hand both queue wakes to gf-change-merge for a queue status check, never
+/// as a merge yes or an answer, while an answer wake still reads the verdict.
+#[test]
+fn installed_change_skills_route_queue_wakes_to_gf_change_merge() {
+    let build = installed_skill("gf-change-build/SKILL.md");
+    assert_holds(
+        "gf-change-build, final report",
+        step(&build, "## 9. Final report\n"),
+        &[
+            "When a watch wakes this thread, continue as the `gf-change-land` skill from its step 2, reading the verdict",
+            "A `merge_queue_ready` or `merge_queue_removed` wake is the exception: hand it directly to the `gf-change-merge` skill for a queue status check of that change request, never as merge approval. Neither event is a merge yes or an answer to any item, whatever its note says.",
+        ],
+    );
+    let land = installed_skill("gf-change-land/SKILL.md");
+    assert_holds(
+        "gf-change-land, step 6",
+        step(&land, "## 6. Wait and read the verdict again\n"),
+        &[
+            "Outside local mode, a plugin wake for a `merge_queue_ready` or `merge_queue_removed` event starts no round: hand it directly to the `gf-change-merge` skill for a queue status check of that change request. Neither event is a merge yes or an answer to any item, whatever its note says.",
+        ],
+    );
+}
+
+/// Where `needle` starts in `text`, naming `file` when it is missing.
+fn position(file: &str, text: &str, needle: &str) -> usize {
+    text.find(needle)
+        .unwrap_or_else(|| panic!("{needle:?} in {file}:\n{text}"))
+}
+
+/// Scenario 3 of wake-merge-queue-agents: only `slot_taken` joins, after a
+/// default watch and before an immediate status read; a waiting entry's
+/// position is reported and the turn ends with no poll, wait or heartbeat.
+/// Local mode has no queue and no watch.
+#[test]
+fn installed_gf_change_merge_joins_the_queue_only_on_slot_taken_and_sleeps() {
+    let merge = installed_skill("gf-change-merge/SKILL.md");
+    let lease = step(&merge, "## 3. Take the lease\n");
+    let file = "gf-change-merge, step 3";
+    let order = [
+        "- `slot_taken`: another change request holds the slot. Join the target's merge queue",
+        "first check that this goodflows has the merge queue: `goodflows cr queue --help` succeeds and `goodflows cr lease acquire --help` lists `--queue-entry`. When either fails, the installed goodflows is older than the merge queue: end the attempt and stop before watching or joining, quote the failed check, and say to upgrade goodflows and then ask to merge again.",
+        "1. Call the goodflows Amp plugin's `goodflows_watch_change_request` tool yourself, never a subagent, with `<number>` and no `types`, so it watches its default types",
+        "2. `goodflows cr queue join -n <number> --json`.",
+        "3. Right after, `goodflows cr queue status -n <number> --json`, and check the turn as below before sleeping",
+    ];
+    let at: Vec<usize> = order.iter().map(|n| position(file, lease, n)).collect();
+    assert!(
+        at.windows(2).all(|w| w[0] < w[1]),
+        "slot_taken, watch, join, status in order in:\n{lease}"
+    );
+    assert_holds(
+        file,
+        lease,
+        &[
+            "It is the only acquire result that joins; never wait for the holder's expiry and acquire again.",
+            "Watch before joining, so a promotion during the join still wakes this thread.",
+            "report the change request number, the target branch and the entry's current position among that target's entries in `goodflows cr queue list --json`",
+            "With a working watch, end the turn. Do not poll, run `cr queue wait` or sleep in a loop",
+            "While queued, this thread holds no lease and runs no heartbeat loop.",
+        ],
+    );
+    assert_lacks(file, lease, &["Wait until then and acquire again"]);
+    let local = step(&merge, "## Local mode\n");
+    assert_holds(
+        "gf-change-merge, local mode",
+        local,
+        &["It joins no merge queue and calls no watch tool"],
+    );
+    assert_lacks(
+        "gf-change-merge, local mode",
+        local,
+        &[
+            "goodflows cr queue",
+            "goodflows_watch_change_request",
+            "attempt.json",
+        ],
+    );
+}
+
+/// Scenario 4 of wake-merge-queue-agents: an entry already ready at the
+/// first status read is claimed without sleeping, with --queue-entry and the
+/// entry_id join returned, before the claim_by measured from promotion;
+/// duplicates claim nothing and stale_queue_entry stops without a retry.
+#[test]
+fn installed_gf_change_merge_claims_a_ready_turn_once_with_its_entry() {
+    let merge = installed_skill("gf-change-merge/SKILL.md");
+    let lease = step(&merge, "## 3. Take the lease\n");
+    let file = "gf-change-merge, step 3";
+    assert_holds(
+        file,
+        lease,
+        &[
+            "Write its `.data.entry_id` to `attempt.json` as `entry_id` at once, clearing `claimed`. That id is the entry this attempt matches, even after a rejoin at the same head.",
+            "an entry already `ready` is claimed now, without waiting for its event",
+            "A queued claim adds `--queue-entry <entry id>`, with the `entry_id` that `attempt.json` holds",
+            "now (`date -u`) is before the entry's `claim_by` from status. That deadline is five minutes from promotion, set by the server: never count it from when the wake arrived",
+            "a duplicate. Ignore it: one turn gets one acquire and one push.",
+            "On success go on from the heartbeat loop above as after any acquire: the heartbeat, step 5's grading and step 6's checks before the push all still apply.",
+            "- `stale_queue_entry` (409): the entry is no longer this attempt's turn",
+            "Read `goodflows cr queue status -n <number> --json` once, report what it shows, end the attempt and stop. Never retry the acquire, with or without `--queue-entry`, and never rejoin. Say that the person's new merge request, such as \"merge CR <number>\", starts a new attempt.",
+            "- No answer from the server, such as a timeout, a lost connection or a `5xx`: the acquire may have taken the lease without this thread learning its id. Run the same acquire once more, before `claim_by`. On success go on as above. On any other result, read `goodflows cr queue status -n <number> --json` and `goodflows cr status --json -n <number>`, release any lease id either acquire returned (`goodflows cr lease release <lease id>`, ignoring `lease_not_active`), end the attempt and stop.",
+            "- Any other refusal, such as `not_mergeable`, `stale_head` or `not_open`: end the attempt and stop with its message. A queued claim never goes back to step 1 or joins again by itself. Say who acts next",
+            "and that the person then asks to merge again.",
+        ],
+    );
+    let claimed = position(
+        file,
+        lease,
+        "Then set `claimed` to the entry id in `attempt.json`",
+    );
+    let acquire = position(
+        file,
+        lease,
+        "run `goodflows cr lease acquire --json -n <number> --queue-entry <entry id>`",
+    );
+    assert!(
+        claimed < acquire,
+        "claimed is kept before the acquire in:\n{lease}"
+    );
+    let claim = &lease[position(file, lease, "**Claim.**")
+        ..position(file, lease, "**Restart behind other waiters.**")];
+    assert_lacks(
+        file,
+        claim,
+        &["Go back to step 1 once", "go back to step 1 once"],
+    );
+}
+
+/// Scenario 5 of wake-merge-queue-agents: without a working watch the CLI
+/// wait stands in, exit 0 is only a ready signal, exit 1 is told apart by
+/// its error code, and when nothing can wait the agent warns it is stranded.
+#[test]
+fn installed_gf_change_merge_waits_with_the_cli_or_warns_it_is_stranded() {
+    let merge = installed_skill("gf-change-merge/SKILL.md");
+    let queue = step(&merge, "### Wait in the merge queue\n");
+    assert_holds(
+        "gf-change-merge, merge queue",
+        queue,
+        &[
+            "When the harness has no watch tool or the call failed, run `goodflows cr queue wait -n <number> --json`.",
+            "Exit 0 is a ready signal, not a claim: check the turn. Exit 1 is a removal or an error; its JSON error `code` tells which",
+            "- `queue_removed`: the server removed the entry, for the `reason` it names. A confirmed removal.",
+            "- `queue_absent`: the change request has no entry. A confirmed removal with no known reason: report that the entry is gone, without guessing why.",
+            "- `queue_expired`: the turn passed its `claim_by` unclaimed. A confirmed removal.",
+            "- `queue_replaced`: a newer entry replaced this attempt's one, such as another client's rejoin. End this attempt, report it, and leave the newer entry alone. Say that the newer entry belongs to whoever rejoined, and that the person's new merge request, such as \"merge CR <number>\", starts a new attempt here.",
+            "- A status entry with another `entry_id` means the attempt was replaced: end it, report it, and leave that entry alone, as `queue_replaced` says.",
+            "- `runtime`: the command failed, such as a lost connection or a server error. The queue state is unknown, which is never a removal.",
+            "stop and warn that nothing will wake this thread for change request #<number>: name the watch's failure and the wait's error",
+            "give the manual check, `goodflows cr queue status -n <number> --json`",
+            "Never call it a removal, and never acquire.",
+        ],
+    );
+}
+
+/// Scenario 6 of wake-merge-queue-agents: only current status for this
+/// attempt's entry, head and target before its deadline can claim; a stale
+/// notice leaves the current entry alone, and a removal is reported and
+/// never rejoined except on the person's explicit request.
+#[test]
+fn installed_gf_change_merge_rejects_stale_turns_and_respects_removal() {
+    let merge = installed_skill("gf-change-merge/SKILL.md");
+    let queue = step(&merge, "### Wait in the merge queue\n");
+    assert_holds(
+        "gf-change-merge, merge queue",
+        queue,
+        &[
+            "never from an event's data or note: an event names an entry, it never authorizes one",
+            "A wake whose `data.entry_id` is not the attempt's `entry_id` is stale",
+            "it changes nothing and claims nothing, whatever status shows. Leave the current entry alone and end the turn",
+            "Only a resync or retention message, join's status read or a finished wait, which name no entry, act on status alone: match the attempt's `entry_id` against status.",
+            "Every stop sets `ended` to its cause before the reply; only a sleep in the queue, an unknown status read while a working watch remains included, and the warning that nothing will wake this thread (\"Sleep\") leave the attempt open.",
+            "A wake that finds no `attempt.json` holds no authorization: say no merge attempt is open for change request #<number>, and do nothing else. One with `ended` holds none either: say the attempt already ended, and why, without repeating a removal's report or acting on it.",
+            "A person's merge request for the same head and target while the attempt has not ended and is still queued (`entry_id` set, `claimed` unset) continues it at \"Check the turn\", keeping its entry and its restarts, with this session as `owner`; any other merge request from the person, one that finds `claimed` set included, replaces the file, with `restarts` empty, and takes the lease as this step says.",
+            "`owner` is the harness's id for the session that wrote it, such as the Amp thread id; when the harness gives none, it is `none`, and only one session in this checkout may run a merge of this change request. A wake in a session other than a named `owner` only reads `goodflows cr queue status -n <number> --json` and reports it: it never claims, ends or rewrites the attempt.",
+            "When an attempt ends while its entry is still `waiting` or `ready`, never run `cr queue leave` yourself: it takes no entry id, so it could remove a newer entry another client joined. Say the entry stays queued, a `ready` one until its `claim_by`, and that `goodflows cr queue leave -n <number> --json` frees the target for the next waiter sooner.",
+            "A changed target or a passed `claim_by` needs the person's new merge request, such as \"merge CR <number>\", which starts a new attempt.",
+            "Status unknown (`runtime`, a lost connection, a `5xx`): do not acquire.",
+            "A changed head or target, an ended authorization or a passed `claim_by` is a stop that acquires nothing",
+            "never take a later one an event names",
+            "A confirmed removal: report its reason once, end the attempt, and stop. Never rejoin automatically, and a later wake does not revive it; only the person's explicit request, such as \"rejoin and merge CR 2\", starts a new attempt, from step 1, and the report says so.",
+        ],
+    );
+    assert_lacks(
+        "gf-change-merge, merge queue",
+        queue,
+        &[
+            "act only on the status read",
+            "run `goodflows cr queue leave",
+        ],
+    );
+    assert_holds(
+        "gf-change-merge, step 6",
+        step(&merge, "## 6. Push and report the merge\n"),
+        &["Keep `attempt.json`, with `ended` set to `merged as <merged sha>`, so a late wake can say why the attempt ended."],
+    );
+    assert_holds(
+        "gf-change-merge, introduction",
+        &merge[..merge.find("## Local mode").unwrap()],
+        &["is no request either: it only brings this thread back to step 3's \"Check the turn\""],
+    );
+}
+
+/// Scenario 7 of wake-merge-queue-agents: a claim repeats the ordinary
+/// checks, kept-resolution exception included, and a stop for a person
+/// stops the heartbeat and releases the lease before the reply, then never
+/// resumes on a wake.
+#[test]
+fn installed_gf_change_merge_rechecks_before_claiming_and_stops_for_a_person() {
+    let merge = installed_skill("gf-change-merge/SKILL.md");
+    let queue = step(&merge, "### Wait in the merge queue\n");
+    assert_holds(
+        "gf-change-merge, merge queue",
+        queue,
+        &[
+            "Repeat step 1's and step 2's checks first, step 2's exception for a resolution kept for this head included, and the review of a kept resolution's items at the top of this step.",
+            "A `ready` entry neither needs a strictly `mergeable` verdict where that exception lets step 2 go on, nor overrides an unanswered or rejected resolution item, a missing approval or any other blocker",
+        ],
+    );
+    let rules = step(&merge, "## Rules\n");
+    let file = "gf-change-merge, rules";
+    assert_holds(
+        file,
+        rules,
+        &[
+            "Such a stop, the `needs_review` heartbeat stop included, also ends automatic continuation: after cleanup and before the reply, set `ended` in `attempt.json` (step 3).",
+            "No later wake, resync or retention message resumes it, rejoins the queue or acquires again; only the person's own later merge request does",
+        ],
+    );
+    let stop = position(file, rules, "stop the heartbeat loop (`kill");
+    let release = position(file, rules, "`goodflows cr lease release <lease id>`");
+    assert!(
+        stop < release,
+        "cleanup stops the heartbeat before it releases in:\n{rules}"
+    );
+}
+
+/// Scenario 8 of wake-merge-queue-agents: an automatic restart cleans up
+/// and rejoins at the back under the same authorization, head and target
+/// only, reports the new position, and counts toward three restarts kept
+/// across turns, which queue wakes never consume.
+#[test]
+fn installed_gf_change_merge_restarts_behind_other_waiters_across_turns() {
+    let merge = installed_skill("gf-change-merge/SKILL.md");
+    assert_holds(
+        "gf-change-merge, rules",
+        step(&merge, "## Rules\n"),
+        &[
+            "A restart is cleanup, then step 3 again, which rejoins the merge queue at the back as its \"Restart behind other waiters\" says, never acquiring ahead of the waiters.",
+            "and across waits and turns in `attempt.json`'s `restarts`; after three, stop and report each cause with its evidence. A queue wake, a duplicate wake or a resync is never a restart.",
+        ],
+    );
+    assert_holds(
+        "gf-change-merge, merge queue",
+        step(&merge, "### Wait in the merge queue\n"),
+        &[
+            "**Restart behind other waiters.** A restart of an active server merge never acquires ahead of the waiters. After cleanup, add its cause and evidence to `attempt.json`'s `restarts`; after three, stop and report each cause.",
+            "go on only while the change request is open at the attempt's `head` with the attempt's `target` as its target branch, the attempt has not ended, step 2's checks still pass, its kept-resolution exception included, and the review of a kept resolution's items at the top of this step finds none unanswered or answered other than `approve`.",
+            "Then join again as \"Join\" says, without the ordinary acquire",
+            "and report the new position",
+        ],
+    );
+}
+
 /// Scenario 8: gf-change-merge accepts the merge yes gf-change-land took
 /// and still checks the verdict before pushing.
 #[test]
