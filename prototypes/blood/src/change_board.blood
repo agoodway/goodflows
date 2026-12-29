@@ -1,0 +1,186 @@
+namespace goodflows
+
+priv struct BoardArgs { action: str, words: Vec<str>, flags: Map<str, str> }
+
+priv fn board_parse(args: Vec<str>) -> BoardArgs fails { Invalid } {
+    let bad = Invalid { code: "usage", message: "goodflows change move ID STATE | set ID FIELDS | moves ID | tags list|create|edit|delete | specs push | validate [IDS...]" }
+    let words = Vec.new<str>()
+    let flags = Map.new<str, str>()
+    let i = 0u64
+    while i < args.len() {
+        let arg = args[i]
+        i += 1
+        if !arg.starts_with("-") { words.push(arg.clone()); continue }
+        let pair = std.text.splitn(arg, "=", 2)
+        let key = pair[0]
+        if flags.contains(key) { fail bad }
+        let value = if key == "--no-fetch" || key == "--yes" {
+            if pair.len() != 1 { fail bad }
+            "true"
+        } else if pair.len() == 2 { pair[1].clone() } else {
+            if i == args.len() || args[i].starts_with("-") { fail bad }
+            i += 1
+            args[i-1].clone()
+        }
+        flags.insert(key.clone(), move value)
+    }
+    let action = words.remove(0) ?? fail bad
+    if action == "tags" || action == "specs" { action.push(" ${words.remove(0) ?? fail bad}") }
+    let allowed = match action {
+        "move" => "--version --note --no-fetch",
+        "set" => "--title --assignee --priority --tags --before --after",
+        "tags create" => "--color",
+        "tags edit" => "--name --color",
+        "tags delete" => "--yes",
+        "moves" | "tags list" => "",
+        "specs push" | "validate" => "--no-fetch",
+        _ => fail bad,
+    }
+    for key in flags.keys_view() { if !std.text.split(allowed, " ").contains(key) { fail bad } }
+    let count = match action {
+        "specs push" | "tags list" => 0u64,
+        "validate" => words.len(),
+        "move" => 2u64,
+        _ => 1u64,
+    }
+    if words.len() != count { fail bad }
+    if action != "move" && !action.starts_with("tags ") {
+        for word in words { if !cr_change_id(word) { fail bad } }
+    }
+    if action == "move" {
+        if !cr_change_id(words[0]) || !std.text.split("backlog ready_for_human ready_for_agent in_progress abandoned", " ").contains(words[1]) { fail bad }
+        if (std.num.parse_u64(flags.get("--version") ?? "1") ?? 0) == 0 { fail bad }
+        let note = flags.get("--note") ?? ""
+        let length = std.text.grapheme_count(note)
+        if note.contains("\0") || length > 4000 { fail Invalid { code: "usage", message: "change move --note must not contain NUL or exceed 4000 characters (got $length); nothing was sent" } }
+    }
+    if (action == "set" || action == "tags edit") && flags.is_empty() { fail bad }
+    if flags.contains("--before") && flags.contains("--after") { fail bad }
+    if !std.text.split("none low medium high urgent", " ").contains(flags.get("--priority") ?? "none") { fail bad }
+    if action == "tags delete" && !flags.contains("--yes") { fail Invalid { code: "usage", message: "change tags delete removes tag ${std.text.escape_term_hazards(words[0])} from every change; pass --yes to confirm" } }
+    BoardArgs { action, words, flags }
+}
+
+priv fn board_fields(flags: Map<str, str>) -> std.json.Value {
+    let body = std.json.object()
+    for key in flags.keys_view() {
+        let text = flags.get(key) ?? continue
+        let name = key[2..].clone()
+        if name == "tags" {
+            let tags = Vec.new<str>()
+            for item in std.text.split(text, ",") { if !item.trim().is_empty() { tags.push(item.trim().clone()) } }
+            body.push(name, as_value(tags))
+        } else if name == "before" || name == "after" {
+            let rank = std.json.object()
+            rank.push(name, .Str(text.clone()))
+            body.push("rank", rank.finish())
+        } else if name == "assignee" && text == "none" { body.push(name, .Null) }
+        else { body.push(name, .Str(text.clone())) }
+    }
+    body.finish()
+}
+
+priv fn board_move_line(row: std.json.Value) -> str fails { Invalid } {
+    let previous = if (row.get("from") ?? .Null).is_null() { "created" } else { cr_text(row, "from")? }
+    let cr = row.get("change_request_number") ?? .Null
+    let member = row.get("member") ?? .Null
+    let by = if !cr.is_null() { "change request #${cr_value(cr)}" } else if member.is_null() { "a key" } else { cr_value(member.get("user_id") ?? .Null) }
+    let line = "${cr_text(row, "moved_at")?}  $previous → ${cr_text(row, "to")?}  ${cr_text(row, "cause")?}  by $by"
+    if !(row.get("version") ?? .Null).is_null() { line.push("  v${change_reported(row, "version")}") }
+    if !(row.get("note") ?? .Null).is_null() { line.push("  note: ${cr_text(row, "note")?}") }
+    line
+}
+
+priv fn change_board(remote: Reporting, args: Vec<str>, json: bool) -> (str, u8) needs { std.sys.Fs, std.sys.FsSys, std.sys.Process, std.sys.Clock, std.sys.Signals, std.os.Libc } fails { Invalid } {
+    let req = board_parse(args)?
+    let flags = req.flags
+    let no_fetch = flags.contains("--no-fetch")
+    if req.action == "validate" { return board_validate(remote, req.words, no_fetch, json)? }
+    let event = std.json.object()
+    event.push("schema_version", as_value(2u64))
+    let id = if req.words.is_empty() { "" } else { req.words[0].clone() }
+    let out = ""
+    if req.action == "specs push" {
+        let commit = board_tip(remote, no_fetch)?
+        let stored = board_upload(remote, commit)?
+        let count = cr_count(stored, "file_count")?
+        let unchanged = (stored.get("unchanged") ?? .Null).as_bool() ?? fail cr_bad()
+        event.push("type", .Str("change_specs_push"))
+        event.push("commit", .Str(commit.clone()))
+        event.push("files", as_value(count))
+        event.push("unchanged", as_value(unchanged))
+        out = "${if unchanged { "The server already had" } else { "Uploaded" }} the specs snapshot at $commit ($count files)"
+    } else if req.action == "tags list" {
+        let tags = cr_array(project_request(remote, "tags")?.body, "data")?
+        let lines = Vec.new<str>()
+        for i in 0..tags.len() {
+            let row = tags.at(i) ?? fail cr_bad()
+            lines.push("${cr_text(row, "name")?}  ${cr_text(row, "color")?}")
+        }
+        out = if lines.is_empty() { "The project has no tags" } else { std.text.join(lines, "\n") }
+        event.push("type", .Str("change_tags"))
+        event.push("tags", tags)
+    } else if req.action.starts_with("tags ") {
+        let create = req.action == "tags create"
+        let delete = req.action == "tags delete"
+        let path = "tags"
+        if create { flags.insert("--name", id.clone()) } else {
+            if id == "." || id == ".." || id.is_empty() { fail Invalid { code: "usage", message: "invalid tag name" } }
+            path.push("/")
+            std.url.encode_component(mut path, id)
+        }
+        let method = if create { "POST" } else if delete { "DELETE" } else { "PATCH" }
+        let response = board_request(remote, path, method, if delete { "" } else { std.json.encode(board_fields(flags)) })?
+        if response.status == "404" && !create { fail board_error("the project has no tag ${std.text.escape_term_hazards(id)}; goodflows change tags list lists them") }
+        if delete && response.status.starts_with("2") {
+            event.push("type", .Str("change_tag_delete"))
+            event.push("name", .Str(id.clone()))
+            out = "Deleted tag ${std.text.escape_term_hazards(id)} and removed it from every change"
+        } else {
+            let tag = board_data(response)?
+            event.push("type", .Str("change_tag"))
+            event.push("tag", tag)
+            out = "Tag ${cr_text(tag, "name")?} (${cr_text(tag, "color")?})"
+        }
+    } else {
+        event.push("id", .Str(id.clone()))
+        event.push("type", .Str("change_${req.action}"))
+        if req.action == "moves" {
+            let rows = change_pages(remote, "changes/$id/transitions")?
+            let lines = Vec.new<str>()
+            for i in 0..rows.len() { lines.push(board_move_line(rows.at(i) ?? fail cr_bad())?) }
+            out = if lines.is_empty() { "No recorded moves" } else { std.text.join(lines, "\n") }
+            event.push("moves", rows)
+        } else if req.action == "set" {
+            let fields = board_fields(flags)
+            let row = board_data(board_request(remote, "changes/$id", "PATCH", std.json.encode(fields))?, id, fields)?
+            event.push("change", row)
+            out = "Set change $id: ${change_reported(row, "title")}  ${change_reported(row, "assignee")}  priority ${change_reported(row, "priority")}  tags ${change_reported(row, "tags")}"
+        } else {
+            let state = req.words[1]
+            let version = std.num.parse_u64(flags.get("--version") ?? "0") ?? 0
+            if state == "ready_for_agent" && version == 0 {
+                version = change_synced(board_top()?, id) ?? 0
+                if version == 0 { fail board_error("the local copy of $id is not synced on this branch; pull and read it or name the version you read with --version N") }
+                let row = board_data(project_request(remote, "changes/$id")?)?
+                let latest = cr_count(row, "version")?
+                if latest != version {
+                    let relation = if latest > version { "behind" } else { "ahead of" }
+                    fail board_error("the local copy of $id is $relation version $latest; pull and read it or name the version you read with --version N")
+                }
+            }
+            if state == "ready_for_agent" || state == "ready_for_human" { board_specs_first(remote, no_fetch)? }
+            let body = std.json.object()
+            body.push("to", .Str(state.clone()))
+            if version > 0 { body.push("version", as_value(version)) }
+            if (try flags.get("--note")) is .Ok(note) { body.push("note", .Str(note.clone())) }
+            let sent = body.finish()
+            let row = board_data(board_request(remote, "changes/$id/state", "POST", std.json.encode(sent))?, id, sent)?
+            for key in ["state", "title", "approved_version"] { event.push(key, row.get(key) ?? .Null) }
+            let approved = row.get("approved_version") ?? .Null
+            let approval = if approved.is_null() { "no approval stands" } else { "version ${cr_value(approved)} approved" }
+            out = "Moved change $id (${cr_text(row, "title")?}) to ${cr_text(row, "state")?}; $approval"
+        }
+    }
+    (if json { std.json.encode(event.finish()) } else { out }, 0u8)
+}

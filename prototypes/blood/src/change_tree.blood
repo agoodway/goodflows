@@ -1,0 +1,177 @@
+namespace goodflows
+
+priv struct ChangeTree {
+    texts: Map<str, str>, artifacts: Map<str, std.json.Value>, hashes: Map<str, str>, spellings: Map<str, str>
+}
+
+priv fn empty_tree() -> ChangeTree {
+    ChangeTree { texts: Map.new(), artifacts: Map.new(), hashes: Map.new(), spellings: Map.new() }
+}
+
+priv fn tree_path(mut tree: ChangeTree, path: str, binary: bool) fails { Invalid } {
+    let bad = Invalid { message: "unsafe, unexpected or duplicate change path: ${std.text.escape_term_hazards(path)}" }
+    if tree.hashes.contains(path) { fail bad }
+    if !binary && (path == "change.md" || path == "qa-scenarios.md" || path == "verification.md") { return }
+    if binary {
+        if !path.starts_with("artifacts/") || path.len() > 512 { fail bad }
+    } else if !path.starts_with("specs/") || !path.ends_with("/spec.md") || path.len() <= 14 { fail bad }
+    let parts = std.text.split(path, "/")
+    let prefix = ""
+    for i in 0..parts.len() {
+        let part = parts[i]
+        if part.is_empty() || !std.text.is_ascii_alnum(part.byte(0)) { fail bad }
+        if !binary && i+1 == parts.len() { break }
+        for j in 0..part.len() {
+            let c = part.byte(j)
+            if std.text.is_ascii_lower(c) || std.text.is_ascii_digit(c) || c == '-' { continue }
+            if !binary || (!std.text.is_ascii_upper(c) && c != '.' && c != '_') { fail bad }
+        }
+        prefix.push("/$part")
+        let key = std.text.ascii_lower_str(prefix)
+        if (tree.spellings.get(key) ?? prefix.clone()) != prefix { fail bad }
+        tree.spellings.insert(key, prefix.clone())
+    }
+}
+
+priv fn tree_text(mut tree: ChangeTree, path: str, text: str) fails { Invalid } {
+    tree_path(mut tree, path, false)?
+    if text.contains("\0") { fail Invalid { message: "invalid text in $path" } }
+    tree.hashes.insert(path.clone(), std.enc.hex_32(std.crypto.sha256(text)))
+    tree.texts.insert(path.clone(), text.clone())
+}
+
+priv fn tree_walk(root: str, relative: str, depth: u64, mut paths: Vec<str>) needs { std.sys.Fs } fails { Invalid } {
+    if depth > 64 { fail Invalid { message: "change directory nesting exceeds 64 levels" } }
+    let items = std.sys.Fs.list("$root/$relative") ?? fail Invalid { message: "cannot list change directory $root/$relative" }
+    for entry in items {
+        let path = if relative.is_empty() { entry.name.clone() } else { "$relative/${entry.name}" }
+        let info = cache_stat("$root/$path")? ?? fail Invalid { message: "change file disappeared: $path" }
+        if info.kind is .Dir { tree_walk(root, path, depth+1, mut paths)? }
+        else if info.kind is .File { paths.push(path) }
+        else { fail Invalid { message: "change contains a symlink or special file: $path" } }
+    }
+}
+
+priv fn tree_read(top: str, id: str) -> ChangeTree needs { std.sys.Fs } fails { Invalid } {
+    let root = "$top/goodflows/changes/$id"
+    let tree = empty_tree()
+    if !cache_dir(root, false)? { return tree }
+    let paths = Vec.new<str>()
+    tree_walk(root, "", 0, mut paths)?
+    paths.sort()
+    let types = Map.new<str, str>()
+    for path in paths {
+        if !path.starts_with("artifacts/") {
+            tree_text(mut tree, path, read_markdown("$root/$path")?)?
+            continue
+        }
+        tree_path(mut tree, path, true)?
+        let bytes = evidence_bytes(root, path)?
+        let digest = std.enc.hex_32(std.crypto.sha256(bytes))
+        let media = types.get(digest) ?? evidence_type(path)
+        types.insert(digest.clone(), media.clone())
+        let row = std.json.object()
+        row.push("path", .Str(path.clone()))
+        row.push("size", std.json.Value.from_u64(bytes.len()))
+        row.push("sha256", .Str(digest.clone()))
+        row.push("content_type", .Str(media))
+        tree.hashes.insert(path.clone(), digest)
+        tree.artifacts.insert(path.clone(), row.finish())
+    }
+    tree
+}
+
+priv fn tree_version(row: std.json.Value) -> ChangeTree fails { Invalid } {
+    let tree = empty_tree()
+    let files = cr_array(row, "files")?
+    for i in 0..files.len() {
+        let file = files.at(i) ?? fail cr_bad()
+        let text = (file.get("text") ?? .Null).as_str() ?? fail Invalid { message: "stored version has no file text; use a private key" }
+        tree_text(mut tree, field(file, "path"), text)?
+    }
+    let artifacts = row.get("artifacts") ?? .Null
+    if !artifacts.is_null() && !artifacts.is_array() { fail cr_bad() }
+    for i in 0..artifacts.len() {
+        let file = artifacts.at(i) ?? fail cr_bad()
+        let path = listed_artifact(mut tree, file)?
+        if cr_count(file, "size")? == 0 { fail Invalid { message: "empty change artifact: $path" } }
+        tree.artifacts.insert(path, file)
+    }
+    tree
+}
+
+priv fn tree_listing(tree: ChangeTree, id: str) -> std.json.Value fails { Invalid } {
+    let meta = front_fields(tree.texts.get("change.md") ?? fail Invalid { message: "missing change.md for $id" })?
+    if field(meta, "format") != "goodflows-change/2" || field(meta, "id") != id || meta.get_view("status").is_some() {
+        fail Invalid { message: "expected goodflows-change/2 with id: $id and no status in change.md" }
+    }
+    for path in tree.texts.keys_view() {
+        for line in (tree.texts.get(path) ?? fail cr_bad()).lines() {
+            if line.starts_with("<<<<<<< ") || line.starts_with(">>>>>>> ") || line == "=======" { fail Invalid { message: "resolve conflict markers in $path before uploading" } }
+        }
+    }
+    let body = std.json.object()
+    body.push("files", as_value(tree.texts))
+    if !tree.artifacts.is_empty() {
+        let rows = std.buf.new<std.json.Value>()
+        let names = tree.artifacts.keys()
+        names.sort()
+        for name in names { rows.push(tree.artifacts.get(name) ?? fail cr_bad()) }
+        body.push("artifacts", .List(rows))
+    }
+    body.finish()
+}
+
+priv fn change_listing(top: str, id: str) -> std.json.Value needs { std.sys.Fs } fails { Invalid } {
+    tree_listing(tree_read(top, id)?, id)?
+}
+
+priv fn change_source(top: str, id: str) -> std.json.Value needs { std.sys.Process } fails { Invalid } {
+    let branch = cr_branch(top)
+    let head = cr_commit(top, "HEAD") ?? ""
+    let dirty = head.is_empty() || !cr_git(top, ["status", "--porcelain=v1", "--untracked-files=all", "--ignored", "--", "goodflows/changes/$id/"])?.is_empty()
+    let source = std.json.object()
+    source.push("branch", if branch.is_empty() { .Null } else { .Str(branch) })
+    source.push("commit", if head.is_empty() { .Null } else { .Str(head) })
+    source.push("dirty", .Bool(dirty))
+    source.finish()
+}
+
+priv fn change_record(top: str, id: str) -> std.json.Value needs { std.sys.Fs } fails { Invalid } {
+    let path = "$top/.goodflows/changes/$id.json"
+    if !cache_dir("$top/.goodflows/changes", false)? || cache_stat(path)?.is_none() { return .Null }
+    let bad = Invalid { message: "invalid change sync record: $path" }
+    let record = std.json.decode<std.json.Value>(read_markdown(path)?) ?? fail bad
+    if field(record, "id") != id || !(record.get("files") ?? .Null).is_object() { fail bad }
+    let _ = cr_count(record, "version") ?? fail bad
+    record
+}
+
+priv fn tree_matches(tree: ChangeTree, hashes: std.json.Value) -> bool {
+    if !hashes.is_object() || hashes.len() != tree.hashes.len() { return false }
+    for key in tree.hashes.keys_view() { if field(hashes, key) != (tree.hashes.get(key) ?? "") { return false } }
+    true
+}
+
+priv fn change_synced(top: str, id: str) -> u64 needs { std.sys.Fs, std.sys.Process } fails { Invalid } {
+    let record = change_record(top, id)?
+    if record.is_null() { return 0 }
+    if cr_branch(top).is_empty() || field(record, "branch") != cr_branch(top) || !tree_matches(tree_read(top, id)?, record.get("files") ?? .Null) {
+        fail Invalid { message: "change $id is not in sync on this branch; pull or push it first" }
+    }
+    cr_count(record, "version")?
+}
+
+priv fn tree_record(top: str, id: str, version: u64, tree: ChangeTree) -> str needs { std.sys.Process, std.sys.Clock } {
+    let row = std.json.object()
+    let head = cr_commit(top, "HEAD") ?? ""
+    let branch = cr_branch(top)
+    row.push("id", .Str(id.clone()))
+    row.push("version", std.json.Value.from_u64(version))
+    row.push("branch", if branch.is_empty() { .Null } else { .Str(branch) })
+    row.push("commit", if head.is_empty() { .Null } else { .Str(head) })
+    row.push("written_at", as_value(std.sys.Clock.wall().ns / 1000000000))
+    row.push("files", as_value(tree.hashes))
+    row.push("texts", as_value(tree.texts))
+    std.json.encode(row.finish())
+}

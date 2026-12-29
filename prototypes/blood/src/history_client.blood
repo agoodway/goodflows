@@ -82,9 +82,9 @@ priv fn history_get(remote: Reporting, query: ReadQuery, json: bool) -> str need
     history_view(query.action, response.body, query.id, filters.get("--job") ?? "", json)?
 }
 
-priv struct ProjectResponse { status: str, body: std.json.Value }
+priv struct ProjectResponse { status: str, body: std.json.Value, retry_after: u64 = 1 }
 
-priv fn project_request(remote: Reporting, path: str, method: str = "GET", payload: str = "") -> ProjectResponse needs { std.sys.Clock, std.sys.Process, std.sys.Signals, std.os.Libc } fails { Invalid } {
+priv fn project_request(remote: Reporting, path: str, method: str = "GET", payload: str = "", inspect: bool = false) -> ProjectResponse needs { std.sys.Clock, std.sys.Process, std.sys.Signals, std.os.Libc } fails { Invalid } {
     let origin = publish_origin(remote.origin)
     let unavailable = Invalid { code: "runtime", message: "set [reporting] with a project, origin URL and API key (HTTPS or loopback HTTP)" }
     if !remote.enabled || origin.is_empty() || !valid_project(remote.project) || remote.token.is_empty() { fail unavailable }
@@ -102,8 +102,8 @@ priv fn project_request(remote: Reporting, path: str, method: str = "GET", paylo
     let watcher = std.sys.Signals.open([.Int, .Term]) ?? fail failed
     let fd = if std.sys.Signals.poll_fd(watcher) is .Some(signal) { signal.raw_fd() } else { -1i32 }
     let budget = CacheBudget { start: std.sys.Clock.now(), seconds: 30, signal_fd: fd, worker: "" }
-    let commit = method == "POST" && path.starts_with("verify-runs/") && path.ends_with("/commit")
-    let result = try http_request(config, "", 16777216, budget, commit)
+    let commit = method == "POST" && (path.starts_with("verify-runs/") || path.starts_with("changes/pushes/")) && path.ends_with("/commit")
+    let result = try http_request(config, "", 16777216, budget, commit || inspect)
     if commit {
         for _ in 0..5 {
             let .Ok(response) = result else { break }
@@ -121,16 +121,18 @@ priv fn project_request(remote: Reporting, path: str, method: str = "GET", paylo
     if interrupted { fail Invalid { code: "runtime", message: "request interrupted" } }
     let .Ok(reply) = move result else { fail failed }
     if reply.status == "204" && method == "DELETE" { return ProjectResponse { status: "204", body: .Null } }
-    if reply.status == "422" && path.ends_with("/git-facts") {
-        let body = std.json.decode_value_bytes(reply.body.view_of(), 16) ?? .Null
-        return ProjectResponse { status: "422", body }
+    if (reply.status == "422" && path.ends_with("/git-facts")) || (inspect && (reply.status == "404" || reply.status == "409" || reply.status == "422" || reply.status == "503")) {
+        let body = std.json.decode_value_bytes(reply.body.view_of(), 128) ?? .Null
+        return ProjectResponse { status: reply.status.clone(), body, retry_after: reply.retry_after }
     }
-    if reply.status != "200" && !((method == "POST" || method == "PUT") && reply.status == "201") {
+    let pending = method == "POST" && path.starts_with("changes/") && path.ends_with("/versions") && reply.status == "202"
+    if !pending && reply.status != "200" && !((method == "POST" || method == "PUT" || method == "PATCH") && reply.status == "201") {
         let reason = match reply.status {
             "401" => "unauthorized",
             "403" => "forbidden",
             "404" => if path.starts_with("workflow-runs/") { "run not found" } else { "project or resource not found" },
             "409" => {
+                if path == "review-policy" { fail Invalid { code: "runtime", message: "review policy changed (HTTP 409); read policy get before setting it again" } }
                 let doc = std.json.decode_value_bytes(reply.body.view_of(), 16) ?? .Null
                 let errors = doc.get("errors") ?? .Null
                 match field(errors, "error") {

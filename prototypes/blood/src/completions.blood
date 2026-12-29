@@ -97,7 +97,9 @@ priv fn completion_flags(command: str) -> str {
         "validate" => plan.clone(),
         "list" => "$plan --workflows",
         "history" => "$layers --env --history-dir --regression-percent --min-delta-ms --fail-on-regression --workflow --environment --outcome --branch --commit --event --graph-sha256 --ticket --thread-url --scope --limit --cursor --job",
-        "policy" => "$layers --from --to",
+        "policy" => "$layers --from --to --version --effective --previous-version --note --limit --cursor",
+        "features" => "$layers --dir",
+        "change" => "$layers --version --title --force --local --base --no-fetch --file --yes --state --note --assignee --priority --tags --tag --sort --before --after --color --name",
         "cr" => "$layers --number --title --target --change --no-fetch --state --limit --cursor --source-branch --source --head --note --option --digest --until --interval --timeout --base --commit --lease --claims --from --to --untouched --clear --type --all --ticket --severity",
         "logs" => "--log-dir --workflow --job --stream --tail --json --help -h",
         "reports" => layers.clone(),
@@ -109,13 +111,15 @@ priv fn completion_flags(command: str) -> str {
 }
 
 priv fn completions(shell: str) -> str fails { Invalid } {
-    let commands = "init migrate validate list run last history logs policy cr timings reports status wait cancel completions"
+    let commands = "init migrate validate list run last history logs policy features change cr timings reports status wait cancel completions"
+    let change = "new push pull list show status versions delete move moves set tags specs validate verified archive"
     let cr = "path validate list open status claims push ready draft close reopen retarget verdict wait review answer reapply tasks scenarios runs lease merged parent webhooks defect"
     let shells = "bash zsh fish"
     let templates = "rust elixir node go generic"
     let outputs = "stream failures"
     let values = "--workflow --parallelism --log-runs --history-runs --history-bytes --regression-percent --min-delta-ms --timeout --environment --outcome --branch --commit --event --graph-sha256 --ticket --thread-url --scope --limit --cursor --job --from --to --stream --tail"
     values.push(" --number --title --target --change --state --source-branch --source --head --note --option --digest --until --interval --base --lease --severity --type")
+    values.push(" --version --previous-version --file --assignee --priority --tags --tag --sort --before --after --color --name")
     if shell == "fish" {
         let script = "complete -c goodflows -f\ncomplete -c goodflows -n '__fish_use_subcommand' -a '$commands'\ncomplete -c goodflows -n '__fish_use_subcommand' -s h -l help\n"
         let required = std.text.split(values, " ")
@@ -130,7 +134,13 @@ priv fn completions(shell: str) -> str fails { Invalid } {
                 script.push("$rule -n '__fish_is_nth_token 3' -a '(__fish_complete_directories)'\n")
                 rule.push(" -n 'contains -- upload (commandline -opc)[3]'")
             }
-            if command == "policy" { script.push("$rule -n '__fish_is_nth_token 2' -a calibration\n") }
+            if command == "policy" { script.push("$rule -n '__fish_is_nth_token 2' -a 'calibration get set history'\n") }
+            if command == "features" { script.push("$rule -n '__fish_is_nth_token 2' -a 'validate sync'\n") }
+            if command == "change" {
+                script.push("$rule -n '__fish_is_nth_token 2' -a '$change'\n")
+                script.push("$rule -n '__fish_is_nth_token 3; and contains -- tags (commandline -opc)[3]' -a 'list create edit delete'\n")
+                script.push("$rule -n '__fish_is_nth_token 3; and contains -- specs (commandline -opc)[3]' -a push\n")
+            }
             if command == "cr" {
                 script.push("$rule -n '__fish_is_nth_token 2' -a '$cr'\n$rule -s n -x\n")
                 script.push("$rule -n '__fish_is_nth_token 3; and contains -- lease (commandline -opc)[3]' -a 'acquire heartbeat release resolution'\n")
@@ -155,7 +165,7 @@ priv fn completions(shell: str) -> str fails { Invalid } {
                 }
                 else if flag == "--output" { script.push(" -x -a '$outputs'") }
                 else if flag == "--config" || flag == "--claims" { script.push(" -rF") }
-                else if flag == "--log-dir" || flag == "--history-dir" { script.push(" -x -a '(__fish_complete_directories)'") }
+                else if flag == "--log-dir" || flag == "--history-dir" || flag == "--dir" { script.push(" -x -a '(__fish_complete_directories)'") }
                 else if required.contains(flag) { script.push(" -x") }
                 script.push("\n")
             }
@@ -195,9 +205,13 @@ _goodflows() {
     script.push("            ${values.replace(" ", "|")}) return 0 ;;\n")
     script.push("            --jobs|--require-passed) kind=jobs ;;\n            --env) kind=env ;;\n")
     script.push(r#"            --config|--claims) kind=file ;;
-            --log-dir|--history-dir) kind=directory ;;
+            --log-dir|--history-dir|--dir) kind=directory ;;
             *)
                 case $cmd:$index in
+                    change:3) case $prev in
+                        tags) choices='list create edit delete' ;;
+                        specs) choices=push ;;
+                    esac ;;
                     cr:3) case $prev in
                         lease) choices='acquire heartbeat release resolution' ;;
                         scenarios) choices='upload list diff approve reject' ;;
@@ -206,13 +220,14 @@ _goodflows() {
                         tasks) choices=done ;;
                         claims|validate) kind=file ;;
                     esac ;;
-                    policy:2) choices=calibration ;;
+                    policy:2) choices='calibration get set history' ;;
+                    features:2) choices='validate sync' ;;
                     reports:2) choices=upload ;;
                     reports:3) kind=directory ;;
                     timings:*) kind=file ;;
                     run:*|validate:*|list:*|history:*|status:*|wait:*|cancel:*) kind=pos ;;
 "#)
-    script.push("                    cr:2) choices='$cr' ;;\n                    completions:2) choices='$shells' ;;\n                esac ;;\n        esac\n    fi\n")
+    script.push("                    change:2) choices='$change' ;;\n                    cr:2) choices='$cr' ;;\n                    completions:2) choices='$shells' ;;\n                esac ;;\n        esac\n    fi\n")
     if shell == "bash" {
         script.push(r#"    if [[ $cur != -* && ( $kind == pos || $kind == env || $kind == jobs ) ]]; then
         local item

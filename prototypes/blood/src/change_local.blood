@@ -1,0 +1,258 @@
+namespace goodflows
+
+priv struct local_report {
+    path: str = "", warnings: Vec<str> = [], specs: Vec<std.json.Value> = [],
+    before: Map<str,str>, details: str = "",
+}
+
+priv fn local_check(top: str, id: str, offline: bool, ready: bool, rerun: bool, mut report: local_report) -> Map<str,str> needs { std.sys.Fs, std.sys.Process } fails { Invalid } {
+    let root = "$top/goodflows/changes"
+    let dir = "$root/$id"
+    if !cr_change_id(id) || id == "archive" || !cache_dir(dir, false)? { fail Invalid { message: "no such change directory" } }
+    let archived = local_archived(root)?
+    if ready && offline && archived.contains(id) { fail Invalid { message: "$id is already archived" } }
+    report.path = "change.md"
+    let fields = front_fields(read_markdown("$dir/change.md")?)?
+    let caps = local_caps(dir)?
+    let ids = if offline { local_meta(fields, id, caps, mut report.warnings)? } else { Map.new<str,str>() }
+    let order = Vec.new<str>()
+    local_order(root, id, fields, archived, ready, [], mut order)?
+    let merged = Map.new<str,str>()
+    let cited = Vec.new<str>()
+    let required = Vec.new<str>()
+    let count = 0u64
+    for cap in caps {
+        report.path = "specs/$cap/spec.md"
+        let path = "goodflows/${report.path}"
+        let ops = local_delta(read_markdown("$dir/${report.path}")?)?
+        let base = local_base(top, cap, order)?
+        let created = cache_stat("$top/$path")?.is_none()
+        if !created { report.before.insert(path.clone(), base.clone()) }
+        merged.insert(path.clone(), local_merge(base, ops, rerun)?)
+        let row = std.json.object()
+        row.push("capability", .Str(cap.clone()))
+        row.push("path", .Str(path.clone()))
+        row.push("created", .Bool(created))
+        let counts = Vec.new<str>()
+        for kind in ["ADDED", "MODIFIED", "REMOVED", "RENAMED"] {
+            let n = 0u64
+            for op in ops {
+                if op.kind != kind { continue }
+                n += 1
+                if !offline || kind == "RENAMED" { continue }
+                count += 1
+                if op.refs.is_empty() { fail Invalid { message: "requirement \"${op.name}\" has no Refs: line naming the goals or decisions it comes from" } }
+                for ref in op.refs {
+                    if !ids.contains(ref) { fail Invalid { message: "requirement \"${op.name}\" cites unknown id $ref" } }
+                    cited.push(ref.clone())
+                }
+                if kind != "REMOVED" { required.push("$cap: ${op.name}") }
+            }
+            let key = std.text.ascii_lower_str(kind)
+            row.push(key, as_value(n))
+            counts.push("$n $key")
+        }
+        report.specs.push(row.finish())
+        let suffix = if created { " (new)" } else { "" }
+        report.details.push("\n  $path$suffix: ${std.text.join(counts, ", ")}")
+    }
+    if offline {
+        report.path = "change.md"
+        let labels = ids.keys()
+        labels.sort()
+        for label in labels {
+            if cited.contains(label) { continue }
+            match ids.get(label) ?? "" {
+                "user" => fail Invalid { message: "decision $label was made by the user, but no requirement cites it" },
+                "agent" => report.warnings.push("decision $label is cited by no requirement; it may decide something the builder could"),
+                "goals" => report.warnings.push("goal $label is cited by no requirement"),
+                _ => {},
+            }
+        }
+        let budget = if field(fields, "size") == "small" { 8u64 } else { 20u64 }
+        if count > budget { report.warnings.push("$count requirements is more than $budget; check for over-specification or split the change") }
+        report.path = "qa-scenarios.md"
+        local_qa(top, id, order, merged, required)?
+        report.path = ""
+        local_leftovers(dir, mut report.path)?
+    }
+    report.path = "verification.md"
+    let (stamp, _) = local_stamp(dir, id)?
+    if ready { local_fresh(top, dir, stamp, rerun)? }
+    merged
+}
+
+priv fn local_problem(path: str, message: str) -> std.json.Value {
+    let obj = std.json.object()
+    obj.push("path", if path.is_empty() { .Null } else { .Str(path.clone()) })
+    obj.push("message", .Str(message.clone()))
+    obj.finish()
+}
+
+priv fn local_validate(top: str, ids: Vec<str>, json: bool) -> (str,u8) needs { std.sys.Fs, std.sys.Process } {
+    let files = Vec.new<std.json.Value>()
+    let failed = 0u64
+    let out = ""
+    for id in ids {
+        let file = "goodflows/changes/$id"
+        let report = local_report { before: Map.new<str,str>() }
+        let errors = Vec.new<std.json.Value>()
+        let warnings = Vec.new<std.json.Value>()
+        try {
+            let _ = local_check(top, id, true, false, false, mut report)?
+            out.push("ok     $file (change)\n")
+        } catch {
+            Invalid { message, .. } => {
+                failed += 1
+                errors.push(local_problem(report.path, message))
+                let at = if report.path.is_empty() { "" } else { "$file/${report.path}: " }
+                out.push("failed $file (change)\n  error: $at${std.text.escape_term_hazards(message)}\n")
+            }
+        }
+        for warning in report.warnings {
+            warnings.push(local_problem("change.md", warning))
+            out.push("  warning: $file/change.md: $warning\n")
+        }
+        let row = std.json.object()
+        row.push("file", .Str(file.clone()))
+        row.push("kind", .Str("change"))
+        row.push("ok", .Bool(errors.is_empty()))
+        row.push("errors_total", as_value(errors.len()))
+        row.push("warnings_total", as_value(warnings.len()))
+        row.push("errors", as_value(errors))
+        row.push("warnings", as_value(warnings))
+        files.push(row.finish())
+    }
+    out.push("${ids.len()} checked: ${ids.len()-failed} ok, $failed failed")
+    let event = std.json.object()
+    event.push("type", .Str("change_validation"))
+    event.push("schema_version", as_value(2u64))
+    event.push("ok", .Bool(failed == 0))
+    event.push("files", as_value(files))
+    (if json { std.json.encode(event.finish()) } else { out }, if failed == 0 { 0u8 } else { 1u8 })
+}
+
+priv fn local_mkdir(top: str, path: str, mut made: Vec<str>) needs { std.sys.Fs } fails { Invalid } {
+    let dir = top.clone()
+    for part in std.text.split(path, "/") {
+        dir.push("/$part")
+        if cache_dir(dir, false)? { continue }
+        std.sys.Fs.create_dir_mode(dir, 493) ?? fail Invalid { message: "cannot create $dir" }
+        made.push(dir.clone())
+    }
+}
+
+// Retain hard links to the original files until the final directory move.
+priv fn local_land(top: str, id: str, destination: str, files: Map<str,str>, before: Map<str,str>) needs { std.sys.Fs, std.sys.FsSys, std.sys.Random, std.sys.Signals, std.os.Libc } fails { Invalid } {
+    let bad = Invalid { message: "cannot finish archive of $id" }
+    let watcher = std.sys.Signals.open([.Int, .Term]) ?? fail bad
+    defer { let _ = try watcher.close() }
+    let uuid = std.Uuid.v4() ?? fail bad
+    let stage = "$top/goodflows/.local-${uuid.text()}"
+    std.sys.Fs.create_dir_mode(stage, 448) ?? fail bad
+    let made = Vec.new<str>()
+    let paths = files.keys()
+    paths.sort()
+    let installed = 0u64
+    try {
+        for i in 0..paths.len() {
+            let path = paths[i]
+            let target = "$top/$path"
+            local_mkdir(top, std.path.parent(path) ?? fail bad, mut made)?
+            if (try before.get(path)) is .Ok(original) {
+                if read_markdown(target)? != original { fail Invalid { message: "$path changed during archive" } }
+                std.sys.Fs.link_os(std.path.OsPath.from_str(target), std.path.OsPath.from_str("$stage/$i")) ?? fail bad
+            } else if cache_stat(target)?.is_some() { fail bad }
+            let next = files.get(path) ?? fail bad
+            std.sys.Fs.write_atomic(target, next) ?? fail bad
+            installed += 1
+            if (std.sys.Signals.try_recv(watcher) ?? fail bad).is_some() { fail bad }
+        }
+        local_mkdir(top, "goodflows/changes/archive", mut made)?
+        if cache_stat("$top/$destination")?.is_some() || (std.sys.Signals.try_recv(watcher) ?? fail bad).is_some() { fail bad }
+        std.sys.Fs.rename("$top/goodflows/changes/$id", "$top/$destination") ?? fail bad
+    } catch {
+        Invalid { message, .. } => {
+            let restored = true
+            while installed > 0 {
+                installed -= 1
+                let path = paths[installed]
+                let target = "$top/$path"
+                if (read_markdown(target) ?? "") != (files.get(path) ?? "") { restored = false; continue }
+                if before.contains(path) {
+                    if (try std.sys.Fs.rename("$stage/$installed", target)).is_err() { restored = false }
+                } else if (try std.sys.Fs.remove(target)).is_err() { restored = false }
+            }
+            let n = made.len()
+            while n > 0 { n -= 1; if (try std.os.rmdir(made[n])).is_err() { restored = false } }
+            if !restored { fail Invalid { message: "rollback incomplete; recover original files in $stage" } }
+            std.sys.Fs.remove_tree(stage) ?? fail Invalid { message: "$message; remove staging directory $stage" }
+            fail Invalid { message: "$message; nothing was archived" }
+        }
+    }
+    std.sys.Fs.remove_tree(stage) ?? fail Invalid { message: "archive installed; remove staging directory $stage" }
+}
+
+priv fn local_archive(top: str, id: str, json: bool) -> str needs { std.sys.Fs, std.sys.FsSys, std.sys.Process, std.sys.Clock, std.sys.Signals, std.sys.Random, std.os.Libc } fails { Invalid } {
+    let locks = "$top/.goodflows/changes"
+    let _ = cache_dir(locks, true)?
+    let busy = Invalid { message: "another goodflows command is running or lock unavailable" }
+    for path in ["$locks/.archive.lock", "$locks/$id.lock"] {
+        if cache_stat(path)? is .Some(info) && !(info.kind is .File) { fail busy }
+    }
+    let lock = (std.sys.Fs.try_lock_path("$locks/.archive.lock", .Exclusive) ?? fail busy) ?? fail busy
+    defer { lock.release() }
+    let sync = (std.sys.Fs.try_lock_path("$locks/$id.lock", .Exclusive) ?? fail busy) ?? fail busy
+    defer { sync.release() }
+    let report = local_report { before: Map.new<str,str>() }
+    let files = local_check(top, id, true, true, false, mut report)?
+    let date = std.time.format_rfc3339(std.sys.Clock.wall())
+    let destination = "goodflows/changes/archive/${date[0..10]}-$id"
+    local_land(top, id, destination, files, report.before)?
+    let event = std.json.object()
+    event.push("type", .Str("change_archive"))
+    event.push("schema_version", as_value(2u64))
+    event.push("id", .Str(id.clone()))
+    event.push("version", .Null)
+    event.push("path", .Str(destination.clone()))
+    event.push("specs", as_value(report.specs))
+    if json { std.json.encode(event.finish()) } else { "Archived change $id to $destination${report.details}" }
+}
+
+priv fn change_local(args: Vec<str>, json: bool) -> (str,u8) needs { std.sys.Fs, std.sys.FsSys, std.sys.Process, std.sys.Clock, std.sys.Signals, std.sys.Random, std.os.Libc } fails { Invalid } {
+    let usage = Invalid { code: "usage", message: "change validate --local [ID...] | verified ID [--base REV] | archive --local ID" }
+    if args.is_empty() { fail usage }
+    let action = args[0]
+    let ids = Vec.new<str>()
+    let base = ""
+    let offline = false
+    let i = 1u64
+    while i < args.len() {
+        let arg = args[i]
+        i += 1
+        if arg == "--local" && !offline && action != "verified" { offline = true }
+        else if action == "verified" && base.is_empty() && (arg == "--base" || arg.starts_with("--base=")) {
+            if arg == "--base" && i < args.len() { base = args[i].clone(); i += 1 }
+            else if arg.starts_with("--base=") { base = arg[7..].clone() }
+            if base.is_empty() || base.starts_with("-") { fail usage }
+        } else if cr_change_id(arg) && arg != "archive" { ids.push(arg.clone()) }
+        else { fail usage }
+    }
+    let top = board_top()?
+    if offline && action == "validate" {
+        if ids.is_empty() {
+            let root = "$top/goodflows/changes"
+            if cache_dir(root, false)? {
+                let entries = std.sys.Fs.list(root) ?? fail Invalid { message: "cannot list changes" }
+                for entry in entries { if entry.kind is .Dir && entry.name != "archive" { ids.push(entry.name.clone()) } }
+            }
+            ids.sort()
+            if ids.is_empty() { fail Invalid { message: "found no changes under goodflows/changes/; pass the change ids to check" } }
+        }
+        return local_validate(top, ids, json)
+    }
+    if ids.len() != 1 { fail usage }
+    if action == "verified" { return (local_verified(top, ids[0], if base.is_empty() { "origin/HEAD" } else { base }, json)?, 0) }
+    if offline && action == "archive" { return (local_archive(top, ids[0], json)?, 0) }
+    fail usage
+}

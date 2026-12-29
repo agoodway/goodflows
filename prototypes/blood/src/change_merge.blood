@@ -1,0 +1,88 @@
+namespace goodflows
+
+priv fn merge_text(stage: str, version: u64, ours: str, base: str, theirs: str) -> (str, bool) needs { std.sys.Fs, std.sys.Process } fails { Invalid } {
+    let bad = Invalid { message: "git merge-file failed; checkout unchanged" }
+    std.sys.Fs.write_atomic("$stage/local", ours) ?? fail bad
+    std.sys.Fs.write_atomic("$stage/base", base) ?? fail bad
+    std.sys.Fs.write_atomic("$stage/remote", theirs) ?? fail bad
+    let cmd = resolution_command(stage, ["merge-file", "-p", "-L", "local", "-L", "base", "-L", "version $version", "local", "base", "remote"])
+    let result = std.sys.run_bytes(cmd, 16777216) ?? fail bad
+    let .Code(code) = result.status else { fail bad }
+    if code > 127 || result.timed_out || result.truncated { fail bad }
+    (std.text.from_utf8(result.stdout) ?? fail bad, code != 0)
+}
+
+priv struct ChangeWrite { files: Vec<str>, deleted: Vec<str>, conflicts: Vec<str>, written: bool }
+
+priv fn install_change(remote: Reporting, top: str, id: str, local: ChangeTree, wanted: ChangeTree, version: u64, base: std.json.Value, existed: bool) -> ChangeWrite needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Signals, std.sys.Random, std.os.Libc } fails { Invalid } {
+    let bad = Invalid { message: "cannot install change $id" }
+    let parent = "$top/goodflows/changes"
+    let dir = "$parent/$id"
+    let _ = cache_dir(parent, true)?
+    let uuid = std.Uuid.v4() ?? fail bad
+    let stage = "$top/goodflows/.pull-${uuid.text()}"
+    std.sys.Fs.create_dir_mode(stage, 448) ?? fail bad
+    defer { if !(std.sys.Fs.exists("$stage/old") ?? true) { let _ = try std.sys.Fs.remove_tree(stage) } }
+    std.sys.Fs.create_dir_mode("$stage/new", 448) ?? fail bad
+    let paths = local.hashes.keys()
+    for path in wanted.hashes.keys_view() { if !local.hashes.contains(path) { paths.push(path.clone()) } }
+    paths.sort()
+    let result = ChangeWrite { files: [], deleted: [], conflicts: [], written: !existed }
+    let hashes = base.get("files") ?? .Null
+    let texts = base.get("texts") ?? .Null
+    for path in paths {
+        let ours = local.hashes.get(path) ?? ""
+        let theirs = wanted.hashes.get(path) ?? ""
+        let before = field(hashes, path)
+        let keep = ours == theirs
+        let merged: Option<str> = .None
+        if !base.is_null() && !keep && ours != before {
+            if theirs == before { keep = true }
+            else if local.texts.contains(path) && wanted.texts.contains(path) {
+                let ancestor = field(texts, path)
+                if !before.is_empty() && std.enc.hex_32(std.crypto.sha256(ancestor)) != before { fail Invalid { message: "missing or stale merge base for $path" } }
+                let (text, conflict) = merge_text(stage, version, local.texts.get(path) ?? fail bad, ancestor, wanted.texts.get(path) ?? fail bad)?
+                merged = .Some(text)
+                if conflict { result.conflicts.push(path.clone()) }
+            } else {
+                result.conflicts.push(path.clone())
+                keep = !ours.is_empty()
+            }
+        }
+        if !keep { result.written = true }
+        if (keep && ours.is_empty()) || (!keep && theirs.is_empty()) { result.deleted.push(path.clone()); continue }
+        result.files.push(path.clone())
+        let dest = "$stage/new/$path"
+        let _ = cache_dir(std.path.parent(dest) ?? fail bad, true)?
+        if path.starts_with("artifacts/") {
+            let bytes = if keep { evidence_bytes(dir, path)? } else { change_download(remote, id, version, wanted.artifacts.get(path) ?? fail bad)? }
+            std.sys.Fs.write_atomic(dest, bytes) ?? fail bad
+        } else {
+            let text = if keep { local.texts.get(path) ?? fail bad } else { merged ?? (wanted.texts.get(path) ?? fail bad) }
+            freeze(dest, text)?
+        }
+    }
+    let record = tree_record(top, id, version, wanted)
+    let watcher = std.sys.Signals.open([.Int, .Term]) ?? fail bad
+    defer { let _ = try watcher.close() }
+    if cache_dir(dir, false)? != existed || !tree_matches(tree_read(top, id)?, as_value(local.hashes)) { fail Invalid { message: "change $id edited during transfer; refusing to overwrite it" } }
+    if result.written && existed { std.sys.Fs.rename(dir, "$stage/old") ?? fail bad }
+    let installed = false
+    try {
+        if result.written {
+            std.sys.Fs.rename("$stage/new", dir) ?? fail bad
+            installed = true
+        }
+        if (std.sys.Signals.try_recv(watcher) ?? fail bad).is_some() { fail bad }
+        std.sys.Fs.write_atomic("$top/.goodflows/changes/$id.json", record) ?? fail bad
+    } catch {
+        Invalid { message, .. } => {
+            let restore = Invalid { message: "cannot restore $dir; originals retained in $stage/old" }
+            if installed { std.sys.Fs.rename(dir, "$stage/new") ?? fail restore }
+            if result.written && existed { std.sys.Fs.rename("$stage/old", dir) ?? fail restore }
+            fail Invalid { message }
+        }
+    }
+    if result.written && existed { std.sys.Fs.remove_tree("$stage/old") ?? fail Invalid { message: "installed $id but could not remove $stage/old" } }
+    result
+}

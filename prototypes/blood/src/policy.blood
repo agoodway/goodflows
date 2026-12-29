@@ -150,3 +150,180 @@ priv fn assess(plan: Plan, states: Vec<Instance>, scope: str) -> (std.json.Value
     doc.push("unmet", as_value(unmet))
     (doc.finish(), unmet.is_empty())
 }
+
+// JSON objects retain wire order in Blood. Policy keys may arrive in any order.
+priv fn same_policy(left: std.json.Value, right: std.json.Value) -> bool {
+    if left.len() != right.len() { return false }
+    if left is .Object { keys, values } {
+        if !right.is_object() { return false }
+        for i in 0..keys.len() {
+            if !same_policy(values[i], right.get(keys[i]) ?? return false) { return false }
+        }
+        return true
+    }
+    if left.is_array() {
+        if !right.is_array() { return false }
+        for i in 0..left.len() {
+            if !same_policy(left.at(i) ?? .Null, right.at(i) ?? .Null) { return false }
+        }
+        return true
+    }
+    left == right
+}
+
+priv fn policy_table(doc: std.json.Value, prefix: str, mut lines: Vec<str>) fails { Invalid } {
+    let .Object { keys, .. } = doc else { fail cr_bad() }
+    let names = Vec.new<str>()
+    for i in 0..keys.len() { names.push(keys[i].clone()) }
+    names.sort()
+    for tables in [false, true] {
+        for name in names {
+            let value = doc.get(name) ?? fail cr_bad()
+            let rows = value.is_array() && (value.at(0) ?? .Null).is_object()
+            if tables != (rows || value.is_object()) { continue }
+            let key = if toml.is_valid_bare_key(name) { name.clone() } else { toml.format_toml_string(name) }
+            let path = "$prefix$key"
+            if rows {
+                for i in 0..value.len() {
+                    if !lines.is_empty() { lines.push("") }
+                    lines.push("[[$path]]")
+                    policy_table(value.at(i) ?? .Null, "$path.", mut lines)?
+                }
+            } else if value.is_object() {
+                if !lines.is_empty() { lines.push("") }
+                lines.push("[$path]")
+                policy_table(value, "$path.", mut lines)?
+            } else {
+                // Policy leaves are strings, integers, booleans and string lists.
+                lines.push("$key = ${std.json.encode(value)}")
+            }
+        }
+    }
+}
+
+priv fn policy_view(policy: std.json.Value, effective: bool, written: Option<bool>, json: bool) -> str {
+    if json {
+        let event = std.json.object()
+        event.push("schema_version", as_value(1u64))
+        event.push("type", .Str("review_policy"))
+        event.push("policy", policy)
+        event.push("effective", .Bool(effective))
+        if written is .Some(changed) { event.push("written", .Bool(changed)) }
+        return std.json.encode(event.finish())
+    }
+    let version = cr_value(policy.get("version") ?? .Null)
+    let previous = cr_value(policy.get("previous_version") ?? .Null)
+    let user = cr_value((policy.get("written_by") ?? .Null).get("user_id") ?? .Null)
+    let out = ""
+    if written is .Some(true) { out.push("# Wrote review policy version $version\n") }
+    else if written is .Some(false) { out.push("# Review policy version $version was already written\n") }
+    out.push("# review-policy version $version (previous $previous), written ${cr_value(policy.get("inserted_at") ?? .Null)} by $user\n")
+    if (policy.get("note") ?? .Null).as_str() is .Some(note) { out.push("# note: ${std.text.escape_term_hazards(note)}\n") }
+    let active = policy.get("active_settings") ?? .Null
+    if active.is_array() {
+        let settings = Vec.new<str>()
+        for i in 0..active.len() { settings.push(cr_value(active.at(i) ?? .Null)) }
+        out.push("# active settings: ${if settings.is_empty() { "none" } else { std.text.join(settings, ", ") }}\n")
+    }
+    let doc = policy.get(if effective { "effective" } else { "policy" }) ?? .Null
+    let lines = Vec.new<str>()
+    policy_table(doc, "", mut lines) ?? return "$out${cr_value(doc)}"
+    for i in 0..lines.len() {
+        if i > 0 { out.push("\n") }
+        out.push(std.text.escape_term_hazards(lines[i]))
+    }
+    out
+}
+
+priv fn policy_history(body: std.json.Value, json: bool) -> str fails { Invalid } {
+    let versions = body.get("data") ?? .Null
+    if !versions.is_array() { fail Invalid { code: "runtime", message: "policy history failed: the server's response is not a list of versions" } }
+    let cursor = body.get("next_cursor") ?? .Null
+    if json {
+        let event = std.json.object()
+        event.push("schema_version", as_value(1u64))
+        event.push("type", .Str("review_policy_versions"))
+        event.push("versions", versions)
+        event.push("next_cursor", cursor)
+        return std.json.encode(event.finish())
+    }
+    let lines = Vec.new<str>()
+    for i in 0..versions.len() {
+        let row = versions.at(i) ?? .Null
+        let user = cr_value((row.get("written_by") ?? .Null).get("user_id") ?? .Null)
+        lines.push("v${cr_value(row.get("version") ?? .Null)}  ${cr_value(row.get("inserted_at") ?? .Null)}  $user  ${cr_value(row.get("note") ?? .Null)}")
+    }
+    if cursor is .Str || cursor is .Number { lines.push("next cursor: ${cr_value(cursor)}") }
+    std.text.join(lines, "\n")
+}
+
+priv fn policy_command(remote: Reporting, args: Vec<str>, json: bool) -> (str, u8) needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Signals, std.os.Libc } fails { Invalid } {
+    let bad = Invalid { code: "usage", message: "expected policy get [--version N] [--effective], set FILE [--previous-version N] [--note TEXT], or history [--limit 1..200] [--cursor TOKEN]" }
+    if args.is_empty() { fail bad }
+    let action = args[0]
+    let flags = Map.new<str, str>()
+    let file = ""
+    let effective = false
+    let i = 1u64
+    while i < args.len() {
+        let arg = args[i]
+        i += 1
+        if action == "get" && arg == "--effective" && !effective { effective = true; continue }
+        if action == "set" && !arg.starts_with("-") && file.is_empty() { file = arg.clone(); continue }
+        let pair = std.text.splitn(arg, "=", 2)
+        let key = pair[0]
+        if flags.contains(key) { fail bad }
+        let value = if pair.len() == 2 { pair[1].clone() }
+            else if i < args.len() && !args[i].starts_with("-") { i += 1; args[i-1].clone() } else { fail bad }
+        if (action == "get" && key == "--version") || (action == "set" && key == "--previous-version") || (action == "history" && key == "--limit") {
+            let n = std.num.parse_u64(value) ?? fail bad
+            if key == "--limit" && (n < 1 || n > 200) { fail bad }
+            value = "$n"
+        } else if !(action == "set" && key == "--note") && !(action == "history" && key == "--cursor") { fail bad }
+        flags.insert(key.clone(), move value)
+    }
+    let path = "review-policy"
+    if action == "history" {
+        path.push("/versions")
+        let sep = "?"
+        for key in ["limit", "cursor"] {
+            let value = flags.get("--$key") ?? continue
+            path.push("$sep$key=")
+            std.url.encode_form(mut path, value)
+            sep = "&"
+        }
+        return (policy_history(project_request(remote, path)?.body, json)?, 0u8)
+    }
+    if action == "get" {
+        if (try flags.get("--version")) is .Ok(n) { path.push("/versions/$n") }
+        let policy = cr_object(project_request(remote, path)?.body.get("data") ?? .Null)?
+        return (policy_view(policy, effective, .None, json), 0u8)
+    }
+    if action != "set" || file.is_empty() { fail bad }
+    let bytes = std.sys.Fs.read_regular_bounded(file, 16777216) ?? fail Invalid { code: "runtime", message: "could not read $file as a regular file up to 16 MiB" }
+    let text = std.text.from_utf8_slice(bytes) ?? fail Invalid { code: "runtime", message: "$file is not UTF-8" }
+    let invalid = Invalid { code: "runtime", message: "$file is not valid TOML" }
+    let table = toml.parse(text) ?? fail invalid
+    let doc = std.json.Value.parse(toml.encode_json(table, false)) ?? fail invalid
+    if table.get("format").is_none() { doc = cr_with(doc, "format", .Str("review-policy/1"))? }
+    let note = flags.get("--note") ?? ""
+    let previous = std.num.parse_u64(flags.get("--previous-version") ?? "0") ?? fail bad
+    if !flags.contains("--previous-version") {
+        let current = cr_object(project_request(remote, path)?.body.get("data") ?? .Null)?
+        if (!flags.contains("--note") || (current.get("note") ?? .Null) == .Str(note.clone())) && same_policy(current.get("policy") ?? .Null, doc) {
+            return (policy_view(current, false, .Some(false), json), 0u8)
+        }
+        previous = (current.get("version") ?? .Null).as_u64() ?? fail Invalid { code: "runtime", message: "the server's policy has no version" }
+    }
+    let body = std.json.object()
+    body.push("previous_version", as_value(previous))
+    body.push("policy", doc)
+    if flags.contains("--note") { body.push("note", .Str(note.clone())) }
+    let response = project_request(remote, path, "PUT", std.json.encode(body.finish()), true)?
+    if response.status == "409" && field(response.body.get("errors") ?? .Null, "detail") == "previous_version is not the current policy version" {
+        fail Invalid { code: "runtime", message: "policy set failed: version $previous is no longer the current policy version, because another write landed first; read it with goodflows policy get, make the change again, and set it" }
+    }
+    if response.status != "200" && response.status != "201" { fail Invalid { code: "runtime", message: "policy set failed (HTTP ${response.status})" } }
+    let policy = cr_object(response.body.get("data") ?? .Null)?
+    (policy_view(policy, false, .Some(response.status == "201"), json), 0u8)
+}

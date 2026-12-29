@@ -27,6 +27,12 @@ python3 prototypes/blood/check_cr_actions.py
 python3 prototypes/blood/check_resolution.py
 # Build the Rust reference first with cargo build.
 python3 prototypes/blood/check_uploads.py target/debug/goodflows
+python3 prototypes/blood/check_change_store.py target/debug/goodflows
+python3 prototypes/blood/check_change_read.py
+python3 prototypes/blood/check_change_board.py
+python3 prototypes/blood/check_change_local.py
+python3 prototypes/blood/check_change_archive.py
+python3 prototypes/blood/check_features_policy.py
 python3 prototypes/blood/check_reporting.py
 python3 prototypes/blood/check_remote_cache.py
 ```
@@ -394,6 +400,61 @@ lane, policy version, rule and path pattern. It defaults to the last 90 days.
 partition. Public keys see redacted commands and errors. The server keeps
 no stdout or stderr. For a local workflow named `list`, `show`, `stats` or
 `logs`, use `history --workflow NAME` to avoid a remote request.
+
+## Work on a change
+
+`change new ID --title TITLE` creates a server entry. If the directory is
+missing, it also writes starter files under `goodflows/changes/ID/`. Fill in
+the goals, spec deltas and QA scenarios before validating. To work offline,
+start with an existing directory and run `change validate --local ID`.
+This reports the first blocking error per change. Without `--local`, validation
+can fetch the default branch and publish a spec snapshot. `change specs push`
+publishes that snapshot explicitly.
+
+```sh
+goodflows change list --state in_progress
+goodflows change status add-login
+goodflows change versions add-login
+goodflows change show add-login --version 2 --file change.md
+goodflows change moves add-login
+```
+
+`change push ID` stores a version, including files under `artifacts/`.
+`change pull ID` uses the latest version unless you pass `--version N`.
+Both share Rust's `.goodflows/changes/ID.json` sync record on the same branch.
+On other branches Blood looks for matching content among the newest 20
+versions. It does not infer a base from the Git reflog.
+
+When both sides edited a file, Blood uses `git merge-file` for text and keeps
+the local copy of conflicting binaries. A rejected push can merge server edits
+into the checkout. It exits 1 without pushing again. Review the files, resolve
+conflicts and push explicitly. `pull --force` discards local edits. The client
+limits encoded requests to 1 MiB, JSON responses to 16 MiB and individual
+artifacts to 50 MiB. Retry a push if its upload links expire.
+
+`change set` edits fields such as priority and assignee. `change tags` supports
+`list`, `create`, `edit` and `delete`. Deleting a change or tag requires `--yes`.
+Use `change move ID STATE` to move a card. For approval, read the version first
+and pass `--version N` or use a synced checkout.
+
+After verification, `change verified ID --base main` records the files and
+spec deltas you checked. It does not run tests. `change archive ID` checks
+that record, stores the final version, applies the deltas and replaces the
+change directory with a dated summary. `change archive --local ID` keeps
+the whole directory in the archive and makes no server request.
+
+## Sync features and manage review policy
+
+`features validate` checks feature files offline. If it finds several
+`verify-*/features` directories, pass `--dir PATH` once per directory to
+include. `features sync` publishes the index after validation. Files without
+path globs are skipped. Duplicate indexed IDs block the upload.
+
+`policy get --effective` shows the active rules. Use `policy history` and
+`policy get --version N` to inspect earlier rules. `policy set FILE` reads
+the current version and skips an unchanged policy. Pass `--previous-version N`
+to make the write conditional on the version you reviewed. If someone else
+changed the policy, read it again before retrying.
 
 ## Manage change requests
 

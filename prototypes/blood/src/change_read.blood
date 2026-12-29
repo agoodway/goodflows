@@ -1,0 +1,428 @@
+namespace goodflows
+
+priv fn change_pages(remote: Reporting, path: str) -> std.json.Value needs { std.sys.Clock, std.sys.Process, std.sys.Signals, std.os.Libc } fails { Invalid } {
+    let base = path.clone()
+    base.push(if path.contains("?") { "&limit=200" } else { "?limit=200" })
+    let next = base.clone()
+    let seen = Set.new<str>()
+    let rows = std.buf.new<std.json.Value>()
+    loop {
+        let page = project_request(remote, next)?.body
+        let data = cr_array(page, "data")?
+        for i in 0..data.len() { rows.push(data.at(i) ?? fail cr_bad()) }
+        let cursor = page.get("next_cursor") ?? .Null
+        if cursor.is_null() { break }
+        let token = cursor.as_str() ?? fail cr_bad()
+        if token.is_empty() || !seen.insert(token.clone()) { fail Invalid { code: "runtime", message: "invalid or repeated page cursor" } }
+        next = "$base&cursor="
+        std.url.encode_form(mut next, token)
+    }
+    .List(rows)
+}
+
+priv fn change_version(remote: Reporting, id: str, version: u64) -> std.json.Value needs { std.sys.Clock, std.sys.Process, std.sys.Signals, std.os.Libc } fails { Invalid } {
+    if !cr_change_id(id) { fail Invalid { code: "usage", message: "invalid change id" } }
+    let path = if version == 0 { "changes/$id" } else { "changes/$id/versions/$version" }
+    let row = cr_object(project_request(remote, path)?.body.get("data") ?? fail cr_bad())?
+    if (try row.get("change_id")).is_ok() && field(row, "change_id") != id { fail cr_bad() }
+    if version != 0 && cr_count(row, "version")? != version { fail cr_bad() }
+    row
+}
+
+priv fn listed_artifact(mut tree: ChangeTree, item: std.json.Value) -> str fails { Invalid } {
+    let path = field(item, "path")
+    tree_path(mut tree, path, true)?
+    let hash = field(item, "sha256")
+    if !remote_digest(hash) || cr_count(item, "size")? > 52428800 { fail Invalid { code: "runtime", message: "invalid artifact size (50 MiB limit) or SHA-256" } }
+    tree.hashes.insert(path.clone(), hash)
+    path
+}
+
+priv fn change_download(remote: Reporting, id: str, version: u64, artifact: std.json.Value) -> std.bytes.Bytes needs { std.sys.Clock, std.sys.Process, std.sys.Signals, std.os.Libc } fails { Invalid } {
+    let tree = empty_tree()
+    let path = listed_artifact(mut tree, artifact)?
+    let size = cr_count(artifact, "size")?
+    let origin = publish_origin(remote.origin)
+    let bad = Invalid { code: "runtime", message: "could not download $path; expected one redirect to HTTPS or loopback HTTP" }
+    if !remote.enabled || origin.is_empty() || !valid_project(remote.project) || remote.token.is_empty() || !cr_change_id(id) || version == 0 { fail bad }
+    let route = "$origin/api/v1/projects/${remote.project}/changes/$id/versions/$version/$path"
+    // Curl resolves relative locations but does not follow them. Only the first request carries the key.
+    let config = "url = \"${curl_quote(route)?}\"\nheader = \"Authorization: Bearer ${curl_quote(remote.token)?}\"\nheader = \"Accept: application/json\"\noutput = \"/dev/null\"\nwrite-out = \"%{redirect_url}%{http_code}\"\n"
+    let watcher = std.sys.Signals.open([.Int, .Term]) ?? fail bad
+    defer { let _ = try watcher.close() }
+    let fd = if std.sys.Signals.poll_fd(watcher) is .Some(signal) { signal.raw_fd() } else { -1i32 }
+    let budget = CacheBudget { start: std.sys.Clock.now(), seconds: 600, signal_fd: fd, worker: "" }
+    let link = http_request(config, "", 65536, budget) ?? fail bad
+    if !link.status.starts_with("3") { fail bad }
+    let request = object_config(link.body.to_str() ?? fail bad) ?? fail bad
+    let mismatch = Invalid { code: "runtime", message: "downloaded $path does not match version $version of $id (expected $size bytes and the listed SHA-256), or the object store refused the download" }
+    let reply = http_request(request, "", std.num.max(size, 1u64), budget) ?? fail mismatch
+    if !reply.status.starts_with("2") || reply.body.len() != size || std.enc.hex_32(std.crypto.sha256(reply.body.view_of())) != field(artifact, "sha256") { fail mismatch }
+    reply.body
+}
+
+priv fn show_artifact(items: std.json.Value, file: str) -> std.json.Value fails { Invalid } {
+    let found = std.json.Value.Null
+    if items.is_null() { return found }
+    if !items.is_array() { fail cr_bad() }
+    let tree = empty_tree()
+    for i in 0..items.len() {
+        let item = items.at(i) ?? fail cr_bad()
+        let path = listed_artifact(mut tree, item)?
+        if path == file { found = move item }
+    }
+    found
+}
+
+priv fn change_file_text(text: str) -> str {
+    let out = ""
+    let cr = false
+    for c in std.text.chars(text) {
+        if cr { out.push(if c == 10 { "\r" } else { "\\r" }) }
+        cr = c == 13
+        if cr { continue }
+        if (c < 32 && c != 9 && c != 10) || (c >= 127 && c <= 159) {
+            out.push("\\u{")
+            std.text.push_hex_u64(mut out, c.to_u64(), if c < 16 { 1 } else { 2 })
+            out.push("}")
+        } else { std.text.push_char(mut out, c) }
+    }
+    if cr { out.push("\r") }
+    out
+}
+
+priv fn stored_show(remote: Reporting, id: str, version: u64, file: str, json: bool) -> str needs { std.sys.Stdio, std.sys.Clock, std.sys.Process, std.sys.Signals, std.os.Libc } fails { Invalid } {
+    let binary = file.starts_with("artifacts/")
+    if binary && json { fail Invalid { code: "usage", message: "change show --file writes artifact bytes; remove --json and redirect stdout to a file" } }
+    if binary && std.sys.Stdio.is_tty(1) { fail Invalid { code: "runtime", message: "stdout is a terminal; redirect stdout to a file" } }
+    let row = change_version(remote, id, version)?
+    let number = row.get("version") ?? .Null
+    if file.is_empty() {
+        if version != 0 {
+            let latest = change_version(remote, id, 0)?
+            for key in ["change_requests", "title", "approved_version", "assignee"] {
+                let value = latest.get(key) ?? continue
+                row = cr_with(row, key, value)?
+            }
+            row = cr_with(row, "latest", .Bool((latest.get("version") ?? .Null) == number))?
+        } else if !number.is_null() { row = cr_with(row, "latest", .Bool(true))? }
+        if !json { return stored_summary(id, row) }
+        row = cr_with(row, "type", .Str("change_show"))?
+        row = cr_with(row, "id", .Str(id.clone()))?
+        return std.json.encode(cr_with(row, "schema_version", std.json.Value.from_u64(2))?)
+    }
+    let write_error = Invalid { code: "runtime", message: "could not write file to stdout" }
+    if binary {
+        let item = show_artifact(row.get("artifacts") ?? .Null, file)?
+        if !item.is_null() {
+            let bytes = change_download(remote, id, number.as_u64() ?? fail cr_bad(), item)?
+            std.sys.Stdio.write_out_no_sigpipe(bytes.view_of()) ?? fail write_error
+            return ""
+        }
+    }
+    let paths = Vec.new<str>()
+    for key in ["files", "artifacts"] {
+        let entries = row.get(key) ?? continue
+        for i in 0..entries.len() {
+            let item = entries.at(i) ?? continue
+            let path = field(item, "path")
+            if key == "files" && !binary && path == file {
+                let text = (item.get("text") ?? .Null).as_str() ?? fail cr_bad()
+                if !json {
+                    std.sys.Stdio.write_out_no_sigpipe(change_file_text(text)) ?? fail write_error
+                    return ""
+                }
+                let event = std.json.object()
+                event.push("type", .Str("change_show"))
+                event.push("schema_version", std.json.Value.from_u64(2))
+                event.push("id", .Str(id.clone()))
+                event.push("version", number)
+                event.push("file", .Str(path))
+                event.push("text", .Str(text))
+                return std.json.encode(event.finish())
+            }
+            paths.push(std.text.escape_term_hazards(path))
+        }
+    }
+    fail Invalid { code: "runtime", message: "version ${cr_value(number)} of stored change $id has no file ${std.text.escape_term_hazards(file)}; its files are ${std.text.join(paths, ", ")}" }
+}
+
+priv fn change_cell(row: std.json.Value, key: str) -> str {
+    cr_value(row.get(key) ?? .Null)
+}
+
+priv fn change_items(items: std.json.Value, key: str) -> str {
+    let names = Vec.new<str>()
+    for i in 0..items.len() {
+        let item = items.at(i) ?? continue
+        if key == "change_requests" { names.push("#${change_cell(item, "number")}") }
+        else if key == "tags" && item.is_object() { names.push(change_cell(item, "name")) }
+        else { names.push(cr_value(item)) }
+    }
+    if !names.is_empty() { return std.text.join(names, ", ") }
+    match key { "change_requests" => "-", "tags" => "no tags", _ => "none" }
+}
+
+priv fn change_reported(row: std.json.Value, key: str) -> str {
+    let v = row.get(key) ?? return "not reported"
+    match key {
+        "assignee" => if v.is_null() { "unassigned" } else if !field(v, "email").is_empty() { change_cell(v, "email") } else { change_cell(v, "user_id") },
+        "approved_version" => if v.is_null() { "no approval stands" } else { "version ${cr_value(v)} approved" },
+        "approved" | "archived" => if v == .Bool(true) { key.clone() } else { "not $key" },
+        "tags" => change_items(v, key),
+        _ => cr_value(v),
+    }
+}
+
+priv fn change_validity(row: std.json.Value) -> str {
+    let v = row.get("valid") ?? ((row.get("validation") ?? return "validity not reported").get("valid") ?? .Null)
+    match v { .Bool(true) => "valid", .Bool(false) => "invalid", _ => "not validated" }
+}
+
+priv fn change_provenance(row: std.json.Value) -> str {
+    let src = row.get("source") ?? .Null
+    let sha = field(src, "commit")
+    let commit = if cr_sha(sha) { sha[0..12].clone() } else { change_cell(src, "commit") }
+    let branch = if (src.get("branch") ?? .Null).is_null() { "(detached)" } else { change_cell(src, "branch") }
+    let dirty = if (src.get("dirty") ?? .Null) == .Bool(true) { "dirty" } else { "clean" }
+    "commit $commit  branch $branch  $dirty"
+}
+
+priv fn stored_summary(id: str, row: std.json.Value) -> str {
+    let out = "$id  ${change_reported(row, "title")}  state ${change_reported(row, "state")}\nApproved: ${change_reported(row, "approved_version")}"
+    let linked = change_items(row.get("change_requests") ?? .Null, "change_requests")
+    if (row.get("version") ?? .Null).is_null() { return "$out\nNo content yet: no version was pushed\nChange requests: $linked" }
+    let latest = if (row.get("latest") ?? .Null) == .Bool(true) { " (latest)" } else { "" }
+    out.push("\nVersion ${change_cell(row, "version")}$latest: ${change_reported(row, "approved")}, ${change_reported(row, "archived")}, ${change_validity(row)}")
+    out.push("\nPushed ${change_cell(row, "pushed_at")} from ${change_provenance(row)}\nChange requests: $linked")
+    let links = row.get("links") ?? .Null
+    for key in ["tickets", "threads"] {
+        let items = links.get(key) ?? continue
+        if items.is_array() { out.push("\n${if key == "tickets" { "Tickets" } else { "Threads" }}: ${change_items(items, key)}") }
+    }
+    out.push("\nFiles:")
+    let files = row.get("files") ?? .Null
+    for i in 0..files.len() { out.push("\n  ${change_cell(files.at(i) ?? .Null, "path")}") }
+    let artifacts = row.get("artifacts") ?? .Null
+    if artifacts.len() > 0 { out.push("\nArtifacts:") }
+    for i in 0..artifacts.len() {
+        let item = artifacts.at(i) ?? continue
+        out.push("\n  ${change_cell(item, "path")}  ${change_cell(item, "size")} bytes  ${change_cell(item, "content_type")}  sha256 ${change_cell(item, "sha256")}")
+    }
+    out
+}
+
+priv fn change_lines(action: str, rows: std.json.Value) -> str {
+    let lines = Vec.new<str>()
+    if action == "status" && rows.len() == 0 { return "No changes under goodflows/changes/" }
+    for i in 0..rows.len() {
+        let row = rows.at(i) ?? continue
+        if action == "versions" {
+            let line = "v${change_cell(row, "version")}  ${change_cell(row, "pushed_at")}  ${change_provenance(row)}  ${change_validity(row)}"
+            for key in ["approved", "archived", "latest"] { if (row.get(key) ?? .Null) == .Bool(true) { line.push("  $key") } }
+            lines.push(line)
+        } else if action == "status" {
+            lines.push("${change_cell(row, "id")}  ${change_cell(row, "sync")}  state ${change_reported(row, "state")}  ${change_reported(row, "title")}  ${change_reported(row, "assignee")}  ${change_validity(row)}  ${change_reported(row, "approved_version")}  local v${change_cell(row, "local_version")} latest v${change_cell(row, "latest_version")}")
+        } else {
+            let version = if (row.get("version") ?? .Null).is_null() { "no version" } else { "v${change_cell(row, "version")}" }
+            let linked = change_items(row.get("change_requests") ?? .Null, "change_requests")
+            lines.push("${change_cell(row, "change_id")}  ${change_reported(row, "state")}  ${change_reported(row, "title")}  ${change_reported(row, "assignee")}  ${change_reported(row, "priority")}  ${change_reported(row, "tags")}  $version  ${change_cell(row, "last_pushed_at")}  $linked")
+        }
+    }
+    std.text.join(lines, "\n")
+}
+
+priv fn stored_archived(top: str, id: str, summaries: bool) -> bool needs { std.sys.Fs } fails { Invalid } {
+    let dir = "$top/goodflows/changes/archive"
+    if !cache_dir(dir, false)? { return false }
+    let items = std.sys.Fs.list(dir) ?? fail Invalid { message: "cannot list $dir" }
+    for item in items {
+        let name = item.name
+        if name.len() < 12 { continue }
+        let date = true
+        for i in 0..11 {
+            if i == 4 || i == 7 || i == 10 { if name.byte(i) != '-' { date = false } }
+            else if !std.text.is_ascii_digit(name.byte(i)) { date = false }
+        }
+        if !date { continue }
+        let suffix = name[11..name.len()]
+        if suffix != id && suffix != "$id.md" { continue }
+        if item.kind is .Symlink { fail Invalid { message: "archive entry $name is a symlink" } }
+        if suffix == "$id.md" && item.kind is .File { return true }
+        if !summaries && suffix == id && item.kind is .Dir { return true }
+    }
+    false
+}
+
+priv fn stored_status(remote: Reporting, wanted: str, json: bool) -> std.json.Value needs { std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Signals, std.os.Libc } fails { Invalid } {
+    let top = board_top(remote.dir)?
+    let dir = "$top/goodflows/changes"
+    let ids = Vec.new<str>()
+    if !wanted.is_empty() { ids.push(wanted.clone()) }
+    else if cache_dir(dir, false)? {
+        let entries = std.sys.Fs.list(dir) ?? fail Invalid { message: "cannot list $dir" }
+        for entry in entries {
+            if entry.kind is .Dir && entry.name != "archive" { ids.push(entry.name.clone()) }
+        }
+        ids.sort()
+    }
+    let result = std.buf.new<std.json.Value>()
+    if ids.is_empty() { return .List(result) }
+    let rows = change_pages(remote, "changes")?
+    let by_id = Map.new<str, std.json.Value>()
+    for i in 0..rows.len() {
+        let row = rows.at(i) ?? fail cr_bad()
+        by_id.insert(field(row, "change_id"), row)
+    }
+    let branch = cr_branch(top)
+    for id in ids {
+        if !cr_change_id(id) { fail Invalid { message: "invalid local change id: ${std.text.escape_term_hazards(id)}" } }
+        let tree = tree_read(top, id)?
+        let archived = cache_stat("$dir/$id")?.is_none() && stored_archived(top, id, false)?
+        let record = change_record(top, id)?
+        let tracked = !archived && !branch.is_empty() && field(record, "branch") == branch
+        let local = if tracked { cr_count(record, "version")? } else { 0u64 }
+        let edited = tracked && (!tree_matches(tree, record.get("files") ?? .Null) || (local == 0 && !tree.hashes.is_empty()))
+        let row = by_id.get(id) ?? .Null
+        if row.is_null() {
+            let response = project_request(remote, "changes/$id", "GET", "", true)?
+            if response.status == "200" {
+                row = cr_object(response.body.get("data") ?? fail cr_bad())?
+                if (try row.get("validation")) is .Ok(check) { row = cr_with(row, "valid", check.get("valid") ?? .Null)? }
+            } else if response.status != "404" { fail Invalid { code: "runtime", message: "cannot read change $id (HTTP ${response.status})" } }
+        }
+        let latest = cr_count(row, "version") ?? 0
+        let sync = if archived { "archived" } else if row.is_null() { "not_on_server" } else if !tracked { "untracked" }
+            else if local > latest { "unknown" } else if local < latest { if edited { "diverged" } else { "behind" } }
+            else if edited { "ahead" } else { "synced" }
+        let entry = std.json.object()
+        entry.push("id", .Str(id.clone()))
+        entry.push("sync", .Str(sync))
+        entry.push("local_version", if tracked { std.json.Value.from_u64(local) } else { .Null })
+        entry.push("latest_version", if row.is_null() { .Null } else { std.json.Value.from_u64(latest) })
+        for key in ["state", "title", "assignee", "valid", "approved_version"] {
+            if json || row.get_view(key).is_some() { entry.push(key, row.get(key) ?? .Null) }
+        }
+        result.push(entry.finish())
+    }
+    .List(result)
+}
+
+priv fn stored_remove(remote: Reporting, id: str) needs { std.sys.Clock, std.sys.Process, std.sys.Signals, std.os.Libc } fails { Invalid } {
+    let response = project_request(remote, "changes/$id", "DELETE", "", true)?
+    if response.status == "409" {
+        let links = (response.body.get("errors") ?? .Null).get("change_requests") ?? .Null
+        let names = Vec.new<str>()
+        for i in 0..links.len() {
+            let link = links.at(i) ?? continue
+            names.push("#${change_cell(link, "number")} (${change_cell(link, "state")})")
+        }
+        if !names.is_empty() { fail Invalid { code: "runtime", message: "change requests ${std.text.join(names, ", ")} link stored change $id, so it was not deleted" } }
+    }
+    if !response.status.starts_with("2") { fail Invalid { code: "runtime", message: "change delete failed (HTTP ${response.status})" } }
+}
+
+priv fn stored_delete(remote: Reporting, id: str) needs { std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Signals, std.os.Libc } fails { Invalid } {
+    let top = board_top(remote.dir) ?? ""
+    if top.is_empty() { stored_remove(remote, id)?; return }
+    let dir = "$top/.goodflows/changes"
+    let _ = cache_dir(dir, true)?
+    let lock = "$dir/$id.lock"
+    let busy = Invalid { message: "cannot lock change $id; check for another sync in progress" }
+    let fd = std.sys.Fs.open(lock, .ReadWriteCreateNoFollow) ?? fail busy
+    defer std.sys.Fs.close_quiet(move fd)
+    std.sys.Fs.lock(fd, .ExclusiveNonBlocking) ?? fail busy
+    let info = std.sys.Fs.stat_fd(fd) ?? fail busy
+    if ! (info.kind is .File) || (std.sys.Fs.lstat(lock) ?? fail busy).file_id() != info.file_id() { fail busy }
+    defer {
+        if (try std.sys.Fs.lstat(lock)) is .Ok(current) && current.file_id() == info.file_id() { let _ = try std.sys.Fs.remove(lock) }
+    }
+    if stored_archived(top, id, true)? { fail Invalid { message: "an archive summary names a stored version of $id; deleting it would leave the summary pointing at nothing" } }
+    let path = "$dir/$id.json"
+    let record = cache_stat(path)?
+    if record is .Some(existing) && !(existing.kind is .File) { fail Invalid { message: "not a regular sync record: $path" } }
+    stored_remove(remote, id)?
+    if record.is_some() { std.sys.Fs.remove(path) ?? fail Invalid { message: "deleted $id on server but cannot remove $path" } }
+}
+
+priv fn version_descending(a: std.json.Value, b: std.json.Value) -> std.Ordering {
+    let x = cr_count(a, "version") ?? 0
+    let y = cr_count(b, "version") ?? 0
+    if x > y { .Less } else if x < y { .Greater } else { .Equal }
+}
+
+priv fn change_read(remote: Reporting, args: Vec<str>, json: bool) -> (str, u8) needs { std.sys.Fs, std.sys.FsSys, std.sys.Stdio, std.sys.Process, std.sys.Clock, std.sys.Signals, std.os.Libc } fails { Invalid } {
+    let bad = Invalid { code: "usage", message: "expected change list [--state STATES] [--assignee EMAIL] [--tag TAGS] [--priority PRIORITIES] [--sort updated|rank|priority], show ID [--version N] [--file PATH], versions ID, status [ID] or delete ID --yes" }
+    if args.is_empty() { fail bad }
+    let action = args[0]
+    let allowed = match action {
+        "list" => "--state --assignee --tag --priority --sort",
+        "show" => "--version --file",
+        "delete" => "--yes",
+        "versions" | "status" => "",
+        _ => fail bad,
+    }
+    let flags = Map.new<str, str>()
+    let id = ""
+    let i = 1u64
+    while i < args.len() {
+        let arg = args[i]
+        i += 1
+        if !arg.starts_with("-") {
+            if action == "list" || !id.is_empty() || !cr_change_id(arg) { fail bad }
+            id = arg.clone()
+            continue
+        }
+        let parts = std.text.splitn(arg, "=", 2)
+        let key = parts[0]
+        if !std.text.split(allowed, " ").contains(key) || flags.contains(key) { fail bad }
+        let value = if arg == "--yes" { "true" } else if key == "--yes" { fail bad }
+            else if parts.len() == 2 { parts[1].clone() } else {
+                if i == args.len() || args[i].starts_with("-") { fail bad }
+                i += 1
+                args[i-1].clone()
+            }
+        if value.is_empty() { fail bad }
+        flags.insert(key.clone(), value)
+    }
+    if id.is_empty() && action != "list" && action != "status" { fail bad }
+    if action == "show" {
+        let n = std.num.parse_u64(flags.get("--version") ?? "0") ?? fail bad
+        if n == 0 && flags.contains("--version") { fail bad }
+        return (stored_show(remote, id, n, flags.get("--file") ?? "", json)?, 0)
+    }
+    let event = std.json.object()
+    event.push("type", .Str("change_$action"))
+    event.push("schema_version", std.json.Value.from_u64(2))
+    if action == "delete" || action == "versions" { event.push("id", .Str(id.clone())) }
+    if action == "delete" {
+        if !flags.contains("--yes") { fail bad }
+        stored_delete(remote, id)?
+        event.push("deleted", .Bool(true))
+        if !json { return ("Deleted stored change $id and every version", 0) }
+    } else {
+        let rows = if action == "status" { stored_status(remote, id, json)? }
+        else if action == "versions" {
+            let data = change_pages(remote, "changes/$id/versions")?
+            let versions = Vec.new<std.json.Value>()
+            for j in 0..data.len() { versions.push(data.at(j) ?? fail cr_bad()) }
+            versions.sort_by(version_descending)
+            as_value(versions)
+        } else {
+            let sort = flags.get("--sort") ?? "updated"
+            if sort != "updated" && sort != "rank" && sort != "priority" { fail bad }
+            let path = "changes?"
+            for key in ["state", "assignee", "tag", "priority"] {
+                let value = flags.get("--$key") ?? continue
+                path.push("$key=")
+                std.url.encode_form(mut path, value)
+                path.push("&")
+            }
+            event.push("state", if (try flags.get("--state")) is .Ok(state) { .Str(state) } else { .Null })
+            change_pages(remote, "${path}sort=$sort")?
+        }
+        if !json { return (change_lines(action, rows), 0) }
+        event.push(if action == "versions" { "versions" } else { "changes" }, rows)
+    }
+    (std.json.encode(event.finish()), 0)
+}

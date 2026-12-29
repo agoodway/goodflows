@@ -161,6 +161,7 @@ priv fn run(args: Vec<str>, worker: str = "") -> u8 needs { std.sys.Stdio, std.s
     usage.push("\n       goodflows history list|stats [--workflow NAME] [--environment NAME] [--outcome passed|failed|cancelled] [--branch NAME] [--commit SHA] [--event NAME] [--graph-sha256 HASH] [--ticket ID] [--thread-url URL] [--scope SCOPE] [--limit 1..200] [--cursor TOKEN] [--config PATH] [--json]")
     usage.push("\n       goodflows history show RUN_ID [--config PATH] [--json]\n       goodflows history logs RUN_ID [--job NAME] [--config PATH] [--json]\n       goodflows logs RUN_ID --log-dir DIR [--workflow NAME] [--job NAME] [--stream stdout|stderr|both] [--tail N] [--json]\n       goodflows policy calibration [--from RFC3339] [--to RFC3339] [--config PATH] [--json]")
     let query = ReadQuery { filters: Map.new() }
+    usage.push("\n       goodflows change new ID --title TITLE | push ID | pull ID [--version N] [--force]\n       goodflows change list|show|status|versions|delete|move|moves|set|tags|specs|validate|verified|archive\n       goodflows features validate|sync [--dir PATH]...\n       goodflows policy get [--effective] [--version N] | set FILE [--previous-version N] [--note TEXT] | history [--limit N] [--cursor TOKEN]")
     usage.push("\n       ${cr_usage()}")
     let cr_args = Vec.new<str>()
     let interactive = false
@@ -229,8 +230,17 @@ priv fn run(args: Vec<str>, worker: str = "") -> u8 needs { std.sys.Stdio, std.s
             return 0
         }
         if arg == "--json" || arg == "--json=summary" { continue }
-        if action.is_empty() && arg == "cr" { action = "cr"; continue }
-        if action == "cr" && arg != "--config" && arg != "-c" && !arg.starts_with("--config=") && arg != "--base-only" && arg != "--reject-overrides" {
+        if action.is_empty() && (arg == "cr" || arg == "change" || arg == "features" || arg == "policy") {
+            action = arg.clone()
+            continue
+        }
+        if action == "policy" && cr_args.is_empty() && arg == "calibration" {
+            query.action = "calibration"
+            action = "read"
+            continue
+        }
+        let project = action == "cr" || action == "change" || action == "features" || action == "policy"
+        if project && arg != "--config" && arg != "-c" && !arg.starts_with("--config=") && arg != "--base-only" && arg != "--reject-overrides" {
             cr_args.push(arg.clone())
             continue
         }
@@ -242,12 +252,6 @@ priv fn run(args: Vec<str>, worker: str = "") -> u8 needs { std.sys.Stdio, std.s
         if action == "history" && workflow.is_empty() && arg == "--workflow" && i < args.len() && valid_name(args[i]) {
             workflow = args[i].clone()
             i += 1
-            continue
-        }
-        if action.is_empty() && arg == "policy" && i < args.len() && args[i] == "calibration" {
-            i += 1
-            query.action = "calibration"
-            action = "read"
             continue
         }
         if action.is_empty() && arg == "logs" { query.action = "local_logs"; action = "read"; continue }
@@ -392,7 +396,7 @@ priv fn run(args: Vec<str>, worker: str = "") -> u8 needs { std.sys.Stdio, std.s
             if limit == 0 { return error(json, "usage", "parallelism must be positive", "")? }
             continue
         }
-        if (arg == "--config" || (action == "cr" && arg == "-c")) && i < args.len() && config.is_empty() {
+        if (arg == "--config" || (project && arg == "-c")) && i < args.len() && config.is_empty() {
             if args[i].is_empty() || args[i].starts_with("--") { return error(json, "usage", "expected a config path", "")? }
             config = args[i].clone()
             i = i + 1
@@ -450,6 +454,19 @@ priv fn run(args: Vec<str>, worker: str = "") -> u8 needs { std.sys.Stdio, std.s
         std.sys.Stdio.write_out("$result\n")?
         return 0
     }
+    if action == "change" || action == "features" || action == "policy" {
+        if cr_args.is_empty() { return error(json, "usage", usage, "")? }
+        if (action == "change" && (cr_args[0] == "verified" || cr_args.contains("--local"))) || (action == "features" && cr_args[0] == "validate") {
+            let (text, code) = try {
+                if action == "change" { change_local(cr_args, json)? }
+                else { feature_command(reporting(toml.Value.Table([]), ".", true)?, cr_args, json)? }
+            } catch {
+                Invalid { code, message, .. } => return error(json, code, message, "")?,
+            }
+            if !text.is_empty() { std.sys.Stdio.write_out("$text\n")? }
+            return code
+        }
+    }
     if action == "cr" && !cr_args.is_empty() && (cr_args[0] == "path" || cr_args[0] == "validate") {
         let (text, code) = try {
             if cr_args[0] == "validate" { cr_validate(cr_args, json)? }
@@ -469,6 +486,22 @@ priv fn run(args: Vec<str>, worker: str = "") -> u8 needs { std.sys.Stdio, std.s
     if !std.sys.Fs.exists(config)? { return error(json, "missing_config", "cannot read $config", "")? }
     let full = std.path.normalize(std.path.join(std.sys.cwd()?, config))
     let dir = std.path.parent(full) ?? "."
+    if action == "change" || action == "features" || action == "policy" {
+        let (text, code) = try {
+            let remote = reporting(load_layers(full, mode)?.root, dir)?
+            if action == "features" { feature_command(remote, cr_args, json)? }
+            else if action == "policy" { policy_command(remote, cr_args, json)? }
+            else { match cr_args[0] {
+                "new" | "push" | "pull" | "archive" => change_store(remote, cr_args, json)?,
+                "list" | "show" | "status" | "versions" | "delete" => change_read(remote, cr_args, json)?,
+                _ => change_board(remote, cr_args, json)?,
+            } }
+        } catch {
+            Invalid { code, message, .. } => return error(json, code, message, "")?,
+        }
+        if !text.is_empty() { std.sys.Stdio.write_out("$text\n")? }
+        return code
+    }
     if action == "cr" {
         let (text, code) = try {
             let remote = reporting(load_layers(full, mode)?.root, dir)?

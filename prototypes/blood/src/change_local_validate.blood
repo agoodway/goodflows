@@ -1,0 +1,195 @@
+namespace goodflows
+
+priv fn local_identifier(s: str) -> bool {
+    if s.is_empty() || !std.text.is_ascii_alnum(s.byte(0)) { return false }
+    for i in 0..s.len() {
+        let b = s.byte(i)
+        if !std.text.is_ascii_alnum(b) && b != '-' && b != '.' && b != '_' { return false }
+    }
+    true
+}
+
+// Support simple normalized HTTPS links. Never echo a rejected ticket or URL.
+priv fn local_links(links: std.json.Value) fails { Invalid } {
+    let bad = Invalid { message: "links must contain only tickets or threads" }
+    local_keys(links, "", "tickets threads") ?? fail bad
+    if links.len() == 0 { fail bad }
+    for key in ["tickets", "threads"] {
+        if (try links.get(key)).is_err() { continue }
+        let list = local_strings(links, key)?
+        if list.is_empty() || list.len() > 32 { fail bad }
+        let seen = Vec.new<str>()
+        for i in 0..list.len() {
+            let s = list[i]
+            let problem = Invalid { message: "invalid, duplicate or unsupported links.$key[$i]" }
+            let digits = true
+            for j in 0..s.len() {
+                let b = s.byte(j)
+                if b < 33 || b > 126 || b == ',' { fail problem }
+                if !std.text.is_ascii_digit(b) { digits = false }
+            }
+            if key == "tickets" {
+                if s.len() > 64 || (digits && s.len() > 1 && s.starts_with("0")) { fail problem }
+            } else {
+                if !s.starts_with("https://") || s.len() > 2048 { fail problem }
+                let pair = std.text.split_once(s[8..], "/") ?? fail problem
+                let host = pair.before
+                if host.is_empty() || std.text.ascii_lower_str(host) != host || std.text.is_ascii_digit(host.byte(host.len()-1)) { fail problem }
+                for label in std.text.split(host, ".") { if !cr_change_id(label) { fail problem } }
+                for part in std.text.split(pair.after, "/") { if !part.is_empty() && !local_identifier(part) { fail problem } }
+            }
+            let unique = if key == "tickets" { std.text.ascii_lower_str(s) } else { s.clone() }
+            if seen.contains(unique) { fail problem }
+            seen.push(unique)
+        }
+    }
+}
+
+priv fn local_meta(fields: std.json.Value, id: str, caps: Vec<str>, mut warnings: Vec<str>) -> Map<str,str> fails { Invalid } {
+    local_keys(fields, "format id size door capabilities depends_on goals non_goals anti_goals decisions left_to_builder", "links")?
+    if field(fields, "format") != "goodflows-change/2" { fail Invalid { message: "format must be goodflows-change/2" } }
+    if field(fields, "id") != id { fail Invalid { message: "id must be $id, the change's directory name" } }
+    if !std.text.split("small project", " ").contains(field(fields, "size")) { fail Invalid { message: "size must be small or project" } }
+    if !std.text.split("one_way two_way", " ").contains(field(fields, "door")) { fail Invalid { message: "door must be one_way or two_way" } }
+    if (try fields.get("links")) is .Ok(links) { local_links(links)? }
+    let declared = local_strings(fields, "capabilities")?
+    declared.sort()
+    if declared != caps { fail Invalid { message: "capabilities must match the spec deltas exactly" } }
+    let ids = Map.new<str,str>()
+    for key in ["goals", "non_goals", "anti_goals", "decisions"] {
+        let items = local_list(fields, key)?
+        for i in 0..items.len() {
+            let row = items.at(i) ?? .Null
+            let decision = key == "decisions"
+            let required = if decision { "id question answer by why" } else { "id text" }
+            local_keys(row, required, if decision { "rejected" } else { "" })?
+            for name in std.text.split(required, " ") {
+                if field(row, name).trim().is_empty() { fail Invalid { message: "$key[$i].$name must be a nonempty string" } }
+            }
+            let label = field(row, "id")
+            if label.len() > 32 || !local_identifier(label) || ids.contains(label) { fail Invalid { message: "invalid or duplicate id $label" } }
+            let kind = if decision { field(row, "by") } else { key.clone() }
+            if decision && kind != "user" && kind != "agent" { fail Invalid { message: "by must be user or agent" } }
+            if (try row.get("rejected")).is_ok() { let _ = local_strings(row, "rejected")? }
+            ids.insert(label, kind)
+        }
+    }
+    if local_strings(fields, "left_to_builder")?.is_empty() { warnings.push("left_to_builder is empty; name what the builder decides, so silence never means forgotten") }
+    ids
+}
+
+priv fn local_archived(root: str) -> Vec<str> needs { std.sys.Fs } fails { Invalid } {
+    let result = Vec.new<str>()
+    if !cache_dir("$root/archive", false)? { return result }
+    let entries = std.sys.Fs.list("$root/archive") ?? fail Invalid { message: "cannot list change archive" }
+    for entry in entries {
+        let name = entry.name.clone()
+        if entry.kind is .File && name.ends_with(".md") { name = name[0..name.len()-3].clone() }
+        else if !(entry.kind is .Dir) { continue }
+        if name.len() <= 11 { continue }
+        let dated = true
+        for i in 0..11 {
+            if i == 4 || i == 7 || i == 10 { dated = dated && name.byte(i) == '-' }
+            else { dated = dated && std.text.is_ascii_digit(name.byte(i)) }
+        }
+        if dated { result.push(name[11..].clone()) }
+    }
+    result
+}
+
+priv fn local_order(root: str, id: str, fields: std.json.Value, archived: Vec<str>, ready: bool, stack: Vec<str>, mut order: Vec<str>) needs { std.sys.Fs } fails { Invalid } {
+    let path = stack.clone()
+    path.push(id.clone())
+    if path.len() > 64 { fail Invalid { message: "dependency chain exceeds 64 changes" } }
+    for dep in local_strings(fields, "depends_on")? {
+        if !cr_change_id(dep) || dep == "archive" { fail Invalid { message: "depends_on must list change ids" } }
+        if path.contains(dep) { fail Invalid { message: "depends_on makes a cycle: ${std.text.join(path, " → ")} → $dep" } }
+        if order.contains(dep) { continue }
+        if !cache_dir("$root/$dep", false)? {
+            if archived.contains(dep) { continue }
+            fail Invalid { message: "depends_on names $dep, which is neither an active change nor archived in goodflows/changes/archive/" }
+        }
+        if ready { fail Invalid { message: "change $id depends on $dep, which is still active; archive it first" } }
+        let next = front_fields(read_markdown("$root/$dep/change.md")?)?
+        local_order(root, dep, next, archived, ready, path, mut order)?
+        order.push(dep.clone())
+    }
+}
+
+priv fn local_base(top: str, cap: str, order: Vec<str>) -> str needs { std.sys.Fs } fails { Invalid } {
+    local_cap(cap)?
+    let dir = "$top/goodflows/specs/$cap"
+    let text = "# $cap Specification\n\n## Requirements\n"
+    if cache_dir(dir, false)? && cache_stat("$dir/spec.md")?.is_some() { text = read_markdown("$dir/spec.md")? }
+    for dep in order {
+        let folder = "$top/goodflows/changes/$dep/specs/$cap"
+        if cache_dir(folder, false)? && cache_stat("$folder/spec.md")?.is_some() {
+            text = local_merge(text, local_delta(read_markdown("$folder/spec.md")?)?, false)?
+        }
+    }
+    text
+}
+
+priv fn local_qa(top: str, id: str, order: Vec<str>, merged: Map<str,str>, required: Vec<str>) needs { std.sys.Fs } fails { Invalid } {
+    let dir = "$top/goodflows/changes/$id"
+    let text = read_markdown("$dir/qa-scenarios.md")?
+    let set = scenario_set(text)?
+    let _ = scenario_sections(text, set.ids)?
+    let fields = front_fields(text)?
+    if set.source != "intent" || field(fields, "change") != id { fail Invalid { message: "expected source: intent and change: $id" } }
+    let covered = Vec.new<str>()
+    let rows = local_list(fields, "scenarios")?
+    for i in 0..rows.len() {
+        let row = rows.at(i) ?? .Null
+        if (try row.get("covers")).is_err() { continue }
+        let covers = local_list(row, "covers")?
+        for j in 0..covers.len() {
+            let cover = covers.at(j) ?? .Null
+            let cap = field(cover, "capability")
+            let name = field(cover, "requirement")
+            let spec = merged.get("goodflows/specs/$cap/spec.md") ?? local_base(top, cap, order)?
+            let block = local_parse(spec)?.blocks.get(name) ?? fail Invalid { message: "covers unknown requirement $cap: $name" }
+            if (try cover.get("scenario")).is_ok() {
+                let scenario = field(cover, "scenario")
+                let found = false
+                for h in local_headings(block)? {
+                    if h.depth == 4 && h.title.starts_with("Scenario:") && h.title[9..].trim() == scenario { found = true }
+                }
+                if !found || scenario.is_empty() { fail Invalid { message: "requirement $name has no scenario $scenario" } }
+            } else if (cover.get("implied") ?? .Null) != std.json.Value.Bool(true) { fail Invalid { message: "each covers entry has a scenario name or implied: true" } }
+            if field(row, "priority") == "must" { covered.push("$cap: $name") }
+        }
+    }
+    for name in required { if !covered.contains(name) { fail Invalid { message: "$name is covered by no Must scenario in qa-scenarios.md" } } }
+}
+
+priv fn local_leftovers(dir: str, mut location: str) needs { std.sys.Fs } fails { Invalid } {
+    let paths = Vec.new<str>()
+    tree_walk(dir, "", 0, mut paths)?
+    let tree = empty_tree()
+    for path in paths {
+        location = path.clone()
+        if path.starts_with("artifacts/") { tree_path(mut tree, path, true)?; continue }
+        let text = read_markdown("$dir/$path")?
+        if path == "qa-scenarios.md" && text.contains("#sha256=") {
+            let (_, _, body) = front_range(text)?
+            let tokens = text[body..].clone()
+            for sep in ["\r", "\t", "\n", "(", ")", "[", "]", "<", ">", "`", "\"", "'"] { tokens = tokens.replace(sep, " ") }
+            for token in std.text.split(tokens, " ") {
+                let pair = std.text.split_once(token, "#sha256=") ?? continue
+                let file = pair.before
+                if !file.starts_with("artifacts/") || !paths.contains(file) || local_hash("$dir/$file")? != pair.after {
+                    fail Invalid { message: "missing artifact or mismatched SHA-256 citation" }
+                }
+            }
+        }
+        let start = 0u64
+        let line = 1u64
+        for i in 0..text.len()+1 {
+            if i < text.len() && std.text.is_ascii_alnum(text.byte(i)) { continue }
+            if i > start && (text[start..i] == "TBD" || text[start..i] == "TODO") { fail Invalid { message: "line $line: TBD or TODO; decide it, or name it in left_to_builder" } }
+            if i < text.len() && text.byte(i) == 10 { line += 1 }
+            start = i+1
+        }
+    }
+}

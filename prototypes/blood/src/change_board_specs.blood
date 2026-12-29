@@ -1,0 +1,154 @@
+namespace goodflows
+
+priv fn board_error(message: str) -> Invalid {
+    Invalid { code: "runtime", message: message.clone() }
+}
+
+// Unlike ordinary project requests we need the error document, the exact
+// project root (no trailing slash), and retries only with a numeric header.
+priv fn board_request(remote: Reporting, path: str, method: str = "GET", payload: str = "") -> ProjectResponse needs { std.sys.Process, std.sys.Clock, std.sys.Signals, std.os.Libc } fails { Invalid } {
+    let origin = publish_origin(remote.origin)
+    if !remote.enabled || origin.is_empty() || !valid_project(remote.project) || remote.token.is_empty() { fail board_error("set [reporting] with a project, origin URL and API key") }
+    let suffix = if path.is_empty() { "" } else { "/${curl_quote(path)?}" }
+    let config = "url = \"$origin/api/v1/projects/${remote.project}$suffix\"\nheader = \"Accept: application/json\"\nheader = \"Authorization: Bearer ${curl_quote(remote.token)?}\"\nrequest = $method\n"
+    if !payload.is_empty() { config.push("header = \"Content-Type: application/json\"\ndata-raw = \"${curl_quote(payload)?}\"\n") }
+    if config.len() > 1048576 { fail board_error("encoded request exceeds 1 MiB") }
+    let retry = method == "POST" && (path == "changes/validate" || path.ends_with("/state"))
+    if retry { config.push("write-out = \"\\n%header{retry-after}%{http_code}\"\n") }
+    let failed = board_error("project request failed; check server state before retrying a write")
+    let watcher = std.sys.Signals.open([.Int, .Term]) ?? fail failed
+    defer { let _ = try watcher.close() }
+    let fd = if std.sys.Signals.poll_fd(watcher) is .Some(signal) { signal.raw_fd() } else { -1i32 }
+    let attempts = 0u64
+    loop {
+        let budget = CacheBudget { start: std.sys.Clock.now(), seconds: 30, signal_fd: fd, worker: "" }
+        let result = try http_request(config, "", 16777216, budget)
+        if (std.sys.Signals.try_recv(watcher) ?? .None).is_some() { fail board_error("request interrupted") }
+        let .Ok(reply) = move result else { fail failed }
+        if retry {
+            let end = reply.body.len()
+            let start = end
+            while start > 0 && reply.body.view_of()[start-1] != 10 { start -= 1 }
+            if start == 0 { fail failed }
+            let delay: Option<u64> = try std.num.parse_u64(reply.body.to_str_range(start, end) ?? "")
+            if reply.status == "503" && attempts < 3 && delay is .Some(seconds) {
+                attempts += 1
+                for _ in 0..std.num.min(seconds, 10u64)*10 {
+                    if (std.sys.Signals.try_recv(watcher) ?? .None).is_some() { fail board_error("request interrupted") }
+                    std.sys.Clock.sleep(std.time.millis(100))
+                }
+                continue
+            }
+            reply.body.truncate(start-1)
+        }
+        let body = std.json.decode_value_bytes(reply.body.view_of(), 128) ?? .Null
+        return ProjectResponse { status: reply.status.clone(), body }
+    }
+}
+
+priv fn board_data(response: ProjectResponse, id: str = "", sent: std.json.Value = .Null) -> std.json.Value fails { Invalid } {
+    if !response.status.starts_with("2") {
+        let errors = response.body.get("errors") ?? .Null
+        let reason = field(errors, "error")
+        let previous = cr_text(errors, "from")?
+        let target = if field(errors, "to").is_empty() { cr_text(sent, "to")? } else { cr_text(errors, "to")? }
+        let detail = match reason {
+            "transition_not_allowed" => {
+                let next = match previous {
+                    "in_progress" | "in_review" => "only goodflows change move $id abandoned or its change requests can move it",
+                    "abandoned" => "move it to backlog first with goodflows change move $id backlog",
+                    "done" => "a done change stays done",
+                    "backlog" => "push a version for ready_for_human, or move it to ready_for_agent or abandoned",
+                    _ => "check goodflows change moves $id",
+                }
+                "no one moves change $id from $previous to $target, so nothing moved; $next"
+            },
+            "state_derived" => "the change requests of $id make the move from $previous to $target, not a person, so nothing moved; use goodflows cr instead",
+            "change_request_active" => {
+                let requests = errors.get("change_requests") ?? .Null
+                let names = Vec.new<str>()
+                for i in 0..requests.len() {
+                    let row = requests.at(i) ?? continue
+                    names.push("#${change_cell(row, "number")} (${change_cell(row, "state")})")
+                }
+                "change requests ${std.text.join(names, ", ")} link $id, so it was not moved to $target; close them with goodflows cr close -n <number> first"
+            },
+            "change_invalid" => "$id was not moved to $target; fix these errors and push again:${board_problems(errors.get("validation") ?? .Null, "")}",
+            "version_conflict" => "read version ${cr_value(errors.get("latest_version") ?? .Null)} with goodflows change pull before approving",
+            "approver_forbidden" => "ask a member allowed by scenarios.approver to run goodflows change move $id ready_for_agent",
+            "unknown_assignee" => "${cr_text(sent, "assignee")?} is not a member's email; give a member's email or --assignee none",
+            "unknown_neighbor" => "${cr_value(sent.get("rank") ?? .Null)} names no other change; goodflows change list --sort rank lists available changes",
+            "unknown_tag" => "create the missing tags with goodflows change tags create: ${cr_value(errors.get("names") ?? .Null)}",
+            "tag_exists" => "the project already has tag ${cr_text(errors, "name")?} (${cr_text(errors, "color")?}), matched ignoring case",
+            _ => "request failed",
+        }
+        let suffix = if reason.is_empty() { "" } else { ": ${std.text.escape_term_hazards(reason)}" }
+        fail board_error("$detail (HTTP ${response.status}$suffix)")
+    }
+    response.body.get("data") ?? fail board_error("missing data in project response")
+}
+
+priv fn board_top(dir: str = ".") -> str needs { std.sys.Process } fails { Invalid } {
+    let location = cr_git(dir, ["rev-parse", "--show-toplevel"])?
+    if !location.starts_with("/") || !location.ends_with("\n") { fail Invalid { message: "expected an absolute checkout path" } }
+    location[0..location.len()-1].clone()
+}
+
+priv fn board_tip(remote: Reporting, no_fetch: bool) -> str needs { std.sys.Process, std.sys.Clock, std.sys.Signals, std.os.Libc } fails { Invalid } {
+    let project = board_data(board_request(remote, "")?)?
+    let branch = field(project, "default_branch")
+    let reference = "refs/remotes/origin/$branch"
+    let _ = cr_git(".", ["check-ref-format", reference.clone()]) ?? fail board_error("missing or invalid default_branch on the GoodFlows server")
+    let _ = cr_git(".", ["remote", "get-url", "origin"]) ?? fail board_error("this checkout has no origin remote")
+    if !no_fetch {
+        let _ = cr_git(".", ["fetch", "--quiet", "origin", "+refs/heads/$branch:$reference"]) ?? fail board_error("git fetch origin ${std.text.escape_term_hazards(branch)} failed; check the server's default branch or pass --no-fetch")
+    }
+    cr_commit(".", reference) ?? fail board_error("this checkout has no ${std.text.escape_term_hazards(reference)}; fetch it from origin or correct the server's default branch")
+}
+
+priv fn board_upload(remote: Reporting, commit: str) -> std.json.Value needs { std.sys.Process, std.sys.Clock, std.sys.Signals, std.os.Libc } fails { Invalid } {
+    let prefix = "goodflows/specs/"
+    let top = board_top()?
+    let listing = cr_git(top, ["ls-tree", "-r", "-z", "--full-tree", commit.clone(), "--", prefix.clone()])?
+    let files = std.json.object()
+    for line in std.text.split(listing, "\0") {
+        let pair = std.text.split_once(line, "\t") ?? continue
+        let path = pair.after
+        let meta = std.text.split(pair.before, " ")
+        if meta.len() != 3 || meta[1] != "blob" || !path.starts_with(prefix) || !path.ends_with("/spec.md") || path.len() <= prefix.len()+8 { continue }
+        let valid = true
+        for part in std.text.split(path[prefix.len()..path.len()-8].clone(), "/") {
+            if part.is_empty() || part.starts_with("-") { valid = false }
+            for i in 0..part.len() {
+                let c = part.byte(i)
+                if !std.text.is_ascii_lower(c) && !std.text.is_ascii_digit(c) && c != 45 { valid = false }
+            }
+        }
+        if !valid { continue }
+        let bad = board_error("$path at $commit is not readable UTF-8 text or holds U+0000; nothing was sent")
+        let text = cr_git(top, ["cat-file", "blob", meta[2].clone()]) ?? fail bad
+        if text.contains("\0") { fail bad }
+        files.push(path, .Str(move text))
+    }
+    let archived = cr_archived(top, commit)?
+    archived.sort()
+    let ids = Vec.new<str>()
+    for id in archived { if ids.is_empty() || ids[ids.len()-1] != id { ids.push(id.clone()) } }
+    let body = std.json.object()
+    body.push("files", files.finish())
+    body.push("archived", as_value(ids))
+    body.push("commit", .Str(commit.clone()))
+    board_data(board_request(remote, "specs", "PUT", std.json.encode(body.finish()))?)?
+}
+
+priv fn board_specs_first(remote: Reporting, no_fetch: bool) needs { std.sys.FsSys, std.sys.Process, std.sys.Clock, std.sys.Signals, std.os.Libc } fails { Invalid } {
+    if no_fetch { return }
+    try {
+        let commit = board_tip(remote, false)?
+        let current = board_request(remote, "specs")?
+        if current.status != "404" && field(board_data(current)?, "commit") == commit { return }
+        let _ = board_upload(remote, commit)?
+    } catch {
+        Invalid { message, .. } => fail board_error("$message. The specs snapshot was not uploaded; fix that, or pass --no-fetch to use the server's current snapshot"),
+    }
+}
