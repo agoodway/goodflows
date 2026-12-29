@@ -209,8 +209,15 @@ priv fn run(args: Vec<str>, worker: str = "") -> u8 needs { std.tasks.Tasks, std
     let profile: Option<str> = .None
     let retry = ""
     let budget: Option<u64> = .None
-    let summary_only = args.contains("--json=summary")
-    let json = !worker.is_empty() || args.contains("--json") || args.contains("--json=all") || summary_only
+    let summary_only = false
+    let json = !worker.is_empty()
+    for arg in args {
+        if arg == "--" { break }
+        if arg == "--json" || arg == "--json=all" || arg == "--json=summary" {
+            json = true
+            summary_only = arg == "--json=summary"
+        }
+    }
     if args == ["--version"] || args == ["-V"] {
         std.sys.Stdio.write_out("goodflows ${bundle_version()}\n")?
         return 0
@@ -273,10 +280,16 @@ priv fn run(args: Vec<str>, worker: str = "") -> u8 needs { std.tasks.Tasks, std
     let fail_fast: Option<bool> = .None
     let output = ""
     let config = ""
+    let single = Set.new<str>()
     let i: u64 = 0
     loop {
         if i == args.len() { break }
-        let arg = args[i]
+        let raw = args[i]
+        let arg = if raw.len() > 2 && (raw.starts_with("-c") || raw.starts_with("-p")) {
+            let flag = if raw.starts_with("-c") { "--config" } else { "--parallelism" }
+            let start = if raw.byte(2) == 61 { 3u64 } else { 2u64 }
+            "$flag=${raw[start..]}"
+        } else { raw.clone() }
         i = i + 1
         if action == "cr" && arg == "--" {
             for j in i-1..args.len() { cr_args.push(args[j].clone()) }
@@ -299,7 +312,10 @@ priv fn run(args: Vec<str>, worker: str = "") -> u8 needs { std.tasks.Tasks, std
             else { std.sys.Stdio.write_out("$usage\n")? }
             return 0
         }
-        if arg == "--json" || arg == "--json=summary" || arg == "--json=all" { continue }
+        if arg == "--json" || arg == "--json=summary" || arg == "--json=all" {
+            if !single.insert("$action:json") { return error(json, "usage", "--json specified twice", "")? }
+            continue
+        }
         if action.is_empty() && arg == "mcp" { action = "mcp"; continue }
         if action.is_empty() && arg == "sprite" { action = "sprite"; continue }
         if action.is_empty() && (arg == "schema" || arg == "agents" || arg == "skills") { action = arg.clone(); continue }
@@ -439,10 +455,10 @@ priv fn run(args: Vec<str>, worker: str = "") -> u8 needs { std.tasks.Tasks, std
             }
             continue
         }
-        if arg == "--failed" { selection.retry = true; continue }
-        if arg == "--no-require-passed" { selection.diagnostic = true; continue }
-        if arg == "--require-complete" { selection.complete = true; continue }
-        if arg == "--require-reporting" { selection.reporting = true; continue }
+        if arg == "--failed" && single.insert("$action:$arg") { selection.retry = true; continue }
+        if arg == "--no-require-passed" && single.insert("$action:$arg") { selection.diagnostic = true; continue }
+        if arg == "--require-complete" && single.insert("$action:$arg") { selection.complete = true; continue }
+        if arg == "--require-reporting" && single.insert("$action:$arg") { selection.reporting = true; continue }
         if arg == "--no-fail-fast" || arg == "--fail-fast" {
             if fail_fast.is_some() { return error(json, "usage", "use only one of --fail-fast and --no-fail-fast", "")? }
             fail_fast = .Some(arg == "--fail-fast")
@@ -454,6 +470,7 @@ priv fn run(args: Vec<str>, worker: str = "") -> u8 needs { std.tasks.Tasks, std
             continue
         }
         if arg == "--output" || arg.starts_with("--output=") {
+            if !single.insert("$action:output") { return error(json, "usage", "--output specified twice", "")? }
             if arg == "--output" {
                 if i == args.len() { return error(json, "usage", usage, "")? }
                 output = args[i].clone()
@@ -781,6 +798,16 @@ priv fn run(args: Vec<str>, worker: str = "") -> u8 needs { std.tasks.Tasks, std
                 plan.remote.links = run_links(links, prefixes, selected.dir)
             }
         }
+        let stream = output == "stream"
+        if output.is_empty() && std.sys.Stdio.is_tty(1) {
+            stream = true
+            let agents: Vec<str> = ["AGENT", "AI_AGENT", "CLAUDECODE", "CURSOR_AGENT", "GEMINI_CLI", "OPENCODE"]
+            for pair in std.sys.Env.vars() {
+                let (key, value) = pair
+                if value.is_empty() { continue }
+                if agents.contains(key) || (key.starts_with("CODEX_") && key != "CODEX_HOME") { stream = false; break }
+            }
+        }
         if !sprite.is_empty() {
             if selection.reporting && publish_origin(plan.remote.origin).is_empty() {
                 return error(json, "reporting_unavailable", "--require-reporting needs a valid reporting origin", "")?
@@ -788,7 +815,7 @@ priv fn run(args: Vec<str>, worker: str = "") -> u8 needs { std.tasks.Tasks, std
             let uuid = std.Uuid.v4() ?? return error(json, "runtime", "cannot generate Sprite run id", "")?
             let id = uuid.text()
             try {
-                return sprite_run(full, layers.root, plan, workflow, sprite, id, selection, parallelism, fail_fast, logs, history, json, summary_only, explicit)?
+                return sprite_run(full, layers.root, plan, workflow, sprite, id, selection, parallelism, fail_fast, logs, history, json, summary_only, stream, explicit)?
             } catch {
                 Invalid { code, message, .. } => return sprite_error(json, Invalid { code, message }, sprite, id)?,
                 _ => ?
@@ -801,16 +828,6 @@ priv fn run(args: Vec<str>, worker: str = "") -> u8 needs { std.tasks.Tasks, std
             }
         }
         if !worker.is_empty() && (std.path.parent(worker) ?? "") != group { return error(json, "usage", usage, "")? }
-        let stream = output == "stream"
-        if output.is_empty() && std.sys.Stdio.is_tty(1) {
-            stream = true
-            let agents: Vec<str> = ["AGENT", "AI_AGENT", "CLAUDECODE", "CURSOR_AGENT", "GEMINI_CLI", "OPENCODE"]
-            for pair in std.sys.Env.vars() {
-                let (key, value) = pair
-                if value.is_empty() { continue }
-                if agents.contains(key) || (key.starts_with("CODEX_") && key != "CODEX_HOME") { stream = false; break }
-            }
-        }
         return execute(mut plan, workflow, saved, json, summary_only, stream, logs, worker, explicit)?
     }
     let rust = !std.sys.Fs.exists(saved)?

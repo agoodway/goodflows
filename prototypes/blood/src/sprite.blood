@@ -120,7 +120,7 @@ priv struct SpriteEnforcement {
     cli_required: Vec<str>, require_complete: bool, require_reporting: bool,
 }
 
-priv fn sprite_run(full: str, root: toml.Value, plan: Project, workflow: str, identity: str, id: str, selection: Selection, parallelism: Option<u64>, fail_fast: Option<bool>, logs: LogOptions, history: HistoryOptions, json: bool, brief: bool, explicit: Option<str>) -> u8 needs { std.sys.Fs, std.sys.FsSys, std.sys.Process, std.sys.Env, std.sys.Clock, std.sys.Signals, std.sys.Random, std.sys.Stdio, std.os.Libc } fails { Invalid, std.sys.IoError } {
+priv fn sprite_run(full: str, root: toml.Value, plan: Project, workflow: str, identity: str, id: str, selection: Selection, parallelism: Option<u64>, fail_fast: Option<bool>, logs: LogOptions, history: HistoryOptions, json: bool, brief: bool, stream: bool, explicit: Option<str>) -> u8 needs { std.sys.Fs, std.sys.FsSys, std.sys.Process, std.sys.Env, std.sys.Clock, std.sys.Signals, std.sys.Random, std.sys.Stdio, std.os.Libc } fails { Invalid, std.sys.IoError } {
     let started = std.sys.Clock.now()
     let prefix = sprite_prefix(root)?
     let options = root.get_table("sprite") ?? toml.Value.Table([])
@@ -228,7 +228,7 @@ priv fn sprite_run(full: str, root: toml.Value, plan: Project, workflow: str, id
         _ => fail sprite_transport_error("Sprite transfer failed: ${field(ack, "reason")}"),
     }
     let accepted = std.sys.Clock.now()
-    let result = sprite_follow(host, id, watcher, json, brief)?
+    let result = sprite_follow(host, id, watcher, json, brief, stream)?
     sprite_revoke(plan.remote, base, json)
     let collect = std.sys.Clock.now()
     let path = sprite_download(host, id, "") ?? fail sprite_transport_error("required collection failed; retry with `goodflows sprite collect`")

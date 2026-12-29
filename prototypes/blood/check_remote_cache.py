@@ -179,10 +179,16 @@ command='test -z "$CACHE_AUTH" && {{ test -d deps || {{ mkdir deps && cp mix.loc
 [[jobs.caches]]
 name='deps'
 paths=['deps']
-key.files=['mix.lock']
+key.files=['**/m*x.l*ck', './apps//[a-c]*/**/lib[!0-3]?.lock', 'apps/a/lib4é.lock', 'apps.lock']
 key.values=['env.PLATFORM']
 ''')
             (root / 'mix.lock').write_text(lock)
+            # The two CLIs must hash the same paths in component order, once each.
+            for name in ['apps.lock', 'apps/a/lib4é.lock', 'apps/beta/deep/lib7x.lock',
+                         'apps/a/lib1x.lock', 'apps/z/lib7x.lock', 'goodflows/history/mix.lock']:
+                path = root / name
+                path.parent.mkdir(parents=True, exist_ok=True)
+                path.write_text(name)
             env = dict(PATH='/usr/bin:/bin', HOME=tmp, GOODFLOWS_URL=origin, BRANCH='topic/cache',
                        PLATFORM='x', GOODFLOWS_TEST_CACHE_PART_BYTES=str(part_size))
             if gzip:

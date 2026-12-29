@@ -98,6 +98,8 @@ with TemporaryDirectory() as tmp:
         for (args, got), (_, want) in zip(actual, expected, strict=True):
             assert got == want, args
         paths = [()]
+        root_flags = set()
+        option = re.compile(r'^ +(?:-., )?(--[a-z][-a-z0-9]*)', re.M)
         for path in paths:
             reference = subprocess.check_output([rust, *path, '--help'], cwd=root, text=True)
             commands = reference.partition('Commands:\n')[2].partition('\n\n')[0]
@@ -105,6 +107,11 @@ with TemporaryDirectory() as tmp:
             usage = next(line for line in reference.splitlines() if line.startswith('Usage:'))
             help_text = subprocess.check_output([blood, *path, '--help'], cwd=root / 'blood', text=True)
             assert usage in help_text.splitlines(), (path, usage)
+            flags = set(option.findall(reference))
+            missing = flags - root_flags - set(option.findall(help_text))
+            assert not missing, (path, missing)
+            if not path:
+                root_flags = flags
             assert subprocess.check_output([blood, 'help', *path], cwd=root, text=True) == help_text
         print(f'Checked help for {len(paths)-1} command paths against Rust')
 

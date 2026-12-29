@@ -101,9 +101,11 @@ command='if test -e second; then test -f a/value && grep -q two b/value; else mk
 [[workflows.child.jobs.caches]]
 name='first'
 paths=['a']
+key.files=['*.lock']
 [[workflows.child.jobs.caches]]
 name='second'
 paths=['b']
+key.files=['[xy]*/**/mix.lock']
 ''')
     for phase in ('save', 'restore'):
         with subprocess.Popen([binary, 'run', '--json', '-p', '2'], cwd=root, env=env,

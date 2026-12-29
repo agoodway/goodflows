@@ -31,7 +31,20 @@ priv fn parse_caches(row: toml.Value, available: Map<str, std.json.Value>) -> Ve
         for path in paths { check_cache_path(path)? }
         let key = table.get_table("key") ?? toml.Value.Table([])
         let files = string_list(key, "files")?
-        for file in files { check_cache_path(file.replace("*", "x"))? }
+        for i in 0..files.len() {
+            let file = files[i]
+            if file.is_empty() || file.starts_with("/") || file.starts_with("\\") || file.starts_with("~") || file.contains("\0") {
+                fail Invalid { message: "expected a workdir-relative cache key: $file" }
+            }
+            let parts = Vec.new<str>()
+            for part in std.text.split(file, "/") {
+                if part == ".." || part == ".git" || part == ".goodflows" { fail Invalid { message: "unsafe cache key: $file" } }
+                if part.is_empty() || part == "." { continue }
+                if part == "**" && !parts.is_empty() && parts[parts.len()-1] == "**" { continue }
+                parts.push(part.clone())
+            }
+            files[i] = std.text.join(parts, "/")
+        }
         let values = string_list(key, "values")?
         let unique = string_list(key, "unique")?
         for expr in values { check_expression(expr, Map.new(), available, Map.new())? }

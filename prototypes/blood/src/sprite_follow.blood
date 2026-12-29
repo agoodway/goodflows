@@ -14,16 +14,19 @@ priv fn sprite_summary(event: std.json.Value) -> Summary {
             fields.insert(keys[i].clone(), values[i].clone())
         }
     }
-    let invocation: Option<Invocation> = .None
+    Summary { workflow: field(event, "workflow"), environment: (event.get("environment") ?? .Null).as_str(), invocation: sprite_invocation(event), interrupted: false, event: fields }
+}
+
+priv fn sprite_invocation(event: std.json.Value) -> Option<Invocation> {
     if (event.get("invocation_id") ?? .Null).as_str() is .Some(id) {
         let parent: Option<Vec<str>> = .None
         if (event.get("parent_run_id") ?? .Null).as_str() is .Some(run) { parent = .Some([run.clone(), field(event, "caller_job")]) }
-        invocation = .Some(Invocation { id: id.clone(), parent })
+        return .Some(Invocation { id: id.clone(), parent })
     }
-    Summary { workflow: field(event, "workflow"), environment: (event.get("environment") ?? .Null).as_str(), invocation, interrupted: false, event: fields }
+    .None
 }
 
-priv fn sprite_line(mut state: SpriteStream, mut seen: u64, line: str, id: str, json: bool, brief: bool) needs { std.sys.Stdio } fails { Invalid, std.sys.IoError } {
+priv fn sprite_line(mut state: SpriteStream, mut seen: u64, line: str, id: str, json: bool, brief: bool, stream: bool) needs { std.sys.Stdio } fails { Invalid, std.sys.IoError } {
     let event = std.json.Value.parse(line) ?? fail sprite_transport_error("invalid Sprite event")
     let kind = field(event, "type")
     if kind == "sprite_follow" && seen == 0 && (event.get("skip") ?? .Null).as_u64() == .Some(state.printed) {
@@ -50,17 +53,31 @@ priv fn sprite_line(mut state: SpriteStream, mut seen: u64, line: str, id: str, 
     if brief && kind != "summary" && kind != "run_started" && kind != "error" && !kind.starts_with("cache_") { return }
     if json { std.sys.Stdio.write_out("$line\n")?; return }
     if kind == "summary" { std.sys.Stdio.write_out(report(sprite_summary(event), event.get("results") ?? .Null, "", .None))?; return }
-    let message = field(event, "message")
-    if kind == "job_output" || kind == "sprite_hook_output" { message = field(event, "data").trim_end() }
-    if kind == "sprite_phase" { message = "Sprite: ${field(event, "phase")}" }
-    if kind == "job_finished" {
-        let result = event.get("result") ?? .Null
-        message = "${field(result, "name")}: ${field(result, "status")}"
+    if kind == "run_started" {
+        let limit = (event.get("parallelism") ?? .Null).as_u64() ?? 0
+        let jobs = (event.get("jobs") ?? .Null).as_u64() ?? 0
+        let fast = (event.get("fail_fast") ?? .Null).as_bool() ?? false
+        std.sys.Stdio.write_out(run_header(field(event, "workflow"), (event.get("environment") ?? .Null).as_str(), sprite_invocation(event), limit, fast, jobs, field(event, "workdir")))?
+        return
     }
+    if kind == "job_started" || kind == "job_output" || kind == "job_finished" || kind == "step_started" || kind == "step_finished" {
+        if !stream && kind != "job_finished" { return }
+        let result = event.get("result") ?? .Null
+        let title = if kind == "job_finished" { result_title(result) } else { result_title(event) }
+        let step = if kind == "step_finished" { field(result, "id") } else { field(event, "step") }
+        std.sys.Stdio.write_out(job_text(kind, field(event, "workflow"), sprite_invocation(event), title, step, result, field(event, "stream"), field(event, "data")))?
+        return
+    }
+    if kind == "sprite_hook_output" {
+        std.sys.Stdio.write_out(channel_text(std.text.escape_term_hazards(field(event, "hook")), field(event, "stream"), field(event, "data")))?
+        return
+    }
+    let message = field(event, "message")
+    if kind == "sprite_phase" { message = "Sprite: ${field(event, "phase")}" }
     if !message.is_empty() { std.sys.Stdio.write_out("${std.text.escape_term_hazards(message)}\n")? }
 }
 
-priv fn sprite_follow(host: SpriteHost, id: str, watcher: std.sys.SignalWatcher, json: bool, brief: bool) -> SpriteStream needs { std.sys.Process, std.sys.Clock, std.sys.Signals, std.sys.Stdio } fails { Invalid, std.sys.IoError } {
+priv fn sprite_follow(host: SpriteHost, id: str, watcher: std.sys.SignalWatcher, json: bool, brief: bool, stream: bool) -> SpriteStream needs { std.sys.Process, std.sys.Clock, std.sys.Signals, std.sys.Stdio } fails { Invalid, std.sys.IoError } {
     let state = SpriteStream {}
     let budget = 300000000000u64
     let deadline = std.sys.Clock.now()+budget
@@ -97,7 +114,7 @@ priv fn sprite_follow(host: SpriteHost, id: str, watcher: std.sys.SignalWatcher,
                     let end = std.bytes.find_byte(data.view_of(), start, data.len(), 10)
                     if end == data.len() { break }
                     let line = data.to_str_range(start, end) ?? fail sprite_transport_error("invalid Sprite event encoding")
-                    sprite_line(mut state, mut seen, line, id, json, brief)?
+                    sprite_line(mut state, mut seen, line, id, json, brief, stream)?
                     start = end+1
                 }
                 data.consume(start)

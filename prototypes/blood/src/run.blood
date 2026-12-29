@@ -73,14 +73,20 @@ priv fn activate(mut scopes: Vec<Scope>, plan: Plan, workflow: str, caller: Opti
         begin.insert("fail_fast", .Bool(plan.fail_fast))
         live.queue.push_str("${std.json.encode(begin)}\n")
     } else {
-        if live.profile is .Some(profile) { live.queue.push_str("Environment: ${diagnostic_text(profile)}\n") }
-        live.queue.push_str("goodflows  parallelism=${plan.limit}  fail_fast=${plan.fail_fast}  jobs=${plan.jobs.len()}\nworkflow: ${diagnostic_text(workflow)}")
-        if live.invocation is .Some(call) {
-            live.queue.push_str(" [${short_id(call.id)}]")
-            if call.parent is .Some(pair) { live.queue.push_str("  called by ${diagnostic_text(pair[1])} in run ${short_id(pair[0])}") }
-        }
-        live.queue.push_str("\nworkdir: ${diagnostic_text(plan.dir)}\n")
+        live.queue.push_str(run_header(workflow, live.profile, live.invocation, plan.limit, plan.fail_fast, plan.jobs.len(), plan.dir))
     }
+}
+
+priv fn run_header(workflow: str, environment: Option<str>, invocation: Option<Invocation>, limit: u64, fail_fast: bool, jobs: u64, dir: str) -> str {
+    let text = ""
+    if environment is .Some(profile) { text.push("Environment: ${diagnostic_text(profile)}\n") }
+    text.push("goodflows  parallelism=$limit  fail_fast=$fail_fast  jobs=$jobs\nworkflow: ${diagnostic_text(workflow)}")
+    if invocation is .Some(call) {
+        text.push(" [${short_id(call.id)}]")
+        if call.parent is .Some(pair) { text.push("  called by ${diagnostic_text(pair[1])} in run ${short_id(pair[0])}") }
+    }
+    text.push("\nworkdir: ${diagnostic_text(dir)}\n")
+    text
 }
 
 priv fn summarize(scope: Scope, project: Project, root_id: str, dropped: bool) -> Summary {

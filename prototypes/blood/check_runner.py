@@ -75,6 +75,15 @@ command='true'
     assert summary['results'][1]['status'] == 'skipped'
     events = invoke('run', '-p', '0', '--json=all')
     assert 'job_output' in [e['type'] for e in events]
+    for sep in ['', '=']:
+        result = subprocess.run([binary, '--json', 'run', f'-c{sep}custom.toml', f'-p{sep}3', '--json=summary'],
+                                cwd=tmp, capture_output=True, timeout=5)
+        assert result.returncode == 1, result
+        start, summary = map(json.loads, result.stdout.splitlines())
+        assert start['parallelism'] == 3 and summary['type'] == 'summary'
+    for flags in [('--json=all',), ('--output=stream', '--output=failures'), ('--require-reporting',)*2]:
+        result = subprocess.run([binary, 'run', '-c', config, '--json', *flags], cwd=tmp, capture_output=True, timeout=5)
+        assert result.returncode == 2 and json.loads(result.stdout)['code'] == 'usage', result
     config.write_text(config.read_text().replace('parallelism=1', 'parallelism=0'))
     assert invoke('--json=summary')[0]['parallelism'] == events[0]['parallelism'] > 0
 

@@ -55,41 +55,97 @@ priv fn cache_dir(path: str, create: bool) -> bool needs { std.sys.Fs } fails { 
 
 priv fn cache_hash(text: str) -> str { std.enc.hex_32(std.hash.blake3(text)) }
 
-// Literal files, one '*' in a basename, and '**/' before a basename.
-priv fn key_matches(dir: str, base: str, leaf: str, recursive: bool, depth: u64, mut matches: Vec<str>, budget: CacheBudget) needs { std.sys.Fs, std.sys.Clock, std.os.Libc } fails { Invalid } {
+priv fn key_wildcard(part: str) -> bool { part.contains("*") || part.contains("?") || part.contains("[") }
+
+// An unclosed class matches a literal '['. Indices count Unicode scalars.
+priv fn key_class(p: Vec<std.text.Char>, start: u64, c: std.text.Char) -> (bool, u64) {
+    let i = start + 1
+    let negate = i < p.len() && (p[i] == 33 || p[i] == 94)
+    if negate { i += 1 }
+    let first = i
+    let hit = false
+    while i < p.len() {
+        if p[i] == 93 && i != first { return (hit != negate, i+1) }
+        if i+2 < p.len() && p[i+1] == 45 && p[i+2] != 93 {
+            hit = hit || (p[i] <= c && c <= p[i+2])
+            i += 3
+        } else {
+            hit = hit || p[i] == c
+            i += 1
+        }
+    }
+    (c == 91, start+1)
+}
+
+priv fn key_segment(pattern: str, name: str) -> bool {
+    if !key_wildcard(pattern) { return pattern == name }
+    let p = Vec.new<std.text.Char>()
+    let n = Vec.new<std.text.Char>()
+    for c in std.text.chars(pattern) { p.push(c) }
+    for c in std.text.chars(name) { n.push(c) }
+    let i = 0u64
+    let j = 0u64
+    let resume = 0u64
+    let consumed = 0u64
+    while j < n.len() {
+        if i < p.len() {
+            if p[i] == 42 {
+                i += 1
+                resume = i
+                consumed = j
+                continue
+            }
+            let (hit, next) = if p[i] == 91 { key_class(p, i, n[j]) } else { (p[i] == 63 || p[i] == n[j], i+1) }
+            if hit { i = next; j += 1; continue }
+        }
+        if resume == 0 { return false }
+        consumed += 1
+        j = consumed
+        i = resume
+    }
+    while i < p.len() && p[i] == 42 { i += 1 }
+    i == p.len()
+}
+
+// Carry all possible positions through a directory once, even for **/**/x.
+priv fn key_matches(dir: str, base: str, parts: Vec<str>, positions: Vec<u64>, depth: u64, mut matches: Vec<str>, budget: CacheBudget) needs { std.sys.Fs, std.sys.Clock, std.os.Libc } fails { Invalid } {
     check_budget(budget)?
     if depth > 64 { fail Invalid { message: "cache key search too deep" } }
     let items = std.sys.Fs.list("$dir/$base") ?? fail Invalid { message: "cannot list $base" }
     for item in items {
+        check_budget(budget)?
         if item.name == ".git" || item.name == ".goodflows" { continue }
         let path = std.path.join(base, item.name)
-        if item.kind is .Dir {
-            if recursive { key_matches(dir, path, leaf, true, depth + 1, mut matches, budget)? }
-            continue
+        let next = Vec.new<u64>()
+        for start in positions {
+            let i = start
+            while i < parts.len() && parts[i] == "**" {
+                if item.kind is .Dir && path != "goodflows/history" && !path.ends_with("/goodflows/history") && !next.contains(i) { next.push(i) }
+                i += 1
+            }
+            if i == parts.len() || !key_segment(parts[i], item.name) { continue }
+            if i+1 == parts.len() && item.kind is .File { matches.push(path.clone()); break }
+            if i+1 < parts.len() && item.kind is .Dir && !next.contains(i+1) { next.push(i+1) }
         }
-        let hit = item.name == leaf
-        if (try std.text.split_once(leaf, "*")) is .Ok(pair) {
-            hit = item.name.len() >= pair.before.len() + pair.after.len() && item.name.starts_with(pair.before) && item.name.ends_with(pair.after)
-        }
-        if hit { matches.push(path) }
+        if !next.is_empty() { key_matches(dir, path, parts, next, depth+1, mut matches, budget)? }
     }
 }
 
 priv fn cache_files(dir: str, files: Vec<str>, budget: CacheBudget) -> (str, str) needs { std.sys.Fs, std.sys.Clock, std.os.Libc } fails { Invalid } {
     let matches: Vec<str> = []
     for pattern in files {
-        let leaf = std.path.file_name(pattern) ?? fail Invalid { message: "invalid cache key file: $pattern" }
-        let base = std.path.parent(pattern) ?? ""
-        let recursive = base == "**" || base.ends_with("/**")
-        if recursive { base = std.path.parent(base) ?? "" }
-        if !base.is_empty() { check_cache_path(base)? }
-        check_cache_path(std.text.replace(pattern, "*", "x"))?
-        if std.text.split(leaf, "*").len() > 2 { fail Invalid { message: "unsupported cache key pattern: $pattern" } }
-        if !cache_dir("$dir/$base", false)? { continue }
-        if recursive || leaf.contains("*") { key_matches(dir, base, leaf, recursive, 0, mut matches, budget)? }
-        else if cache_stat("$dir/$pattern")?.is_some() { matches.push(pattern.clone()) }
+        check_budget(budget)?
+        if pattern.is_empty() || pattern == "**" || pattern.ends_with("/**") { continue }
+        if key_wildcard(pattern) {
+            key_matches(dir, "", std.text.split(pattern, "/"), [0], 0, mut matches, budget)?
+        } else {
+            let parent = std.path.parent(pattern) ?? ""
+            if !parent.is_empty() && !cache_dir("$dir/$parent", false)? { continue }
+            if cache_stat("$dir/$pattern")? is .Some(info) && !(info.kind is .Dir) { matches.push(pattern.clone()) }
+        }
     }
-    matches.sort()
+    // Rust sorts Path components, so a/b precedes a.lock.
+    matches.sort_by { a, b => std.bytes.cmp(a.replace("/", "\0"), b.replace("/", "\0")) }
     let hash = std.hash.Blake3.new()
     let wire = std.crypto.Sha256.new()
     let previous = ""
@@ -97,14 +153,32 @@ priv fn cache_files(dir: str, files: Vec<str>, budget: CacheBudget) -> (str, str
         check_budget(budget)?
         if previous == path { continue }
         previous = path.clone()
-        let data = std.sys.Fs.read_regular_bounded_nofollow("$dir/$path", 67108864) ?? fail Invalid { message: "cannot read cache key file $path (regular files up to 64 MiB only)" }
+        let bad = Invalid { message: "cannot read cache key file $path" }
+        let fd = std.sys.Fs.open("$dir/$path", .ReadNonBlockNoFollow) ?? fail bad
+        defer std.sys.Fs.close_quiet(move fd)
+        let info = std.sys.Fs.stat_fd(fd) ?? fail bad
+        if !(info.kind is .File) { fail bad }
+        let local = std.hash.Blake3.new()
+        let remote = std.crypto.Sha256.new()
+        let buf = std.bytes.Bytes.new()
+        let at = 0u64
+        while at < info.len {
+            check_budget(budget)?
+            let size = std.num.min(info.len-at, 65536)
+            buf.clear()
+            if (std.sys.Fs.read_at(fd, at, size, mut buf) ?? fail bad) != size { fail bad }
+            local.update(buf.view_of())
+            remote.update(buf.view_of())
+            at += size
+        }
+        if (std.sys.Fs.stat_fd(fd) ?? fail bad).len != info.len { fail bad }
         hash.update(std.hash.blake3(path))
-        hash.update(std.hash.blake3(data))
+        hash.update(local.finish())
         let length = std.bytes.Bytes.new()
         length.push_u64_be(path.len())
         wire.update(length.view_of())
         wire.update(path)
-        wire.update(std.crypto.sha256(data))
+        wire.update(remote.finish())
     }
     (std.enc.hex_32(hash.finish()), std.enc.hex_32(wire.finish()))
 }

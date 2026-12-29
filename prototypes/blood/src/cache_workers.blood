@@ -7,10 +7,18 @@ priv struct CacheHost { base: str, cpu: str }
 priv struct Transfers { restores: Vec<CacheId> = [], saves: Vec<CacheId> = [], active: Vec<CacheId> = [] }
 
 priv fn reads_cache(dir: str, files: Vec<str>, target: str) -> bool {
+    if files.is_empty() { return false }
+    if dir == target || dir.starts_with("$target/") { return true }
+    if !target.starts_with("$dir/") { return false }
+    let path = std.text.split(target[dir.len()+1..].clone(), "/")
     for file in files {
-        let prefix = "$dir/$file"
-        if (try std.text.split_once(prefix, "**/")) is .Ok(parts) && target.starts_with(parts.before) { return true }
-        if prefix.starts_with("$target/") || prefix == target { return true }
+        let parts = std.text.split(file, "/")
+        for i in 0..path.len() {
+            if i == parts.len() { break }
+            if parts[i] == "**" { return true }
+            if !key_segment(parts[i], path[i]) { break }
+            if i+1 == path.len() { return true }
+        }
     }
     false
 }

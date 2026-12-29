@@ -677,8 +677,17 @@ Declare `[[jobs.caches]]` with a `name` and literal workdir-relative directory
 `paths`. Blood restores missing directories after the job condition passes.
 Only exact hits set `caches.NAME.hit` to true in step conditions and outputs.
 `key.values` expressions group entries. Changes to `key.files` or `key.unique`
-can restore an older entry unless `fallback = false`. File patterns support
-one `*` in the filename and an optional `**/` before it.
+can restore an older entry unless `fallback = false`.
+
+`key.files` matches workdir-relative files. Within a path segment, use `*`
+for any sequence, `?` for one character, and `[a-z]` or `[!0-9]` for a class.
+`**` matches zero or more directories. For example, `apps/*/**/mix.lock`
+matches both `apps/web/mix.lock` and `apps/web/vendor/mix.lock`. Blood hashes
+each matched file once in 64 KiB chunks. It skips symlinked directories,
+`.git` and `.goodflows`. Recursive `**` also skips `goodflows/history`.
+These patterns select **key inputs**. The directories to save in `paths`
+still require literal names. Rust also accepts `paths` like `deps/*/local`
+and `~/.cargo/registry`.
 
 Blood saves after a pass, or also after a failure with `save = "always"`.
 Jobs release their slots before saving. Blood waits until all commands in
@@ -746,7 +755,8 @@ requires explicit directories and rejects links.
 
 ## Watch and replay a run
 
-`--output stream` labels live stdout and stderr by job, partition and step.
+For local and Sprite runs, `--output stream` labels live stdout and stderr
+by job, partition and step.
 Terminals stream by default unless Blood detects a coding agent. Agent runs
 and redirected text default to `--output failures`. Both modes print the run
 settings and each job's status, elapsed time, exit code and error when available.
@@ -887,10 +897,13 @@ already acknowledged there. Use the child run ID for a called workflow.
 ## Compare with Rust
 
 Blood implements all 21 top-level commands in Rust's `--help`, excluding
-generated help. `check_bundle.py` compares usage lines for all 99 command
-paths, including groups and subcommands, against Rust 0.20.0. Try
+generated help. `check_bundle.py` compares usage lines and command-specific
+long option names for 99 command paths against Rust 0.20.0. It checks global
+option names once at the root. Try
 `goodflows help cr scenarios upload` or `goodflows cr scenarios upload --help`.
-Matching usage lines do not guarantee identical behavior.
+Matching help does not guarantee identical behavior. Blood accepts attached
+values such as `-p2` and `-cbuild.toml`. Rust also lets a subcommand override
+some global options, such as `--config`, that Blood accepts only once.
 
 Offline validation groups diagnostics for changes, claims, scenarios,
 archive summaries, verification runs and feature files. Blood checks ticket and

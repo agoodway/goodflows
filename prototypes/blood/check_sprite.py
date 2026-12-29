@@ -115,7 +115,12 @@ name = 'pause'
 command = 'sleep 20'
 [[workflows.broken.jobs]]
 name = 'fail'
-command = 'exit 17'
+command = 'echo failure-tail; exit 17'
+[[workflows.display.jobs]]
+name = 'render'
+[[workflows.display.jobs.steps]]
+id = 'check'
+command = 'echo visible-output; echo "$FORWARD" >&2'
 '''
     config.write_text(text)
     (project / 'shipped').write_text('dirty source')
@@ -124,12 +129,14 @@ command = 'exit 17'
     (project / 'goodflows.local.toml').write_text('not valid TOML')
     threading.Thread(target=server.serve_forever, daemon=True).start()
 
-    def run(*args, code=0, binary=blood, **extra):
-        result = subprocess.run([binary, *args, '--json'], cwd=project, env=env | extra, timeout=35,
+    def run(*args, code=0, binary=blood, human=False, **extra):
+        result = subprocess.run([binary, *args, *([] if human else ['--json'])], cwd=project, env=env | extra, timeout=35,
                                 capture_output=True, text=True, stdin=subprocess.DEVNULL)
         assert env['FORWARD'] not in result.stdout + result.stderr and env['SPRITE_TOKEN'] not in result.stdout + result.stderr
         assert all(key not in result.stdout + result.stderr for key in (publisher, grant))
         assert result.returncode == code, (args, result.returncode, result.stdout[-1500:], result.stderr)
+        if human:
+            return result.stdout
         return [json.loads(line) for line in result.stdout.splitlines()]
 
     try:
@@ -217,6 +224,21 @@ command = 'exit 17'
         assert shlex.split(failed[-1]['rerun_command']) == prefix + ['--jobs=fail', '--require-passed=fail', '--base-only']
         assert shlex.split(failed[-1]['rerun_workflow_command']) == prefix + ['--require-passed=fail', '--require-complete', '--base-only']
         assert any(e['type'] == 'sprite_collected' and e['complete'] for e in failed)
+        display = ('run', 'display', '--sprite', identity)
+        for options in [(), ('--output', 'failures')]:
+            out = run(*display, *options, human=True)
+            assert 'visible-output' not in out and '→ render' not in out and 'render/check' not in out, out
+            assert 'workflow: display\nworkdir: ' in out and 'render PASSED  ' in out, out
+        out = run(*display, '--output=stream', human=True)
+        assert '→ render\n  → render/check\n' in out and '  render/check PASSED  ' in out, out
+        assert '[render/check stdout] visible-output\n' in out and '[render/check stderr] [redacted]' in out, out
+        out = run('run', 'broken', '--sprite', identity, '--output=failures', human=True, code=1)
+        progress, _, failures = out.partition('\nFailures\n')
+        assert 'fail FAILED  ' in progress and 'exit=17' in progress and 'failure-tail' not in progress, out
+        assert 'failure-tail\n' in failures and '--sprite=' in failures, out
+        events = run(*display, '--output=failures')
+        assert any(e['type'] == 'job_output' and 'visible-output' in e['data'] for e in events)
+        assert events[-1]['type'] == 'summary' and events[-1]['success']
         cached = text + '''
 [reporting]
 project_env = 'PROJECT'

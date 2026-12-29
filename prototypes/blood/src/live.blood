@@ -74,23 +74,32 @@ pub fn Live.event(mut live: Live, kind: str, job: Job, step: str, result: std.js
         }
         live.queue.push_str("${std.json.encode(e)}\n")
     } else {
-        let name = label(job.name, job.partition)
-        if live.invocation is .Some(call) { name = "${std.text.escape_term_hazards(live.workflow)} [${short_id(call.id)}] $name" }
-        if !step.is_empty() { name.push("/${std.text.escape_term_hazards(step)}") }
-        let indent = if kind.starts_with("step_") { "  " } else { "" }
-        if kind == "job_output" {
-            for line in data.lines() { live.queue.push_str("[$name $stream] ${std.text.escape_term_hazards(line)}\n") }
-        } else if kind.ends_with("_started") { live.queue.push_str("$indent→ $name\n") }
-        else {
-            let status = std.text.upper(field(result, "status"))
-            if kind == "job_finished" && status == "TIMED_OUT" { status = "TIMED OUT" }
-            let ms = (result.get("duration_ms") ?? .Null).as_u64() ?? 0
-            live.queue.push_str("$indent$name $status  ${ms}ms")
-            if kind == "job_finished" && (result.get("exit_code") ?? .Null).as_i64() is .Some(code) { live.queue.push_str(" exit=$code") }
-            live.queue.push_str("\n")
-            if (result.get("error") ?? .Null).as_str() is .Some(error) { live.queue.push_str("$indent  ${diagnostic_text(error)}\n") }
-        }
+        live.queue.push_str(job_text(kind, live.workflow, live.invocation, label(job.name, job.partition), step, result, stream, data))
     }
+}
+
+priv fn channel_text(name: str, stream: str, data: str) -> str {
+    let text = ""
+    let channel = std.text.escape_term_hazards(stream)
+    for line in data.lines() { text.push("[$name $channel] ${std.text.escape_term_hazards(line)}\n") }
+    text
+}
+
+priv fn job_text(kind: str, workflow: str, invocation: Option<Invocation>, title: str, step: str, result: std.json.Value, stream: str, data: str) -> str {
+    let name = title.clone()
+    if invocation is .Some(call) { name = "${std.text.escape_term_hazards(workflow)} [${short_id(call.id)}] $name" }
+    if !step.is_empty() { name.push("/${std.text.escape_term_hazards(step)}") }
+    let indent = if kind.starts_with("step_") { "  " } else { "" }
+    if kind == "job_output" { return channel_text(name, stream, data) }
+    if kind.ends_with("_started") { return "$indent→ $name\n" }
+    let status = std.text.upper(std.text.escape_term_hazards(field(result, "status")))
+    if kind == "job_finished" && status == "TIMED_OUT" { status = "TIMED OUT" }
+    let ms = (result.get("duration_ms") ?? .Null).as_u64() ?? 0
+    let text = "$indent$name $status  ${ms}ms"
+    if kind == "job_finished" && (result.get("exit_code") ?? .Null).as_i64() is .Some(code) { text.push(" exit=$code") }
+    text.push("\n")
+    if (result.get("error") ?? .Null).as_str() is .Some(error) { text.push("$indent  ${diagnostic_text(error)}\n") }
+    text
 }
 
 priv fn as_value<T: std.Json>(x: T) -> std.json.Value {
