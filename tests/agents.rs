@@ -2270,8 +2270,8 @@ fn heartbeat_loop_after(message: &str) -> (usize, String) {
         .env("PATH", path)
         .output()
         .unwrap();
-    assert!(output.status.success(), "{}", stderr(&output));
-    // The loop ran in the foreground and exited after writing the file.
+    // The loop ran in the foreground and exited 1 after writing the file.
+    assert_eq!(output.status.code(), Some(1), "{}", stderr(&output));
     let calls = p.read("calls").lines().count();
     (calls, p.read(".goodflows/merge/42/heartbeat-failed"))
 }
@@ -2289,6 +2289,530 @@ fn installed_gf_change_merge_heartbeat_loop_stops_on_needs_review_without_retryi
         heartbeat_loop_after("cr lease heartbeat failed: server error (HTTP 502)");
     assert_eq!(calls, 2);
     assert!(failed.contains("HTTP 502"), "{failed}");
+}
+
+/// The installed gf-change-merge's heartbeat start and wait, run for real in
+/// a scratch directory against a fake `goodflows` that appends each
+/// heartbeat to `calls` and each release to `release`, with a 1 s interval.
+/// Each test uses its own change request number, followed by the test
+/// process's pid, so tests that run at the same time, in this process or
+/// another one, never see or stop each other's loops.
+struct HeartbeatLoop {
+    p: Project,
+    number: u64,
+    /// The start block's lines before the line that detaches the loop.
+    prepare: String,
+    /// The command that detaches the loop, as the skill writes it.
+    start: String,
+    /// The start block's lines after that command.
+    after: String,
+    /// The wait for the pid file, empty when the skill has none.
+    wait: String,
+    /// Cleanup's command that stops the loop.
+    stop: String,
+    path: String,
+}
+
+fn bash_blocks(text: &str) -> Vec<&str> {
+    text.split("```bash\n")
+        .skip(1)
+        .map(|block| &block[..block.find("```").unwrap()])
+        .collect()
+}
+
+fn make_executable(path: &std::path::Path, script: &str) {
+    std::fs::write(path, script).unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o755)).unwrap();
+    }
+}
+
+/// The command line of a live process, or `None` once it is gone; a zombie
+/// counts as gone.
+fn process_args(pid: &str) -> Option<String> {
+    let output = std::process::Command::new("ps")
+        .args(["-ww", "-o", "stat=,args=", "-p", pid])
+        .output()
+        .unwrap();
+    let line = stdout(&output).trim().to_owned();
+    (!line.is_empty() && !line.starts_with('Z')).then_some(line)
+}
+
+/// The pids of every live heartbeat loop of change request `number`. The
+/// subshell of a heartbeat's `$(...)` has the loop's command line too, so a
+/// match whose parent is another match is left out.
+fn heartbeat_loops(number: u64) -> Vec<String> {
+    let output = std::process::Command::new("ps")
+        .args(["-A", "-ww", "-o", "pid=,ppid=,stat=,args="])
+        .output()
+        .unwrap();
+    let matches: Vec<(String, String)> = stdout(&output)
+        .lines()
+        .filter_map(|line| {
+            let mut fields = line.split_whitespace();
+            let pid = fields.next()?;
+            let ppid = fields.next()?;
+            let stat = fields.next()?;
+            let args = fields.collect::<Vec<_>>().join(" ");
+            (!stat.starts_with('Z')
+                && args.contains("cr lease heartbeat 7c0e")
+                && (args.contains(&format!(".goodflows/merge/{number}/"))
+                    || args.contains(&format!(".goodflows/merge/{number};"))))
+            .then(|| (pid.to_owned(), ppid.to_owned()))
+        })
+        .collect();
+    matches
+        .iter()
+        .filter(|(_, ppid)| !matches.iter().any(|(pid, _)| pid == ppid))
+        .map(|(pid, _)| pid.clone())
+        .collect()
+}
+
+impl HeartbeatLoop {
+    /// `bin` holds extra executables put first on `PATH`; `setsid: false`
+    /// builds a `PATH` without `setsid`.
+    fn new(number: u32, bin: &[(&str, &str)], setsid: bool) -> Self {
+        Self::with_interval(number, bin, setsid, 1)
+    }
+
+    fn with_interval(number: u32, bin: &[(&str, &str)], setsid: bool, interval: u32) -> Self {
+        let number: u64 = format!("{number}{:07}", std::process::id())
+            .parse()
+            .unwrap();
+        let p = Project::new("");
+        success(&install(&p, &[], &[]));
+        let skill = p.read(".agents/skills/gf-change-merge/SKILL.md");
+        let cleanup = skill
+            .lines()
+            .find(|line| line.starts_with("- **Cleanup.**"))
+            .unwrap();
+        let stop = cleanup
+            .split("stop the heartbeat loop (`")
+            .nth(1)
+            .unwrap()
+            .split('`')
+            .next()
+            .unwrap();
+        let blocks = bash_blocks(step(&skill, "## 3. Take the lease"));
+        let at = blocks
+            .iter()
+            .position(|b| b.contains("setsid nohup"))
+            .unwrap();
+        let wait = blocks
+            .get(at + 1)
+            .filter(|b| b.contains("heartbeat.pid"))
+            .copied()
+            .unwrap_or("");
+        let lines: Vec<&str> = blocks[at].lines().collect();
+        let first = lines
+            .iter()
+            .position(|l| l.starts_with("setsid nohup"))
+            .unwrap();
+        let last = first
+            + lines[first..]
+                .iter()
+                .position(|l| l.ends_with('&'))
+                .unwrap();
+        let fill = |text: &str| {
+            text.replace("<number>", &number.to_string())
+                .replace("<interval>", &interval.to_string())
+                .replace("<lease id>", "7c0e")
+        };
+        let dir = p.dir.join("bin");
+        std::fs::create_dir_all(&dir).unwrap();
+        make_executable(
+            &dir.join("goodflows"),
+            &format!(
+                "#!/bin/sh\ncase \"$*\" in\n*'lease heartbeat'*) echo x >> '{0}/calls';;\n*'lease release'*) echo x >> '{0}/release';;\nesac\n",
+                p.dir.display()
+            ),
+        );
+        for (name, script) in bin {
+            make_executable(&dir.join(name), script);
+        }
+        let mut path = dir.display().to_string();
+        if setsid {
+            path = format!("{path}:{}", std::env::var("PATH").unwrap());
+        } else {
+            let tools = p.dir.join("tools");
+            std::fs::create_dir_all(&tools).unwrap();
+            for tool in ["bash", "sh", "cat", "ps", "sleep", "rm", "mkdir", "date"] {
+                let found = std::process::Command::new("sh")
+                    .args(["-c", &format!("command -v {tool}")])
+                    .output()
+                    .unwrap();
+                let found = stdout(&found).trim().to_owned();
+                assert!(!found.is_empty(), "{tool} is not on PATH");
+                #[cfg(unix)]
+                std::os::unix::fs::symlink(found, tools.join(tool)).unwrap();
+            }
+            path = format!("{path}:{}", tools.display());
+        }
+        Self {
+            number,
+            prepare: fill(&lines[..first].join("\n")),
+            start: fill(&lines[first..=last].join("\n")),
+            after: fill(&lines[last + 1..].join("\n")),
+            wait: fill(wait),
+            stop: fill(stop),
+            path,
+            p,
+        }
+    }
+
+    fn sh(&self, script: &str) -> std::process::Output {
+        std::process::Command::new("bash")
+            .args(["-c", script])
+            .current_dir(&self.p.dir)
+            .env("PATH", &self.path)
+            .output()
+            .unwrap()
+    }
+
+    /// Run the start block in one shell, with job control on when `monitor`.
+    fn start(&self, monitor: bool) {
+        let set = if monitor { "set -m\n" } else { "" };
+        let script = format!("{set}{}\n{}\n{}", self.prepare, self.start, self.after);
+        success(&self.sh(&script));
+    }
+
+    fn wait(&self) -> std::process::Output {
+        self.sh(&self.wait)
+    }
+
+    fn file(&self, name: &str) -> String {
+        let path = format!(".goodflows/merge/{}/{name}", self.number);
+        std::fs::read_to_string(self.p.dir.join(path)).unwrap_or_default()
+    }
+
+    fn pid(&self) -> String {
+        self.file("heartbeat.pid").trim().to_owned()
+    }
+
+    fn calls(&self) -> usize {
+        std::fs::read_to_string(self.p.dir.join("calls"))
+            .unwrap_or_default()
+            .lines()
+            .count()
+    }
+
+    /// The pid file names a live heartbeat loop of this change request,
+    /// whose heartbeats reach the calls file.
+    fn assert_running(&self) -> String {
+        let pid = self.pid();
+        assert!(!pid.is_empty(), "no heartbeat.pid");
+        let args = process_args(&pid);
+        assert!(
+            heartbeat_loops(self.number).contains(&pid),
+            "heartbeat.pid names {pid}, which is not a running heartbeat loop: {args:?}"
+        );
+        let calls = self.calls();
+        std::thread::sleep(std::time::Duration::from_millis(2500));
+        assert!(self.calls() > calls, "the calls file did not grow");
+        pid
+    }
+
+    /// Cleanup's stop gets the loop gone within 5 s, after which the calls
+    /// file stays the same for 3 s.
+    fn assert_cleanup_stops(&self, pid: &str) {
+        let _ = self.sh(&self.stop);
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        while process_args(pid).is_some() {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "the loop {pid} is still running 5 s after cleanup"
+            );
+            std::thread::sleep(std::time::Duration::from_millis(100));
+        }
+        let calls = self.calls();
+        std::thread::sleep(std::time::Duration::from_secs(3));
+        assert_eq!(self.calls(), calls, "a heartbeat was sent after cleanup");
+    }
+}
+
+impl Drop for HeartbeatLoop {
+    fn drop(&mut self) {
+        for pid in heartbeat_loops(self.number) {
+            let _ = std::process::Command::new("kill").arg(&pid).status();
+        }
+    }
+}
+
+/// Scenario 1 of fix-merge-heartbeat-pid: with job control on, `setsid`
+/// forks, and the pid file still names the loop that cleanup stops.
+#[cfg(target_os = "linux")]
+#[test]
+fn installed_gf_change_merge_cleanup_stops_a_loop_setsid_forked() {
+    let h = HeartbeatLoop::new(101, &[], true);
+    h.start(true);
+    success(&h.wait());
+    let pid = h.assert_running();
+    h.assert_cleanup_stops(&pid);
+}
+
+/// Scenario 2 of fix-merge-heartbeat-pid: without job control, `setsid`
+/// does not fork, and cleanup still stops the loop.
+#[cfg(target_os = "linux")]
+#[test]
+fn installed_gf_change_merge_cleanup_stops_a_loop_setsid_did_not_fork() {
+    let h = HeartbeatLoop::new(202, &[], true);
+    h.start(false);
+    success(&h.wait());
+    let pid = h.assert_running();
+    h.assert_cleanup_stops(&pid);
+}
+
+/// Scenario 3 of fix-merge-heartbeat-pid: without `setsid`, the skill sends
+/// the agent to the harness's own detach, and a loop a separate shell
+/// started is recorded by the agent's wait and stopped by cleanup.
+#[cfg(unix)]
+#[test]
+fn installed_gf_change_merge_records_and_stops_a_loop_the_harness_detached() {
+    let h = HeartbeatLoop::new(303, &[], false);
+    assert!(!h.sh("command -v setsid").status.success());
+    let skill = h.p.read(".agents/skills/gf-change-merge/SKILL.md");
+    assert_holds(
+        "gf-change-merge",
+        step(&skill, "## 3. Take the lease"),
+        &[
+            "When `command -v setsid` finds nothing, as on macOS, start the loop with the harness's own way to keep a background process running",
+            "`nohup` alone is not enough",
+            "wait for the pid file in your own shell, as a step of its own",
+        ],
+    );
+    success(&h.sh(&h.prepare));
+    let command = h
+        .start
+        .strip_prefix("setsid nohup ")
+        .unwrap()
+        .strip_suffix(" >/dev/null 2>&1 &")
+        .unwrap();
+    // The harness stands in as a shell that exits right after starting it.
+    success(&h.sh(&format!("{command} >/dev/null 2>&1 &")));
+    success(&h.sh(&h.after));
+    success(&h.wait());
+    let pid = h.assert_running();
+    h.assert_cleanup_stops(&pid);
+}
+
+/// Scenario 4 of fix-merge-heartbeat-pid: a loop that never writes its pid
+/// file fails the wait within 12 s and leaves no pid file, and the skill
+/// stops the merge after cleanup without counting it as a lost lease.
+#[cfg(unix)]
+#[test]
+fn installed_gf_change_merge_stops_when_the_pid_file_never_appears() {
+    let h = HeartbeatLoop::new(404, &[("setsid", "#!/bin/sh\nexit 0\n")], true);
+    h.start(false);
+    let began = std::time::Instant::now();
+    let output = h.wait();
+    assert!(!output.status.success(), "the wait exited 0");
+    assert!(began.elapsed() < std::time::Duration::from_secs(12));
+    assert!(!h
+        .p
+        .dir
+        .join(format!(".goodflows/merge/{}/heartbeat.pid", h.number))
+        .exists());
+    assert!(stderr(&output).contains(&format!(".goodflows/merge/{}/heartbeat.pid", h.number)));
+    assert!(
+        stderr(&output).contains(&format!("check that the harness keeps a background process running and that .goodflows/merge/{}/ is writable, then ask for the merge again", h.number)),
+        "{}",
+        stderr(&output)
+    );
+    let skill = h.p.read(".agents/skills/gf-change-merge/SKILL.md");
+    assert_holds(
+        "gf-change-merge",
+        step(&skill, "## 3. Take the lease"),
+        &[
+            "A non-zero exit is a failed start",
+            "run cleanup, which releases the lease, and stop without restarting",
+            "A failed start is not a lost lease",
+        ],
+    );
+    assert_holds(
+        "gf-change-merge",
+        &skill,
+        &["A heartbeat loop whose wait for its pid file failed is a failed start, not a lost lease"],
+    );
+}
+
+/// Scenario 5 of fix-merge-heartbeat-pid: a loop that starts after the wait
+/// gave up writes no pid file, no heartbeat-failed and no heartbeat.
+#[cfg(unix)]
+#[test]
+fn installed_gf_change_merge_late_loop_writes_nothing() {
+    let h = HeartbeatLoop::new(
+        505,
+        &[("setsid", "#!/bin/sh\nsleep 15\nexec \"$@\"\n")],
+        true,
+    );
+    h.start(false);
+    let began = std::time::Instant::now();
+    assert!(!h.wait().status.success(), "the wait exited 0");
+    assert!(began.elapsed() < std::time::Duration::from_secs(12));
+    std::thread::sleep(std::time::Duration::from_secs(10));
+    for name in ["heartbeat.pid", "heartbeat-failed"] {
+        let path = format!(".goodflows/merge/{}/{name}", h.number);
+        assert!(!h.p.dir.join(path).exists(), "{name} exists");
+    }
+    assert_eq!(h.calls(), 0);
+    assert_eq!(heartbeat_loops(h.number), Vec::<String>::new());
+}
+
+/// A heartbeat loop that does not start stops the merge: when the merge
+/// folder cannot be written, the start writes no token, and the loop, given
+/// an empty token, exits instead of heartbeating while the wait fails.
+#[cfg(target_os = "linux")]
+#[test]
+fn installed_gf_change_merge_loop_without_a_token_sends_nothing() {
+    use std::os::unix::fs::PermissionsExt;
+    // Root writes into a 0555 folder, so the folder cannot stop the token.
+    if unsafe { libc::geteuid() } == 0 {
+        return;
+    }
+    let h = HeartbeatLoop::new(707, &[], true);
+    let dir = h.p.dir.join(format!(".goodflows/merge/{}", h.number));
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o555)).unwrap();
+    h.start(false);
+    let waited = h.wait().status.success();
+    std::thread::sleep(std::time::Duration::from_millis(2500));
+    let loops = heartbeat_loops(h.number);
+    let token = dir.join("heartbeat.token").exists();
+    std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o755)).unwrap();
+    assert!(!token, "the token was written to a read-only folder");
+    assert!(!waited, "the wait exited 0");
+    assert_eq!(loops, Vec::<String>::new());
+    assert_eq!(h.calls(), 0);
+}
+
+/// A heartbeat loop that does not start stops the merge: a loop whose token
+/// changes while it waits to retry a failed heartbeat sends no retry and
+/// writes no heartbeat-failed.
+#[cfg(target_os = "linux")]
+#[test]
+fn installed_gf_change_merge_loop_checks_its_token_before_the_retry() {
+    let h = HeartbeatLoop::new(
+        808,
+        &[(
+            "goodflows",
+            "#!/bin/sh\necho x >> calls\necho 'HTTP 502' >&2\nexit 1\n",
+        )],
+        true,
+    );
+    h.start(false);
+    success(&h.wait());
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(4);
+    while h.calls() == 0 {
+        assert!(std::time::Instant::now() < deadline, "no first heartbeat");
+        std::thread::sleep(std::time::Duration::from_millis(50));
+    }
+    std::fs::write(
+        h.p.dir
+            .join(format!(".goodflows/merge/{}/heartbeat.token", h.number)),
+        "another start\n",
+    )
+    .unwrap();
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(15);
+    while !heartbeat_loops(h.number).is_empty() {
+        assert!(
+            std::time::Instant::now() < deadline,
+            "the loop still runs 15 s after its token changed"
+        );
+        std::thread::sleep(std::time::Duration::from_millis(100));
+    }
+    assert_eq!(h.calls(), 1, "the loop retried after its token changed");
+    assert_eq!(h.file("heartbeat-failed"), "");
+}
+
+/// A heartbeat loop that does not start stops the merge: a loop whose token
+/// changes between two successful heartbeats sends no further heartbeat and
+/// exits.
+#[cfg(target_os = "linux")]
+#[test]
+fn installed_gf_change_merge_loop_checks_its_token_between_heartbeats() {
+    let h = HeartbeatLoop::with_interval(909, &[], true, 2);
+    h.start(false);
+    success(&h.wait());
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(6);
+    while h.calls() == 0 {
+        assert!(std::time::Instant::now() < deadline, "no first heartbeat");
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    }
+    std::fs::write(
+        h.p.dir
+            .join(format!(".goodflows/merge/{}/heartbeat.token", h.number)),
+        "another start\n",
+    )
+    .unwrap();
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(15);
+    while !heartbeat_loops(h.number).is_empty() {
+        assert!(
+            std::time::Instant::now() < deadline,
+            "the loop still runs 15 s after its token changed"
+        );
+        std::thread::sleep(std::time::Duration::from_millis(100));
+    }
+    std::thread::sleep(std::time::Duration::from_secs(3));
+    assert_eq!(h.calls(), 1, "a heartbeat was sent after the token changed");
+    assert_eq!(h.file("heartbeat-failed"), "");
+}
+
+/// Scenario 6 of fix-merge-heartbeat-pid: a new start stops an earlier loop
+/// of the same change request, and never a process that is not one. The
+/// loops sleep 30 s between heartbeats, longer than the 5 s deadline, so the
+/// earlier loop's own token check cannot stop it in time: only the kill can.
+#[cfg(target_os = "linux")]
+#[test]
+fn installed_gf_change_merge_new_start_stops_only_an_earlier_loop() {
+    let h = HeartbeatLoop::with_interval(606, &[], true, 30);
+    h.start(false);
+    success(&h.wait());
+    let first = h.pid();
+    assert!(
+        process_args(&first).is_some(),
+        "the first loop is not running"
+    );
+    h.start(false);
+    success(&h.wait());
+    let second = h.pid();
+    assert_ne!(second, first);
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+    while process_args(&first).is_some() {
+        assert!(
+            std::time::Instant::now() < deadline,
+            "the first loop {first} still runs"
+        );
+        std::thread::sleep(std::time::Duration::from_millis(100));
+    }
+    assert_eq!(heartbeat_loops(h.number), vec![second.clone()]);
+
+    let mut sleep = std::process::Command::new("sleep")
+        .arg("60")
+        .spawn()
+        .unwrap();
+    std::fs::write(
+        h.p.dir
+            .join(format!(".goodflows/merge/{}/heartbeat.pid", h.number)),
+        format!("{}\n", sleep.id()),
+    )
+    .unwrap();
+    h.start(false);
+    success(&h.wait());
+    let survived = sleep.try_wait().unwrap().is_none();
+    let _ = sleep.kill();
+    let _ = sleep.wait();
+    assert!(
+        survived,
+        "the start stopped a sleep 60 that is no heartbeat loop"
+    );
+    let third = h.pid();
+    assert_ne!(third, sleep.id().to_string());
+    assert!(
+        heartbeat_loops(h.number).contains(&third),
+        "heartbeat.pid names {third}"
+    );
 }
 
 /// Scenarios 1 to 5 of run-full-gate-on-every-merge-commit: the installed

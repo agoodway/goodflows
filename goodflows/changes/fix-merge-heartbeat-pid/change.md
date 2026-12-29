@@ -66,6 +66,12 @@ decisions:
     by: user
     why: "Accepted recommendation: a merge run that died partway leaves its loop running, and deleting its pid file would lose the only way to find it"
     rejected: [only delete the file]
+  - id: D11
+    question: When does the loop check its token?
+    answer: "When it starts, right after it writes heartbeat.pid, before each heartbeat, and before it writes heartbeat-failed. A loop that finds the token gone or changed exits without writing anything, and one that finds it gone right after writing heartbeat.pid deletes that file first"
+    by: agent
+    why: "Found while building: a check only at the start leaves a loop that passed it just before the wait gave up free to write heartbeat.pid after the wait deleted it, and to keep heartbeating"
+    rejected: [check only at the start]
 left_to_builder:
   - "Exact shell of the snippet and the wait for the pid file, as long as it works whether or not setsid forks"
   - "Wording of the skill's text around the snippet and of any message a person reads when the start fails, which names the pid file and what to do next"
