@@ -1,6 +1,36 @@
 namespace goodflows
 
-priv struct Layers { root: toml.Value, states: std.json.Value }
+priv struct Layers {
+    root: toml.Value, states: std.json.Value,
+    sources: Map<str, str> = Map.new<str, str>(),
+}
+
+priv fn source_part(name: str) -> str {
+    if name.contains(".") || name.contains("\"") || name.contains("\\") { std.json.encode(name) } else { name.clone() }
+}
+
+// Only jobs merge by name. All other arrays, including steps and caches,
+// have a single source even when they contain tables.
+priv fn record_sources(value: toml.Value, path: str, kind: str, role: str, mut sources: Map<str, str>) {
+    if value is .Table(entries) {
+        for entry in entries {
+            let key = source_part(entry.key)
+            let child = if path.is_empty() { key.clone() } else { "$path.$key" }
+            let next = match (kind, entry.key) {
+                ("root", "workflows") => "workflows",
+                ("workflows", _) => "workflow",
+                ("root" | "workflow", "jobs") => "jobs",
+                _ => "",
+            }
+            record_sources(entry.value, child, next, role, mut sources)
+        }
+    } else if kind == "jobs" && value is .Array(jobs) {
+        for job in jobs {
+            let name = source_part(job.get_str("name") ?? "")
+            record_sources(job, "$path.$name", "", role, mut sources)
+        }
+    } else { sources.insert(path.clone(), role.clone()) }
+}
 
 priv fn string_list(table: toml.Value, key: str) -> Vec<str> fails { Invalid } {
     let items = Vec.new<str>()
@@ -17,29 +47,46 @@ priv fn local_in_ci() -> bool needs { std.sys.Env } {
     (!ci.is_empty() && ci != "0" && std.text.ascii_lower_str(ci) != "false") || (std.sys.Env.var("GITHUB_ACTIONS") ?? "") == "true"
 }
 
-priv fn load_layers(full: str, mode: str, completion: bool = false) -> Layers needs { std.sys.Fs, std.sys.Env } fails { Invalid } {
-    let name = std.path.file_name(full) ?? ""
+priv fn layer_file(name: str, role: str) -> str {
+    if role == "base" { return name.clone() }
     let stem = if name.len() > 5 && name.ends_with(".toml") { name[0..name.len()-5].clone() } else { name.clone() }
+    "$stem.$role.toml"
+}
+
+priv fn load_layers(full: str, mode: str, completion: bool = false, provenance: bool = false) -> Layers needs { std.sys.Fs, std.sys.Env } fails { Invalid } {
+    let name = std.path.file_name(full) ?? ""
     let dir = std.path.parent(full) ?? "."
     let root = read_layer(full, name, completion)?
+    let origins = Map.new<str, str>()
+    if provenance { record_sources(root, "", "root", "base", mut origins) }
     let states = std.json.object()
     states.push("base", .Str("applied"))
     for role in ["repo", "local"] {
-        let file = "$stem.$role.toml"
+        let file = layer_file(name, role)
         let path = std.path.join(dir, file)
         let state = if mode == "base_only" { "skipped_base_only" }
-        else if !(std.sys.Fs.exists(path) ?? true) { "absent" }
+        else if cache_stat(path)?.is_none() { "absent" }
         else if role == "local" && local_in_ci() { "skipped_ci" }
         else if mode == "reject_overrides" {
             fail Invalid { code: "overrides_rejected", message: "--reject-overrides: the $role layer $file would apply" }
         } else {
             let layer = read_layer(path, file, completion)?
+            if provenance { record_sources(layer, "", "root", role, mut origins) }
             root = merge_layer(root, layer, "root")
             "applied"
         }
         states.push(role, .Str(state))
     }
-    Layers { root: move root, states: states.finish() }
+    // Intersect with the final leaves so replaced actions, conditions and
+    // project selectors cannot leave stale source entries behind.
+    if provenance {
+        let leaves = Map.new<str, str>()
+        record_sources(root, "", "root", "", mut leaves)
+        for path in origins.keys() {
+            if !leaves.contains(path) { let _ = origins.remove(path) }
+        }
+    }
+    Layers { root: move root, states: states.finish(), sources: move origins }
 }
 
 priv fn read_layer(path: str, file: str, completion: bool = false) -> toml.Value needs { std.sys.Fs } fails { Invalid } {

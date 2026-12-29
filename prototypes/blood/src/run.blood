@@ -107,7 +107,7 @@ priv fn summarize(scope: Scope, project: Project, root_id: str, code: u8, droppe
     Summary { workflow: scope.workflow.clone(), environment: project.profile.clone(), invocation: scope.invocation.clone(), interrupted, event }
 }
 
-priv fn execute(project: Project, workflow: str, path: str, json: bool, stream: bool, logs: LogOptions, worker: str) -> u8 needs { std.sys.Stdio, std.sys.Process, std.sys.Clock, std.sys.Signals, std.sys.Env, std.sys.Fs, std.sys.Random, std.os.Libc } fails { std.sys.IoError } {
+priv fn execute(project: Project, workflow: str, path: str, json: bool, summary_only: bool, stream: bool, logs: LogOptions, worker: str) -> u8 needs { std.sys.Stdio, std.sys.Process, std.sys.Clock, std.sys.Signals, std.sys.Env, std.sys.Fs, std.sys.Random, std.os.Libc } fails { std.sys.IoError } {
     let values = try { resolve_secrets(project.refs)? } catch {
         Invalid { code, message } => return error(json, code, message, "")?,
     }
@@ -119,7 +119,7 @@ priv fn execute(project: Project, workflow: str, path: str, json: bool, stream: 
     }
     if !project.remote.token.is_empty() { masks.push(project.remote.token.clone()) }
     let cache = RemoteCache { origin: project.remote.origin.clone(), project: project.remote.project.clone(), token: "", scope: "", disabled: true }
-    let live = Live { workflow: workflow.clone(), json, stream, queue: std.bytes.Bytes.new(), values, masks, profile: project.profile.clone(), spool: project.remote.spool.clone(), cache, logs: logs.clone() }
+    let live = Live { workflow: workflow.clone(), json, summary_only, stream, queue: std.bytes.Bytes.new(), values, masks, profile: project.profile.clone(), spool: project.remote.spool.clone(), cache, logs: logs.clone() }
     if !live.spool.is_empty() && (cache_dir(live.spool, true) ?? false) {
         let ignore = "${live.spool}/.gitignore"
         if !(std.sys.Fs.exists(ignore) ?? true) && (try freeze(ignore, "*\n")).is_err() { std.sys.Stdio.eprintln("Warning: could not ignore report files") }

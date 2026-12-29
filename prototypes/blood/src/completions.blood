@@ -28,10 +28,10 @@ priv fn complete_args(args: Vec<str>) -> str needs { std.sys.Fs, std.sys.FsSys, 
         else if !word.starts_with("-") { workflow = word.clone() }
         else if !word.contains("=") && i < args.len() {
             match word {
-                "--config" | "--env" | "--jobs" | "--require-passed" | "--parallelism" | "--output" | "--timeout" | "--log-dir" | "--log-runs" | "--history-dir" | "--history-runs" | "--history-bytes" | "--regression-percent" | "--min-delta-ms" => {
+                "-c" | "-p" | "--config" | "--env" | "--jobs" | "--require-passed" | "--parallelism" | "--output" | "--timeout" | "--log-dir" | "--log-runs" | "--history-dir" | "--history-runs" | "--history-bytes" | "--regression-percent" | "--min-delta-ms" => {
                     // Bash can split --flag=value into three words.
                     if args[i] == "=" { i += 1 }
-                    if i < args.len() && word == "--config" { config = args[i].clone() }
+                    if i < args.len() && (word == "--config" || word == "-c") { config = args[i].clone() }
                     i += 1
                 },
                 _ => {},
@@ -87,9 +87,9 @@ priv fn complete_args(args: Vec<str>) -> str needs { std.sys.Fs, std.sys.FsSys, 
 }
 
 priv fn completion_flags(command: str) -> str {
-    let common = "--config --json --help -h"
+    let common = "--config -c --json --help -h"
     let layers = "$common --base-only --reject-overrides"
-    let plan = "$layers --jobs --env --require-passed --no-require-passed --require-complete --require-reporting --parallelism --no-fail-fast --log-runs --history --no-history --history-dir --history-runs --history-bytes"
+    let plan = "$layers --jobs --env --require-passed --no-require-passed --require-complete --require-reporting --parallelism -p --fail-fast --no-fail-fast --log-runs --history --no-history --history-dir --history-runs --history-bytes"
     match command {
         "init" => "$common --interactive --template --workflow --force",
         "migrate" => "--dry-run --json --help -h",
@@ -98,6 +98,8 @@ priv fn completion_flags(command: str) -> str {
         "list" => "$plan --workflows",
         "history" => "$layers --env --history-dir --regression-percent --min-delta-ms --fail-on-regression --workflow --environment --outcome --branch --commit --event --graph-sha256 --ticket --thread-url --scope --limit --cursor --job",
         "policy" => "$layers --from --to --version --effective --previous-version --note --limit --cursor",
+        "config" => "$layers --sources",
+        "events" => "$layers --after --limit --wait --follow --number -n",
         "features" => "$layers --dir",
         "change" => "$layers --version --title --force --local --base --no-fetch --file --yes --state --note --assignee --priority --tags --tag --sort --before --after --color --name",
         "cr" => "$layers --number --title --target --change --no-fetch --state --limit --cursor --source-branch --source --head --note --option --digest --until --interval --timeout --base --commit --lease --claims --from --to --untouched --clear --type --all --ticket --severity",
@@ -111,14 +113,14 @@ priv fn completion_flags(command: str) -> str {
 }
 
 priv fn completions(shell: str) -> str fails { Invalid } {
-    let commands = "init migrate validate list run last history logs policy features change cr timings reports status wait cancel completions"
+    let commands = "init migrate validate list run last history logs config events policy features change cr timings reports status wait cancel completions"
     let change = "new push pull list show status versions delete move moves set tags specs validate verified archive"
     let cr = "path validate list open status claims push ready draft close reopen retarget verdict wait review answer reapply tasks scenarios runs lease merged parent webhooks defect"
     let shells = "bash zsh fish"
     let templates = "rust elixir node go generic"
     let outputs = "stream failures"
     let values = "--workflow --parallelism --log-runs --history-runs --history-bytes --regression-percent --min-delta-ms --timeout --environment --outcome --branch --commit --event --graph-sha256 --ticket --thread-url --scope --limit --cursor --job --from --to --stream --tail"
-    values.push(" --number --title --target --change --state --source-branch --source --head --note --option --digest --until --interval --base --lease --severity --type")
+    values.push(" -p -n --wait --number --title --target --change --state --source-branch --source --head --note --option --digest --until --interval --base --lease --severity --type")
     values.push(" --version --previous-version --file --assignee --priority --tags --tag --sort --before --after --color --name")
     if shell == "fish" {
         let script = "complete -c goodflows -f\ncomplete -c goodflows -n '__fish_use_subcommand' -a '$commands'\ncomplete -c goodflows -n '__fish_use_subcommand' -s h -l help\n"
@@ -135,6 +137,7 @@ priv fn completions(shell: str) -> str fails { Invalid } {
                 rule.push(" -n 'contains -- upload (commandline -opc)[3]'")
             }
             if command == "policy" { script.push("$rule -n '__fish_is_nth_token 2' -a 'calibration get set history'\n") }
+            if command == "config" { script.push("$rule -n '__fish_is_nth_token 2' -a show\n") }
             if command == "features" { script.push("$rule -n '__fish_is_nth_token 2' -a 'validate sync'\n") }
             if command == "change" {
                 script.push("$rule -n '__fish_is_nth_token 2' -a '$change'\n")
@@ -155,16 +158,15 @@ priv fn completions(shell: str) -> str fails { Invalid } {
                 _ => {},
             }
             for flag in std.text.split(completion_flags(command), " ") {
-                if flag == "-h" { script.push("$rule -s h\n"); continue }
-                let option = flag[2..flag.len()]
-                script.push("$rule -l $option")
+                if flag.starts_with("--") { script.push("$rule -l ${flag[2..flag.len()]}") }
+                else { script.push("$rule -s ${flag[1..flag.len()]}") }
                 if flag == "--template" { script.push(" -x -a '$templates'") }
                 else if flag == "--jobs" || flag == "--require-passed" || flag == "--env" {
                     let kind = if flag == "--env" { "env" } else { "jobs" }
                     script.push(" -x -a '(command goodflows __complete $kind (commandline -ct | string collect --allow-empty) (commandline -opc)[2..] 2>/dev/null)'")
                 }
                 else if flag == "--output" { script.push(" -x -a '$outputs'") }
-                else if flag == "--config" || flag == "--claims" { script.push(" -rF") }
+                else if flag == "--config" || flag == "-c" || flag == "--claims" { script.push(" -rF") }
                 else if flag == "--log-dir" || flag == "--history-dir" || flag == "--dir" { script.push(" -x -a '(__fish_complete_directories)'") }
                 else if required.contains(flag) { script.push(" -x") }
                 script.push("\n")
@@ -204,7 +206,7 @@ _goodflows() {
     script.push("        esac\n        case $$prev in\n            --template) choices='$templates' ;;\n            --output) choices='$outputs' ;;\n")
     script.push("            ${values.replace(" ", "|")}) return 0 ;;\n")
     script.push("            --jobs|--require-passed) kind=jobs ;;\n            --env) kind=env ;;\n")
-    script.push(r#"            --config|--claims) kind=file ;;
+    script.push(r#"            --config|-c|--claims) kind=file ;;
             --log-dir|--history-dir|--dir) kind=directory ;;
             *)
                 case $cmd:$index in
@@ -221,6 +223,7 @@ _goodflows() {
                         claims|validate) kind=file ;;
                     esac ;;
                     policy:2) choices='calibration get set history' ;;
+                    config:2) choices=show ;;
                     features:2) choices='validate sync' ;;
                     reports:2) choices=upload ;;
                     reports:3) kind=directory ;;

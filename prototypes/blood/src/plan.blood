@@ -86,7 +86,7 @@ priv fn unit(row: toml.Value, id: str, inherited: Map<str, str>) -> Unit fails {
     Unit { id: id.clone(), command, condition, env }
 }
 
-priv fn project(layers: Layers, mode: str, dir: str, workflow: str, limit: u64, keep_going: bool, profile: Option<str>, selection: Selection, history: HistoryOptions, offline: bool) -> Project needs { std.sys.Env, std.sys.Fs } fails { Invalid } {
+priv fn project(layers: Layers, mode: str, dir: str, workflow: str, limit: u64, fail_fast_override: Option<bool>, profile: Option<str>, selection: Selection, history: HistoryOptions, offline: bool) -> Project needs { std.sys.Env, std.sys.Fs, std.os.Libc } fails { Invalid } {
     let root = layers.root
     let remote = reporting(root, dir, offline)?
     if selection.reporting && (!remote.history || (!offline && (remote.project.is_empty() || remote.token.is_empty() || remote.origin.is_empty()))) {
@@ -133,7 +133,7 @@ priv fn project(layers: Layers, mode: str, dir: str, workflow: str, limit: u64, 
     let plans = Map.new<str, Plan>()
     let problems = Vec.new<str>()
     for name in workflows {
-        let result = try plan_workflow(root, name, dir, limit, keep_going, selected, remote)
+        let result = try plan_workflow(root, name, dir, limit, fail_fast_override, selected, remote)
         match move result {
             .Ok(plan) => plans.insert(name.clone(), move plan),
             .Err(err) => {
@@ -204,7 +204,7 @@ priv fn project(layers: Layers, mode: str, dir: str, workflow: str, limit: u64, 
 
 priv fn check_settings(source: toml.Value, remote: Reporting, mut defined: Map<str, str>, profile: bool) fails { Invalid } {
     let .Some(settings) = source.get_table("settings") else { return }
-    if (settings.get_int("parallelism") ?? 1) <= 0 { fail Invalid { message: "parallelism must be positive" } }
+    if (settings.get_int("parallelism") ?? 0) < 0 { fail Invalid { message: "parallelism must be nonnegative" } }
     if (settings.get_int("log_runs") ?? 10) <= 0 { fail Invalid { message: "log_runs must be positive" } }
     if (settings.get_int("history_runs") ?? 1) <= 0 || (settings.get_int("history_bytes") ?? 1) <= 0 { fail Invalid { message: "history limits must be positive" } }
     if settings.get_str("history_dir") is .Some(path) && (path.trim().is_empty() || path.contains("\0")) { fail Invalid { message: "invalid history_dir" } }
@@ -234,9 +234,9 @@ priv fn workflow_source(root: toml.Value, workflow: str) -> toml.Value fails { I
     }
 }
 
-priv fn plan_workflow(root: toml.Value, workflow: str, dir: str, limit: u64, keep_going: bool, profile: toml.Value, remote: Reporting) -> Plan fails { Invalid } {
+priv fn plan_workflow(root: toml.Value, workflow: str, dir: str, limit: u64, fail_fast_override: Option<bool>, profile: toml.Value, remote: Reporting) -> Plan needs { std.os.Libc } fails { Invalid } {
     let selected = workflow_source(root, workflow)?
-    let parallelism: u64 = 4
+    let parallelism = std.os.cpu_count()
     let log_runs: u64 = 10
     let balanced = Map.new<str, toml.Value>()
     let fail_fast = true
@@ -268,8 +268,8 @@ priv fn plan_workflow(root: toml.Value, workflow: str, dir: str, limit: u64, kee
         strings(settings, "env", mut env)?
         if settings.get("parallelism") is .Some(value) {
             let .Int(n) = value else { fail Invalid { message: "parallelism must be an integer" } }
-            if n <= 0 { fail Invalid { message: "parallelism must be positive" } }
-            parallelism = n.to_u64()
+            if n < 0 { fail Invalid { message: "parallelism must be nonnegative" } }
+            parallelism = if n > 0 { n.to_u64() } else { std.os.cpu_count() }
         }
         if settings.get("fail_fast") is .Some(value) {
             let .Bool(flag) = value else { fail Invalid { message: "fail_fast must be a boolean" } }
@@ -440,5 +440,5 @@ priv fn plan_workflow(root: toml.Value, workflow: str, dir: str, limit: u64, kee
             }
         } else { instances.push(move job) }
     }
-    Plan { jobs: move instances, env, defined: rows.len(), limit: if limit > 0 { limit } else { parallelism }, fail_fast: fail_fast && !keep_going, dir: workdir, write, local, required, log_runs, balanced }
+    Plan { jobs: move instances, env, defined: rows.len(), limit: if limit > 0 { limit } else { parallelism }, fail_fast: fail_fast_override ?? fail_fast, dir: workdir, write, local, required, log_runs, balanced }
 }

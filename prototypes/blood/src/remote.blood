@@ -37,13 +37,13 @@ priv fn object_config(url: str) -> str fails { Invalid } {
 
 // Only stdin carries the URL and headers. No curlrc, inherited environment,
 // proxies or redirects. Poll even during a stalled transfer for cancellation.
-priv fn http_request(config: str, upload: str, limit: u64, budget: CacheBudget, commit: bool = false) -> HttpReply needs { std.sys.Process, std.sys.Clock, std.os.Libc } fails { Invalid } {
+priv fn http_request(config: str, upload: str, limit: u64, budget: CacheBudget, commit: bool = false, request_timeout: u64 = 30) -> HttpReply needs { std.sys.Process, std.sys.Clock, std.os.Libc } fails { Invalid } {
     check_budget(budget)?
     if config.len() > 1048576 { fail Invalid { message: "cache request too large" } }
     let cmd = std.sys.command("/usr/bin/curl")
     cmd.env = .Some([])
     cmd.stderr = .Null
-    let timeout = if budget.seconds == 600 { 600u64 } else { 30u64 }
+    let timeout = if budget.seconds == 600 { 600u64 } else { request_timeout }
     cmd.timeout_ns = (timeout+2)*1000000000
     let trailer = if commit { "\n%header{retry-after}%{http_code}" } else { "%{http_code}" }
     cmd.args = ["--disable", "--silent", "--globoff", "--path-as-is", "--noproxy", "*", "--max-redirs", "0",

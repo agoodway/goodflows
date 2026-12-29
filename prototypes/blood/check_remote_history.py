@@ -36,6 +36,8 @@ class Handler(BaseHTTPRequestHandler):
     def do_GET(self):
         url = urlsplit(self.path)
         requests.append((url.path, parse_qs(url.query), self.headers.get('Authorization')))
+        if self.server.pages:
+            self.server.status, self.server.body = self.server.pages.pop(0)
         self.send_response(self.server.status)
         self.send_header('Content-Type', 'application/json')
         if self.server.status == 302:
@@ -46,6 +48,7 @@ class Handler(BaseHTTPRequestHandler):
 
 with TemporaryDirectory() as tmp, HTTPServer(('127.0.0.1', 0), Handler) as server:
     server.status = 200
+    server.pages = []
     Thread(target=server.serve_forever, daemon=True).start()
     env = dict(PATH='/usr/bin:/bin', HOME=tmp, PROJECT='demo', AUTH='synthetic-token',
                ENDPOINT=f'http://127.0.0.1:{server.server_port}')
@@ -111,5 +114,26 @@ command='false'
         cli('history', 'list', ok=False)
         count += 1
         assert len(requests) == count
+    event = dict(id=12, type='verdict', number=7, inserted_at=start, data={'state': 'ready'})
+    for binary in [blood, *(Path(path).resolve() for path in sys.argv[1:])]:
+        server.status = 200
+        server.body = dict(data=[event], next_cursor=12)
+        assert cli('events', '--after', '5', '--limit=1', '--wait', '0', '-n', '7', binary=binary) == dict(
+            type='project_events', schema_version=1, events=[event], next_cursor=12)
+        assert requests[-1] == ('/api/v1/projects/demo/events', dict(after=['5'], limit=['1'], wait=['0'],
+                              change_request=['7']), 'Bearer synthetic-token')
+        assert '#7' in cli('events', binary=binary, human=True)
+        server.body['data'].append(dict(event, number=8, data='private-body'))
+        assert cli('events', '-n', '7', binary=binary, ok=False)['type'] == 'error'
+        server.status, server.body = 410, dict(latest_cursor=9)
+        assert '--after 9' in cli('events', '--after', '1', binary=binary, ok=False)['message']
+        server.pages = [(410, server.body), (200, dict(data=[], next_cursor=11)),
+                        (200, dict(data=[event], next_cursor=12)), (500, {})]
+        p = subprocess.run([binary, 'events', '--follow', '--after', '1', '--json'], cwd=tmp, env=env,
+                           capture_output=True, text=True, timeout=8)
+        assert p.returncode != 0 and not server.pages, p
+        gap, result, error = map(json.loads, p.stdout.splitlines())
+        assert gap['skipped'] and gap['next_cursor'] == 9 and result['events'] == [event] and error['type'] == 'error'
+        assert [q for _, q, _ in requests[-4:]] == [dict(after=[n], wait=['30']) for n in ('1','9','11','12')]
     server.shutdown()
-print('remote history, diagnostics, page statistics and calibration passed')
+print('remote history, diagnostics, page statistics, calibration and events passed')

@@ -55,7 +55,7 @@ with TemporaryDirectory() as tmp:
     repo.rmdir()
     assert set(root.iterdir()) == {base}
 
-    repo.write_text('[settings]\nparallelism=0')
+    repo.write_text('[settings]\nparallelism=-1')
     local.write_text('[settings]\nparallelism=2')
     run('--dry-run', code=2)  # A local fix must not hide a broken CI config.
     repo.write_text('[[jobs]]\nname="check"\ntimeout_secs=60\n')

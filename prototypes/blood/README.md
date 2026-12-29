@@ -15,6 +15,7 @@ prototypes/blood/goodflows last --config prototypes/blood/demo.toml --json
 python3 prototypes/blood/check_init.py
 python3 prototypes/blood/check_migrate.py
 python3 prototypes/blood/check_inspection.py
+python3 prototypes/blood/check_config_show.py
 python3 prototypes/blood/check_runner.py
 python3 prototypes/blood/check_detach.py
 python3 prototypes/blood/check_timings.py
@@ -145,6 +146,12 @@ names only, but commands and plain `env` values appear as written.
 
 ## Resolve config layers and calls
 
+`goodflows config show` prints the merged TOML. Add `--sources` to see
+which file supplied each setting, which layers Blood skipped and which
+jobs must pass. `--json` includes the merged config and reporting status.
+Blood shows whether the URL and token variables are set, without printing
+their values. Literal values in the TOML are visible.
+
 For `ci.toml`, Blood reads `ci.repo.toml` next, then `ci.local.toml` outside
 CI. Tables merge by key. Jobs merge by name and keep their order. Lists
 such as `steps` and `caches` replace the entire list. Changing the job's
@@ -168,9 +175,11 @@ configured working directory once all jobs in `depends_on` pass. `timeout_secs` 
 when the job launches. Ctrl-C and SIGTERM stop running process groups and
 cancel queued jobs. The CLI exits 130 and 143 respectively.
 
-Set `parallelism` (default 4) and `fail_fast` (default true) in `[settings]`
-or `[workflows.ci.settings]`. Override them with `--parallelism N` and
-`--no-fail-fast`. Fail-fast skips queued jobs but lets active jobs finish.
+Bare `goodflows` runs the default workflow. Use `-c PATH` to select a config.
+Set `parallelism` and `fail_fast` (default true) in `[settings]` or
+`[workflows.ci.settings]`. Omitted or zero parallelism uses the available
+CPU count. Override the settings with `-p N` (`--parallelism N`),
+`--fail-fast` or `--no-fail-fast`. Fail-fast skips queued jobs but lets active jobs finish.
 Without it, unrelated jobs continue. A failure or timeout returns 1. An
 invalid graph returns 2 before any commands start.
 
@@ -458,6 +467,13 @@ changed the policy, read it again before retrying.
 
 ## Manage change requests
 
+`goodflows events -n 7 --after 42 --follow --json` follows change request 7
+from cursor 42. Omit `-n` for all project events. Without `--follow`, Blood
+reads one page and prints the next cursor. `--limit` accepts 1 through 200
+and `--wait` accepts 0 through 30 seconds. If retention removed events,
+follow mode reports the gap and resumes at the latest cursor. Refresh the
+current state with `cr status` before relying on the feed again.
+
 `goodflows cr path --json` prints the branch's claims and scenario paths.
 `goodflows cr validate` checks the checkout's claims, scenario sets, archived
 summaries and verification folders. Pass paths to check specific files. Both
@@ -601,7 +617,9 @@ on the Rust side. Blood does not support zstd or multipart uploads.
 
 `--output stream` labels live stdout and stderr by job, partition and step.
 Terminals stream by default. Redirected text defaults to `--output failures`.
-`--json` emits one event per line and ends with a summary in config order.
+`--json` and `--json=all` emit one event per line and end with a summary in
+config order. `--json=summary` omits job and step events, including output,
+but keeps run starts, cache events, errors and summaries.
 If a slow reader backs up the queue to 1 MiB, Blood drops live output chunks
 and sets `output_dropped` in the summary. Failed jobs retain the last 8 KiB
 of each stream. Avoid printing secrets or putting them in output values.
@@ -632,12 +650,26 @@ no Blood record. With neither record it reports `no_last_run` and exits 2.
 
 ## Compare with Rust
 
+Blood implements 16 of the 21 top-level commands in Rust's `--help`,
+excluding generated help. This counts command names, not full compatibility.
+The remaining commands are `schema list|show`, `agents`, `skills install|update`,
+`mcp` and `sprite status|logs|collect|cancel|destroy`.
+
+For existing commands, the next gaps are `run --ticket` and `--thread-url`
+for history links, `run --sprite`, and command-specific help and version output.
+Blood lacks zstd and multipart cache transfers, CPU and peak memory metrics,
+and cross-branch inheritance of change sync records. Offline validation can
+stop after the first error. Blood also has commands Rust lacks, including
+`migrate`, `completions`, `timings` and `logs`, plus `run --dry-run`.
+
 Use `demo.toml` rather than this repo's CI config. The reporting and remote
 cache checks use loopback servers and synthetic credentials. After building
 the Rust CLI, pass `target/debug/goodflows` to `check_runner.py` or
 `check_detach.py` to run the same cases against Rust, to `check_init.py`
 to compare the generated job plans, to
-`check_inspection.py` to compare `validate` and `list` JSON, or to
+`check_inspection.py` to compare `validate` and `list` JSON,
+`check_config_show.py` to compare merged TOML and sources,
+`check_remote_history.py` to compare history and event feeds, or to
 `check_remote_cache.py` to exchange archives
 in both directions.
 
@@ -645,5 +677,6 @@ Compare `--json` with Rust by parsing each line as a JSON object. The order
 of keys can differ. The prototype restores invocation IDs and ordinary rerun
 hints, but omits requirement-only retry hints and the second
 full-workflow hint for `--require-complete`. Text mode lists partitions
-separately and omits some requirement, log and timing details. Config paths
-do not resolve symlinks. Use Rust for production and enforcement decisions.
+separately and omits some requirement, log and timing details. `config show`
+resolves symlinks, but the runner uses the supplied path. Use Rust for
+production and enforcement decisions.

@@ -161,6 +161,7 @@ priv fn run(args: Vec<str>, worker: str = "") -> u8 needs { std.sys.Stdio, std.s
     usage.push("\n       goodflows history list|stats [--workflow NAME] [--environment NAME] [--outcome passed|failed|cancelled] [--branch NAME] [--commit SHA] [--event NAME] [--graph-sha256 HASH] [--ticket ID] [--thread-url URL] [--scope SCOPE] [--limit 1..200] [--cursor TOKEN] [--config PATH] [--json]")
     usage.push("\n       goodflows history show RUN_ID [--config PATH] [--json]\n       goodflows history logs RUN_ID [--job NAME] [--config PATH] [--json]\n       goodflows logs RUN_ID --log-dir DIR [--workflow NAME] [--job NAME] [--stream stdout|stderr|both] [--tail N] [--json]\n       goodflows policy calibration [--from RFC3339] [--to RFC3339] [--config PATH] [--json]")
     let query = ReadQuery { filters: Map.new() }
+    usage.push("\n       goodflows config show [--sources] [-c PATH] [--base-only|--reject-overrides] [--json]\n       goodflows events [--after CURSOR] [--limit 1..200] [--wait 0..30] [--follow] [-n NUMBER] [-c PATH] [--json]\n       Bare goodflows runs the default workflow. Run options: -c PATH, -p N (0 uses CPU count), --fail-fast, --json=all|summary")
     usage.push("\n       goodflows change new ID --title TITLE | push ID | pull ID [--version N] [--force]\n       goodflows change list|show|status|versions|delete|move|moves|set|tags|specs|validate|verified|archive\n       goodflows features validate|sync [--dir PATH]...\n       goodflows policy get [--effective] [--version N] | set FILE [--previous-version N] [--note TEXT] | history [--limit N] [--cursor TOKEN]")
     usage.push("\n       ${cr_usage()}")
     let cr_args = Vec.new<str>()
@@ -180,7 +181,8 @@ priv fn run(args: Vec<str>, worker: str = "") -> u8 needs { std.sys.Stdio, std.s
     let mode = "layered"
     let profile: Option<str> = .None
     let retry = ""
-    let json = !worker.is_empty() || args.contains("--json") || args.contains("--json=summary")
+    let summary_only = args.contains("--json=summary")
+    let json = !worker.is_empty() || args.contains("--json") || args.contains("--json=all") || summary_only
     if !args.is_empty() && args[0] == "__complete" {
         let suggestions = complete_args(args) ?? return 0
         std.sys.Stdio.write_out(suggestions)?
@@ -196,7 +198,7 @@ priv fn run(args: Vec<str>, worker: str = "") -> u8 needs { std.sys.Stdio, std.s
     if !args.is_empty() && args[0] == "timings" && !args.contains("--help") && !args.contains("-h") {
         let paths = Vec.new<str>()
         for i in 1..args.len() {
-            if args[i] == "--json" { continue }
+            if args[i] == "--json" || args[i] == "--json=all" { continue }
             if args[i].starts_with("-") { return error(json, "usage", usage, "")? }
             paths.push(args[i].clone())
         }
@@ -210,7 +212,7 @@ priv fn run(args: Vec<str>, worker: str = "") -> u8 needs { std.sys.Stdio, std.s
     let action = ""
     let workflow = ""
     let limit: u64 = 0
-    let keep_going = false
+    let fail_fast: Option<bool> = .None
     let output = ""
     let config = ""
     let i: u64 = 0
@@ -229,8 +231,8 @@ priv fn run(args: Vec<str>, worker: str = "") -> u8 needs { std.sys.Stdio, std.s
             else { std.sys.Stdio.write_out("$usage\n")? }
             return 0
         }
-        if arg == "--json" || arg == "--json=summary" { continue }
-        if action.is_empty() && (arg == "cr" || arg == "change" || arg == "features" || arg == "policy") {
+        if arg == "--json" || arg == "--json=summary" || arg == "--json=all" { continue }
+        if action.is_empty() && (arg == "cr" || arg == "change" || arg == "features" || arg == "policy" || arg == "config" || arg == "events") {
             action = arg.clone()
             continue
         }
@@ -239,7 +241,7 @@ priv fn run(args: Vec<str>, worker: str = "") -> u8 needs { std.sys.Stdio, std.s
             action = "read"
             continue
         }
-        let project = action == "cr" || action == "change" || action == "features" || action == "policy"
+        let project = action == "cr" || action == "change" || action == "features" || action == "policy" || action == "config" || action == "events"
         if project && arg != "--config" && arg != "-c" && !arg.starts_with("--config=") && arg != "--base-only" && arg != "--reject-overrides" {
             cr_args.push(arg.clone())
             continue
@@ -255,7 +257,7 @@ priv fn run(args: Vec<str>, worker: str = "") -> u8 needs { std.sys.Stdio, std.s
             continue
         }
         if action.is_empty() && arg == "logs" { query.action = "local_logs"; action = "read"; continue }
-        if action == "read" && arg != "--config" && !arg.starts_with("--config=") && arg != "--base-only" && arg != "--reject-overrides" {
+        if action == "read" && arg != "--config" && arg != "-c" && !arg.starts_with("--config=") && arg != "--base-only" && arg != "--reject-overrides" {
             if !arg.starts_with("-") {
                 if !query.id.is_empty() || !log_id(arg) { return error(json, "usage", "expected a single lowercase run UUID", "")? }
                 query.id = arg.clone()
@@ -289,7 +291,7 @@ priv fn run(args: Vec<str>, worker: str = "") -> u8 needs { std.sys.Stdio, std.s
                 else { return error(json, "usage", init_usage, "")? }
                 continue
             }
-            if option[0] != "--config" { return error(json, "usage", init_usage, "")? }
+            if option[0] != "--config" && arg != "-c" { return error(json, "usage", init_usage, "")? }
         }
         if action.is_empty() && (arg == "status" || arg == "wait" || arg == "cancel") { action = arg.clone(); continue }
         if arg == "--detach" && !detach { detach = true; continue }
@@ -340,7 +342,11 @@ priv fn run(args: Vec<str>, worker: str = "") -> u8 needs { std.sys.Stdio, std.s
         if arg == "--no-require-passed" { selection.diagnostic = true; continue }
         if arg == "--require-complete" { selection.complete = true; continue }
         if arg == "--require-reporting" { selection.reporting = true; continue }
-        if arg == "--no-fail-fast" { keep_going = true; continue }
+        if arg == "--no-fail-fast" || arg == "--fail-fast" {
+            if fail_fast.is_some() { return error(json, "usage", "use only one of --fail-fast and --no-fail-fast", "")? }
+            fail_fast = .Some(arg == "--fail-fast")
+            continue
+        }
         if arg == "--base-only" || arg == "--reject-overrides" {
             if mode != "layered" { return error(json, "usage", usage, "")? }
             mode = if arg == "--base-only" { "base_only" } else { "reject_overrides" }
@@ -386,17 +392,18 @@ priv fn run(args: Vec<str>, worker: str = "") -> u8 needs { std.sys.Stdio, std.s
             }
             continue
         }
-        if arg == "--parallelism" || arg.starts_with("--parallelism=") {
-            let value = if arg == "--parallelism" {
+        if arg == "--parallelism" || arg.starts_with("--parallelism=") || arg == "-p" {
+            if limit != 0 { return error(json, "usage", "parallelism specified twice", "")? }
+            let value = if arg == "--parallelism" || arg == "-p" {
                 if i == args.len() { return error(json, "usage", usage, "")? }
                 i = i + 1
                 args[i - 1].clone()
             } else { arg[14..arg.len()].clone() }
-            limit = std.num.parse_u64(value) ?? 0
-            if limit == 0 { return error(json, "usage", "parallelism must be positive", "")? }
+            limit = std.num.parse_u64(value) ?? return error(json, "usage", "expected a nonnegative integer for parallelism", "")?
+            if limit == 0 { limit = std.os.cpu_count() }
             continue
         }
-        if (arg == "--config" || (project && arg == "-c")) && i < args.len() && config.is_empty() {
+        if (arg == "--config" || arg == "-c") && i < args.len() && config.is_empty() {
             if args[i].is_empty() || args[i].starts_with("--") { return error(json, "usage", "expected a config path", "")? }
             config = args[i].clone()
             i = i + 1
@@ -410,14 +417,15 @@ priv fn run(args: Vec<str>, worker: str = "") -> u8 needs { std.sys.Stdio, std.s
         return error(json, "usage", usage, "")?
     }
     let selecting = !selection.jobs.is_empty() || !selection.cli.is_empty() || selection.retry || selection.complete || selection.diagnostic || selection.reporting || !logs.base.is_empty() || logs.keep != 0
+    if action.is_empty() && !detach && !dry && !selection.retry { action = "run" }
     let planning = action == "list" || action == "validate" || action == "run"
     let offline = action == "list" || action == "validate" || dry
-    let plan_flags = selecting || limit != 0 || keep_going || history.enabled.is_some() || history.runs != 0 || history.bytes != 0
+    let plan_flags = selecting || limit != 0 || fail_fast.is_some() || history.enabled.is_some() || history.runs != 0 || history.bytes != 0
     let run_only = selection.retry || !logs.base.is_empty() || !output.is_empty() || (dry && action != "migrate") || detach
     let control = action == "status" || action == "wait" || action == "cancel"
     if (control && (mode != "layered" || !log_id(workflow))) || (timeout.is_some() && action != "wait") ||
         (all && (action != "list" || !workflow.is_empty())) || (dry && detach) || (!planning && plan_flags) ||
-        (!worker.is_empty() && !detach) || (args.contains("--json=summary") && action == "run" && !detach && !dry) ||
+        (!worker.is_empty() && !detach) ||
         action.is_empty() || (action != "run" && run_only) || (action != "history" && (percent.is_some() || minimum.is_some() || gate)) ||
         (!planning && action != "history" && (profile.is_some() || !history.dir.is_empty())) || (action == "last" && mode != "layered") { return error(json, "usage", usage, "")? }
     if action == "read" {
@@ -486,6 +494,24 @@ priv fn run(args: Vec<str>, worker: str = "") -> u8 needs { std.sys.Stdio, std.s
     if !std.sys.Fs.exists(config)? { return error(json, "missing_config", "cannot read $config", "")? }
     let full = std.path.normalize(std.path.join(std.sys.cwd()?, config))
     let dir = std.path.parent(full) ?? "."
+    if action == "events" {
+        try {
+            project_events(reporting(load_layers(full, mode)?.root, dir)?, cr_args, json)?
+        } catch {
+            Invalid { code, message, .. } => return error(json, code, message, "")?,
+            _ => ?
+        }
+        return 0
+    }
+    if action == "config" {
+        if cr_args != ["show"] && cr_args != ["show", "--sources"] { return error(json, "usage", "expected config show [--sources]", "")? }
+        let text = try { config_show(full, mode, cr_args.len() == 2, json)? } catch {
+            Invalid { code, message, problems } => return error(json, code, message, "", problems)?,
+        }
+        std.sys.Stdio.write_out(text)?
+        if !text.ends_with("\n") { std.sys.Stdio.write_out("\n")? }
+        return 0
+    }
     if action == "change" || action == "features" || action == "policy" {
         let (text, code) = try {
             let remote = reporting(load_layers(full, mode)?.root, dir)?
@@ -569,10 +595,10 @@ priv fn run(args: Vec<str>, worker: str = "") -> u8 needs { std.sys.Stdio, std.s
             if !aggregate && workflow.is_empty() { workflow = "default" }
             if aggregate && action == "validate" && profile.is_none() && layers.root.get("environments") is .Some(.Table(entries)) {
                 for entry in entries {
-                    let _ = project(layers, mode, dir, workflow, limit, keep_going, .Some(entry.key.clone()), selection, history, true)?
+                    let _ = project(layers, mode, dir, workflow, limit, fail_fast, .Some(entry.key.clone()), selection, history, true)?
                 }
             }
-            project(layers, mode, dir, workflow, limit, keep_going, profile, selection, history, offline)?
+            project(layers, mode, dir, workflow, limit, fail_fast, profile, selection, history, offline)?
         } catch {
             Invalid { code, message, problems } => return error(json, code, message, "", problems)?,
         }
@@ -592,7 +618,7 @@ priv fn run(args: Vec<str>, worker: str = "") -> u8 needs { std.sys.Stdio, std.s
         }
         if !worker.is_empty() && (std.path.parent(worker) ?? "") != group { return error(json, "usage", usage, "")? }
         let stream = output == "stream" || (output.is_empty() && std.sys.Stdio.is_tty(1))
-        return execute(plan, workflow, saved, json, stream, logs, worker)?
+        return execute(plan, workflow, saved, json, summary_only, stream, logs, worker)?
     }
     let rust = !std.sys.Fs.exists(saved)?
     let path = if rust { std.path.join(dir, ".goodflows/last/$name.json") } else { saved.clone() }

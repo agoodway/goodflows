@@ -1,0 +1,79 @@
+namespace goodflows
+
+priv fn project_events(remote: Reporting, args: Vec<str>, json: bool) needs { std.sys.Process, std.sys.Signals, std.sys.Clock, std.sys.Stdio, std.os.Libc } fails { Invalid, std.sys.IoError } {
+    let usage = Invalid { code: "usage", message: "expected events [--after CURSOR] [--wait 0..30] [--limit 1..200] [--follow] [-n NUMBER]" }
+    let flags = Map.new<str, u64>()
+    let follow = false
+    let i = 0u64
+    while i < args.len() {
+        let arg = args[i]
+        i += 1
+        if arg == "--follow" && !follow { follow = true; continue }
+        let pair = std.text.splitn(arg, "=", 2)
+        let key = match pair[0] {
+            "--after" => "after", "--limit" => "limit", "--wait" => "wait",
+            "-n" | "--number" => "change_request", _ => fail usage,
+        }
+        if flags.contains(key) { fail usage }
+        let value = if pair.len() == 2 { pair[1].clone() } else {
+            if i == args.len() { fail usage }
+            i += 1
+            args[i-1].clone()
+        }
+        let n = std.num.parse_u64(value) ?? fail usage
+        if (key == "limit" && (n == 0 || n > 200)) || (key == "wait" && n > 30) || (key == "change_request" && n == 0) { fail usage }
+        flags.insert(key, n)
+    }
+    if follow && !flags.contains("wait") { flags.insert("wait", 30) }
+    let filter = flags.get("change_request") ?? 0
+    loop {
+        let path = "events"
+        let sep = "?"
+        for key in ["after", "limit", "wait", "change_request"] {
+            let n = flags.get(key) ?? continue
+            path.push("$sep$key=$n")
+            sep = "&"
+        }
+        let reply = project_request(remote, path)?
+        let page = std.json.object()
+        let text = ""
+        let skipped = reply.status == "410"
+        let next = reply.body.get(if skipped { "latest_cursor" } else { "next_cursor" }) ?? .Null
+        let events = if skipped {
+            let latest = next.as_u64() ?? fail Invalid { code: "runtime", message: "events: expired cursor without latest_cursor" }
+            let previous = if (try flags.get("after")) is .Ok(n) { "$n" } else { "(none)" }
+            let reason = "events after cursor $previous were deleted by retention"
+            if !follow { fail Invalid { code: "runtime", message: "events failed: the $reason; resync from current state, then read with --after $latest (latest_cursor)" } }
+            let note = "$reason and skipped; resync from current state; continuing after $latest"
+            page.push("skipped", .Bool(true))
+            page.push("note", .Str(note.clone()))
+            text.push("Note: $note\n")
+            std.json.Value.List(std.buf.new<std.json.Value>())
+        } else { cr_array(reply.body, "data") ?? fail Invalid { code: "runtime", message: "events: expected a list of events" } }
+        for j in 0..events.len() {
+            let row = events.at(j) ?? fail cr_bad()
+            let number = row.get("number") ?? .Null
+            if filter != 0 && number.as_u64() != .Some(filter) {
+                fail Invalid { code: "runtime", message: "events failed: the server does not support the change request filter for --number $filter" }
+            }
+            if !json {
+                let label = if number.is_null() { "-" } else { "#${cr_value(number)}" }
+                let data = std.text.escape_term_hazards(std.json.encode(row.get("data") ?? .Null))
+                text.push("${cr_text(row, "inserted_at")?}  ${cr_text(row, "type")?}  $label  $data\n")
+            }
+        }
+        if !follow || skipped || events.len() > 0 {
+            if json {
+                page.push("type", .Str("project_events"))
+                page.push("schema_version", as_value(1u64))
+                page.push("events", events)
+                page.push("next_cursor", next)
+                text = "${std.json.encode(page.finish())}\n"
+            } else if !next.is_null() { text.push("next cursor: ${cr_value(next)}\n") }
+            std.sys.Stdio.write_out_no_sigpipe(text)?
+        }
+        if !follow { return }
+        if next.as_u64() is .Some(cursor) { flags.insert("after", cursor) }
+        else if !next.is_null() || events.len() > 0 { fail Invalid { code: "runtime", message: "events: missing or invalid next cursor" } }
+    }
+}

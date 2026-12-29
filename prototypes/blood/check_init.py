@@ -85,7 +85,7 @@ with TemporaryDirectory() as tmp:
     answers = '\nunknown\ngeneric\n' + 'x' * 65 + f'\nci\n0\n-1\nbad\n3\n{command}\nYeS\n'
     result = terminal(answers, '--interactive', '--json')
     assert 'rust, go' in result.stderr and result.stderr.count('Template (') == 3
-    assert result.stderr.count('Workflow name') == 2 and result.stderr.count('Parallelism') == 4
+    assert result.stderr.count('Workflow name') == 2 and result.stderr.count('Parallelism [') == 4
     assert result.stderr.count('Overwrite') == 1 and config.read_text() in result.stderr
     assert json.loads(result.stdout) == dict(type='config_written', schema_version=1,
                                              path=config.name, template='generic')

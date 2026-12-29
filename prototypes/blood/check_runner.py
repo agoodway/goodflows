@@ -14,6 +14,34 @@ import time
 binary = Path(sys.argv[1]).resolve() if len(sys.argv) > 1 else Path(__file__).with_name('goodflows').resolve()
 
 
+with TemporaryDirectory() as tmp:
+    config = Path(tmp, 'custom.toml')
+    config.write_text('''[settings]
+parallelism=1
+fail_fast=false
+[[jobs]]
+name='first'
+command='echo hello; exit 1'
+[[jobs]]
+name='second'
+command='true'
+''')
+
+    def invoke(*flags):
+        result = subprocess.run([binary, *flags, '-c', config], cwd=tmp, text=True, capture_output=True, timeout=5)
+        assert result.returncode == 1, result
+        return list(map(json.loads, result.stdout.splitlines()))
+
+    start, summary = invoke('--json=summary')
+    assert start['type'] == 'run_started' and summary['results'][1]['status'] == 'passed'
+    start, summary = invoke('run', '--json=summary', '--fail-fast')
+    assert summary['results'][1]['status'] == 'skipped'
+    events = invoke('run', '-p', '0', '--json=all')
+    assert 'job_output' in [e['type'] for e in events]
+    config.write_text(config.read_text().replace('parallelism=1', 'parallelism=0'))
+    assert invoke('--json=summary')[0]['parallelism'] == events[0]['parallelism'] > 0
+
+
 def check(jobs, expected, *args, code=0, interrupt=None):
     with TemporaryDirectory() as tmp:
         root = Path(tmp)

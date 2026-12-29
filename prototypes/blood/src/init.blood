@@ -59,7 +59,7 @@ priv fn init_options(template: str, workflow: str, interactive: bool) -> Option<
         }
     }
     loop {
-        let value = init_answer("Parallelism [4]: ")? ?? return .None
+        let value = init_answer("Parallelism [available CPU count]: ")? ?? return .None
         if value.is_empty() { break }
         options.parallelism = std.num.parse_i64(value) ?? 0
         if options.parallelism > 0 { break }
@@ -104,7 +104,7 @@ priv fn generate_config(options: InitOptions, workdir: str) -> str needs { std.s
     let template = options.template.clone()
     let workflow = options.workflow.clone()
     let table = if workflow.is_empty() { "jobs" } else { "workflows.${std.json.encode(workflow)}.jobs" }
-    let text = "# goodflows.toml — $template project checks\n# Commands run relative to this file's settings.workdir.\n# Set parallelism to match the machine size. Blood defaults to 4.\n\n[settings]\nworkdir = ${std.json.encode(workdir)}\n"
+    let text = "# goodflows.toml — $template project checks\n# Commands run relative to this file's settings.workdir.\n# Parallelism defaults to the available CPU count.\n\n[settings]\nworkdir = ${std.json.encode(workdir)}\n"
     if options.parallelism > 0 { text.push("parallelism = ${options.parallelism}\n") }
     let config = Template { text, table }
     match template {

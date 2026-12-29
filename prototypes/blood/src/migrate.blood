@@ -26,18 +26,18 @@ priv fn publish_migration(files: Vec<MigrationFile>, count: u64) needs { std.sys
 }
 
 // Check both the CI and local plans. Planner diagnostics can include private values.
-priv fn check_migration(root: toml.Value, dir: str) needs { std.sys.Fs, std.sys.Env } fails { Invalid } {
+priv fn check_migration(root: toml.Value, dir: str) needs { std.sys.Fs, std.sys.Env, std.os.Libc } fails { Invalid } {
     let layers = Layers { root: root.clone(), states: .Null }
     let profiles: Vec<Option<str>> = [.None]
     if root.get("environments") is .Some(.Table(entries)) {
         for entry in entries { profiles.push(.Some(entry.key.clone())) }
     }
     for profile in profiles {
-        let _ = project(layers, "layered", dir, "", 0, false, profile, Selection {}, HistoryOptions {}, true) ?? fail Invalid { message: "invalid configuration after merging .goodflows.toml and overrides" }
+        let _ = project(layers, "layered", dir, "", 0, .None, profile, Selection {}, HistoryOptions {}, true) ?? fail Invalid { message: "invalid configuration after merging .goodflows.toml and overrides" }
     }
 }
 
-priv fn migrate(dry: bool, json: bool) -> str needs { std.sys.Fs, std.sys.FsSys, std.sys.Env } fails { Invalid } {
+priv fn migrate(dry: bool, json: bool) -> str needs { std.sys.Fs, std.sys.FsSys, std.sys.Env, std.os.Libc } fails { Invalid } {
     let files = Vec.new<MigrationFile>()
     let root = toml.Value.Table([])
     let dir = std.sys.cwd() ?? fail Invalid { message: "cannot determine current directory" }
