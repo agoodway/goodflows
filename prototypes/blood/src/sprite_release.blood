@@ -47,7 +47,7 @@ priv fn release_runner(root: str, arch: str, stage: str, signal_fd: i32) -> Spri
         }
     }
     let asset = "goodflows-$name-unknown-linux-gnu.tar.gz"
-    let budget = CacheBudget { start: std.sys.Clock.now(), seconds: 300, signal_fd, worker: "" }
+    let budget = CacheBudget { start: std.sys.Clock.now(), seconds: 300, signal_fd }
     let gzip = runner_fetch(asset, 67108864, budget)?
     let checksum = runner_fetch("$asset.sha256", 4096, budget)?.to_str() ?? ""
     if checksum.trim() != "${std.enc.hex_32(std.crypto.sha256(gzip.view_of()))}  $asset" { fail host_refused("$asset does not match its published checksum") }

@@ -104,7 +104,7 @@ priv fn put_evidence(folder: str, files: std.json.Value, stored: std.json.Value)
         if written.is_err() { fail failed }
         let watcher = std.sys.Signals.open([.Int, .Term]) ?? fail failed
         let signal_fd = if std.sys.Signals.poll_fd(watcher) is .Some(signal) { signal.raw_fd() } else { -1i32 }
-        let budget = CacheBudget { start: std.sys.Clock.now(), seconds: 600, signal_fd, worker: "" }
+        let budget = CacheBudget { start: std.sys.Clock.now(), seconds: 600, signal_fd }
         let result = try http_request(config, file, 1048576, budget)
         let interrupted = (std.sys.Signals.try_recv(watcher) ?? .None).is_some()
         watcher.close() ?? fail failed

@@ -93,7 +93,7 @@ priv fn agent_workdir(run: str, header: std.json.Value) -> str needs { std.sys.F
     (selected.get_table("settings") ?? toml.Value.Table([])).get_str("workdir") ?? fail Invalid { message: "missing Sprite workdir" }
 }
 
-priv fn agent_workflow(run: str) -> u8 needs { std.sys.Stdio, std.sys.Process, std.sys.Clock, std.sys.Signals, std.sys.Env, std.sys.Fs, std.sys.Random, std.os.Libc } fails { Invalid, std.sys.IoError } {
+priv fn agent_workflow(run: str) -> u8 needs { std.tasks.Tasks, std.sys.Stdio, std.sys.Process, std.sys.Clock, std.sys.Signals, std.sys.Env, std.sys.Fs, std.sys.Random, std.os.Libc } fails { Invalid, std.sys.IoError } {
     let bad = Invalid { message: "invalid Sprite workflow request" }
     let bytes = std.sys.Fs.read_regular_bounded_nofollow("$run/header.json", 268435456)?
     let header = std.json.decode_bytes<std.json.Value>(bytes) ?? fail bad

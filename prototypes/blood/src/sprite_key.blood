@@ -31,7 +31,7 @@ priv fn sprite_key_request(remote: Reporting, id: str, body: str) -> HttpReply n
     } else {
         config.push("url = \"$url/$id\"\nrequest = DELETE\n")
     }
-    let budget = CacheBudget { start: std.sys.Clock.now(), seconds: 30, signal_fd: -1, worker: "" }
+    let budget = CacheBudget { start: std.sys.Clock.now(), seconds: 30, signal_fd: -1 }
     http_request(config, "", 1048576, budget)?
 }
 

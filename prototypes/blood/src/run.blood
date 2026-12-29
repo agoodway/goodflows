@@ -24,6 +24,7 @@ priv struct Scope {
     log_dir: str,
     workflow: str, id: str, invocation: Option<Invocation>, caller: Option<(u64, u64)>,
     lineage: Vec<u64>, states: Vec<Instance>, remaining: u64, start: u64, started_at: str,
+    ended: u64 = 0, exit: u8 = 0,
     slots: u64 = 0, peak: u64 = 0, limit: u64, fail_fast: bool, failed: bool = false, stopped: bool = false,
 }
 
@@ -74,7 +75,8 @@ priv fn activate(mut scopes: Vec<Scope>, plan: Plan, workflow: str, caller: Opti
     }
 }
 
-priv fn summarize(scope: Scope, project: Project, root_id: str, code: u8, dropped: bool) -> Summary needs { std.sys.Clock } {
+priv fn summarize(scope: Scope, project: Project, root_id: str, dropped: bool) -> Summary {
+    let code = scope.exit
     let interrupted = code >= 128
     let failed = for state in scope.states { if state.result.status == "failed" || state.result.status == "timed_out" { break true } } else { false }
     let outcome = if interrupted && !failed { "cancelled" } else if code == 0 { "passed" } else { "failed" }
@@ -94,7 +96,7 @@ priv fn summarize(scope: Scope, project: Project, root_id: str, code: u8, droppe
     execution.push("config_layers", project.layers)
     execution.push("scope", .Str(project.scope.clone()))
     event.insert("execution", execution.finish())
-    event.insert("duration_ms", std.json.Value.from_u64((std.sys.Clock.now() - scope.start) / 1000000))
+    event.insert("duration_ms", std.json.Value.from_u64((scope.ended - scope.start) / 1000000))
     event.insert("parallelism", std.json.Value.from_u64(scope.limit))
     event.insert("max_in_flight", std.json.Value.from_u64(scope.peak))
     if dropped { event.insert("output_dropped", .Bool(true)) }
@@ -109,7 +111,7 @@ priv fn summarize(scope: Scope, project: Project, root_id: str, code: u8, droppe
     Summary { workflow: scope.workflow.clone(), environment: project.profile.clone(), invocation: scope.invocation.clone(), interrupted, event }
 }
 
-priv fn execute(mut project: Project, workflow: str, path: str, json: bool, summary_only: bool, stream: bool, logs: LogOptions, worker: str) -> u8 needs { std.sys.Stdio, std.sys.Process, std.sys.Clock, std.sys.Signals, std.sys.Env, std.sys.Fs, std.sys.Random, std.os.Libc } fails { std.sys.IoError } {
+priv fn execute(mut project: Project, workflow: str, path: str, json: bool, summary_only: bool, stream: bool, logs: LogOptions, worker: str) -> u8 needs { std.tasks.Tasks, std.sys.Stdio, std.sys.Process, std.sys.Clock, std.sys.Signals, std.sys.Env, std.sys.Fs, std.sys.Random, std.os.Libc } fails { std.sys.IoError } {
     let masks = Vec.new<str>()
     let public_ci = Vec.new<str>()
     let forwarded: Option<RemoteCache> = .None

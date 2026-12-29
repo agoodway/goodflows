@@ -40,6 +40,7 @@ python3 prototypes/blood/check_features_policy.py
 python3 prototypes/blood/check_reporting.py
 python3 prototypes/blood/check_local_cache.py
 python3 prototypes/blood/check_remote_cache.py
+python3 prototypes/blood/check_cache_workers.py
 ```
 
 The [repo layer](demo.repo.toml) adds `ci` to the [base file](demo.toml).
@@ -376,8 +377,8 @@ run has replaced `last`. Without a timeout it waits indefinitely. A timeout
 prints progress and returns 75. Stopping `wait` leaves the worker running.
 
 `goodflows cancel "$id"` asks the worker to stop running process groups and
-cancel queued jobs. The scheduler and cache transfers check a request file
-instead of signalling a stored PID. Secret lookup and final report delivery
+cancel queued jobs. The scheduler checks a request file and cancels cache
+workers instead of signalling a stored PID. Secret lookup and final report delivery
 can delay the response. After 30 seconds `cancel` returns 75 if the worker
 is still busy. Otherwise it returns 0 and reports the result. A cancelled
 run returns 143 from `wait`. Cancelling a finished run leaves it unchanged.
@@ -661,6 +662,15 @@ can restore an older entry unless `fallback = false`. File patterns support
 one `*` in the filename and an optional `**/` before it.
 
 Blood saves after a pass, or also after a failure with `save = "always"`.
+Jobs release their slots before saving. Blood waits until all commands in
+the root and called workflows finish so snapshots include dependent jobs'
+changes. The final summaries include the save results.
+
+Up to four independent cache operations can run at once. Blood serializes
+overlapping paths and caches that share a name in a workdir. A restore holds
+its job slot without using the command timeout. Other jobs can run and stream
+output while it waits.
+
 Set `[cache] write = false` for read-only use or `local = false` to disable
 the store. A cache error warns without failing the job. Cache operations
 check their own `timeout_secs` (default 300) and cancellation between chunks.
@@ -703,7 +713,7 @@ has its own keys. If the server rejects zstd, Blood warns and skips further
 remote saves for that run.
 
 For compressed archives of at least 64 MiB, Blood requests 16 MiB parts,
-with up to eight transfers at once and three attempts per part. It checks
+with up to eight transfers per archive at once and three attempts per part. It checks
 signed lengths and MD5s before uploading and checks each download range.
 If the server rejects `parts`, Blood retries the reservation once for a
 single upload. A store that ignores the first range can send the whole file.
@@ -711,7 +721,7 @@ single upload. A store that ignores the first range can send the whole file.
 Blood checks the size, SHA-256 digest and archive contents before restoring
 directories. It streams files in 1 MiB chunks and limits compressed archives
 to 5,000,000,000 bytes. Leave disk space for the expanded tree and up to eight
-upload parts. Transfers still block the scheduler. Tar names must fit in 100
+upload parts per active archive. Tar names must fit in 100
 bytes, including `workdir/`, and each file must be smaller than 8 GiB. Blood
 requires explicit directories and rejects links.
 

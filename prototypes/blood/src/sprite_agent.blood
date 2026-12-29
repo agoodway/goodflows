@@ -168,7 +168,7 @@ priv fn agent_submit(root: str, header: std.json.Value, private: str, lock: std.
     agent_reply("accepted", "run_id", .Str(id))?
 }
 
-priv fn sprite_dispatch(args: Vec<str>) -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Signals, std.sys.Env, std.sys.Random, std.sys.Net, std.sys.Unix, std.os.Libc } fails { Invalid, std.sys.IoError } {
+priv fn sprite_dispatch(args: Vec<str>) -> u8 needs { std.tasks.Tasks, std.sys.Stdio, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Signals, std.sys.Env, std.sys.Random, std.sys.Net, std.sys.Unix, std.os.Libc } fails { Invalid, std.sys.IoError } {
     let op = args[1]
     let bad = Invalid { message: "invalid Sprite agent arguments" }
     if !(std.os.target() is .Linux) { fail bad }

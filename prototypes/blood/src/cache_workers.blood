@@ -1,0 +1,126 @@
+namespace goodflows
+
+@derive(Copy, std.Eq)
+priv struct CacheId { scope: u64, job: u64, index: u64 }
+priv struct CacheHost { base: str, cpu: str }
+
+priv struct Transfers { restores: Vec<CacheId> = [], saves: Vec<CacheId> = [], active: Vec<CacheId> = [] }
+
+priv fn reads_cache(dir: str, files: Vec<str>, target: str) -> bool {
+    for file in files {
+        let prefix = "$dir/$file"
+        if (try std.text.split_once(prefix, "**/")) is .Ok(parts) && target.starts_with(parts.before) { return true }
+        if prefix.starts_with("$target/") || prefix == target { return true }
+    }
+    false
+}
+
+priv fn cache_conflict(plan: Plan, cache: Cache, active: Vec<CacheId>, scopes: Vec<Scope>, project: Project) -> bool {
+    for id in active {
+        let .Some(other) = project.plans.get_view(scopes[id.scope].workflow) else { continue }
+        let running = other.jobs[id.job].caches[id.index]
+        if plan.dir == other.dir && cache.name == running.name { return true }
+        for path in cache.paths {
+            let a = "${plan.dir}/$path"
+            if reads_cache(other.dir, running.files, a) { return true }
+            for target in running.paths {
+                let b = "${other.dir}/$target"
+                if reads_cache(plan.dir, cache.files, b) { return true }
+                if a == b || a.starts_with("$b/") || b.starts_with("$a/") { return true }
+            }
+        }
+    }
+    false
+}
+
+priv fn dispatch_cache(mut queue: Vec<CacheId>, mut active: Vec<CacheId>, save: bool, project: Project, scopes: Vec<Scope>, base: Map<str, str>, live: Live, requests: std.sync.Channel<CacheWork>) {
+    let pos = 0u64
+    // A later restore must not overtake a queued writer of its key files.
+    let earlier = active.clone()
+    while pos < queue.len() && active.len() < 4 {
+        let id = queue[pos]
+        let owner = scopes[id.scope]
+        let .Some(plan) = project.plans.get_view(owner.workflow) else { break }
+        let job = plan.jobs[id.job]
+        let cache = job.caches[id.index]
+        let blocked = cache_conflict(plan, cache, earlier, scopes, project)
+        earlier.push(id)
+        if blocked { pos += 1; continue }
+        let state = owner.states[id.job]
+        let work = CacheWork { id, workflow: owner.workflow.clone(), remote: live.cache.clone(), save }
+        if save {
+            work.entry = state.entries[id.index].clone()
+            let status = state.result.status
+            if status != "passed" && !(status == "failed" && cache.always) { work.skipped = "not_passed" }
+            else if work.entry.is_none() { work.skipped = "error" }
+        } else if plan.local || !live.cache.disabled {
+            let env = environment(job, 0, base)
+            try {
+                work.values = cache_inputs(cache.values, env, state)?
+                work.unique = cache_inputs(cache.unique, env, state)?
+            } catch { Invalid { message, .. } => { work.warning = message.clone() } }
+        }
+        if requests.try_send(move work) is .Err(_) { break }
+        active.push(id)
+        let _ = queue.remove(pos) ?? break
+    }
+}
+
+priv struct CacheWork {
+    id: CacheId, workflow: str, remote: RemoteCache, save: bool,
+    entry: Option<CacheEntry> = .None, values: str = "", unique: str = "",
+    warning: str = "", skipped: str = "", saved: Vec<str> = [], bytes: u64 = 0, start: u64 = 0,
+}
+
+priv fn cache_worker(project: Project, host: CacheHost, requests: std.sync.Channel<CacheWork>, replies: std.sync.Channel<CacheWork>) needs { std.sys.Fs, std.sys.Clock, std.sys.Process, std.os.Libc } {
+    loop {
+        let work = requests.recv() ?? break
+        let id = work.id
+        work.start = std.sys.Clock.now()
+        if project.plans.get_view(work.workflow) is .Some(plan) {
+            let cache = plan.jobs[id.job].caches[id.index]
+            let budget = CacheBudget { start: work.start, seconds: cache.timeout, signal_fd: -1 }
+            try {
+                check_budget(budget)?
+                if work.save {
+                    if work.entry is .Some(entry) && work.skipped.is_empty() {
+                        work.skipped = save_cache(plan, cache, entry, mut work.remote, budget, mut work.bytes, mut work.saved)?
+                    }
+                } else if work.warning.is_empty() && (plan.local || !work.remote.disabled) {
+                    let entry = restore_cache(plan, cache.name, cache.paths, cache.files, work.values, work.unique, cache.fallback, budget, mut work.remote, host)?
+                    work.warning = entry.warning.clone()
+                    work.bytes = entry.bytes
+                    work.entry = .Some(move entry)
+                }
+            } catch {
+                Invalid { message, .. } => { work.warning = message.clone(); work.skipped = "error" },
+            }
+        }
+        let _ = replies.send(move work)
+    }
+}
+
+priv fn schedule(project: Project, workflow: str, watcher: std.sys.SignalWatcher, mut live: Live) -> Record needs { std.tasks.Tasks, std.sys.Clock, std.sys.Signals, std.sys.Process, std.sys.Env, std.sys.Fs, std.sys.Stdio, std.sys.Random, std.os.Libc } {
+    let requests = std.sync.Channel.new<CacheWork>(4)
+    let replies = std.sync.Channel.new<CacheWork>(4)
+    let base = std.sys.Env.var("XDG_CACHE_HOME") ?? ""
+    if base.is_empty() && std.sys.Env.var("HOME") is .Some(home) { base = "$home/.cache" }
+    let cpu = match std.os.host_arch() { .Some(.X86_64) => "x86_64", .Some(_) => "aarch64", .None => "" }
+    let host = CacheHost { base, cpu }
+    let record = scope {
+        let first = fork { cache_worker(project, host, requests, replies) }
+        let second = fork { cache_worker(project, host, requests, replies) }
+        let third = fork { cache_worker(project, host, requests, replies) }
+        let fourth = fork { cache_worker(project, host, requests, replies) }
+        let result = schedule_jobs(project, workflow, watcher, mut live, requests, replies, std.tasks.scope_token())
+        requests.close()
+        std.tasks.Task.join_ok(move first)
+        std.tasks.Task.join_ok(move second)
+        std.tasks.Task.join_ok(move third)
+        std.tasks.Task.join_ok(move fourth)
+        result
+    }
+    std.sync.Channel.release(move requests)
+    std.sync.Channel.release(move replies)
+    record
+}

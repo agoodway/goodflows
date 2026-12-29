@@ -107,7 +107,7 @@ priv fn start_detached(args: Vec<str>, group: str, config: str, workflow: str, p
     0
 }
 
-priv fn detached_worker(args: Vec<str>) -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sys.FsSys, std.sys.Process, std.sys.Clock, std.sys.Signals, std.sys.Env, std.sys.Random, std.os.Libc } fails { std.sys.IoError } {
+priv fn detached_worker(args: Vec<str>) -> u8 needs { std.tasks.Tasks, std.sys.Stdio, std.sys.Fs, std.sys.FsSys, std.sys.Process, std.sys.Clock, std.sys.Signals, std.sys.Env, std.sys.Random, std.os.Libc } fails { std.sys.IoError } {
     let dir = args[1]
     let id = std.path.file_name(dir) ?? return 2
     if (try run_info(dir, id)).is_err() { return 2 }

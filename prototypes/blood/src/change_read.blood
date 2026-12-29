@@ -51,7 +51,7 @@ priv fn change_download(remote: Reporting, id: str, version: u64, artifact: std.
     let watcher = std.sys.Signals.open([.Int, .Term]) ?? fail bad
     defer { let _ = try watcher.close() }
     let fd = if std.sys.Signals.poll_fd(watcher) is .Some(signal) { signal.raw_fd() } else { -1i32 }
-    let budget = CacheBudget { start: std.sys.Clock.now(), seconds: 600, signal_fd: fd, worker: "" }
+    let budget = CacheBudget { start: std.sys.Clock.now(), seconds: 600, signal_fd: fd }
     let link = http_request(config, "", 65536, budget) ?? fail bad
     if !link.status.starts_with("3") { fail bad }
     let request = object_config(link.body.to_str() ?? fail bad) ?? fail bad

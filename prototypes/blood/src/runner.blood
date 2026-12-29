@@ -93,7 +93,7 @@ priv fn poll_job(mut task: Running, mut state: Instance, job: Job, mut live: Liv
     true
 }
 
-priv fn advance(index: u64, mut state: Instance, job: Job, plan: Plan, base: Map<str, str>, mut live: Live, mut active: Vec<Running>, signal_fd: i32) needs { std.sys.Clock, std.sys.Process, std.sys.Fs, std.sys.Env, std.os.Libc } {
+priv fn advance(index: u64, mut state: Instance, job: Job, plan: Plan, base: Map<str, str>, mut live: Live, mut active: Vec<Running>, mut restores: Vec<CacheId>) needs { std.sys.Clock, std.sys.Process, std.sys.Fs, std.sys.Env, std.os.Libc } {
     let pos = if state.position < job.units.len() { state.position } else { 0 }
     let env = environment(job, pos, base)
     let next = try next_script(mut state, job, mut live, env)
@@ -106,10 +106,13 @@ priv fn advance(index: u64, mut state: Instance, job: Job, plan: Plan, base: Map
     }
     if next is .Ok(script) {
         if pos == 0 && state.result.status == "ready" && (!state.checking || state.position == 1) && !job.caches.is_empty() && state.entries.is_empty() {
-            let before = std.sys.Clock.now()
-            restore_all(mut state, job, plan, env, mut live, signal_fd)
-            state.start += std.sys.Clock.now() - before
-            // Return to the signal check before launching the first command.
+            state.launched = std.sys.Clock.now()
+            state.result.status = "restoring"
+            for i in 0..job.caches.len() {
+                state.entries.push(.None)
+                state.result.caches.push(CacheReport { name: job.caches[i].name.clone() })
+                restores.push(CacheId { scope: live.scope, job: index, index: i })
+            }
             return
         }
         let .Some(command) = script else { return }
@@ -142,7 +145,7 @@ priv fn mark_failed(mut scopes: Vec<Scope>, s: u64) {
     for owner in lineage { scopes[owner].failed = true }
 }
 
-priv fn schedule(project: Project, workflow: str, watcher: std.sys.SignalWatcher, mut live: Live) -> Record needs { std.sys.Clock, std.sys.Signals, std.sys.Process, std.sys.Env, std.sys.Fs, std.sys.Stdio, std.sys.Random, std.os.Libc } {
+priv fn schedule_jobs(project: Project, workflow: str, watcher: std.sys.SignalWatcher, mut live: Live, requests: std.sync.Channel<CacheWork>, replies: std.sync.Channel<CacheWork>, stop: std.tasks.CancelToken) -> Record needs { std.tasks.Tasks, std.sys.Clock, std.sys.Signals, std.sys.Process, std.sys.Env, std.sys.Fs, std.sys.Stdio, std.sys.Random, std.os.Libc } {
     let base = Map.new<str, str>()
     for pair in std.sys.Env.vars() {
         if !project.sprite_id.is_empty() && pair.0 == "GOODFLOWS_SPRITE_STATE_DIR" { base.insert(pair.0.clone(), pair.1.clone()) }
@@ -150,9 +153,9 @@ priv fn schedule(project: Project, workflow: str, watcher: std.sys.SignalWatcher
     }
     if project.profile is .Some(name) { base.insert("GOODFLOWS_ENVIRONMENT", name.clone()) }
     let active = Vec.new<Running>()
-    let signal_fd = if std.sys.Signals.poll_fd(watcher) is .Some(fd) { fd.raw_fd() } else { -1i32 }
+    let transfers = Transfers {}
     let scopes = Vec.new<Scope>()
-    let summaries = Vec.new<Summary>()
+    let finished = Vec.new<(u64, std.json.Value)>()
     if project.plans.get_view(workflow) is .Some(root) { activate(mut scopes, root, workflow, .None, mut live) }
     let signal: u8 = 0
     let pause: u64 = 0
@@ -167,7 +170,8 @@ priv fn schedule(project: Project, workflow: str, watcher: std.sys.SignalWatcher
             if cancel_requested(live.worker) { signal = 143 }
             check_cancel = std.sys.Clock.now() + 20000000
         }
-        if scopes[0].remaining == 0 {
+        if scopes[0].remaining == 0 && (signal != 0 || (transfers.saves.is_empty() && transfers.active.is_empty())) {
+            if signal != 0 { stop.cancel() }
             for task in move active { task.child.abort(); task.file.remove() }
             break
         }
@@ -180,6 +184,19 @@ priv fn schedule(project: Project, workflow: str, watcher: std.sys.SignalWatcher
             requested = false
         }
         let busy = false
+        if signal != 0 { stop.cancel() }
+        while signal == 0 && replies.try_recv() is .Ok(work) {
+            let id = work.id
+            for k in 0..transfers.active.len() {
+                if transfers.active[k] == id { let _ = transfers.active.remove(k) ?? break; break }
+            }
+            select_scope(mut live, scopes, id.scope)
+            if project.plans.get_view(work.workflow) is .Some(plan) {
+                complete_cache(mut scopes[id.scope].states[id.job], plan.jobs[id.job], work, mut live)
+                if work.save { scopes[id.scope].ended = std.sys.Clock.now() }
+            }
+            busy = true
+        }
         let running = Vec.new<Running>()
         for task in move active {
             let i = task.index
@@ -208,9 +225,9 @@ priv fn schedule(project: Project, workflow: str, watcher: std.sys.SignalWatcher
             for i in 0..plan.jobs.len() {
                 if i == 0 || plan.jobs[i].name != plan.jobs[i-1].name { number += 1 }
                 let status = scopes[s].states[i].result.status.clone()
-                if scopes[s].states[i].done || status == "running" || status == "calling" { continue }
+                if scopes[s].states[i].done || status == "running" || status == "calling" || (status == "restoring" && signal == 0) { continue }
                 let job = plan.jobs[i]
-                if signal != 0 && (status == "pending" || status == "ready") {
+                if signal != 0 && (status == "pending" || status == "ready" || status == "restoring") {
                     scopes[s].states[i].result.status = "cancelled"
                     scopes[s].states[i].result.error = .Some("cancelled by signal")
                 } else if status == "pending" || (status == "ready" && job.target.is_some()) {
@@ -278,9 +295,9 @@ priv fn schedule(project: Project, workflow: str, watcher: std.sys.SignalWatcher
                     if job.timeout > 0 && (std.sys.Clock.now() - scopes[s].states[i].start) / 1000000000 >= job.timeout {
                         scopes[s].states[i].result.status = "timed_out"
                         scopes[s].states[i].result.error = .Some("timed out after ${job.timeout}s")
-                    } else { advance(i, mut scopes[s].states[i], job, plan, base, mut live, mut active, signal_fd) }
+                    } else { advance(i, mut scopes[s].states[i], job, plan, base, mut live, mut active, mut transfers.restores) }
                     busy = true
-                    if scopes[s].states[i].result.status == "ready" || scopes[s].states[i].result.status == "running" { continue }
+                    if scopes[s].states[i].result.status == "ready" || scopes[s].states[i].result.status == "running" || scopes[s].states[i].result.status == "restoring" { continue }
                 }
                 if scopes[s].states[i].slot {
                     for owner in lineage { scopes[owner].slots -= 1 }
@@ -306,12 +323,8 @@ priv fn schedule(project: Project, workflow: str, watcher: std.sys.SignalWatcher
                     scopes[s].states[i].result.queued_ms = (now - until) / 1000000
                 }
                 Instance.finish(mut scopes[s].states[i], job, mut live)
-                if !scopes[s].states[i].entries.is_empty() {
-                    save_progress(mut live, scopes)
-                    save_all(mut scopes[s].states[i], job, plan, mut live, signal_fd)
-                    if (std.sys.Signals.try_recv(watcher) ?? Option.Some(std.sys.Signal.Term)) is .Some(sig) {
-                        signal = if sig is .Int { 130 } else { 143 }
-                    }
+                for k in 0..scopes[s].states[i].entries.len() {
+                    transfers.saves.push(CacheId { scope: s, job: i, index: k })
                 }
                 scopes[s].remaining -= 1
                 busy = true
@@ -320,13 +333,13 @@ priv fn schedule(project: Project, workflow: str, watcher: std.sys.SignalWatcher
             let (requirements, met) = assess(plan, scopes[s].states, project.scope)
             if !met { mark_failed(mut scopes, s) }
             let code: u8 = if signal != 0 { signal } else if scopes[s].failed { 1 } else { 0 }
-            let summary = summarize(scopes[s], project, scopes[0].id, code, live.dropped)
             if !scopes[s].log_dir.is_empty() {
                 let keep = if live.logs.keep == 0 { plan.log_runs } else { live.logs.keep }
                 if (try finish_logs(scopes[s].log_dir, keep)).is_err() { std.sys.Stdio.eprintln("Warning: cannot prune run logs") }
             }
-            if !requirements.is_null() { summary.event.insert("requirements", requirements) }
-            summaries.push(move summary)
+            scopes[s].ended = std.sys.Clock.now()
+            scopes[s].exit = code
+            finished.push((s, requirements))
             if scopes[s].caller is .Some(pair) {
                 let (owner, index) = pair
                 let executed = for state in scopes[s].states { if state.result.executed { break true } } else { false }
@@ -345,10 +358,27 @@ priv fn schedule(project: Project, workflow: str, watcher: std.sys.SignalWatcher
                 } else { scopes[owner].states[index].result.status = "passed" }
             }
         }
+        // Dependents can still modify a cache tree. Let every invocation finish
+        // its commands before taking snapshots, without holding a job slot.
+        if signal == 0 {
+            if scopes[0].remaining == 0 {
+                dispatch_cache(mut transfers.saves, mut transfers.active, true, project, scopes, base, live, requests)
+            } else {
+                dispatch_cache(mut transfers.restores, mut transfers.active, false, project, scopes, base, live, requests)
+            }
+        }
         if busy { requested = true }
         pause = if busy || signal != 0 { 0 } else { 5000000 }
     }
-    let code: u8 = if signal != 0 { signal } else if scopes[0].failed { 1 } else { 0 }
+    scopes[0].ended = std.sys.Clock.now()
+    if signal != 0 { scopes[0].exit = signal }
+    let code = scopes[0].exit
+    let summaries = Vec.new<Summary>()
+    for (s, requirements) in move finished {
+        let summary = summarize(scopes[s], project, scopes[0].id, live.dropped)
+        if !requirements.is_null() { summary.event.insert("requirements", requirements) }
+        summaries.push(move summary)
+    }
     let flags = std.json.object()
     flags.push("require_reporting", .Bool(project.require_reporting))
     flags.push("require_complete", .Bool(project.require_complete))

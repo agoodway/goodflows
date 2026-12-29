@@ -21,7 +21,7 @@ priv fn board_request(remote: Reporting, path: str, method: str = "GET", payload
     let fd = if std.sys.Signals.poll_fd(watcher) is .Some(signal) { signal.raw_fd() } else { -1i32 }
     let attempts = 0u64
     loop {
-        let budget = CacheBudget { start: std.sys.Clock.now(), seconds: 30, signal_fd: fd, worker: "" }
+        let budget = CacheBudget { start: std.sys.Clock.now(), seconds: 30, signal_fd: fd }
         let result = try http_request(config, "", 16777216, budget)
         if (std.sys.Signals.try_recv(watcher) ?? .None).is_some() { fail board_error("request interrupted") }
         let .Ok(reply) = move result else { fail failed }

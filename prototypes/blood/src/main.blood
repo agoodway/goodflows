@@ -149,7 +149,7 @@ priv fn error(json: bool, code: str, message: str, hint: str, problems: Vec<str>
     if code == "secret_unavailable" || code == "upload_failed" || code == "runtime" { 1 } else { 2 }
 }
 
-priv fn run(args: Vec<str>, worker: str = "") -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sys.FsSys, std.sys.Process, std.sys.Clock, std.sys.Signals, std.sys.Env, std.sys.Random, std.os.Libc } fails { std.sys.IoError } {
+priv fn run(args: Vec<str>, worker: str = "") -> u8 needs { std.tasks.Tasks, std.sys.Stdio, std.sys.Fs, std.sys.FsSys, std.sys.Process, std.sys.Clock, std.sys.Signals, std.sys.Env, std.sys.Random, std.os.Libc } fails { std.sys.IoError } {
     let usage = "Usage: goodflows last [--json] [--config PATH]\n       goodflows run [WORKFLOW] [--jobs A,B|--failed] [--require-passed A,B|--no-require-passed] [--require-complete] [--require-reporting] [--env NAME] [--parallelism N] [--no-fail-fast] [--output stream|failures] [--log-dir DIR] [--log-runs N] [--json] [--config PATH] [--base-only|--reject-overrides]\n       goodflows reports upload RUN_DIR [--config PATH] [--json]\n       goodflows timings REPORT.jsonl... [--json]"
     usage.push("\n       run options: [--ticket ID] [--thread-url HTTPS_URL] [--history|--no-history] [--history-dir DIR] [--history-runs N] [--history-bytes N]\n       goodflows history [WORKFLOW] [--config PATH] [--env NAME] [--history-dir DIR] [--regression-percent N] [--min-delta-ms N] [--fail-on-regression] [--json]")
     usage.push("\n       goodflows run [WORKFLOW] --detach [run options]\n       goodflows status|wait|cancel RUN_ID [--config PATH] [--json] (wait accepts --timeout SECONDS)")
@@ -766,7 +766,7 @@ extern service SpriteProcess {
 }
 
 pub fn main() -> u8 fails { std.sys.IoError } {
-    provide { std.sys.Host, std.sys.FsSys, std.os.Libc } {
+    provide { std.sys.Host, std.sys.FsSys, std.os.Libc, std.tasks.PoolTasks } {
         let args = std.os.args()
         if args.len() > 1 && args[0] == "__sprite-agent" {
             // PR_SET_DUMPABLE: keep the private frame out of core dumps and

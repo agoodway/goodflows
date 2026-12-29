@@ -147,62 +147,35 @@ priv fn cache_scope(settings: Reporting, branch: Option<str> = .None) -> str nee
     scope
 }
 
-priv fn restore_all(mut state: Instance, job: Job, plan: Plan, env: Map<str, str>, mut live: Live, signal_fd: i32) needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.os.Libc, std.sys.Process } {
-    for cache in job.caches {
-        let start = std.sys.Clock.now()
-        let report = CacheReport { name: cache.name.clone() }
-        let entry: Option<CacheEntry> = .None
-        if plan.local || !live.cache.disabled {
-            try {
-                let values = cache_inputs(cache.values, env, state)?
-                let unique = cache_inputs(cache.unique, env, state)?
-                let budget = CacheBudget { start, seconds: cache.timeout, signal_fd, worker: live.worker.clone() }
-                let restored = restore_cache(plan, cache.name, cache.paths, cache.files, values, unique, cache.fallback, budget, mut live.cache)?
-                if !restored.warning.is_empty() { cache_event(mut live, job, report, "cache_warning", restored.warning, start) }
-                report.result = restored.result.clone()
-                if !restored.tier.is_empty() { report.tier = .Some(restored.tier.clone()) }
-                entry = .Some(move restored)
-            } catch {
-                Invalid { message, .. } => cache_event(mut live, job, report, "cache_warning", message, start),
-            }
-        }
-        let bytes = if entry is .Some(restored) { restored.bytes } else { 0u64 }
-        cache_event(mut live, job, report, "cache_restored", report.result, start, bytes)
-        state.hits.insert(cache.name.clone(), report.result == "exact")
-        state.entries.push(move entry)
-        state.result.caches.push(move report)
+priv fn complete_cache(mut state: Instance, job: Job, work: CacheWork, mut live: Live) needs { std.sys.Clock } {
+    // A late reply must not re-enable a target another worker rejected.
+    live.cache.disabled = live.cache.disabled || work.remote.disabled
+    live.cache.read_only = live.cache.read_only || work.remote.read_only
+    live.cache.scope_dropped = live.cache.scope_dropped || work.remote.scope_dropped
+    live.cache.zstd_refused = live.cache.zstd_refused || work.remote.zstd_refused
+    let i = work.id.index
+    let report = state.result.caches[i].clone()
+    for message in [work.warning.clone(), work.remote.warning.clone()] {
+        if !message.is_empty() { cache_event(mut live, job, report, "cache_warning", message, work.start) }
     }
-}
-
-priv fn save_all(mut state: Instance, job: Job, plan: Plan, mut live: Live, signal_fd: i32) needs { std.sys.Fs, std.sys.Clock, std.os.Libc, std.sys.Process } {
-    let status = state.result.status
-    for i in 0..state.entries.len() {
-        let start = std.sys.Clock.now()
-        let cache = job.caches[i]
-        let bytes: u64 = 0
-        let result = if status != "passed" && !(status == "failed" && cache.always) { "not_passed" }
-        else if state.entries[i] is .Some(entry) {
-            let budget = CacheBudget { start, seconds: cache.timeout, signal_fd, worker: live.worker.clone() }
-            try {
-                save_cache(plan, cache, entry, mut live.cache, budget, mut bytes, mut state.result.caches[i].saved)?
-            } catch {
-                Invalid { message, .. } => {
-                    cache_event(mut live, job, state.result.caches[i], "cache_warning", message, start)
-                    "error"
-                },
-            }
-        } else { "error" }
-        if !live.cache.warning.is_empty() {
-            let warning = live.cache.warning.clone()
-            live.cache.warning = ""
-            cache_event(mut live, job, state.result.caches[i], "cache_warning", warning, start)
+    if !work.save {
+        if work.entry is .Some(entry) {
+            report.result = entry.result.clone()
+            if !entry.tier.is_empty() { report.tier = .Some(entry.tier.clone()) }
         }
-        if !state.result.caches[i].saved.is_empty() {
-            let tiers = std.text.join(state.result.caches[i].saved, ", ")
-            cache_event(mut live, job, state.result.caches[i], "cache_saved", tiers, start, bytes)
-        } else {
-            state.result.caches[i].skipped = .Some(result.clone())
-            cache_event(mut live, job, state.result.caches[i], "cache_save_skipped", result, start)
+        cache_event(mut live, job, report, "cache_restored", report.result, work.start, work.bytes)
+        state.entries[i] = work.entry.clone()
+        state.hits.insert(report.name.clone(), report.result == "exact")
+        if state.hits.len() == job.caches.len() {
+            state.start += std.sys.Clock.now() - state.launched
+            state.result.status = "ready"
         }
+    } else if !work.saved.is_empty() {
+        report.saved = work.saved.clone()
+        cache_event(mut live, job, report, "cache_saved", std.text.join(report.saved, ", "), work.start, work.bytes)
+    } else {
+        report.skipped = .Some(work.skipped.clone())
+        cache_event(mut live, job, report, "cache_save_skipped", work.skipped, work.start)
     }
+    state.result.caches[i] = move report
 }

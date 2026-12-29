@@ -5,11 +5,13 @@ priv struct CacheEntry {
     remote_key: str, partial: str, warning: str = "",
 }
 
-priv struct CacheBudget { start: u64, seconds: u64, signal_fd: i32, worker: str }
+@derive(Copy)
+priv struct CacheBudget { start: u64, seconds: u64, signal_fd: i32 }
 
 priv fn check_budget(budget: CacheBudget) needs { std.sys.Clock, std.os.Libc } fails { Invalid } {
+    if std.tasks.scope_cancelled() { fail Invalid { message: "cache operation cancelled" } }
     if (std.sys.Clock.now() - budget.start) / 1000000000 >= budget.seconds { fail Invalid { message: "cache operation timed out" } }
-    if (budget.signal_fd >= 0 && std.os.term_poll(budget.signal_fd, 1, 0) > 0) || cancel_requested(budget.worker) { fail Invalid { message: "cache operation cancelled" } }
+    if budget.signal_fd >= 0 && std.os.term_poll(budget.signal_fd, 1, 0) > 0 { fail Invalid { message: "cache operation cancelled" } }
 }
 
 priv fn check_cache_path(path: str) fails { Invalid } {
@@ -138,15 +140,15 @@ priv fn cache_stamp(dir: str, stamp: str, key: str) needs { std.sys.Fs } fails {
     std.sys.Fs.write_atomic(stamp, key) ?? fail Invalid { message: "cannot write cache stamp" }
 }
 
-priv fn restore_cache(plan: Plan, name: str, paths: Vec<str>, files: Vec<str>, values: str, unique: str, fallback: bool, budget: CacheBudget, mut remote: RemoteCache) -> CacheEntry needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.os.Libc, std.sys.Process } fails { Invalid } {
+priv fn restore_cache(plan: Plan, name: str, paths: Vec<str>, files: Vec<str>, values: str, unique: str, fallback: bool, budget: CacheBudget, mut remote: RemoteCache, host: CacheHost) -> CacheEntry needs { std.sys.Fs, std.sys.Clock, std.os.Libc, std.sys.Process } fails { Invalid } {
     let dir = plan.dir
     archive_paths(paths)?
     let missing: Vec<u64> = []
     for i in 0..paths.len() {
         if !cache_dir("$dir/${paths[i]}", false)? { missing.push(i) }
     }
-    let arch = std.os.host_arch() ?? fail Invalid { message: "unknown cache architecture" }
-    let cpu = if arch is .X86_64 { "x86_64" } else { "aarch64" }
+    let cpu = host.cpu
+    if cpu.is_empty() { fail Invalid { message: "unknown cache architecture" } }
     let (digest, wire) = cache_files(dir, files, budget)?
     let local_group = cache_hash("${std.os.target_os()}:$cpu:${std.json.encode(name)}:${std.json.encode(paths)}:$values")
     let key = cache_hash("$local_group:$digest:$unique")
@@ -164,12 +166,8 @@ priv fn restore_cache(plan: Plan, name: str, paths: Vec<str>, files: Vec<str>, v
     if plan.local && !plan.sprite_cache.is_empty() {
         store = plan.sprite_cache.clone()
     } else if plan.local {
-        let base = std.os.env("XDG_CACHE_HOME") ?? ""
-        if base.is_empty() {
-            let home = std.os.env("HOME") ?? fail Invalid { message: "no user cache directory" }
-            base = "$home/.cache"
-        }
-        let root = std.path.join(std.path.normalize(base), "goodflows-blood-v1")
+        if host.base.is_empty() { fail Invalid { message: "no user cache directory" } }
+        let root = std.path.join(std.path.normalize(host.base), "goodflows-blood-v1")
         if dir == "/" || root == dir || root.starts_with("$dir/") || dir.starts_with("$root/") { fail Invalid { message: "cache store overlaps workdir" } }
         store = "$root/${cache_hash(dir)}"
     }
