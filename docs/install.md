@@ -8,26 +8,28 @@ The [installer](../scripts/install.sh) in the repository resolves the latest Git
 
 ```bash
 bash install.sh                 # use the installer's default version
-bash install.sh v0.21.0         # first release that defaults to Blood
-bash install.sh --rust          # choose the Rust build instead
-bash install.sh v0.20.0         # pin a known Rust release
+bash install.sh v0.21.0         # install Blood
+bash install.sh v0.20.0         # roll back to the last Rust release
+bash install.sh --rust          # shorthand for v0.20.0
 ```
 
-`--blood` requires a Blood archive even on an older tag. A failed download, invalid checksum or wrong CLI version stops the install without replacing the previous binary. The installer needs Bash, curl, tar, cmp and either sha256sum or shasum. It writes to `~/.local/bin` unless you set `GOODFLOWS_INSTALL_DIR` to a different writable directory.
+`--blood` requires a Blood archive even on an older tag. `--rust v0.21.0` fails because that release has no Rust build. A failed download, invalid checksum or wrong CLI version stops the install without replacing the previous binary. The installer needs Bash, curl, tar, cmp and either sha256sum or shasum. It writes to `~/.local/bin` unless you set `GOODFLOWS_INSTALL_DIR` to a different writable directory.
 
 If you used Cargo, keep its copy until you've tried the new one. Put `~/.local/bin` first on `PATH` and check `command -v goodflows`. The installer leaves your config, history, caches and Cargo installation alone.
 
-## Rust from source with Cargo
+## Build from source
 
-With Rust 1.88 or newer:
+Install [Blood 0.0.26](https://github.com/anomalyco/blood/releases/tag/v0.0.26), Python 3 and Clang. See [development setup](development.md) for the pinned compiler installer. From the repository root:
 
 ```bash
-cargo install --git https://github.com/agoodway/goodflows.git --locked
+bash scripts/build.sh
+mkdir -p ~/.local/bin
+install -m 755 cli/goodflows ~/.local/bin/goodflows
 ```
 
 ## Release archives
 
-[GitHub Releases](https://github.com/agoodway/goodflows/releases) has archives for Linux and macOS. For Blood, download `goodflows-blood-v<VERSION>-<target>.tar.gz`. For Rust, use `goodflows-v<VERSION>-<target>.tar.gz`. Both builds use these targets:
+[GitHub Releases](https://github.com/agoodway/goodflows/releases) has `goodflows-blood-v<VERSION>-<target>.tar.gz` archives starting with v0.21.0. Older Rust releases use `goodflows-v<VERSION>-<target>.tar.gz`. Choose the target for your machine:
 
 - `x86_64-unknown-linux-gnu`
 - `aarch64-unknown-linux-gnu`
@@ -49,13 +51,4 @@ On macOS, `shasum -a 256 -c` checks the same `.sha256` file.
 
 ## glibc on Linux
 
-The [Blood packager](../prototypes/blood/package_release.py) and [Rust packager](../scripts/package-release.sh) reject binaries that require glibc newer than 2.36, the version in Debian 12.
-
-The v0.6.0 Linux archives need glibc 2.34. On both `x86_64-unknown-linux-gnu` and `aarch64-unknown-linux-gnu`, the highest versioned glibc symbol is GLIBC_2.34. A later release can need any glibc up to 2.36.
-
-There is no musl archive. For musl, or for a glibc older than the archive needs, build from source on that system:
-
-```bash
-cargo build --release --locked
-install -m 755 target/release/goodflows ~/.local/bin/goodflows
-```
+The [packager](../cli/package_release.py) rejects binaries that require glibc newer than 2.36, the version in Debian 12. There is no musl archive.

@@ -1,6 +1,6 @@
 # Dogfood: run GoodFlows' own checks on a Sprite.
 #   goodflows run --config examples/sprites/goodflows.toml --sprite "$THREAD_ID"
-# The toolchain and Cargo caches live in $GOODFLOWS_SPRITE_STATE_DIR (see
+# Blood, Rust and Cargo caches live in $GOODFLOWS_SPRITE_STATE_DIR (see
 # scripts/sprite-setup.sh); each run gets a fresh source tree. The same graph
 # also runs locally (`goodflows run --config examples/sprites/goodflows.toml`),
 # where the state directory is unset and the installed toolchain is used.
@@ -17,20 +17,26 @@ resume = "bash scripts/sprite-resume.sh"
 pass_env = []
 
 [[jobs]]
-name = "fmt"
-command = 'if [ -n "${GOODFLOWS_SPRITE_STATE_DIR-}" ]; then . "$GOODFLOWS_SPRITE_STATE_DIR/rust-env.sh" || exit 1; fi; cargo fmt --check'
+name = "build"
+command = '''
+set -e
+if [ -n "${GOODFLOWS_SPRITE_STATE_DIR-}" ]; then
+  . "$GOODFLOWS_SPRITE_STATE_DIR/toolchain-env.sh"
+  # Snapshots omit .amp/. Restore the plugin from the committed bundle.
+  (cd cli && blood pkg fetch && blood build --release --frozen -o goodflows)
+  cli/goodflows skills install --harness amp
+  python3 cli/refresh_bundle.py --check
+else
+  scripts/build.sh
+fi
+'''
 
 [[jobs]]
-name = "clippy"
-command = 'if [ -n "${GOODFLOWS_SPRITE_STATE_DIR-}" ]; then . "$GOODFLOWS_SPRITE_STATE_DIR/rust-env.sh" || exit 1; fi; cargo clippy --locked --all-targets -- -D warnings'
-depends_on = ["fmt"]
+name = "lint"
+command = 'if [ -n "${GOODFLOWS_SPRITE_STATE_DIR-}" ]; then . "$GOODFLOWS_SPRITE_STATE_DIR/toolchain-env.sh" || exit 1; fi; cd cli && blood lint --frozen'
+depends_on = ["build"]
 
 [[jobs]]
 name = "test"
-command = 'if [ -n "${GOODFLOWS_SPRITE_STATE_DIR-}" ]; then . "$GOODFLOWS_SPRITE_STATE_DIR/rust-env.sh" || exit 1; fi; cargo test --locked --all'
-depends_on = ["fmt"]
-
-[[jobs]]
-name = "doc"
-command = 'if [ -n "${GOODFLOWS_SPRITE_STATE_DIR-}" ]; then . "$GOODFLOWS_SPRITE_STATE_DIR/rust-env.sh" || exit 1; fi; cargo doc --locked --no-deps'
-depends_on = ["fmt"]
+command = 'if [ -n "${GOODFLOWS_SPRITE_STATE_DIR-}" ]; then . "$GOODFLOWS_SPRITE_STATE_DIR/toolchain-env.sh" || exit 1; fi; cli/sprite-test/run.sh all'
+depends_on = ["lint"]

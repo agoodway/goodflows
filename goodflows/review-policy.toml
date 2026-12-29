@@ -3,8 +3,8 @@
 format = "review-policy/1"
 
 [evidence]
-# Version 0 ignores docs/** and **/*.md. Neither is safe here: src/skills.rs
-# and src/main.rs embed 16 .md files with include_str!, and tests/sprite.rs
+# Version 0 ignores docs/** and **/*.md. Neither is safe here:
+# cli/refresh_bundle.py embeds Markdown resources, and tests/sprite.rs
 # parses docs/sprites.md. Only files nothing builds, tests or loads remain.
 # README and LICENSE files ship in archives but change no behavior. The
 # verify skill under .agents/skills/ stays out: it decides how a run drives
@@ -68,9 +68,13 @@ glob = ".cargo/config.toml"
 outcome = "needs_review"
 
 [[paths]]
-glob = "src/secrets.rs"
+glob = "cli/src/secret_provider.blood"
 outcome = "needs_review"
 
 [[paths]]
-glob = "Cargo.lock"
+glob = "cli/package.lock"
+outcome = "needs_review"
+
+[[paths]]
+glob = "tests/contracts/Cargo.lock"
 outcome = "needs_review"

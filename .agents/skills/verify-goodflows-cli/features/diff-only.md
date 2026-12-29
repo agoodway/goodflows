@@ -1,9 +1,10 @@
 ---
 paths:
-  - "src/change_requests/mod.rs"
-  - "src/change_requests/git.rs"
-  - "src/change_requests/markdown.rs"
-  - "src/output/change_requests.rs"
+  - "cli/src/cr.blood"
+  - "cli/src/cr_facts.blood"
+  - "cli/src/cr_markdown.blood"
+  - "cli/src/cr_sync.blood"
+  - "cli/src/cr_view.blood"
 ---
 
 # Diff-only change requests

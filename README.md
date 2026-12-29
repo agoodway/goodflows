@@ -75,7 +75,7 @@ export PATH="$HOME/.local/bin:$PATH"
 goodflows --version
 ```
 
-Starting with [v0.21.0](docs/releases/v0.21.0.md), the installer selects Blood by default. Older releases use Rust. Run `bash install-goodflows.sh --rust` to switch back to Rust. If you installed with Cargo, put `~/.local/bin` before `~/.cargo/bin` on your `PATH`.
+Starting with [v0.21.0](docs/releases/v0.21.0.md), we publish only the [Blood CLI](cli/). To roll back to the last Rust release, run `bash install-goodflows.sh v0.20.0`. If you installed with Cargo, put `~/.local/bin` before `~/.cargo/bin` on your `PATH`.
 
 See [installation and upgrades](docs/install.md) for pinned versions, manual downloads, glibc requirements and building from source.
 
@@ -750,7 +750,7 @@ Turn history on where the machine stays comparable from run to run, such as the 
 goodflows/history/** text eol=lf linguist-generated
 ```
 
-Or add `goodflows/history/` to `.gitignore`. [`src/history.rs`](src/history.rs) defines the record layout.
+Or add `goodflows/history/` to `.gitignore`. [`cli/src/history.blood`](cli/src/history.blood) defines the record layout.
 
 #### Linking runs to threads and tickets
 
@@ -914,7 +914,7 @@ goodflows reports upload .goodflows/reports/<run-id> --budget 120
 
 With [`[reporting] history = true`](#uploading-run-history), and the key and URL set, goodflows creates each invocation's run directory even when no job lists `reports`. It holds `run-record.json`, the exact run record to send, and the manifest is version 3. Without a run record the manifest is version 1, or version 2 when a job is partitioned. `reports upload` sends the reports first, then the run record within the same budget. When the server stores the record, it writes `run-record.ack.json` and later replays send nothing for it. HTTP 400, 409, and 415 write `run-record.rejected.json`, and goodflows does not send the record again. HTTP 413 and 422 leave it pending, so the next `reports upload` sends it again. `reports upload` exits nonzero while the record is pending, rejected, or invalid, and its text output ends with `Run history: acknowledged`, `pending`, `rejected`, or `invalid`. A tampered, missing, or symlinked `run-record.json`, or one whose run id, workflow, or environment differs from the manifest, counts as invalid. Older goodflows releases refuse a version 3 manifest as an unsupported version.
 
-[`src/reporting/contract.rs`](src/reporting/contract.rs) defines the wire format. Each reporter's README covers its setup and behavior: [ExUnit](reporters/exunit/README.md), [Jest](reporters/jest/README.md) and [nextest](reporters/nextest/README.md).
+[`cli/src/reporting.blood`](cli/src/reporting.blood) checks the records before upload. Each reporter's README covers its setup and behavior: [ExUnit](reporters/exunit/README.md), [Jest](reporters/jest/README.md) and [nextest](reporters/nextest/README.md).
 
 Each reporter has its own version. Pin a tag. Every release writes `test-timings/1`, which goodflows v0.6.0 and later accept. The ExUnit and Jest reporters start at v0.6.0, the nextest reporter at v0.1.0.
 

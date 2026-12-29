@@ -1,13 +1,16 @@
 ---
 paths:
-  - "src/change_requests/stored.rs"
-  - "src/change_requests/changes.rs"
-  - "src/change_requests/markdown.rs"
-  - "src/change_requests/api.rs"
-  - "src/output/change_requests.rs"
-  - "src/links.rs"
-  - "src/reporting/run_contract.rs"
-  - "src/main.rs"
+  - "cli/src/change_store.blood"
+  - "cli/src/change_tree.blood"
+  - "cli/src/change_read.blood"
+  - "cli/src/change_sync.blood"
+  - "cli/src/change_merge.blood"
+  - "cli/src/change_local*.blood"
+  - "cli/src/change_archive.blood"
+  - "cli/src/cr_markdown.blood"
+  - "cli/src/links.blood"
+  - "cli/src/history.blood"
+  - "cli/src/main.blood"
 ---
 
 # Stored changes

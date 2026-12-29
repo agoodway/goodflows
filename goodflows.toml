@@ -1,5 +1,4 @@
-# goodflows.toml — example for a Rust project
-# Adjust parallelism to match your Amp orb size
+# Build the checkout with scripts/build.sh before running cli/goodflows.
 
 [reporting]
 project = "goodflows"
@@ -10,24 +9,15 @@ parallelism = 4
 fail_fast = true
 
 [[jobs]]
-name = "fmt"
-command = "cargo fmt --check"
-
-[[jobs]]
-name = "clippy"
-command = "cargo clippy --locked --all-targets -- -D warnings"
-depends_on = ["fmt"]
+name = "lint"
+command = "python3 cli/refresh_bundle.py --check && cd cli && blood lint --frozen"
 
 [[jobs]]
 name = "test"
-command = """
-cargo build --locked --quiet --manifest-path reporters/nextest/Cargo.toml \
-  && reporters/nextest/target/debug/goodflows-nextest-reporter -- cargo nextest run --locked --workspace
-"""
-depends_on = ["fmt"]
-reports = ["test-timings"]
+command = "cli/sprite-test/run.sh all"
+depends_on = ["lint"]
 
 [[jobs]]
-name = "doc"
-command = "cargo doc --locked --no-deps"
-depends_on = ["fmt"]
+name = "plugin"
+command = "node --test tests/amp-plugin.test.mjs"
+depends_on = ["lint"]

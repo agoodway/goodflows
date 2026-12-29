@@ -1,10 +1,11 @@
 ---
 paths:
-  - "src/main.rs"
-  - "src/change_requests/mod.rs"
-  - "src/change_requests/markdown.rs"
-  - "src/output/change_requests.rs"
-  - "src/schema.rs"
+  - "cli/src/main.blood"
+  - "cli/src/policy.blood"
+  - "cli/src/features.blood"
+  - "cli/src/cr_view.blood"
+  - "cli/src/schema.blood"
+  - "cli/schema_rules.json"
 ---
 
 # Review policy

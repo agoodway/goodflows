@@ -8,6 +8,7 @@ variant=auto
 case ${1:-} in
   --rust|--blood) variant=${1#--}; shift ;;
 esac
+if [[ $variant == rust ]]; then default_tag=v0.20.0; fi
 tag=${1-$default_tag}
 download=(curl -qfsSL --proto '=https' --proto-redir '=https' --retry 3)
 if [[ $tag == latest ]]; then
@@ -18,10 +19,14 @@ if (( $# > 1 )) || [[ ! $tag =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
   echo 'usage: bash install.sh [--blood|--rust] [vMAJOR.MINOR.PATCH]' >&2
   exit 2
 fi
-if [[ $variant == auto ]]; then
+# Never infer the variant from a download failure.
+if [[ $tag =~ ^v0\.([0-9]|1[0-9])\. || $tag == v0.20.0 ]]; then
+  if [[ $variant == auto ]]; then variant=rust; fi
+elif [[ $variant == rust ]]; then
+  echo "No Rust build for $tag. Use --rust v0.20.0 to roll back." >&2
+  exit 2
+else
   variant=blood
-  # These releases predate Blood. Never infer the variant from a download failure.
-  if [[ $tag =~ ^v0\.([0-9]|1[0-9])\. || $tag == v0.20.0 ]]; then variant=rust; fi
 fi
 case $(uname -s)-$(uname -m) in
   Linux-x86_64) target=x86_64-unknown-linux-gnu ;;

@@ -75,8 +75,8 @@ Local runs go through the `goodflows` CLI. Do not retype a job's `command` as th
 
 The binary the generated skill's commands invoke:
 
-- `goodflows` on `PATH`, when it is already installed.
-- If this checkout is the goodflows package (`Cargo.toml` `name = "goodflows"`), build this checkout and invoke `./target/release/goodflows` after `cargo build --release --locked`.
+- In the goodflows CLI checkout (`cli/package.blood` names `goodflows`), run `bash scripts/build.sh` and invoke `./cli/goodflows` even if another version is installed.
+- In other repositories, use `goodflows` on `PATH` when it is already installed.
 - Otherwise follow the [release installer instructions](https://github.com/agoodway/goodflows#install), use `~/.local/bin/goodflows` and say the repo did not pin a version.
 
 ## 3. Generate the skill

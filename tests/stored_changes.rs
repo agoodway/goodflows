@@ -2447,8 +2447,7 @@ fn pull_refuses_a_version_with_a_path_outside_the_change_files() {
     assert_eq!(read_dir(&elsewhere), local);
 }
 
-// Scenario 11, the signal half; the write failure half is a unit test in
-// src/change_requests/stored.rs.
+// Scenario 11, the signal half.
 #[test]
 fn an_interrupted_pull_exits_128_plus_the_signal_and_writes_nothing() {
     let p = checkout();
@@ -5753,8 +5752,7 @@ fn artifact_conflicts_keep_the_local_file() {
     );
 }
 
-// QA scenario 9; the write steps themselves are unit tests of install
-// in src/change_requests/stored.rs.
+// QA scenario 9.
 #[test]
 fn an_interrupted_merge_changes_nothing() {
     let p = checkout();

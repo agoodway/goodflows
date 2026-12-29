@@ -5,7 +5,7 @@ description: Builds this checkout's goodflows CLI and drives its change request 
 
 # Verify the goodflows CLI against GoodFlows Web
 
-The goodflows CLI's server surface is a set of commands a coding agent runs in a git checkout: `cr …`, `policy …`, `features sync`, `events` and the stored-change commands `change push|list|show|pull|versions|delete`. They read the checkout's git state and files, call `/api/v1/projects/<project>/…` with the `[reporting]` URL and key, and print text or, with `--json`, one JSON event. `cargo test --test change_requests` covers them against a mock; this skill drives them against the real server.
+The goodflows CLI's server commands include `cr …`, `policy …`, `features sync`, `events` and the stored-change commands `change push|list|show|pull|versions|delete`. They read the checkout's git state and files, call `/api/v1/projects/<project>/…` with the `[reporting]` URL and key, and print text or, with `--json`, one JSON event. `tests/change_requests.rs` covers them against a mock. This skill drives them against the real server.
 
 The server is goodflows_web. This skill does not start it by hand: it calls goodflows_web's own `verify-goodflows` launch, which gives a free port in 4400–4499 and a freshly created, migrated and seeded database, and its cleanup, which stops that server and drops that database.
 
@@ -22,7 +22,7 @@ Read [`features/README.md`](features/README.md) before driving anything. Each fe
 Preconditions:
 
 - A goodflows_web checkout at `GOODFLOWS_WEB_DIR` (default `../goodflows_web`) whose `.agents/setup` has run, so Elixir 1.19.4, OTP 28 and PostgreSQL on `localhost:5432` exist. Its revision decides which server you test; record it.
-- Rust from this repo's `.agents/setup`, `jq`, `curl`, and `agent-browser` (goodflows_web's launch checks for it).
+- The Blood toolchain from [development setup](../../../docs/development.md), `jq`, `curl`, and `agent-browser` (goodflows_web's launch checks for it).
 
 ```bash
 export GOODFLOWS_WEB_DIR=/path/to/goodflows_web
@@ -33,7 +33,7 @@ eval "$($C launch --scenarios goodflows/changes/<id>/qa-scenarios.md)"   # a run
 Launch does this:
 
 1. Creates `.verify/goodflows-cli/$RUN_ID/` with `run.md`, and adds `/.verify/` to `.gitignore` when it is missing. With `--scenarios <file>`, it copies the set byte for byte to `scenarios.md` and records the commit, branch, clean or dirty tree and changed files before it builds, so the run can be uploaded (see [Grading a scenario set](#grading-a-scenario-set)).
-2. Runs `cargo build`; the binary is `target/debug/goodflows`.
+2. Runs `bash scripts/build.sh` to build `cli/goodflows`.
 3. Starts versitygw 1.11.0 (downloaded once to `~/.cache/verify-goodflows-cli/` and checked against its SHA-256) on a free port in 4500–4599, with a `verify-artifacts` bucket on local disk, and exports `CACHE_S3_*` so the server stores verify-run evidence there. moto does not return `x-amz-checksum-sha256` on HEAD, which goodflows_web checks before committing a run, and MinIO no longer publishes binaries.
 4. Runs goodflows_web's `control-goodflows launch`. A cold Phoenix compile takes minutes; it waits up to 180 s once compiled.
 5. Mints the run's disposable `sk_` key for the seeded owner of `Acme Corp` with `Accounts.create_api_key/2`, the function the dashboard's API Keys page calls. It exists only in this run's database, so scenarios may rotate or revoke it (see [Disposable key](#disposable-key)). This is setup: the API Keys feature belongs to goodflows_web's own skill.
@@ -41,7 +41,7 @@ Launch does this:
 7. Makes the CLI's own `HOME` under `/tmp/verify-goodflows-cli-$RUN_ID.*/home`, whose `.env` holds the run's URL and key, as Amp's `~/.env` does. The orb's real `~/.env` holds the production key, and the CLI reads `~/.env` after a `401`, so `cli` never runs with the orb's `HOME`.
 8. Makes a scratch checkout under `/tmp/verify-goodflows-cli-$RUN_ID.*`: `main` with one commit pushed to a bare `origin`, and `feat/verify` one commit ahead, with a `goodflows.toml` whose `[reporting] project` is the new project.
 
-It is ready when it prints the `export` line. Each launch has its own server, database, project and checkout, so runs do not collide; they share `target/` and goodflows_web's `app/_build`, so do not launch while another agent is compiling either checkout.
+It is ready when it prints the `export` line. Each launch has its own server, database, project and checkout. Runs share `cli/goodflows` and goodflows_web's `app/_build`, so do not launch while another agent is compiling either checkout.
 
 ## Doctor
 
@@ -51,7 +51,7 @@ Run it first, and again whenever anything looks off:
 $C doctor
 ```
 
-It is read-only. It runs goodflows_web's doctor (server pid, port ownership, `/users/log-in`, seeded database, its commit) and then checks that the CLI binary is newer than `Cargo.toml`, that this checkout is still at the launched commit, that the key reads the project (HTTP 200), that the scratch checkout exists, and that versitygw is serving. Any `FAIL` means the instance is not worth driving: clean up and launch again.
+It is read-only. It runs goodflows_web's doctor (server pid, port ownership, `/users/log-in`, seeded database, its commit) and then checks that the CLI binary is newer than `cli/package.blood`, that this checkout is still at the launched commit, that the key reads the project (HTTP 200), that the scratch checkout exists, and that versitygw is serving. Any `FAIL` means the instance is not worth driving: clean up and launch again.
 
 ## Drive
 
@@ -61,7 +61,7 @@ $C git log --oneline -1                  # git in the scratch checkout
 $C api cr-1 GET /api/v1/projects/{project}/change-requests/1
 ```
 
-- `cli <name> <args…>` runs `target/debug/goodflows <args…>` in the scratch checkout with `GOODFLOWS_URL` and `GOODFLOWS_API_KEY` set, and saves `cli/<name>.cmd`, `.stdout`, `.stderr` and `.exit`. It prints the exit code and both streams. Use `--json` when you assert on fields (`jq` the `.stdout` file); run the same command without it once per feature to capture the text output a person reads.
+- `cli <name> <args…>` runs `cli/goodflows <args…>` in the scratch checkout with `GOODFLOWS_URL` and `GOODFLOWS_API_KEY` set, and saves `cli/<name>.cmd`, `.stdout`, `.stderr` and `.exit`. It prints the exit code and both streams. Use `--json` when you assert on fields (`jq` the `.stdout` file); run the same command without it once per feature to capture the text output a person reads.
 - `git <args…>` runs git in the scratch checkout, to commit, edit and check out branches between commands.
 - `api <name> <METHOD> <path> [body]` is the second view: it reads what the server stored. `{project}` in the path becomes the run's project. It saves `api/<name>.request`, `.status` and `.json`.
 - `old-server` starts a stub of a released server, without `/changes` routes, on a free port in 4600–4699: it answers `GET /api/v1/projects/<run project>/change-requests` with `200` and every other request with the JSON 404 released servers send, and logs each request's method, path and status (never its headers) to `old-server.log`. `old-cli <name> <args…>` is `cli` against that stub. Cleanup stops it.
@@ -86,7 +86,7 @@ $C session end 1                        # fails when the scenario took 30 minute
 - `session install` makes the scratch app: it runs this checkout's `goodflows skills install` in the scratch checkout, adds the stub skills `verify-scratch` and `run-ci-scratch` (the app's writer skills for verify runs and the check gate), seeds `goodflows/specs/app/spec.md`, commits those on `main`, pushes `main`, and rebases `feat/verify` onto it, so preflight's clean-tree check passes. A planned change's untracked directory is never committed. Rerunning it reinstalls the skills, and resets the session's URL to `run` and its binary to `current`.
 - `session run <name> '<shell command>'` runs one command of the session in the scratch checkout and saves `session/run/<name>.cmd|stdout|stderr|exit`. It starts from an empty environment (`env -i`), so nothing of the orb reaches it, neither its `GOODFLOWS_*` and `AMP_*` variables nor its `~/.env`. `HOME` is the run's own, `GOODFLOWS_URL` is the session URL and `GOODFLOWS_API_KEY` is the run's disposable key. The `goodflows` on its `PATH` is a wrapper that exits `97` without running anything when `GOODFLOWS_URL` is not loopback, and `session run` refuses to start when the session URL is not loopback. Run every command the skill names this way, `git` included. Never run a skill's command through `cli`, which keeps the orb's environment.
 - `session url run|old-server|dead` sets the session's `[reporting]` URL, the variable the config's `url_env` names (`GOODFLOWS_URL`): this run's server, the `old-server` stub (start it first), or a loopback port nothing listens on.
-- `session binary current|<rev>` sets the goodflows the session runs. `<rev>` builds that revision of this repository in a worktree under the scratch directory, with its own target directory under `.verify/goodflows-cli/.session-target/` so `target/` is not touched. The first build takes several minutes; later launches reuse it. Cleanup removes the worktree.
+- `session binary current|v0.16.0` switches between this checkout's Blood binary and the historical release without `change move`. Only the old CLI scenario downloads that release, using `scripts/install.sh` in the session's scratch directory.
 - `session stub verify [--fail <ids>] [--cannot-reproduce <ids>]` writes `.goodflows/stub-verify.json` (ignored by git), which the stub verify skill reads. Scenario ids under `--fail` fail in its run mode, such as a Must scenario that forces `must_failed`. An id under `--cannot-reproduce` makes its drive mode print `cannot reproduce`, so gf-change-build's artifacts step holds that scenario as a question. **This is how to force a held question:** cite a bug screenshot in that scenario as something to reproduce, and mark the scenario `--cannot-reproduce`.
 - `session state <name> <change id>` reads, through the API with the run's key, the change (`state`, `approved_version`, latest version, and the latest version's `change.md` and `qa-scenarios.md` text as `latest_files`), its versions, its moves (`from`, `to`, `cause`, `version`), the change requests linked to it with their state, source branch and head, each one's verdict (`state`, `head`, the `reasons`' rules) as `verdicts`, and each one's current intent set with its decisions and their `channel`. It also reads the scratch checkout's branch, `git status`, commits past `main`, branches, and the change files `HEAD` holds. It writes `session/state/<name>/summary.json`, with the raw reads beside it, and prints the summary.
 - `session expect <state>|run:<run name> <label> '<jq filter>'` evaluates a boolean `jq` filter on a state's `summary.json`, or on a `session run`'s stdout (as one string unless it is JSON objects or arrays), and appends `pass` or `fail` to `session/checks.md`. Exit `1` on `fail`. The filter can read every saved state as `$states.<name>`, to compare with an earlier state, such as `.change_requests[0].head == $states.s4a.change_requests[0].head`. Use `run:` for what only a command's output shows, such as `cr lease acquire --json` (the server has no lease read) or an upload's `change_approval`.
