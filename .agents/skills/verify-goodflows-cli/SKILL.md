@@ -41,7 +41,7 @@ Launch does this:
 7. Makes the CLI's own `HOME` under `/tmp/verify-goodflows-cli-$RUN_ID.*/home`, whose `.env` holds the run's URL and key, as Amp's `~/.env` does. The orb's real `~/.env` holds the production key, and the CLI reads `~/.env` after a `401`, so `cli` never runs with the orb's `HOME`.
 8. Makes a scratch checkout under `/tmp/verify-goodflows-cli-$RUN_ID.*`: `main` with one commit pushed to a bare `origin`, and `feat/verify` one commit ahead, with a `goodflows.toml` whose `[reporting] project` is the new project.
 
-It is ready when it prints the `export` line. Each launch has its own server, database, project and checkout, so runs do not collide; they share `target/` and goodflows_web's `app/_build`, so do not launch while another agent is compiling either checkout.
+It is ready when it prints the `export` line. A recipe that needs a fresh server partway through a drive uses [`relaunch`](#relaunch), which keeps the run folder. Each launch has its own server, database, project and checkout, so runs do not collide; they share `target/` and goodflows_web's `app/_build`, so do not launch while another agent is compiling either checkout.
 
 ## Doctor
 
@@ -160,6 +160,7 @@ goodflows cr runs upload "$GF_RUN_DIR"
 - `result <id> <passed|failed|not_run> [--step N] [--reason TEXT] [evidence...]` records one scenario. Evidence paths are relative to the run folder and must be non-empty. The last result for an id wins, and a scenario of the set with no result is written `not_run`.
 - `finish` writes `run.md`'s `verify-run-notes/1` front matter from the launch facts, the results, the recorded features and the drift, above the Markdown index, then runs this checkout's `goodflows cr validate` on the folder and fails when it refuses. A second `finish` replaces what the first wrote. It refuses a result whose id is not in the set.
 - Launch from a clean tree at the commit under test: a dirty run is stored but never counts as evidence. Never edit `scenarios.md` or `run.md` by hand.
+- One drive of a set is one run folder with a result for every scenario: the server grades a set from its newest run only. When a recipe needs a fresh server partway through, use [`relaunch`](#relaunch), not a second `launch`.
 
 Proof standards:
 
@@ -177,6 +178,21 @@ $C cleanup
 ```
 
 It runs goodflows_web's cleanup (closes its browser session, stops the server process group that launch started, drops the run database), stops versitygw and removes its bucket, stops the `old-server` stub when one runs, removes the scratch checkout under `/tmp/verify-goodflows-cli-*`, blanks the key in `instance.env`, and appends a `Cleaned up` line to `run.md`. It never removes `.verify/`. Run it after failed attempts too. If the shell lost `RUN_ID`, pick it from `ls .verify/goodflows-cli/` and `export RUN_ID=<id>` first.
+
+## Relaunch
+
+A recipe that needs a fresh launch in the middle of one drive of a scenario set, such as merge-queue-7, runs after a relaunch, never in a launch of its own:
+
+```bash
+eval "$($C relaunch)"   # same RUN_ID and GF_RUN_DIR; new GF_URL and GF_CHECKOUT
+$C session install      # the new launch has no session yet
+```
+
+The server grades a scenario set from its newest run only, so a drive split across several run folders grades every scenario its newest folder did not drive as `not_run`. `relaunch` keeps the drive in one folder. It refuses when this checkout is no longer at the run's commit, or when a run launched from a clean tree now has a dirty one. Otherwise it runs `cleanup` on the current instance, moves that launch's files (`session/`, `session.env`, `cli/`, `api/`, `old-server.log`, the logs, `project.json` and a copy of `instance.env`, whose key cleanup blanked) to `launch-<n>/`, and rewrites the evidence paths already recorded (`result` evidence and `record` rows) to point there. Then it starts a new instance, with a new server, database, disposable key, project and scratch checkout, as `launch` does. The run keeps its `scenarios.md`, its results, features and drift, and its launch facts (commit, branch, clean or dirty tree, start time), and `run.md` gets a `Launch <n+1>` section. Paths you record after a relaunch are relative to the run folder as before: `session/…` is the new launch's, and `launch-<n>/session/…` is an earlier launch's.
+
+- Every relaunch needs the recipe's preconditions met again (a change request in the new project, with its own `N` and `H`), and the session fixtures written again under `$GF_RUN_DIR/session/fixtures/`.
+- The last `result` for an id wins. When a scenario's steps span launches, record its result once, after its last step, and cite each launch's evidence (`launch-1/session/calls/…` and `session/calls/…`).
+- Run `finish` once, after the last launch. It writes one `results` list for the whole set, which is the folder `goodflows cr runs upload` sends. Then run `cleanup`.
 
 ## Helpers
 

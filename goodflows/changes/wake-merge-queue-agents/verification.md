@@ -7,10 +7,10 @@ deltas:
   "change-merge": 084140e37541998e838618e045d99c40b5f0cca3820adfe33f2d55c326c54c4d
   "change-skills": 1d1b8a5a099ce9a7c1f4de59eacb2807649a15970f5a19241764d35d11f07e2e
 files:
-  ".agents/skills/verify-goodflows-cli/SKILL.md": dac4d3ce69b486b7b717174e68c9bb34436d1c998220b1be0c28b3b76ae422c2
+  ".agents/skills/verify-goodflows-cli/SKILL.md": 614c6fb25041564d51a9f716ab6ce6a864649bc18660c3307d3034877a5ed5f8
   ".agents/skills/verify-goodflows-cli/features/README.md": 91059d52063356fc5c37012dde38dc3e0e79decf571fdb9fb15b45ad6add00a3
-  ".agents/skills/verify-goodflows-cli/features/skill-sessions.md": 13cef1c778c80bc3ff988047e77cc4ba4fc1b7ae5cea7a6936276f70d2f31c86
-  ".agents/skills/verify-goodflows-cli/scripts/control-goodflows-cli": c05ae2ce8ebce9e6ffab51b09fb5a00253a5e0e7f760c9019957dda91eb5df87
+  ".agents/skills/verify-goodflows-cli/features/skill-sessions.md": 57bfb1795ee381106770a46a3442d85cecfb8a754c5f8c0a335887f8d87dfd68
+  ".agents/skills/verify-goodflows-cli/scripts/control-goodflows-cli": 969c9c88314b9cbd38882e8c31f976c13241dda36782ff9b7096246254885b00
   ".amp/plugins/goodflows.ts": cdce9cf622cac21815a0782c67dca19160c260fdbe61a20b9543d11e09a777fc
   "docs/ampcode.md": 04b8df55fba1c1973a1d30940bc95d79c0d238a8295110f4c67f7537e89e9483
   "skills/gf-change-build/SKILL.md": 9ff733bb4e28617e898f2ff9d34396b3177cb54432e7ba955594d7cf2a0c8d58
@@ -35,6 +35,8 @@ The review check (verify-review-1) turned the gs-review report (gs-review-1, sec
 Recheck 2 (verify-recheck-2) confirmed all 31 rows of the first findings fixed after fix-1 and raised one spec lag and three drift suggestions. Recheck 3 (verify-recheck-3) confirmed those four and the eight QA harness rows fixed after fix-2, with no rows left.
 
 QA run 2 (verify-qa-2) drove Must scenarios 1 to 8 through the verify-goodflows-cli skill against isolated goodflows_web servers in three launches. All eight passed, and the run found eight recipe and harness defects. QA run 3 (verify-qa-3) drove the repaired recipes exactly as written. All eight passed again, with one recipe cleanup step left that failed with HTTP 404. QA run 4 (verify-qa-4) checked the fix-3 wording of that step against the recorded run evidence and found no rows.
+
+The first server grade counted scenario 7 as not run, because the drive used three run folders for one intent set. The verify skill gained `relaunch`, so one drive is one run folder: it starts a new isolated instance in the same folder and keeps one results list. QA run 5 (verify-qa-5) drove Must scenarios 1 to 8 in one folder, `.verify/goodflows-cli/20261229T214641Z-3a8fb8e`, with two relaunches and one finish, and all eight passed.
 
 The QA runs used scripted `cr queue` and claim replies from the verify session stub and the simulated Amp host, because the queue server and the `cr queue` CLI are built in parallel by add-merge-queue and add-merge-queue-cli. The plugin ran as real code inside the simulated host.
 
