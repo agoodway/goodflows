@@ -89,7 +89,8 @@ priv fn project_request(remote: Reporting, path: str, method: str = "GET", paylo
     let unavailable = Invalid { code: "runtime", message: "set [reporting] with a project, origin URL and API key (HTTPS or loopback HTTP)" }
     if !remote.enabled || origin.is_empty() || !valid_project(remote.project) || remote.token.is_empty() { fail unavailable }
     let token = curl_quote(remote.token) ?? fail unavailable
-    let config = "url = \"$origin/api/v1/projects/${remote.project}/${curl_quote(path)?}\"\nheader = \"Accept: application/json\"\nheader = \"Authorization: Bearer $token\"\nrequest = $method\n"
+    let route = if path == "/api/v1/openapi" { path.clone() } else { "/api/v1/projects/${remote.project}/${curl_quote(path)?}" }
+    let config = "url = \"$origin$route\"\nheader = \"Accept: application/json\"\nheader = \"Authorization: Bearer $token\"\nrequest = $method\n"
     if !payload.is_empty() {
         let media = if path.ends_with("/claims") { "text/markdown; charset=utf-8" } else { "application/json" }
         if payload.contains("\0") { fail Invalid { message: "invalid request body" } }
@@ -101,13 +102,30 @@ priv fn project_request(remote: Reporting, path: str, method: str = "GET", paylo
     let watcher = std.sys.Signals.open([.Int, .Term]) ?? fail failed
     let fd = if std.sys.Signals.poll_fd(watcher) is .Some(signal) { signal.raw_fd() } else { -1i32 }
     let budget = CacheBudget { start: std.sys.Clock.now(), seconds: 30, signal_fd: fd, worker: "" }
-    let result = try http_request(config, "", 16777216, budget)
+    let commit = method == "POST" && path.starts_with("verify-runs/") && path.ends_with("/commit")
+    let result = try http_request(config, "", 16777216, budget, commit)
+    if commit {
+        for _ in 0..5 {
+            let .Ok(response) = result else { break }
+            if response.status != "503" { break }
+            for _ in 0..response.retry_after*10 {
+                if fd >= 0 && std.os.term_poll(fd, 1, 0) > 0 { break }
+                std.sys.Clock.sleep(std.time.millis(100))
+            }
+            budget.start = std.sys.Clock.now()
+            result = try http_request(config, "", 16777216, budget, true)
+        }
+    }
     let interrupted = (std.sys.Signals.try_recv(watcher) ?? .None).is_some()
     watcher.close() ?? fail failed
     if interrupted { fail Invalid { code: "runtime", message: "request interrupted" } }
     let .Ok(reply) = move result else { fail failed }
     if reply.status == "204" && method == "DELETE" { return ProjectResponse { status: "204", body: .Null } }
-    if reply.status != "200" && !(method == "POST" && reply.status == "201") {
+    if reply.status == "422" && path.ends_with("/git-facts") {
+        let body = std.json.decode_value_bytes(reply.body.view_of(), 16) ?? .Null
+        return ProjectResponse { status: "422", body }
+    }
+    if reply.status != "200" && !((method == "POST" || method == "PUT") && reply.status == "201") {
         let reason = match reply.status {
             "401" => "unauthorized",
             "403" => "forbidden",

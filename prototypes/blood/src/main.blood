@@ -217,6 +217,10 @@ priv fn run(args: Vec<str>, worker: str = "") -> u8 needs { std.sys.Stdio, std.s
         if i == args.len() { break }
         let arg = args[i]
         i = i + 1
+        if action == "cr" && arg == "--" {
+            for j in i-1..args.len() { cr_args.push(args[j].clone()) }
+            break
+        }
         if arg == "--help" || arg == "-h" {
             if action == "init" { std.sys.Stdio.write_out("Usage: $init_usage\nDetect the current project and write goodflows.toml. Use --interactive to preview the config before saving or --force to skip the normal overwrite prompt.\n")? }
             else if action == "migrate" { std.sys.Stdio.write_out("Usage: $migrate_usage\nCopy .goodflows.toml and its overrides to visible names without replacing files.\n")? }
@@ -226,7 +230,7 @@ priv fn run(args: Vec<str>, worker: str = "") -> u8 needs { std.sys.Stdio, std.s
         }
         if arg == "--json" || arg == "--json=summary" { continue }
         if action.is_empty() && arg == "cr" { action = "cr"; continue }
-        if action == "cr" && arg != "--config" && !arg.starts_with("--config=") && arg != "--base-only" && arg != "--reject-overrides" {
+        if action == "cr" && arg != "--config" && arg != "-c" && !arg.starts_with("--config=") && arg != "--base-only" && arg != "--reject-overrides" {
             cr_args.push(arg.clone())
             continue
         }
@@ -388,7 +392,7 @@ priv fn run(args: Vec<str>, worker: str = "") -> u8 needs { std.sys.Stdio, std.s
             if limit == 0 { return error(json, "usage", "parallelism must be positive", "")? }
             continue
         }
-        if arg == "--config" && i < args.len() && config.is_empty() {
+        if (arg == "--config" || (action == "cr" && arg == "-c")) && i < args.len() && config.is_empty() {
             if args[i].is_empty() || args[i].starts_with("--") { return error(json, "usage", "expected a config path", "")? }
             config = args[i].clone()
             i = i + 1
@@ -446,6 +450,17 @@ priv fn run(args: Vec<str>, worker: str = "") -> u8 needs { std.sys.Stdio, std.s
         std.sys.Stdio.write_out("$result\n")?
         return 0
     }
+    if action == "cr" && !cr_args.is_empty() && (cr_args[0] == "path" || cr_args[0] == "validate") {
+        let (text, code) = try {
+            if cr_args[0] == "validate" { cr_validate(cr_args, json)? }
+            else if cr_args.len() == 1 { (cr_path(".", json)?, 0u8) }
+            else { fail Invalid { code: "usage", message: cr_usage() } }
+        } catch {
+            Invalid { code, message, .. } => return error(json, code, message, "")?,
+        }
+        std.sys.Stdio.write_out("$text\n")?
+        return code
+    }
     if config.is_empty() {
         if std.sys.Fs.exists("goodflows.toml")? { config = "goodflows.toml" }
         else if std.sys.Fs.exists(".goodflows.toml")? { config = ".goodflows.toml" }
@@ -456,9 +471,13 @@ priv fn run(args: Vec<str>, worker: str = "") -> u8 needs { std.sys.Stdio, std.s
     let dir = std.path.parent(full) ?? "."
     if action == "cr" {
         let (text, code) = try {
-            let request = parse_cr(cr_args)?
             let remote = reporting(load_layers(full, mode)?.root, dir)?
-            run_cr(remote, request, json)?
+            if cr_args.is_empty() { fail Invalid { code: "usage", message: cr_usage() } }
+            match cr_args[0] {
+                "open" | "claims" | "push" => (cr_sync(remote, cr_args, json)?, 0u8),
+                "webhooks" | "reapply" | "parent" | "defect" => (cr_actions(remote, cr_args, json)?, 0u8),
+                _ => run_cr(remote, parse_cr(cr_args)?, json)?,
+            }
         } catch {
             Invalid { code, message, .. } => return error(json, code, message, "")?,
         }

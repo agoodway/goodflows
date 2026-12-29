@@ -5,7 +5,7 @@ priv struct RemoteCache {
     read_only: bool = false, scope_dropped: bool = false, disabled: bool = false
 }
 
-priv struct HttpReply { status: str, body: std.bytes.Bytes }
+priv struct HttpReply { status: str, body: std.bytes.Bytes, retry_after: u64 = 1 }
 
 priv fn remote_digest(s: str) -> bool {
     if s.len() != 64 { return false }
@@ -37,15 +37,17 @@ priv fn object_config(url: str) -> str fails { Invalid } {
 
 // Only stdin carries the URL and headers. No curlrc, inherited environment,
 // proxies or redirects. Poll even during a stalled transfer for cancellation.
-priv fn http_request(config: str, upload: str, limit: u64, budget: CacheBudget) -> HttpReply needs { std.sys.Process, std.sys.Clock, std.os.Libc } fails { Invalid } {
+priv fn http_request(config: str, upload: str, limit: u64, budget: CacheBudget, commit: bool = false) -> HttpReply needs { std.sys.Process, std.sys.Clock, std.os.Libc } fails { Invalid } {
     check_budget(budget)?
     if config.len() > 1048576 { fail Invalid { message: "cache request too large" } }
     let cmd = std.sys.command("/usr/bin/curl")
     cmd.env = .Some([])
     cmd.stderr = .Null
-    cmd.timeout_ns = 32000000000
+    let timeout = if budget.seconds == 600 { 600u64 } else { 30u64 }
+    cmd.timeout_ns = (timeout+2)*1000000000
+    let trailer = if commit { "\n%header{retry-after}%{http_code}" } else { "%{http_code}" }
     cmd.args = ["--disable", "--silent", "--globoff", "--path-as-is", "--noproxy", "*", "--max-redirs", "0",
-        "--connect-timeout", "5", "--max-time", "30", "--max-filesize", "$limit", "--write-out", "%{http_code}", "--config", "-"]
+        "--connect-timeout", "5", "--max-time", "$timeout", "--max-filesize", "$limit", "--write-out", trailer, "--config", "-"]
     if !upload.is_empty() {
         cmd.args.push("--upload-file")
         cmd.args.push(upload.clone())
@@ -74,8 +76,16 @@ priv fn http_request(config: str, upload: str, limit: u64, budget: CacheBudget) 
     if !(exit is .Code(0)) || body.len() < 3 { fail Invalid { message: "cache request failed" } }
     let end = body.len() - 3
     let status = body.to_str_range(end, body.len()) ?? fail Invalid { message: "invalid cache status" }
+    let retry_after = 1u64
+    if commit {
+        let split = end
+        while split > 0 && body.view_of()[split-1] != 10 { split -= 1 }
+        if split == 0 { fail Invalid { message: "invalid commit response" } }
+        retry_after = std.num.min(10u64, std.num.parse_u64(body.to_str_range(split, end) ?? "") ?? 1)
+        end = split-1
+    }
     body.truncate(end)
-    HttpReply { status, body }
+    HttpReply { status, body, retry_after }
 }
 
 priv fn cache_api(mut remote: RemoteCache, path: str, post: bool, body: str, budget: CacheBudget) -> HttpReply needs { std.sys.Process, std.sys.Clock, std.os.Libc } fails { Invalid } {
@@ -140,7 +150,7 @@ priv fn fetch_cache(mut remote: RemoteCache, key: str, partial: str, file: str, 
     found
 }
 
-priv fn upload_config(data: std.json.Value, size: u64) -> str fails { Invalid } {
+priv fn upload_config(data: std.json.Value, size: u64, media_type: str = "application/gzip") -> str fails { Invalid } {
     let url = field(data, "upload_url")
     let config = object_config(url)?
     // With --upload-file curl appends the local filename to a directory URL.
@@ -161,7 +171,7 @@ priv fn upload_config(data: std.json.Value, size: u64) -> str fails { Invalid } 
             }
             if name == "content-type" {
                 let media = value[0..(std.text.find(value, ";") ?? value.len())]
-                if std.text.ascii_lower_str(std.text.trim(media)) != "application/gzip" { fail Invalid { message: "invalid cache upload type" } }
+                if std.text.ascii_lower_str(std.text.trim(media)) != media_type { fail Invalid { message: "invalid object upload type" } }
             }
             config.push("header = \"$name: ${curl_quote(value)?}\"\n")
         }

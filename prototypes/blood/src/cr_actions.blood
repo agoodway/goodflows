@@ -1,0 +1,326 @@
+namespace goodflows
+
+priv fn webhook_input() -> str needs { std.sys.Stdio } fails { Invalid } {
+    let bad = Invalid { code: "usage", message: "pipe one UTF-8 webhook URL (up to 64 KiB) on stdin | goodflows cr webhooks add" }
+    if std.sys.Stdio.is_tty(0) { fail bad }
+    let bytes = std.bytes.Bytes.new()
+    while bytes.len() <= 65536 {
+        let remaining = 65537 - bytes.len()
+        if (std.sys.Stdio.read_in_max(mut bytes, remaining) ?? fail bad) == 0 { break }
+    }
+    if bytes.len() > 65536 { fail bad }
+    let text = bytes.to_str() ?? fail bad
+    let url = ""
+    for line in text.lines() {
+        if line.trim().is_empty() { continue }
+        if !url.is_empty() { fail bad }
+        url = line.trim().clone()
+    }
+    if url.is_empty() { fail bad }
+    url
+}
+
+// Strip URL fields before building either representation. Also redact echoes
+// in delivery errors and other server-provided strings, including on list.
+priv fn webhook_clean(row: std.json.Value, secret: str) -> std.json.Value {
+    match row {
+        .Object { keys, values } => {
+            let out = std.json.object()
+            for i in 0..keys.len() {
+                if keys[i] == "url" || keys[i].contains("://") || (!secret.is_empty() && keys[i].contains(secret)) { continue }
+                out.push(keys[i], webhook_clean(values[i], secret))
+            }
+            out.finish()
+        },
+        .List { items } => {
+            let out = Vec.new<std.json.Value>()
+            for i in 0..items.len() { out.push(webhook_clean(items[i], secret)) }
+            as_value(out)
+        },
+        .Str(text) => {
+            let clean = if secret.is_empty() { text.clone() } else { text.replace(secret, "<webhook URL>") }
+            if clean.contains("://") { .Str("<webhook URL>") } else { .Str(move clean) }
+        },
+        _ => row.clone(),
+    }
+}
+
+priv fn webhook_line(row: std.json.Value) -> str fails { Invalid } {
+    let id = cr_match_id(row, "id", "")?
+    let scope = if (row.get("change_request") ?? .Null).is_null() { "all change requests" } else { "#${cr_count(row, "change_request")?}" }
+    let types = if (row.get("types") ?? .Null).is_null() || cr_array(row, "types")?.len() == 0 { "all types" } else { stored_names(row, "types", ",")? }
+    let line = "$id  $scope  $types  ${cr_text(row, "url_host")?}  ${cr_text(row, "state")?}"
+    if (row.get("disabled_reason") ?? .Null).is_str() { line.push(" (${cr_text(row, "disabled_reason")?})") }
+    let last = row.get("last_delivery") ?? .Null
+    if last.is_object() {
+        line.push("\n  last delivery: event ${cr_value(last.get("event_id") ?? .Null)} at ${cr_text(last, "at")?}, status ${cr_value(last.get("status") ?? .Null)}")
+        if (last.get("error") ?? .Null).is_str() { line.push(", ${cr_text(last, "error")?}") }
+    }
+    line
+}
+
+priv fn cr_webhooks(remote: Reporting, action: str, number: u64, types: Vec<str>, url: str, json: bool) -> str needs { std.sys.Clock, std.sys.Process, std.sys.Signals, std.os.Libc } fails { Invalid } {
+    let event = std.json.object()
+    event.push("schema_version", as_value(1u64))
+    let out = ""
+    if action == "list" {
+        let path = if number == 0 { "webhooks" } else { "webhooks?change_request=$number" }
+        let rows = cr_array(project_request(remote, path)?.body, "data")?
+        let hooks = Vec.new<std.json.Value>()
+        for i in 0..rows.len() {
+            let row = rows.at(i) ?? fail cr_bad()
+            let hook = webhook_clean(row, field(row, "url"))
+            if i > 0 { out.push("\n") }
+            out.push(webhook_line(hook)?)
+            hooks.push(move hook)
+        }
+        if hooks.is_empty() { out = "No webhooks." }
+        event.push("type", .Str("webhooks"))
+        event.push("webhooks", as_value(hooks))
+    } else {
+        let body = std.json.object()
+        body.push("url", .Str(url.clone()))
+        body.push("types", as_value(types))
+        body.push("change_request", if number == 0 { .Null } else { as_value(number) })
+        let response = project_request(remote, "webhooks", "POST", std.json.encode(body.finish()))?.body
+        let row = response.get("data") ?? fail cr_bad()
+        let hook = webhook_clean(row, url)
+        out = webhook_line(hook)?
+        event.push("type", .Str("webhook"))
+        event.push("action", .Str("add"))
+        event.push("webhook", hook)
+    }
+    if json { std.json.encode(event.finish()) } else { out }
+}
+
+priv fn reapply_supported(remote: Reporting) needs { std.sys.Clock, std.sys.Process, std.sys.Signals, std.os.Libc } fails { Invalid } {
+    let bad = Invalid { code: "runtime", message: "could not confirm POST .../review/reapply in /api/v1/openapi; nothing was sent; answer each item with goodflows cr answer" }
+    let spec = project_request(remote, "/api/v1/openapi")?.body
+    let .Object { keys, values } = spec.get("paths") ?? fail bad else { fail bad }
+    for i in 0..keys.len() {
+        if keys[i].ends_with("/review/reapply") && values[i].get_view("post").is_some() { return }
+    }
+    fail bad
+}
+
+priv fn reapply_skip(earlier: std.json.Value) -> str {
+    let since = earlier.get("changed_since") ?? .Null
+    if !since.is_object() { return "history_rewritten" }
+    let changed = (since.get("item_paths_changed") ?? .Null).as_bool() ?? return "item_paths_unknown"
+    if changed { return "item_paths_changed" }
+    let content = (earlier.get("content_changed") ?? .Null).as_bool() ?? return "content_unknown"
+    if content { "content_changed" } else { "" }
+}
+
+priv fn reapply_head(value: std.json.Value) -> str fails { Invalid } {
+    if value.is_null() { return "-" }
+    let head = value.as_str() ?? fail cr_bad()
+    if head.len() > 12 && head.is_char_boundary(12) { return std.text.escape_term_hazards(head[0..12].clone()) }
+    std.text.escape_term_hazards(head)
+}
+
+priv fn reapply_line(answer: std.json.Value, id: str) -> str fails { Invalid } {
+    let line = "\n- `${std.text.escape_term_hazards(id)}`: ${cr_text(answer, "answer", true)?}"
+    if (answer.get("option") ?? .Null).is_str() { line.push(" `${cr_text(answer, "option")?}`") }
+    let source = answer.get("reapplied_from") ?? .Null
+    if source.is_object() {
+        let by = source.get("answered_by") ?? .Null
+        let actor = "unknown"
+        if !(by.get("user_id") ?? .Null).is_null() { actor = "user ${cr_value(by.get("user_id") ?? .Null)}" }
+        else if !(by.get("key_id") ?? .Null).is_null() { actor = "key ${cr_value(by.get("key_id") ?? .Null)}" }
+        line.push("; re-applied from head `${reapply_head(source.get("head") ?? .Null)?}`, first answered by $actor at ${cr_text(source, "answered_at")?}")
+    }
+    line
+}
+
+priv fn cr_reapply(remote: Reporting, number: u64, words: Vec<str>, given: str, json: bool) -> str needs { std.sys.Clock, std.sys.Process, std.sys.Signals, std.os.Libc } fails { Invalid } {
+    let path = "change-requests/$number"
+    let ids = words.clone()
+    let head = std.json.Value.Str(given.clone())
+    let skipped = Vec.new<std.json.Value>()
+    let notes = ""
+    if words.is_empty() {
+        let packet = project_request(remote, "$path/review")?.body.get("data") ?? fail cr_bad()
+        if !(packet.get("number") ?? .Null).is_null() { cr_match_number(packet, "number", number)? }
+        head = packet.get("head") ?? .Null
+        if !given.is_empty() && (head.as_str() ?? "") != given { fail Invalid { code: "runtime", message: "--head is not the review packet's head; nothing was re-applied" } }
+        let items = cr_array(packet, "items")?
+        for i in 0..items.len() {
+            let row = items.at(i) ?? fail cr_bad()
+            let earlier = row.get("earlier_answer") ?? .Null
+            if !((earlier.get("reapplicable") ?? .Null).as_bool() ?? false) { continue }
+            let id = (row.get("id") ?? .Null).as_str() ?? fail cr_bad()
+            if id.is_empty() || ids.contains(id) { fail cr_bad() }
+            let reason = reapply_skip(earlier)
+            if reason.is_empty() {
+                ids.push(move id)
+                if ids.len() > 200 { fail Invalid { code: "runtime", message: "more than 200 items are untouched; re-apply by id in batches of up to 200" } }
+                continue
+            }
+            let why = match reason {
+                "item_paths_changed" => "its paths changed",
+                "item_paths_unknown" => "whether its paths changed is unknown",
+                "content_changed" => "its content changed",
+                "content_unknown" => "whether its content changed is unknown",
+                _ => "history was rewritten since its earlier answer",
+            }
+            if skipped.is_empty() { notes.push("\n\nSkipped (read each in goodflows cr review, then re-apply or answer it by id):") }
+            notes.push("\n- `${std.text.escape_term_hazards(id)}`: $reason ($why)")
+            let entry = std.json.object()
+            entry.push("item_id", .Str(id.clone()))
+            entry.push("reason", .Str(reason.clone()))
+            skipped.push(entry.finish())
+        }
+    }
+    let answers = Vec.new<std.json.Value>()
+    let out = "Nothing re-applied: no item is untouched at head `${reapply_head(head)?}`."
+    if !ids.is_empty() {
+        if head.is_null() { fail Invalid { code: "runtime", message: "change request #$number has no head yet; nothing was re-applied" } }
+        reapply_supported(remote)?
+        if !words.is_empty() && given.is_empty() {
+            let row = project_request(remote, path)?.body.get("data") ?? fail cr_bad()
+            if !(row.get("number") ?? .Null).is_null() { cr_match_number(row, "number", number)? }
+            head = row.get("head") ?? fail cr_bad()
+        }
+        if (head.as_str() ?? "").is_empty() { fail cr_bad() }
+        let payload = std.json.object()
+        payload.push("head", head)
+        payload.push("item_ids", as_value(ids))
+        let response = project_request(remote, "$path/review/reapply", "POST", std.json.encode(payload.finish()))?
+        let stored = cr_array(response.body, "data")?
+        if stored.len() != ids.len() { fail cr_bad() }
+        let count = if ids.len() == 1 { "1 answer" } else { "${ids.len()} answers" }
+        out = "Re-applied $count at head `${reapply_head(head)?}`:"
+        for i in 0..ids.len() {
+            let answer = stored.at(i) ?? fail cr_bad()
+            if !(answer.get("item_id") ?? .Null).is_null() { cr_match_id(answer, "item_id", ids[i])? }
+            if (answer.get("head") ?? head) != head { fail cr_bad() }
+            out.push(reapply_line(answer, ids[i])?)
+            let entry = std.json.object()
+            entry.push("item_id", .Str(ids[i].clone()))
+            entry.push("answer", answer)
+            answers.push(entry.finish())
+        }
+    }
+    if !json { return "$out$notes" }
+    let event = std.json.object()
+    event.push("schema_version", as_value(1u64))
+    event.push("type", .Str("review_reapply"))
+    event.push("number", as_value(number))
+    event.push("head", head)
+    event.push("answers", as_value(answers))
+    event.push("skipped", as_value(skipped))
+    std.json.encode(event.finish())
+}
+
+priv fn cr_actions(remote: Reporting, args: Vec<str>, json: bool) -> str needs { std.sys.FsSys, std.sys.Stdio, std.sys.Process, std.sys.Clock, std.sys.Signals, std.os.Libc } fails { Invalid } {
+    let bad = Invalid { code: "usage", message: cr_usage() }
+    let i = 1u64
+    let action = args[0].clone()
+    if action == "webhooks" {
+        if args.len() < 2 || !std.text.split("add list delete", " ").contains(args[1]) { fail bad }
+        action = args[1].clone()
+        i += 1
+    }
+    let allowed = match action {
+        "add" => "--number --all --type",
+        "list" => "--number --all",
+        "delete" => "",
+        "parent" => "--number --clear",
+        "defect" => "--number --commit --ticket --severity",
+        "reapply" => "--number --head --untouched",
+        _ => fail bad,
+    }
+    let words = Vec.new<str>()
+    let types = Vec.new<str>()
+    let flags = Map.new<str, str>()
+    while i < args.len() {
+        let arg = args[i]
+        i += 1
+        if !arg.starts_with("-") {
+            if arg.trim().is_empty() || words.len() >= 200 || words.contains(arg) { fail bad }
+            words.push(arg.clone())
+            continue
+        }
+        let pair = std.text.splitn(arg, "=", 2)
+        let key = if pair[0] == "-n" { "--number" } else { pair[0].clone() }
+        if !std.text.split(allowed, " ").contains(key) || flags.contains(key) { fail bad }
+        let value = if key == "--all" || key == "--untouched" || key == "--clear" {
+            if pair.len() != 1 { fail bad }
+            "true"
+        } else if pair.len() == 2 { pair[1].clone() } else {
+            if i == args.len() || args[i].starts_with("-") { fail bad }
+            i += 1
+            args[i-1].clone()
+        }
+        if value.trim().is_empty() { fail bad }
+        if key == "--type" { types.push(move value) } else { flags.insert(move key, move value) }
+    }
+    let number = std.num.parse_u64(flags.get("--number") ?? "0") ?? fail bad
+    let all = flags.contains("--all")
+    if flags.contains("--number") && (number == 0 || all) { fail bad }
+    let parent = 0u64
+    if action == "delete" {
+        if words.len() != 1 || words[0] == "." || words[0] == ".." { fail bad }
+        let path = "webhooks/"
+        std.url.encode_component(mut path, words[0])
+        project_request(remote, path, "DELETE")?
+        if !json { return "Deleted webhook ${std.text.escape_term_hazards(words[0])}" }
+        let hook = std.json.object()
+        hook.push("id", .Str(words[0].clone()))
+        let event = std.json.object()
+        event.push("schema_version", as_value(1u64))
+        event.push("type", .Str("webhook"))
+        event.push("action", .Str("delete"))
+        event.push("webhook", hook.finish())
+        return std.json.encode(event.finish())
+    } else if action == "parent" {
+        if !flags.contains("--clear") {
+            if words.len() != 1 { fail bad }
+            parent = std.num.parse_u64(words[0]) ?? fail bad
+            if parent == 0 { fail bad }
+        } else if !words.is_empty() { fail bad }
+    } else if action == "reapply" {
+        if words.is_empty() != flags.contains("--untouched") { fail bad }
+    } else if !words.is_empty() { fail bad }
+    if action == "defect" {
+        if (number == 0) != flags.contains("--commit") { fail bad }
+        let body = std.json.object()
+        if (try flags.get("--severity")) is .Ok(level) {
+            if !std.text.split("low medium high critical", " ").contains(level) { fail bad }
+            body.push("severity", .Str(level.clone()))
+        }
+        if (try flags.get("--ticket")) is .Ok(ticket) { body.push("ticket", .Str(ticket.clone())) }
+        if number != 0 { body.push("change_request", as_value(number)) }
+        else { body.push("commit", .Str(cr_commit(remote.dir, flags.get("--commit") ?? fail bad)?)) }
+        let response = project_request(remote, "defects", "POST", std.json.encode(body.finish()))?
+        let row = response.body.get("data") ?? fail cr_bad()
+        let .Object { keys, .. } = row else { fail cr_bad() }
+        if !json {
+            let lines = Vec.new<str>()
+            for i in 0..keys.len() { lines.push("${std.text.escape_term_hazards(keys[i])}: ${cr_value(row.get(keys[i]) ?? .Null)}") }
+            lines.sort()
+            return std.text.join(lines, "\n")
+        }
+        let event = std.json.object()
+        event.push("schema_version", as_value(1u64))
+        event.push("type", .Str("defect"))
+        event.push("defect", row)
+        return std.json.encode(event.finish())
+    }
+    let url = if action == "add" { webhook_input()? } else { "" }
+    if number == 0 && !all {
+        let branch = cr_git(remote.dir, ["symbolic-ref", "--quiet", "--short", "HEAD"])?.trim().clone()
+        let found = branch_request(remote, branch, false)?
+        if found.is_null() { fail Invalid { code: "runtime", message: "no matching change request; specify -n NUMBER" } }
+        number = cr_count(found, "number")?
+    }
+    if action == "parent" {
+        let path = "change-requests/$number/parent"
+        let response = if parent == 0 { project_request(remote, path, "DELETE")? }
+            else { project_request(remote, path, "PUT", "{\"number\":$parent}")? }
+        return cr_view("parent", number, "", response.body, json)?
+    }
+    if action == "reapply" { return cr_reapply(remote, number, words, flags.get("--head") ?? "", json)? }
+    cr_webhooks(remote, action, number, types, url, json)?
+}

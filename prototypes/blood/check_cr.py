@@ -232,6 +232,9 @@ decisions: []
                         blob=git('rev-parse', 'HEAD:tracked.txt'))]
         facts = dict(format='git-facts/1', head=head, target=dict(branch='main', merge_base=base_sha),
                      commits=[dict(sha=head, parents=[base_sha], changed_files=changed)], diff=dict(files=changed))
+        patch = subprocess.check_output(['git', 'diff', '--binary', base_sha, head], cwd=repo, env=env)
+        facts['diff']['patch_id'] = subprocess.check_output(
+            ['git', 'patch-id', '--verbatim'], input=patch, cwd=repo, env=env).decode().split()[0]
         assert cli('claims', 'cr.md', '-n', '7', plan=[info,
             exchange('POST', f'{cr_path}/git-facts', dict(data=cr), body=facts, status=201),
             exchange('POST', f'{cr_path}/claims', dict(data=cr), body=claims, status=201)])['action'] == 'claims'

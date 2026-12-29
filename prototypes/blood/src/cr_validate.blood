@@ -1,0 +1,132 @@
+namespace goodflows
+
+priv fn cr_discover() -> Vec<str> needs { std.sys.Process, std.sys.Fs } fails { Invalid } {
+    let (top, folder) = cr_location(".", cr_branch("."))?
+    let paths = Vec.new<str>()
+    for file in ["cr.md", "qa-scenarios.md"] {
+        if marker("$top/$folder/$file") { paths.push("$top/$folder/$file") }
+    }
+    let changes = "$top/goodflows/changes"
+    for entry in std.sys.Fs.list(changes) ?? [] {
+        let file = "$changes/${entry.name}/qa-scenarios.md"
+        if entry.kind is .Dir && entry.name != "archive" && marker(file) { paths.push(file) }
+    }
+    for app in std.sys.Fs.list("$top/.verify") ?? [] {
+        if !(app.kind is .Dir) { continue }
+        let dir = "$top/.verify/${app.name}"
+        for run in std.sys.Fs.list(dir) ?? [] {
+            if run.kind is .Dir && marker("$dir/${run.name}/run.md") { paths.push("$dir/${run.name}") }
+        }
+    }
+    for entry in std.sys.Fs.list("$changes/archive") ?? [] {
+        if entry.kind is .File && entry.name.ends_with(".md") && entry.name.len() > 14 && entry.name.byte(10) == '-' { paths.push("$changes/archive/${entry.name}") }
+    }
+    if paths.is_empty() { fail Invalid { message: "no change request files found; pass the files to check" } }
+    paths.sort()
+    paths
+}
+
+priv fn claims_warnings(fields: std.json.Value, head: str, mut warnings: Vec<str>) {
+    if !head.is_empty() && field(fields, "head") != head { warnings.push("claims head differs from HEAD") }
+    let allowed = std.text.split("format cr head door door_reason reach safe_because left_open questions decisions", " ")
+    for key in allowed { if (try fields.get(key)).is_err() { warnings.push("missing claims key $key") } }
+    if fields is .Object { keys, .. } {
+        for i in 0..keys.len() { if !allowed.contains(keys[i]) { warnings.push("unknown claims key ${keys[i]}") } }
+    }
+    if (try fields.get("door")).is_ok() && !std.text.split("one_way two_way", " ").contains(field(fields, "door")) { warnings.push("door must be one_way or two_way") }
+    let facts = fields.get("safe_because") ?? .Null
+    for i in 0..facts.len() {
+        let fact = facts.at(i) ?? continue
+        let proof = field(fact, "proof")
+        if !std.text.split("stated pointed walked ran", " ").contains(proof) { warnings.push("invalid safe_because[$i].proof") }
+        let evidence = fact.get("evidence") ?? .Null
+        if proof == "ran" && (!evidence.is_array() || evidence.len() == 0) { warnings.push("safe_because[$i] needs evidence for proof: ran") }
+    }
+    let questions = fields.get("questions") ?? .Null
+    for i in 0..questions.len() {
+        let q = questions.at(i) ?? continue
+        let options = q.get("options") ?? .Null
+        let valid = false
+        for j in 0..options.len() { if (options.at(j) ?? .Null) == (q.get("recommendation") ?? .Null) { valid = true } }
+        if !valid { warnings.push("questions[$i].recommendation must be one of its options") }
+    }
+}
+
+priv fn cr_validate(args: Vec<str>, json: bool) -> (str, u8) needs { std.sys.Process, std.sys.Fs } fails { Invalid } {
+    let paths = args.clone()
+    let _ = paths.remove(0) ?? fail cr_bad()
+    if paths.is_empty() { paths = cr_discover()? }
+    let head = cr_commit(".", "HEAD") ?? ""
+    let files = std.buf.new<std.json.Value>()
+    let ok = true
+    let out = ""
+    for path in paths {
+        let kind = "unknown"
+        let warnings = Vec.new<str>()
+        let errors = Vec.new<str>()
+        try {
+            if marker("$path/run.md") {
+                kind = "verify_run"
+                let _ = verify_document(path)?
+            } else {
+                let text = read_markdown(path)?
+                let fields = front_fields(text)?
+                match field(fields, "format") {
+                    "change-claims/2" => {
+                        kind = "claims"
+                        let _ = validate_claims(text)?
+                        claims_warnings(fields, head, mut warnings)
+                        if (fields.get("cr") ?? .Null).is_null() && (try cr_title(text)).is_err() { warnings.push("no # heading; cr open needs --title") }
+                    },
+                    "qa-scenarios/2" => {
+                        kind = "scenario_set"
+                        let set = scenario_set(text)?
+                        let _ = scenario_sections(text, set.ids)?
+                        if set.dirty { warnings.push("revision ends +dirty; upload requires a committed revision") }
+                    },
+                    "verify-run-notes/1" => {
+                        kind = "verify_run"
+                        let _ = verify_document(std.path.parent(path) ?? ".")?
+                    },
+                    "goodflows-change-summary/1" => {
+                        kind = "change_summary"
+                        let id = field(fields, "id")
+                        let date = field(fields, "archived_at")
+                        let (_, _, start) = front_range(text)?
+                        let title = field(fields, "title")
+                        let caps = fields.get("capabilities") ?? .Null
+                        let bad = Invalid { message: "invalid archived change summary or filename" }
+                        let length = 0u64
+                        for _ in std.text.chars(title) { length += 1 }
+                        if !cr_change_id(id) || length == 0 || length > 200 || !valid_project(field(fields, "project")) || !caps.is_array() || (cr_count(fields, "version") ?? 0) == 0 || !date.ends_with("Z") || (try std.time.parse_rfc3339(date)).is_err() || text[start..].trim().is_empty() { fail bad }
+                        if !path.ends_with("goodflows/changes/archive/${date[0..10]}-$id.md") { fail bad }
+                        for i in 0..caps.len() {
+                            for part in std.text.split((caps.at(i) ?? .Null).as_str() ?? fail bad, "/") { if !cr_change_id(part) { fail bad } }
+                        }
+                    },
+                    _ => fail Invalid { message: "unknown change request file format" },
+                }
+            }
+        } catch { Invalid { message, .. } => { errors.push(message.clone()); ok = false } }
+        if !out.is_empty() { out.push("\n") }
+        out.push("${if errors.is_empty() { "ok" } else { "error" }}  $path ($kind)")
+        for message in errors { out.push("\n  $message") }
+        for message in warnings { out.push("\n  warning: $message") }
+        let row = std.json.object()
+        row.push("file", .Str(path.clone()))
+        row.push("kind", .Str(kind))
+        row.push("ok", .Bool(errors.is_empty()))
+        row.push("warnings", as_value(warnings))
+        row.push("errors", as_value(errors))
+        files.push(row.finish())
+    }
+    if json {
+        let event = std.json.object()
+        event.push("type", .Str("cr_validation"))
+        event.push("schema_version", std.json.Value.from_u64(1))
+        event.push("ok", .Bool(ok))
+        event.push("files", .List(files))
+        out = std.json.encode(event.finish())
+    }
+    (out, if ok { 0u8 } else { 1u8 })
+}

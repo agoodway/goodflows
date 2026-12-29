@@ -2,7 +2,7 @@ namespace goodflows
 
 priv struct GitRange { before: str, after: str }
 
-priv fn cr_facts(dir: str, target: str, tips: GitRange) -> str needs { std.sys.Process } fails { Invalid } {
+priv fn cr_facts(dir: str, target: str, tips: GitRange) -> std.json.Value needs { std.sys.Process } fails { Invalid } {
     let head = tips.after
     let ancestor = cr_git(dir, ["merge-base", head.clone(), tips.before.clone()])?.trim().clone()
     let listed = cr_git(dir, ["rev-list", "--reverse", "--parents", "--max-count=1001", "$ancestor..$head", "--"])?
@@ -31,7 +31,7 @@ priv fn cr_facts(dir: str, target: str, tips: GitRange) -> str needs { std.sys.P
     doc.push("target", branch.finish())
     doc.push("commits", .List(commits))
     doc.push("diff", diff.finish())
-    std.json.encode(doc.finish())
+    doc.finish()
 }
 
 priv fn cr_diff_field(fields: Vec<str>, mut index: u64) -> str fails { Invalid } {

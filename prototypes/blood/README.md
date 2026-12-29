@@ -22,6 +22,11 @@ python3 prototypes/blood/check_history.py
 python3 prototypes/blood/check_logs.py
 python3 prototypes/blood/check_remote_history.py
 python3 prototypes/blood/check_cr.py
+python3 prototypes/blood/check_cr_sync.py
+python3 prototypes/blood/check_cr_actions.py
+python3 prototypes/blood/check_resolution.py
+# Build the Rust reference first with cargo build.
+python3 prototypes/blood/check_uploads.py target/debug/goodflows
 python3 prototypes/blood/check_reporting.py
 python3 prototypes/blood/check_remote_cache.py
 ```
@@ -392,7 +397,14 @@ no stdout or stderr. For a local workflow named `list`, `show`, `stats` or
 
 ## Manage change requests
 
-`cr` uses the project's `[reporting]` settings. Use a private project key for
+`goodflows cr path --json` prints the branch's claims and scenario paths.
+`goodflows cr validate` checks the checkout's claims, scenario sets, archived
+summaries and verification folders. Pass paths to check specific files. Both
+commands work without a config or API key. Validation reports the first
+blocking error per file and exits 1 if any file fails. The server checks
+additional rules, including the contents of summary links.
+
+Remote commands use the project's `[reporting]` settings. Use a private project key for
 review packets and writes. The examples below change server state. Replace
 `7` with the number from `open`, or omit `-n` when the current branch has
 one draft or open request. `reopen` looks for a closed request instead.
@@ -406,14 +418,40 @@ goodflows cr wait -n 7 --until needs_review,blocked,mergeable --timeout 120
 goodflows cr review -n 7
 ```
 
-`open` reuses an existing draft or open request on the branch. It never
-edits a file. For `claims`, supply a `change-claims/2` file with top-level
-`cr` and `head` lines naming the request and checked-out commit. Blood checks
-those lines and the format, reports Git facts, then sends the original
-Markdown. The server validates the rest. Each encoded request must fit in
-1 MiB. Blood omits `diff.patch_id`, so an identical diff after a rebase may
-need another review. Use Rust for automatic claims numbering, dependency
-sync, scenario uploads, verification run uploads and conflict reports.
+`open` reuses an existing draft or open request on the branch. It reads the
+default `change-claims/2` file or `--claims FILE`. Without a file, pass
+`--title`. Both `open` and `claims` check the file's head against HEAD,
+report Git facts and replace a top-level `cr: null` with the assigned number
+before sending the Markdown. Each encoded API request must fit in 1 MiB.
+Blood includes a patch ID when Bash and Git support it. It retries without
+newer fields when an older server explicitly refuses them.
+
+Only `cr push` runs `git push`. Blood checks the request's source branch
+first, passes arguments after `--` to Git and reports facts after success.
+`open` and `push` sync the linked change's dependencies from HEAD, excluding
+archived changes. Use `cr parent 6 -n 7` to stack #7 on #6 or `--clear`
+instead of `6` to remove that parent.
+
+```sh
+goodflows cr validate qa.md .verify/web/20261119T143000Z-a1b2c3d
+goodflows cr scenarios upload qa.md -n 7
+goodflows cr scenarios diff --source diff -n 7
+goodflows cr runs upload .verify/web/20261119T143000Z-a1b2c3d -n 7 --json
+```
+
+Scenario uploads hash the original file and each scenario section, including
+line endings. Omit the file to use the branch's default diff set. Blood
+refuses `+dirty` revisions. For a linked intent set it requests approval
+from the change. Review the comparison before approving a file, a digest
+or the current intent version. Diff comparisons use the accepted baseline
+when available. Pass `--from` and `--to` to compare specific versions.
+
+Run folders need `run.md` and `scenarios.md`. Blood checks result IDs and
+the set digest, then rechecks each evidence file before sending its bytes
+to the signed URL without the project token. Use trusted folders and review
+the files before uploading. Blood sends the actual evidence without masking
+its contents. A run may reference up to 200 distinct files of up to 50 MiB
+each. Blood retries finalization up to five times on HTTP 503 only.
 
 `wait` exits 75 on timeout. `review` shows what each item allows. Pass the
 head you reviewed to avoid answering at a newer head. Omitting `--head`
@@ -435,10 +473,19 @@ credentials, fetch manually and use `--no-fetch`. To pin the lease to a
 specific target commit, pass `--base REV` instead.
 
 Use `cr lease heartbeat ID` before expiry. Stop if the heartbeat fails.
-Use `cr lease release ID` if you abandon the merge. Blood never merges or
-pushes Git refs. After merging and pushing separately, report the target's
+Use `cr lease release ID` if you abandon the merge. Blood never merges.
+For a local merge with conflict resolutions, use `cr lease resolution ID
+--commit SHA` while the lease is active. Fetch missing objects first in a
+partial clone. After merging and pushing separately, report the target's
 merged commit with `goodflows cr merged -n 7 --commit SHA --lease ID`.
 Check `cr status -n 7` before retrying an interrupted write.
+
+`cr reapply --untouched` carries earlier answers forward only when the
+review packet confirms the paths and content stayed the same. Both reapply
+and resolution check the server's OpenAPI document before writing. Use
+`cr defect -n 7 --severity high` to record a post-merge defect. For webhook
+registration, pipe one URL on standard input to `cr webhooks add -n 7`.
+Use `cr webhooks list -n 7` to find the ID for `cr webhooks delete ID`.
 
 ## Cache local directories
 

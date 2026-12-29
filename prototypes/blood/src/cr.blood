@@ -3,14 +3,21 @@ namespace goodflows
 priv fn cr_usage() -> str {
     r#"goodflows cr COMMAND [-n NUMBER] [--config PATH] [--json]
   list [--state draft|open|closed|merged] [--source-branch NAME] [--limit N] [--cursor TOKEN]
-  open --title TITLE [--target BRANCH] [--change ID]
-  claims FILE [--no-fetch]
+  path | validate [PATHS...]
+  open [--claims FILE] [--title TITLE] [--target BRANCH] [--change ID] [--no-fetch]
+  claims [FILE] [--no-fetch] | push [-- GIT_ARGS...]
   status | ready | draft | close | reopen | retarget BRANCH
   verdict | wait --until STATES [--timeout SECONDS] [--interval SECONDS]
   review | answer ITEM approve|reject|request_change|choose [--head SHA] [--note TEXT] [--option ID]
   tasks [--state open|done|stale] | tasks done TASK
-  scenarios list [--source intent|diff] | scenarios approve --digest SHA256 | scenarios reject --digest SHA256 --note TEXT
-  lease acquire [--base REV | --no-fetch] | lease heartbeat ID | lease release ID
+  scenarios upload [FILE] | scenarios list [--source intent|diff]
+  scenarios diff [--source intent|diff] [--from VERSION] [--to VERSION]
+  scenarios approve [FILE | --digest SHA256] | scenarios reject [FILE | --digest SHA256] --note TEXT
+  runs upload FOLDER
+  reapply ITEM... | reapply --untouched [--head SHA]
+  parent NUMBER | parent --clear | defect (-n NUMBER | --commit REV) [--severity LEVEL] [--ticket ID]
+  webhooks add [--type EVENT] [--all] | webhooks list [--all] | webhooks delete ID
+  lease acquire [--base REV | --no-fetch] | lease heartbeat ID | lease release ID | lease resolution ID --commit REV
   merged --commit REV [--target BRANCH] [--lease ID]
 Without -n, use the one matching request on the current branch. Git performs the merge separately."#
 }
@@ -110,24 +117,26 @@ priv fn parse_cr(args: Vec<str>) -> CrArgs fails { Invalid } {
         flags.insert(move key, move value)
     }
     let action = words.remove(0) ?? fail invalid
-    if action == "lease" || action == "scenarios" || (action == "tasks" && !words.is_empty()) {
+    if action == "lease" || action == "scenarios" || action == "runs" || (action == "tasks" && !words.is_empty()) {
         let sub = words.remove(0) ?? fail invalid
         action = match "$action $sub" {
-            "lease acquire" | "lease heartbeat" | "lease release" | "tasks done" | "scenarios approve" | "scenarios reject" => sub.clone(),
+            "lease acquire" | "lease heartbeat" | "lease release" | "lease resolution" | "tasks done" | "scenarios approve" | "scenarios reject" | "scenarios upload" | "scenarios diff" => sub.clone(),
+            "runs upload" => "runs",
             "scenarios list" => "scenarios",
             _ => fail invalid,
         }
-    } else if !std.text.split("open list status ready draft close reopen retarget claims review answer tasks merged verdict wait", " ").contains(action) { fail invalid }
+    } else if !std.text.split("list status ready draft close reopen retarget review answer tasks merged verdict wait", " ").contains(action) { fail invalid }
     let count = match action {
         "answer" => 2u64,
-        "done" | "retarget" | "heartbeat" | "release" | "claims" => 1u64,
+        "done" | "retarget" | "heartbeat" | "release" | "resolution" | "runs" => 1u64,
+        "upload" | "approve" | "reject" => std.num.min(1u64, words.len()),
         _ => 0u64,
     }
     if words.len() != count { fail invalid }
     let allowed = match action {
-        "open" => "--title --target --change",
+        "resolution" => "--commit",
         "list" => "--state --source-branch --limit --cursor",
-        "claims" => "--no-fetch",
+        "diff" => "--source --from --to",
         "tasks" => "--state",
         "scenarios" => "--source",
         "answer" => "--head --note --option",
@@ -140,23 +149,25 @@ priv fn parse_cr(args: Vec<str>) -> CrArgs fails { Invalid } {
     }
     let keys = std.text.split(allowed, " ")
     for key in flags.keys_view() {
-        if key == "--number" && !std.text.split("list open heartbeat release", " ").contains(action) { continue }
+        if key == "--number" && !std.text.split("list resolution heartbeat release", " ").contains(action) { continue }
         if !keys.contains(key) { fail invalid }
     }
     let number = std.num.parse_u64(flags.get("--number") ?? "0") ?? fail invalid
     if number == 0 && flags.contains("--number") { fail invalid }
-    for key in ["--title", "--target", "--source-branch", "--change"] {
+    for key in ["--target", "--source-branch"] {
         let text = flags.get(key) ?? continue
         if text.len() > 256 { fail invalid }
         for c in std.text.chars(text) { if c < 32 || (c >= 127 && c <= 159) { fail invalid } }
     }
-    if action == "open" && !flags.contains("--title") { fail invalid }
+    for key in ["--from", "--to"] {
+        if (std.num.parse_u64(flags.get(key) ?? "1") ?? 0) == 0 { fail invalid }
+    }
     if (try flags.get("--source")) is .Ok(source) && source != "intent" && source != "diff" { fail invalid }
     if action == "retarget" {
         if words[0].trim().is_empty() || words[0].len() > 256 { fail invalid }
         for c in std.text.chars(words[0]) { if c < 32 || (c >= 127 && c <= 159) { fail invalid } }
     }
-    if action == "merged" && !flags.contains("--commit") { fail invalid }
+    if (action == "merged" || action == "resolution") && !flags.contains("--commit") { fail invalid }
     if flags.contains("--base") && flags.contains("--no-fetch") { fail invalid }
     if action == "answer" {
         let kind = words[1]
@@ -164,9 +175,9 @@ priv fn parse_cr(args: Vec<str>) -> CrArgs fails { Invalid } {
         if (kind == "reject" || kind == "request_change") && !flags.contains("--note") { fail invalid }
         if (try flags.get("--head")) is .Ok(head) && !cr_sha(head) { fail invalid }
     }
-    if (action == "approve" || action == "reject") && !remote_digest(flags.get("--digest") ?? "") { fail invalid }
+    if (try flags.get("--digest")) is .Ok(digest) && (!words.is_empty() || !remote_digest(digest)) { fail invalid }
     if action == "reject" && !flags.contains("--note") { fail invalid }
-    if action == "heartbeat" || action == "release" || action == "done" || action == "answer" {
+    if action == "heartbeat" || action == "release" || action == "resolution" || action == "done" || action == "answer" {
         let id = words[0]
         if id.is_empty() || id == "." || id == ".." || id.len() > 256 { fail invalid }
         for j in 0..id.len() {
@@ -190,57 +201,25 @@ priv fn parse_cr(args: Vec<str>) -> CrArgs fails { Invalid } {
     CrArgs { action, number, words, flags }
 }
 
-priv fn claims_text(path: str, number: u64, head: str) -> str needs { std.sys.Fs } fails { Invalid } {
-    let bad = Invalid { message: "expected change-claims/2 with cr: $number and head: $head in $path" }
-    let bytes = std.sys.Fs.read_regular_bounded_nofollow(path, 1048576) ?? fail bad
-    let text = std.text.from_utf8_slice(bytes) ?? fail bad
-    let lines = text.lines()
-    if lines.is_empty() || lines[0] != "---" || text.contains("\0") { fail bad }
-    let fields = Map.new<str, str>()
-    for i in 1..lines.len() {
-        let line = lines[i]
-        if line == "---" {
-            if (fields.get("format") ?? "") != "change-claims/2" || (fields.get("head") ?? "") != head || (fields.get("cr") ?? "") != "$number" { fail bad }
-            return text
-        }
-        let pair = std.text.split_once(line, ":") ?? continue
-        if pair.before != "format" && pair.before != "head" && pair.before != "cr" { continue }
-        if fields.contains(pair.before) { fail bad }
-        let value = pair.after.trim().clone()
-        if value.len() >= 2 && ((value.starts_with("\"") && value.ends_with("\"")) || (value.starts_with("'") && value.ends_with("'"))) {
-            value = value[1..value.len()-1].clone()
-        }
-        fields.insert(pair.before.clone(), move value)
-    }
-    fail bad
-}
-
-priv fn run_cr(remote: Reporting, req: CrArgs, json: bool) -> (str, u8) needs { std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Signals, std.os.Libc } fails { Invalid } {
+priv fn run_cr(remote: Reporting, req: CrArgs, json: bool) -> (str, u8) needs { std.sys.Fs, std.sys.FsSys, std.sys.Env, std.sys.Random, std.sys.Clock, std.sys.Process, std.sys.Signals, std.os.Libc } fails { Invalid } {
     let action = req.action
     let flags = req.flags
     let number = req.number
     let item = if req.words.is_empty() { "" } else { req.words[0].clone() }
     let dir = remote.dir
-    let branch = ""
+    if action == "resolution" { return (cr_resolution(remote, item, flags.get("--commit") ?? fail cr_bad(), json)?, 0) }
+    if action == "runs" { return (upload_run(remote, item, number, json)?, 0) }
     let payload = Map.new<str, str>()
     if number == 0 && action != "list" && action != "heartbeat" && action != "release" {
-        branch = cr_git(dir, ["symbolic-ref", "--quiet", "--short", "HEAD"])?.trim().clone()
+        let branch = cr_git(dir, ["symbolic-ref", "--quiet", "--short", "HEAD"])?.trim().clone()
         let found = branch_request(remote, branch, action == "reopen")?
         if !found.is_null() { number = cr_count(found, "number")? }
-        else if action != "open" { fail Invalid { code: "runtime", message: "no matching change request for $branch; specify -n NUMBER" } }
-        if action == "open" && number != 0 {
-            if (flags.get("--change") ?? field(found, "change_id")) != field(found, "change_id") || (flags.get("--target") ?? field(found, "target_branch")) != field(found, "target_branch") {
-                fail Invalid { code: "runtime", message: "existing change request #$number has a different target or linked change" }
-            }
-            let envelope = std.json.object()
-            envelope.push("data", found)
-            return (cr_view(action, number, "existing", envelope.finish(), json)?, 0)
-        }
+        else { fail Invalid { code: "runtime", message: "no matching change request for $branch; specify -n NUMBER" } }
     }
     let path = "change-requests/$number"
     let method = "POST"
     let current = std.json.Value.Null
-    if (action == "answer" && !flags.contains("--head")) || (action == "merged" && !flags.contains("--target")) || (action == "acquire" && !flags.contains("--base")) || action == "claims" {
+    if (action == "answer" && !flags.contains("--head")) || (action == "merged" && !flags.contains("--target")) || (action == "acquire" && !flags.contains("--base")) {
         current = project_request(remote, path)?.body.get("data") ?? fail cr_bad()
         let _ = cr_match_number(current, "number", number)?
     }
@@ -256,29 +235,8 @@ priv fn run_cr(remote: Reporting, req: CrArgs, json: bool) -> (str, u8) needs { 
                 separator = "&"
             }
         },
-        "open" => {
-            path = "change-requests"
-            payload.insert("source_branch", branch.clone())
-            payload.insert("title", flags.get("--title") ?? fail cr_bad())
-            if (try flags.get("--change")) is .Ok(change) { payload.insert("change_id", change.clone()) }
-            if (try flags.get("--target")) is .Ok(target) { payload.insert("target_branch", target.clone()) }
-            item = "created"
-        },
-        "claims" => {
-            let head = cr_commit(dir, "HEAD")?
-            let text = claims_text(item, number, head)?
-            if field(current, "source_branch") != cr_git(dir, ["symbolic-ref", "--quiet", "--short", "HEAD"])?.trim() {
-                fail Invalid { message: "check out the change request's source branch before reporting Git facts" }
-            }
-            let target = field(current, "target_branch")
-            let base = cr_base(dir, target, flags.contains("--no-fetch"))?
-            let facts = cr_facts(dir, target, GitRange { before: base, after: head.clone() })?
-            let reported = project_request(remote, "$path/git-facts", "POST", facts)?.body.get("data") ?? fail cr_bad()
-            if cr_count(reported, "number")? != number || field(reported, "head") != head { fail cr_bad() }
-            let response = project_request(remote, "$path/claims", "POST", text)?
-            if field(response.body.get("data") ?? .Null, "head") != head { fail cr_bad() }
-            return (cr_view(action, number, item, response.body, json)?, 0)
-        },
+        "upload" => return (upload_scenarios(remote, number, item, json)?, 0),
+        "diff" => return (compare_scenarios(remote, number, flags, json)?, 0),
         "status" => method = "GET",
         "verdict" | "review" | "scenarios" => {
             method = "GET"
@@ -326,7 +284,13 @@ priv fn run_cr(remote: Reporting, req: CrArgs, json: bool) -> (str, u8) needs { 
         "done" => path.push("/tasks/$item/done"),
         "approve" | "reject" => {
             path.push(if action == "approve" { "/scenario-sets/intent/approvals" } else { "/scenario-sets/intent/rejections" })
-            item = flags.get("--digest") ?? fail cr_bad()
+            if !item.is_empty() { item = std.enc.hex_32(std.crypto.sha256(read_markdown(item)?)) }
+            else if (try flags.get("--digest")) is .Ok(digest) { item = digest.clone() }
+            else {
+                let sets = project_request(remote, "change-requests/$number/scenario-sets")?.body.get("data") ?? fail cr_bad()
+                item = field((sets.get("intent") ?? .Null).get("current") ?? .Null, "digest")
+                if !remote_digest(item) { fail Invalid { message: "no current intent set to decide; review diff sets with cr review" } }
+            }
             payload.insert("digest", item.clone())
             if action == "reject" { payload.insert("note", flags.get("--note") ?? fail cr_bad()) }
         },

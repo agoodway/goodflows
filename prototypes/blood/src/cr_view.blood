@@ -230,7 +230,7 @@ priv fn cr_view(action: str, number: u64, item: str, body: std.json.Value, json:
             event.push("change_requests", data)
             event.push("next_cursor", cursor)
         },
-        "open" | "claims" | "status" | "ready" | "draft" | "close" | "reopen" | "retarget" | "merged" => {
+        "open" | "claims" | "status" | "ready" | "draft" | "close" | "reopen" | "retarget" | "parent" | "merged" => {
             out = cr_record(data, number, true)?
             event.push("type", .Str("change_request"))
             event.push("action", .Str(action.clone()))

@@ -98,7 +98,7 @@ priv fn completion_flags(command: str) -> str {
         "list" => "$plan --workflows",
         "history" => "$layers --env --history-dir --regression-percent --min-delta-ms --fail-on-regression --workflow --environment --outcome --branch --commit --event --graph-sha256 --ticket --thread-url --scope --limit --cursor --job",
         "policy" => "$layers --from --to",
-        "cr" => "$layers --number --title --target --change --no-fetch --state --limit --cursor --source-branch --source --head --note --option --digest --until --interval --timeout --base --commit --lease",
+        "cr" => "$layers --number --title --target --change --no-fetch --state --limit --cursor --source-branch --source --head --note --option --digest --until --interval --timeout --base --commit --lease --claims --from --to --untouched --clear --type --all --ticket --severity",
         "logs" => "--log-dir --workflow --job --stream --tail --json --help -h",
         "reports" => layers.clone(),
         "timings" => "--json --help -h",
@@ -110,12 +110,12 @@ priv fn completion_flags(command: str) -> str {
 
 priv fn completions(shell: str) -> str fails { Invalid } {
     let commands = "init migrate validate list run last history logs policy cr timings reports status wait cancel completions"
-    let cr = "list open status claims ready draft close reopen retarget verdict wait review answer tasks scenarios lease merged"
+    let cr = "path validate list open status claims push ready draft close reopen retarget verdict wait review answer reapply tasks scenarios runs lease merged parent webhooks defect"
     let shells = "bash zsh fish"
     let templates = "rust elixir node go generic"
     let outputs = "stream failures"
     let values = "--workflow --parallelism --log-runs --history-runs --history-bytes --regression-percent --min-delta-ms --timeout --environment --outcome --branch --commit --event --graph-sha256 --ticket --thread-url --scope --limit --cursor --job --from --to --stream --tail"
-    values.push(" --number --title --target --change --state --source-branch --source --head --note --option --digest --until --interval --base --lease")
+    values.push(" --number --title --target --change --state --source-branch --source --head --note --option --digest --until --interval --base --lease --severity --type")
     if shell == "fish" {
         let script = "complete -c goodflows -f\ncomplete -c goodflows -n '__fish_use_subcommand' -a '$commands'\ncomplete -c goodflows -n '__fish_use_subcommand' -s h -l help\n"
         let required = std.text.split(values, " ")
@@ -133,8 +133,10 @@ priv fn completions(shell: str) -> str fails { Invalid } {
             if command == "policy" { script.push("$rule -n '__fish_is_nth_token 2' -a calibration\n") }
             if command == "cr" {
                 script.push("$rule -n '__fish_is_nth_token 2' -a '$cr'\n$rule -s n -x\n")
-                script.push("$rule -n '__fish_is_nth_token 3; and contains -- lease (commandline -opc)[3]' -a 'acquire heartbeat release'\n")
-                script.push("$rule -n '__fish_is_nth_token 3; and contains -- scenarios (commandline -opc)[3]' -a 'list approve reject'\n")
+                script.push("$rule -n '__fish_is_nth_token 3; and contains -- lease (commandline -opc)[3]' -a 'acquire heartbeat release resolution'\n")
+                script.push("$rule -n '__fish_is_nth_token 3; and contains -- scenarios (commandline -opc)[3]' -a 'upload list diff approve reject'\n")
+                script.push("$rule -n '__fish_is_nth_token 3; and contains -- runs (commandline -opc)[3]' -a upload\n")
+                script.push("$rule -n '__fish_is_nth_token 3; and contains -- webhooks (commandline -opc)[3]' -a 'add list delete'\n")
                 script.push("$rule -n '__fish_is_nth_token 3; and contains -- tasks (commandline -opc)[3]' -a done\n")
             }
             if command == "timings" { script.push("$rule -F\n") }
@@ -152,7 +154,7 @@ priv fn completions(shell: str) -> str fails { Invalid } {
                     script.push(" -x -a '(command goodflows __complete $kind (commandline -ct | string collect --allow-empty) (commandline -opc)[2..] 2>/dev/null)'")
                 }
                 else if flag == "--output" { script.push(" -x -a '$outputs'") }
-                else if flag == "--config" { script.push(" -rF") }
+                else if flag == "--config" || flag == "--claims" { script.push(" -rF") }
                 else if flag == "--log-dir" || flag == "--history-dir" { script.push(" -x -a '(__fish_complete_directories)'") }
                 else if required.contains(flag) { script.push(" -x") }
                 script.push("\n")
@@ -192,15 +194,17 @@ _goodflows() {
     script.push("        esac\n        case $$prev in\n            --template) choices='$templates' ;;\n            --output) choices='$outputs' ;;\n")
     script.push("            ${values.replace(" ", "|")}) return 0 ;;\n")
     script.push("            --jobs|--require-passed) kind=jobs ;;\n            --env) kind=env ;;\n")
-    script.push(r#"            --config) kind=file ;;
+    script.push(r#"            --config|--claims) kind=file ;;
             --log-dir|--history-dir) kind=directory ;;
             *)
                 case $cmd:$index in
                     cr:3) case $prev in
-                        lease) choices='acquire heartbeat release' ;;
-                        scenarios) choices='list approve reject' ;;
+                        lease) choices='acquire heartbeat release resolution' ;;
+                        scenarios) choices='upload list diff approve reject' ;;
+                        runs) choices=upload ;;
+                        webhooks) choices='add list delete' ;;
                         tasks) choices=done ;;
-                        claims) kind=file ;;
+                        claims|validate) kind=file ;;
                     esac ;;
                     policy:2) choices=calibration ;;
                     reports:2) choices=upload ;;
