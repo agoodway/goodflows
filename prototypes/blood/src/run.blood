@@ -45,7 +45,7 @@ priv fn select_scope(mut live: Live, scopes: Vec<Scope>, s: u64) {
     live.invocation = scopes[s].invocation.clone()
 }
 
-priv fn activate(mut scopes: Vec<Scope>, plan: Plan, workflow: str, caller: Option<(u64, u64)>, mut live: Live, mut locks: Vec<LogLock>) needs { std.sys.Clock, std.sys.Random, std.sys.Fs, std.sys.Stdio } {
+priv fn activate(mut scopes: Vec<Scope>, plan: Plan, workflow: str, caller: Option<(u64, u64)>, mut live: Live, mut locks: Vec<LogLock>, config_dir: str) needs { std.sys.Clock, std.sys.Random, std.sys.Fs, std.sys.Stdio, std.sys.Process, std.sys.Env } {
     let s = scopes.len()
     let id = if s == 0 && !live.run_id.is_empty() { live.run_id.clone() }
         else if (try std.Uuid.v4()) is .Ok(uuid) { uuid.text() } else { "${std.sys.Clock.now()}-$s" }
@@ -81,6 +81,9 @@ priv fn activate(mut scopes: Vec<Scope>, plan: Plan, workflow: str, caller: Opti
     lineage.push(s)
     let states = Vec.new<Instance>()
     for job in plan.jobs {
+        if !job.caches.is_empty() && live.cache_project.is_empty() && plan.sprite_cache.is_empty() && plan.local {
+            live.cache_project = local_project(plan.dir, config_dir)
+        }
         calls = calls || job.target.is_some()
         let command: Option<str> = if job.units.len() == 1 && job.target.is_none() { .Some(mask_text(job.units[0].command, live.masks)) } else { .None }
         let result = JobResult { name: job.name.clone(), workflow: job.target.clone(), command, partition: job.partition, steps: [], outputs: std.json.object().finish() }

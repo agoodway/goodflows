@@ -175,7 +175,7 @@ priv fn schedule_jobs(project: Project, workflow: str, watcher: std.sys.SignalWa
     let scopes = Vec.new<Scope>()
     let finished = Vec.new<(u64, std.json.Value)>()
     let locks = Vec.new<LogLock>()
-    if project.plans.get_view(workflow) is .Some(root) { activate(mut scopes, root, workflow, .None, mut live, mut locks) }
+    if project.plans.get_view(workflow) is .Some(root) { activate(mut scopes, root, workflow, .None, mut live, mut locks, project.remote.dir) }
     if !live.setup_error.is_empty() { scopes[0].remaining = 0 }
     let signal: u8 = 0
     let pause: u64 = 0
@@ -339,7 +339,7 @@ priv fn schedule_jobs(project: Project, workflow: str, watcher: std.sys.SignalWa
                 if outcome == "calling" {
                     if job.target is .Some(target) {
                         if project.plans.get_view(target) is .Some(child) {
-                            activate(mut scopes, child, target.clone(), .Some((s, i)), mut live, mut locks)
+                            activate(mut scopes, child, target.clone(), .Some((s, i)), mut live, mut locks, project.remote.dir)
                             select_scope(mut live, scopes, s)
                         }
                     }
@@ -361,6 +361,15 @@ priv fn schedule_jobs(project: Project, workflow: str, watcher: std.sys.SignalWa
                 }
                 Instance.finish(mut scopes[s].states[i], job, mut live)
                 for k in 0..scopes[s].states[i].entries.len() {
+                    if signal != 0 {
+                        scopes[s].states[i].result.caches[k].skipped = .Some("not_passed")
+                        cache_event(mut live, job, scopes[s].states[i].result.caches[k], "cache_save_skipped", "not_passed", std.sys.Clock.now())
+                        continue
+                    }
+                    if !plan.local && live.cache.disabled && !live.warned_no_store && outcome == "passed" {
+                        cache_warning(mut live, "no cache store available (local = false and no remote store)")
+                        live.warned_no_store = true
+                    }
                     transfers.saves.push(CacheId { scope: s, job: i, index: k })
                 }
                 scopes[s].remaining -= 1

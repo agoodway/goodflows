@@ -238,7 +238,7 @@ priv fn upload_config(data: std.json.Value, size: u64, media_type: str, md5: str
 }
 
 priv fn upload_cache(mut remote: RemoteCache, name: str, entry: CacheEntry, file: str, budget: CacheBudget) -> str needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.os.Libc } fails { Invalid } {
-    let key = entry.remote_key
+    let key = entry.key
     let partial = entry.partial
     if remote.disabled { return "unavailable" }
     if remote.read_only { return "read_only" }

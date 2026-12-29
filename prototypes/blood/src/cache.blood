@@ -95,17 +95,33 @@ priv fn cache_event(mut live: Live, job: Job, report: CacheReport, kind: str, de
         else if kind == "cache_warning" { e.insert("message", .Str(detail.clone())) }
         else { e.insert("reason", .Str(detail.clone())) }
         live.queue.push_str("${std.json.encode(e)}\n")
-    } else if live.stream || kind == "cache_warning" {
-        let text = std.text.escape_term_hazards("${report.name}: $kind ($detail)")
+    } else {
+        let size = "${(bytes + 524288) / 1048576} MiB"
+        let tenths = (std.sys.Clock.now() - start + 50000000) / 100000000
+        let status = if kind == "cache_saved" { "saved ($detail, $size)" }
+            else if kind == "cache_save_skipped" { "not saved ($detail)" }
+            else if kind == "cache_warning" { "warning: $detail" }
+            else if detail == "present" { "present (kept the existing tree)" }
+            else if detail == "miss" { "miss" }
+            else { "restored ($detail, ${report.tier ?? "none"}, $size, ${tenths/10}.${tenths%10}s)" }
+        let text = std.text.escape_term_hazards("${report.name}: $status")
         live.queue.push_str("${label(job.name, job.partition)} cache $text\n")
     }
 }
 
-priv fn configure_cache(mut live: Live) needs { std.sys.Env, std.sys.Stdio } {
+priv fn cache_warning(mut live: Live, message: str) {
+    if live.json {
+        let e = event_fields(live, "cache_warning")
+        e.insert("message", .Str(message.clone()))
+        live.queue.push_str("${std.json.encode(e)}\n")
+    } else { live.queue.push_str("cache warning: $message\n") }
+}
+
+priv fn configure_cache(mut live: Live) needs { std.sys.Env } {
     let compression = (std.sys.Env.var_strict("GOODFLOWS_CACHE_COMPRESSION") ?? .Some("invalid")) ?? ""
     if compression != "" && compression != "zstd" {
         live.cache.format = 1
-        if compression != "gzip" { std.sys.Stdio.eprintln("Warning: GOODFLOWS_CACHE_COMPRESSION must be empty, gzip or zstd; saving gzip archives") }
+        if compression != "gzip" { cache_warning(mut live, "GOODFLOWS_CACHE_COMPRESSION must be empty, gzip or zstd; saving gzip archives") }
     }
     if !live.cache.disabled && publish_origin(live.cache.origin).starts_with("http://") {
         let size = std.num.parse_u64(std.sys.Env.var("GOODFLOWS_TEST_CACHE_PART_BYTES") ?? "") ?? 0

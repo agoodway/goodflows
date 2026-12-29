@@ -38,7 +38,7 @@ python3 prototypes/blood/check_change_local.py
 python3 prototypes/blood/check_change_archive.py
 python3 prototypes/blood/check_features_policy.py
 python3 prototypes/blood/check_reporting.py
-python3 prototypes/blood/check_local_cache.py
+python3 prototypes/blood/check_local_cache.py prototypes/blood/goodflows target/debug/goodflows
 python3 prototypes/blood/check_remote_cache.py
 python3 prototypes/blood/check_cache_workers.py
 ```
@@ -50,13 +50,13 @@ see a restore from the local store instead of a hit in the working tree.
 
 ## Rust compatibility audit
 
-The Linux release build passed 384 of 416 tests across 18 unchanged Rust
-integration suites. The ten newly compared suites went from 165 to 198
-passes out of 230. The previous eight still passed all 186 tests.
+The Linux release build passed 401 of 416 tests across 18 unchanged Rust
+integration suites. Local cache results improved from 15 to 32 passes.
+The other 17 suites had the same results as before.
 
 | Suite | Passed | Remaining differences |
 | --- | ---: | --- |
-| Local caches | 15/32 | Sharing across checkouts, archive and stamp layout, timeouts, cleanup and diagnostics |
+| Local caches | 32/32 | None in this suite |
 | Detached runs | 4/8 | Worker state paths, retention, text output and flag errors |
 | Initialization | 14/18 | Generated TOML, Elixir defaults, help and symlinks |
 | Secrets | 19/22 | Provider diagnostics, interruption and Rust's test-only timeout override |
@@ -776,16 +776,27 @@ the store. A cache error warns without failing the job. Cache operations
 check their own `timeout_secs` (default 300) and cancellation between chunks.
 Avoid concurrent writes to cached paths. Keep credentials out of cached directories.
 
-Blood stores compressed archives per working directory under
-`$XDG_CACHE_HOME/goodflows-blood-v1` (default `~/.cache/goodflows-blood-v1`).
+Blood and Rust share local archives under `$XDG_CACHE_HOME/goodflows/<project>`.
+If `XDG_CACHE_HOME` is unset or relative, the base directory is `~/.cache` on
+Linux or `~/Library/Caches` on macOS. Both CLIs use `.goodflows/cache-stamps/`
+to recognize a restored tree, even when the next run changes compression.
+
+Checkouts share a store when their Git remotes match. Blood prefers `origin`,
+then the first remote. It treats `git@example.com:org/app.git` and
+`https://example.com/org/app` as the same project. Without a remote, linked
+worktrees share a store through their common Git directory. Outside Git,
+the config directory identifies the project. Only share caches with checkouts
+you trust, since any checkout can set its own remote URL.
+
 The first writer wins for each key. After a save, Blood evicts the least
 recently used archives across both formats until they fit in 5 GiB. It skips
 archives in use and keeps the new entry even if it exceeds the budget.
 Set `[cache] local_bytes` to a positive byte count to change the budget.
 `[workflows.NAME.cache]` overrides it, then `[environments.NAME.cache]`.
-Blood still reads older directory copies but leaves them outside this budget.
+Blood still reads archives and directory copies from the checkout's old
+`goodflows-blood-v1` store. They stay outside the shared budget.
 
-## Share caches across checkouts
+## Share caches across machines
 
 Add this to the base config alongside the job cache declarations:
 
@@ -927,10 +938,10 @@ with `--sprite`.
 
 ### Cache jobs across Sprite runs
 
-Each run gets a fresh source tree. The Blood worker keeps job caches under
-`$GOODFLOWS_SPRITE_STATE_DIR/caches/goodflows-blood-v1/` with the same
-`local_bytes` budget. The Rust worker has its own store. Set `local = false` to skip
-the local store or `write = false` to restore without saving.
+Each run gets a fresh source tree. Blood and Rust workers share job caches under
+`$GOODFLOWS_SPRITE_STATE_DIR/caches/` with the same `local_bytes` budget.
+Set `local = false` to skip the local store or `write = false` to restore
+without saving.
 
 With `[cache] remote = "goodflows"`, the controller requests a cache key
 that expires within 24 hours. It evaluates `scope` locally and falls back to

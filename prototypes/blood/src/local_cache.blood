@@ -1,5 +1,46 @@
 namespace goodflows
 
+// Match Rust's project identity without putting a Git URL into a path or log.
+priv fn local_project(dir: str, config: str) -> str needs { std.sys.Env, std.sys.Process, std.sys.Clock, std.sys.Fs } {
+    let deadline = std.sys.Clock.now() + 2000000000
+    let remote = ""
+    for name in link_git(dir, ["remote"], deadline).lines() {
+        if remote.is_empty() || name == "origin" { remote = name.clone() }
+    }
+    let url = if remote.is_empty() { "" } else { link_git(dir, ["remote", "get-url", "--", remote], deadline).trim().clone() }
+    let identity = ""
+    if !url.is_empty() {
+        let authority = ""
+        let path = url.clone()
+        if (try std.text.split_once(url, "://")) is .Ok(scheme) {
+            let parts = std.text.splitn(scheme.after, "/", 2)
+            authority = parts[0].clone()
+            path = if parts.len() == 2 { parts[1].clone() } else { "" }
+        } else if (try std.text.split_once(url, ":")) is .Ok(scp) && !scp.before.contains("/") {
+            authority = scp.before.clone()
+            path = scp.after.clone()
+        }
+        if (try std.text.rsplit_once(authority, "@")) is .Ok(user) { authority = user.after.clone() }
+        let host = ""
+        for c in std.text.chars(authority) { std.text.push_char(mut host, std.text.lower_char(c)) }
+        let start = 0u64
+        let end = path.len()
+        while start < end && path.byte(start) == '/' { start += 1 }
+        while end > start && path.byte(end-1) == '/' { end -= 1 }
+        if path[start..end].ends_with(".git") { end -= 4 }
+        while end > start && path.byte(end-1) == '/' { end -= 1 }
+        identity = if host.is_empty() { "remote:${path[start..end]}" } else { "remote:$host/${path[start..end]}" }
+    } else {
+        let common = link_git(dir, ["rev-parse", "--git-common-dir"], deadline).trim()
+        if common.is_empty() { identity = "directory:$config" }
+        else {
+            let path = std.path.join(dir, common)
+            identity = "repository:${std.sys.Fs.resolve(path) ?? path.clone()}"
+        }
+    }
+    std.enc.hex_32(std.crypto.sha256(identity))[0..32].clone()
+}
+
 @derive(std.Json)
 priv struct LocalMeta {
     name: str, partial: str, sha256: str, size: u64, created_at_ms: u64, accessed_at_ms: u64,
@@ -41,7 +82,7 @@ priv fn prune_local(root: str, keep: str, limit: u64, budget: CacheBudget) needs
         if !(item.kind is .File) { continue }
         let file = "$root/${item.name}"
         let key = std.text.strip_suffix(item.name, ".tar.zst") ?? (std.text.strip_suffix(item.name, ".tgz") ?? "")
-        if !remote_digest(key) && !item.name.starts_with(".tmp-") { continue }
+        if !remote_digest(key) && !item.name.starts_with(".tmp") { continue }
         if !key.is_empty() && archive_meta(root, key) is .Some(meta) {
             total += meta.size
             entries.push(LocalArchive { key: key.clone(), file, meta: meta.clone() })
@@ -86,9 +127,8 @@ priv fn publish_local(root: str, name: str, version: u64, key: str, partial: str
     "saved"
 }
 
-priv fn read_local(root: str, wanted: str, partial: str, version: u64, paths: Vec<str>, folder: str, budget: CacheBudget) -> u64 needs { std.sys.Fs, std.sys.Clock, std.os.Libc } fails { Invalid } {
+priv fn read_local(root: str, mut key: str, partial: str, version: u64, paths: Vec<str>, folder: str, budget: CacheBudget) -> u64 needs { std.sys.Fs, std.sys.Clock, std.os.Libc } fails { Invalid } {
     let suffix = local_suffix(version)
-    let key = wanted.clone()
     if key.is_empty() {
         let latest = 0u64
         let items = std.sys.Fs.list(root) ?? fail Invalid { message: "cannot list cache store" }
@@ -115,7 +155,7 @@ priv fn read_local(root: str, wanted: str, partial: str, version: u64, paths: Ve
             std.sys.Fs.remove("$root/$key.meta") ?? fail Invalid { message: "cannot remove corrupt cache metadata" }
             std.sys.Fs.remove(file) ?? fail Invalid { message: "cannot remove corrupt cache archive" }
         }
-        fail Invalid { message: "local cache archive failed verification" }
+        fail Invalid { message: "local cache archive failed sha256 verification" }
     }
     let _ = cache_dir(folder, true)?
     unpack_cache(file, paths, key, partial, folder, budget, version)?

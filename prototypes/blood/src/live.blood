@@ -19,6 +19,8 @@ priv struct Live {
     profile: Option<str>,
     spool: str,
     cache: RemoteCache,
+    cache_project: str = "",
+    warned_no_store: bool = false,
     run_id: str = "",
     dropped: bool = false,
 }

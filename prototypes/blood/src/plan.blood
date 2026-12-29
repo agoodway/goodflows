@@ -272,7 +272,7 @@ priv fn project(layers: Layers, mode: str, dir: str, workflow: str, limit: u64, 
         // Derive the persistent store from the runner's source, never the job environment.
         let suffix = "/runs/$sprite_id/source"
         if !dir.starts_with("/") || !dir.ends_with(suffix) { fail Invalid { message: "invalid Sprite source directory" } }
-        sprite_cache = "${dir[0..dir.len() - suffix.len()]}/state/caches/goodflows-blood-v1"
+        sprite_cache = "${dir[0..dir.len() - suffix.len()]}/state/caches"
     }
     let refs = Vec.new<(str, str)>()
     let i = 0u64

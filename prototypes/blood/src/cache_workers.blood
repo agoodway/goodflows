@@ -59,7 +59,7 @@ priv fn dispatch_cache(mut queue: Vec<CacheId>, mut active: Vec<CacheId>, save: 
         earlier.push(id)
         if blocked { pos += 1; continue }
         let state = owner.states[id.job]
-        let work = CacheWork { id, workflow: owner.workflow.clone(), remote: live.cache.clone(), save }
+        let work = CacheWork { id, workflow: owner.workflow.clone(), project_id: live.cache_project.clone(), remote: live.cache.clone(), save }
         if save {
             work.entry = state.entries[id.index].clone()
             let status = state.result.status
@@ -79,7 +79,7 @@ priv fn dispatch_cache(mut queue: Vec<CacheId>, mut active: Vec<CacheId>, save: 
 }
 
 priv struct CacheWork {
-    id: CacheId, workflow: str, remote: RemoteCache, save: bool,
+    id: CacheId, workflow: str, project_id: str, remote: RemoteCache, save: bool,
     entry: Option<CacheEntry> = .None, values: str = "", unique: str = "",
     warning: str = "", skipped: str = "", saved: Vec<str> = [], bytes: u64 = 0, start: u64 = 0,
 }
@@ -99,7 +99,7 @@ priv fn cache_worker(project: Project, host: CacheHost, requests: std.sync.Chann
                         work.skipped = save_cache(plan, cache, entry, host.home, mut work.remote, budget, mut work.bytes, mut work.saved)?
                     }
                 } else if work.warning.is_empty() && (plan.local || !work.remote.disabled) {
-                    let entry = restore_cache(plan, cache.name, cache.paths, cache.files, work.values, work.unique, cache.fallback, budget, mut work.remote, host)?
+                    let entry = restore_cache(plan, cache.name, cache.paths, cache.files, work.values, work.unique, cache.fallback, budget, mut work.remote, host, work.project_id)?
                     work.warning = entry.warning.clone()
                     work.bytes = entry.bytes
                     work.entry = .Some(move entry)
@@ -118,7 +118,10 @@ priv fn schedule(project: Project, workflow: str, watcher: std.sys.SignalWatcher
     let base = std.sys.Env.var("XDG_CACHE_HOME") ?? ""
     let home = std.sys.Env.var("HOME") ?? ""
     if home.starts_with("/") { home = std.path.normalize(home) }
-    if base.is_empty() && !home.is_empty() { base = "$home/.cache" }
+    if !base.starts_with("/") {
+        base = if !home.starts_with("/") { "" } else if std.os.target() is .MacOs { "$home/Library/Caches" } else { "$home/.cache" }
+    }
+    if !base.is_empty() { base = std.path.normalize(base) }
     let cpu = match std.os.host_arch() { .Some(.X86_64) => "x86_64", .Some(_) => "aarch64", .None => "" }
     let host = CacheHost { base, cpu, home }
     let record = scope {

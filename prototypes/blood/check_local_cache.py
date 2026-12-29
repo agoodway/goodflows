@@ -13,6 +13,58 @@ from tempfile import TemporaryDirectory
 
 
 binary = Path(sys.argv[1] if len(sys.argv) > 1 else Path(__file__).with_name('goodflows')).resolve()
+peer = Path(sys.argv[2]).resolve() if len(sys.argv) > 2 else binary
+
+with TemporaryDirectory() as tmp:
+    store = Path(tmp, 'store')
+    env = dict(HOME=tmp, XDG_CACHE_HOME=str(store), PATH='/bin:/usr/bin')
+
+    def checkout(name, url):
+        repo = Path(tmp, name)
+        subprocess.run(['git', 'init', '-q', repo], env=env, check=True)
+        subprocess.run(['git', 'remote', 'add', 'origin', url], cwd=repo, env=env, check=True)
+        (repo / 'goodflows.toml').write_text('''[[jobs]]
+name='build'
+command='test -d deps || (mkdir deps && cp fixture deps/data)'
+[[jobs.caches]]
+name='Build/deps'
+paths=['deps']
+key.files=['lock']
+fallback=false
+''')
+        return repo
+
+    def shared(cli, repo, key, compression, expected, tier):
+        if tier != 'workdir':
+            shutil.rmtree(repo / 'deps', ignore_errors=True)
+        (repo / 'lock').write_text(key)
+        if expected == 'miss':
+            (repo / 'fixture').write_text(key)
+        else:
+            (repo / 'fixture').unlink(missing_ok=True)
+        out = subprocess.check_output([cli, 'run', '--json'], cwd=repo, timeout=10,
+                                      env=dict(env, GOODFLOWS_CACHE_COMPRESSION=compression))
+        events = list(map(json.loads, out.splitlines()))
+        hit = next(e for e in events if e['type'] == 'cache_restored')
+        assert (hit['result'], hit['tier']) == (expected, tier), events
+        assert (repo / 'deps/data').read_text() == key
+        return (repo / '.goodflows/cache-stamps/%42uild%2Fdeps').read_bytes()
+
+    a = checkout('one', 'git@EXAMPLE.com:Org/app.git')
+    b = checkout('two', 'https://user@example.com/Org/app/')
+    other = checkout('other', 'https://example.com/Org/other')
+    project = store / 'goodflows' / hashlib.sha256(b'remote:example.com/Org/app').hexdigest()[:32]
+    for writer, reader, key, fmt, opposite, suffix in [
+        (binary, peer, 'one', 'zstd', 'gzip', '.tar.zst'),
+        (peer, binary, 'two', 'gzip', 'zstd', '.tgz'),
+    ]:
+        stamp = shared(writer, a, key, fmt, 'miss', None)
+        assert len(stamp) == 65 and stamp.endswith(b'\n')
+        assert (project / (stamp.decode().strip() + suffix)).is_file()
+        assert shared(reader, b, key, opposite, 'exact', 'local') == stamp
+        assert shared(writer, b, key, opposite, 'exact', 'workdir') == stamp
+    shared(binary, other, 'two', 'gzip', 'miss', None)
+
 with TemporaryDirectory() as tmp:
     root = Path(tmp, 'repo')
     root.mkdir()

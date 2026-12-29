@@ -220,7 +220,6 @@ priv fn pack_cache(dir: str, home: str, paths: Vec<str>, key: str, partial: str,
         for name in cache_roots(dir, home, path, budget)? { found.push(name.clone()) }
     }
     let roots = outer_roots(mut found)
-    if roots.is_empty() { fail Invalid { message: "no matching cache paths" } }
     let scratch = cache_stage(std.path.parent(file) ?? ".")?
     defer { let _ = try std.sys.Fs.remove_tree(scratch) }
     let bad = Invalid { message: "cannot write cache archive" }
@@ -411,7 +410,7 @@ priv fn unpack_cache(file: str, paths: Vec<str>, key: str, partial: str, stage: 
         for name in cache_roots("$scratch/workdir", "$scratch/home", path, budget)? { declared.push(name.clone()) }
     }
     let allowed = outer_roots(mut declared)
-    if roots.is_empty() || outer_roots(mut roots) != allowed { fail Invalid { message: "undeclared or missing cache root" } }
+    if outer_roots(mut roots) != allowed { fail Invalid { message: "undeclared or missing cache root" } }
     // Rust counts overlapping path declarations before deduplicating entries.
     if left != 0 && declared.len() == allowed.len() { fail Invalid { message: "incorrect cache size" } }
     check_budget(budget)?
