@@ -21,6 +21,7 @@ python3 prototypes/blood/check_timings.py
 python3 prototypes/blood/check_history.py
 python3 prototypes/blood/check_logs.py
 python3 prototypes/blood/check_remote_history.py
+python3 prototypes/blood/check_cr.py
 python3 prototypes/blood/check_reporting.py
 python3 prototypes/blood/check_remote_cache.py
 ```
@@ -388,6 +389,56 @@ lane, policy version, rule and path pattern. It defaults to the last 90 days.
 partition. Public keys see redacted commands and errors. The server keeps
 no stdout or stderr. For a local workflow named `list`, `show`, `stats` or
 `logs`, use `history --workflow NAME` to avoid a remote request.
+
+## Manage change requests
+
+`cr` uses the project's `[reporting]` settings. Use a private project key for
+review packets and writes. The examples below change server state. Replace
+`7` with the number from `open`, or omit `-n` when the current branch has
+one draft or open request. `reopen` looks for a closed request instead.
+
+```sh
+goodflows cr list --state open
+goodflows cr open --title 'fix: preserve the selected profile' --target main
+goodflows cr claims cr.md -n 7
+goodflows cr ready -n 7
+goodflows cr wait -n 7 --until needs_review,blocked,mergeable --timeout 120
+goodflows cr review -n 7
+```
+
+`open` reuses an existing draft or open request on the branch. It never
+edits a file. For `claims`, supply a `change-claims/2` file with top-level
+`cr` and `head` lines naming the request and checked-out commit. Blood checks
+those lines and the format, reports Git facts, then sends the original
+Markdown. The server validates the rest. Each encoded request must fit in
+1 MiB. Blood omits `diff.patch_id`, so an identical diff after a rebase may
+need another review. Use Rust for automatic claims numbering, dependency
+sync, scenario uploads, verification run uploads and conflict reports.
+
+`wait` exits 75 on timeout. `review` shows what each item allows. Pass the
+head you reviewed to avoid answering at a newer head. Omitting `--head`
+uses the server's current head. Rejection and change requests need a note.
+
+```sh
+goodflows cr answer "$item" choose --option "$choice" --head "$head" -n 7
+goodflows cr tasks -n 7 --state open
+goodflows cr tasks done "$task" -n 7
+goodflows cr scenarios list -n 7 --source intent --json
+goodflows cr scenarios approve -n 7 --digest "$reviewed_digest"
+goodflows cr verdict -n 7
+```
+
+Once the verdict is `mergeable`, `cr lease acquire -n 7` asks the server
+for the target branch's merge slot at local HEAD. Like `claims`, it fetches
+the target from `origin` with a stripped environment. If Git needs your
+credentials, fetch manually and use `--no-fetch`. To pin the lease to a
+specific target commit, pass `--base REV` instead.
+
+Use `cr lease heartbeat ID` before expiry. Stop if the heartbeat fails.
+Use `cr lease release ID` if you abandon the merge. Blood never merges or
+pushes Git refs. After merging and pushing separately, report the target's
+merged commit with `goodflows cr merged -n 7 --commit SHA --lease ID`.
+Check `cr status -n 7` before retrying an interrupted write.
 
 ## Cache local directories
 

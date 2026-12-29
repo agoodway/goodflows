@@ -161,6 +161,8 @@ priv fn run(args: Vec<str>, worker: str = "") -> u8 needs { std.sys.Stdio, std.s
     usage.push("\n       goodflows history list|stats [--workflow NAME] [--environment NAME] [--outcome passed|failed|cancelled] [--branch NAME] [--commit SHA] [--event NAME] [--graph-sha256 HASH] [--ticket ID] [--thread-url URL] [--scope SCOPE] [--limit 1..200] [--cursor TOKEN] [--config PATH] [--json]")
     usage.push("\n       goodflows history show RUN_ID [--config PATH] [--json]\n       goodflows history logs RUN_ID [--job NAME] [--config PATH] [--json]\n       goodflows logs RUN_ID --log-dir DIR [--workflow NAME] [--job NAME] [--stream stdout|stderr|both] [--tail N] [--json]\n       goodflows policy calibration [--from RFC3339] [--to RFC3339] [--config PATH] [--json]")
     let query = ReadQuery { filters: Map.new() }
+    usage.push("\n       ${cr_usage()}")
+    let cr_args = Vec.new<str>()
     let interactive = false
     let template = ""
     let force = false
@@ -218,10 +220,16 @@ priv fn run(args: Vec<str>, worker: str = "") -> u8 needs { std.sys.Stdio, std.s
         if arg == "--help" || arg == "-h" {
             if action == "init" { std.sys.Stdio.write_out("Usage: $init_usage\nDetect the current project and write goodflows.toml. Use --interactive to preview the config before saving or --force to skip the normal overwrite prompt.\n")? }
             else if action == "migrate" { std.sys.Stdio.write_out("Usage: $migrate_usage\nCopy .goodflows.toml and its overrides to visible names without replacing files.\n")? }
+            else if action == "cr" { std.sys.Stdio.write_out("Usage: ${cr_usage()}\n")? }
             else { std.sys.Stdio.write_out("$usage\n")? }
             return 0
         }
         if arg == "--json" || arg == "--json=summary" { continue }
+        if action.is_empty() && arg == "cr" { action = "cr"; continue }
+        if action == "cr" && arg != "--config" && !arg.starts_with("--config=") && arg != "--base-only" && arg != "--reject-overrides" {
+            cr_args.push(arg.clone())
+            continue
+        }
         if action == "history" && workflow.is_empty() && (arg == "list" || arg == "show" || arg == "logs" || arg == "stats") {
             query.action = arg.clone()
             action = "read"
@@ -446,6 +454,17 @@ priv fn run(args: Vec<str>, worker: str = "") -> u8 needs { std.sys.Stdio, std.s
     if !std.sys.Fs.exists(config)? { return error(json, "missing_config", "cannot read $config", "")? }
     let full = std.path.normalize(std.path.join(std.sys.cwd()?, config))
     let dir = std.path.parent(full) ?? "."
+    if action == "cr" {
+        let (text, code) = try {
+            let request = parse_cr(cr_args)?
+            let remote = reporting(load_layers(full, mode)?.root, dir)?
+            run_cr(remote, request, json)?
+        } catch {
+            Invalid { code, message, .. } => return error(json, code, message, "")?,
+        }
+        std.sys.Stdio.write_out("$text\n")?
+        return code
+    }
     if action == "read" {
         let result = try {
             let remote = reporting(load_layers(full, mode)?.root, dir)?
