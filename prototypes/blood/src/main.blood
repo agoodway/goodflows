@@ -132,10 +132,11 @@ priv fn replay(move record: Record, json: bool, rust: bool) -> u8 needs { std.sy
     code
 }
 
-priv fn error(json: bool, code: str, message: str, hint: str) -> u8 needs { std.sys.Stdio } fails { std.sys.IoError } {
+priv fn error(json: bool, code: str, message: str, hint: str, problems: Vec<str> = []) -> u8 needs { std.sys.Stdio } fails { std.sys.IoError } {
     if json {
         let event = Map.new<str, std.json.Value>()
         event.insert("code", .Str(code.clone()))
+        if !problems.is_empty() { event.insert("problems", as_value(problems)) }
         if !hint.is_empty() { event.insert("hint", .Str(hint.clone())) }
         event.insert("message", .Str(message.clone()))
         event.insert("schema_version", std.json.Value.from_u64(1))
@@ -152,6 +153,9 @@ priv fn run(args: Vec<str>, worker: str = "") -> u8 needs { std.sys.Stdio, std.s
     let usage = "Usage: goodflows last [--json] [--config PATH]\n       goodflows run [WORKFLOW] [--jobs A,B|--failed] [--require-passed A,B|--no-require-passed] [--require-complete] [--require-reporting] [--env NAME] [--parallelism N] [--no-fail-fast] [--output stream|failures] [--log-dir DIR] [--log-runs N] [--json] [--config PATH] [--base-only|--reject-overrides]\n       goodflows reports upload RUN_DIR [--config PATH] [--json]\n       goodflows timings REPORT.jsonl... [--json]"
     usage.push("\n       run options: [--history|--no-history] [--history-dir DIR] [--history-runs N] [--history-bytes N]\n       goodflows history [WORKFLOW] [--config PATH] [--env NAME] [--history-dir DIR] [--regression-percent N] [--min-delta-ms N] [--fail-on-regression] [--json]")
     usage.push("\n       goodflows run [WORKFLOW] --detach [run options]\n       goodflows status|wait|cancel RUN_ID [--config PATH] [--json] (wait accepts --timeout SECONDS)")
+    usage.push("\n       goodflows validate [WORKFLOW] [--jobs A,B] [--env NAME] [--config PATH] [--json]\n       goodflows list [WORKFLOW | --workflows] [--jobs A,B] [--env NAME] [--config PATH] [--json]\n       goodflows run [WORKFLOW] --dry-run [run options]")
+    let all = false
+    let dry = false
     let detach = false
     let timeout: Option<u64> = .None
     let history = HistoryOptions {}
@@ -193,6 +197,8 @@ priv fn run(args: Vec<str>, worker: str = "") -> u8 needs { std.sys.Stdio, std.s
         if arg == "--json" || arg == "--json=summary" { continue }
         if action.is_empty() && (arg == "status" || arg == "wait" || arg == "cancel") { action = arg.clone(); continue }
         if arg == "--detach" && !detach { detach = true; continue }
+        if arg == "--dry-run" && !dry { dry = true; continue }
+        if arg == "--workflows" && !all { all = true; continue }
         if arg == "--timeout" || arg.starts_with("--timeout=") {
             if timeout.is_some() { return error(json, "usage", usage, "")? }
             let value = if arg == "--timeout" {
@@ -203,7 +209,7 @@ priv fn run(args: Vec<str>, worker: str = "") -> u8 needs { std.sys.Stdio, std.s
             timeout = .Some(std.num.parse_u64(value) ?? return error(json, "usage", "expected timeout seconds", "")?)
             continue
         }
-        if action.is_empty() && (arg == "last" || arg == "run" || arg == "history") { action = arg.clone(); continue }
+        if action.is_empty() && (arg == "last" || arg == "run" || arg == "history" || arg == "list" || arg == "validate") { action = arg.clone(); continue }
         if action.is_empty() && arg == "reports" && i + 1 < args.len() && args[i] == "upload" {
             action = "reports"
             retry = args[i + 1].clone()
@@ -303,16 +309,20 @@ priv fn run(args: Vec<str>, worker: str = "") -> u8 needs { std.sys.Stdio, std.s
             config = arg[9..arg.len()].clone()
             continue
         }
-        if (action == "run" || action == "history" || action == "status" || action == "wait" || action == "cancel") && workflow.is_empty() && !arg.starts_with("-") { workflow = arg.clone(); continue }
+        if !action.is_empty() && action != "last" && action != "reports" && workflow.is_empty() && !arg.starts_with("-") { workflow = arg.clone(); continue }
         return error(json, "usage", usage, "")?
     }
     let selecting = !selection.jobs.is_empty() || !selection.cli.is_empty() || selection.retry || selection.complete || selection.diagnostic || selection.reporting || !logs.base.is_empty() || logs.keep != 0
-    let run_only = selecting || limit != 0 || keep_going || !output.is_empty() || history.enabled.is_some() || history.runs != 0 || history.bytes != 0
+    let planning = action == "list" || action == "validate" || action == "run"
+    let offline = action == "list" || action == "validate" || dry
+    let plan_flags = selecting || limit != 0 || keep_going || history.enabled.is_some() || history.runs != 0 || history.bytes != 0
+    let run_only = selection.retry || !logs.base.is_empty() || !output.is_empty() || dry || detach
     let control = action == "status" || action == "wait" || action == "cancel"
     if (control && (mode != "layered" || !log_id(workflow))) || (timeout.is_some() && action != "wait") ||
-        (!worker.is_empty() && !detach) || (args.contains("--json=summary") && action == "run" && !detach) ||
-        action.is_empty() || (action != "run" && (run_only || detach)) || (action != "history" && (percent.is_some() || minimum.is_some() || gate)) ||
-        (action != "run" && action != "history" && (profile.is_some() || !history.dir.is_empty())) || (action == "last" && mode != "layered") { return error(json, "usage", usage, "")? }
+        (all && (action != "list" || !workflow.is_empty())) || (dry && detach) || (!planning && plan_flags) ||
+        (!worker.is_empty() && !detach) || (args.contains("--json=summary") && action == "run" && !detach && !dry) ||
+        action.is_empty() || (action != "run" && run_only) || (action != "history" && (percent.is_some() || minimum.is_some() || gate)) ||
+        (!planning && action != "history" && (profile.is_some() || !history.dir.is_empty())) || (action == "last" && mode != "layered") { return error(json, "usage", usage, "")? }
     if config.is_empty() {
         if std.sys.Fs.exists("goodflows.toml")? { config = "goodflows.toml" }
         else if std.sys.Fs.exists(".goodflows.toml")? { config = ".goodflows.toml" }
@@ -348,13 +358,35 @@ priv fn run(args: Vec<str>, worker: str = "") -> u8 needs { std.sys.Stdio, std.s
         }
         return retry_reports(settings, std.path.normalize(std.path.join(std.sys.cwd()?, retry)), json)?
     }
-    if action == "run" {
-        let plan = try {
+    if planning {
+        let layers = try {
             if selection.retry { retry_selection(saved, mut selection, mut workflow, mut profile, mut mode)? }
-            if workflow.is_empty() { workflow = "default" }
-            project(load_layers(full, mode)?, mode, dir, workflow, limit, keep_going, profile, selection, history)?
+            load_layers(full, mode)?
         } catch {
-            Invalid { code, message } => return error(json, code, message, "")?,
+            Invalid { code, message, .. } => return error(json, code, message, "")?,
+        }
+        let aggregate = all || (action == "validate" && workflow.is_empty() && layers.root.get("workflows").is_some())
+        if aggregate && (!selection.jobs.is_empty() || !selection.cli.is_empty() || selection.complete || selection.diagnostic || selection.reporting) {
+            return error(json, "usage", "job selection and requirements need a single workflow", "")?
+        }
+        let plan = try {
+            if !aggregate && workflow.is_empty() { workflow = "default" }
+            if aggregate && action == "validate" && profile.is_none() && layers.root.get("environments") is .Some(.Table(entries)) {
+                for entry in entries {
+                    let _ = project(layers, mode, dir, workflow, limit, keep_going, .Some(entry.key.clone()), selection, history, true)?
+                }
+            }
+            project(layers, mode, dir, workflow, limit, keep_going, profile, selection, history, offline)?
+        } catch {
+            Invalid { code, message, problems } => return error(json, code, message, "", problems)?,
+        }
+        if offline {
+            let kind = if dry { "dry_run" } else if all { "workflows" } else if action == "validate" { "config_valid" } else { "jobs" }
+            let result = try { inspect_plan(plan, workflow, layers.root, kind, selection.jobs, logs, json)? } catch {
+                Invalid { code, message, problems } => return error(json, code, message, "", problems)?,
+            }
+            std.sys.Stdio.write_out("$result\n")?
+            return 0
         }
         if detach && worker.is_empty() {
             try { return start_detached(args, group, config, workflow, plan, json)? } catch {

@@ -12,6 +12,7 @@ and Clang (tested with Clang 19 on Linux x86-64). From the repository root:
 (cd prototypes/blood && blood build --release -o goodflows)
 prototypes/blood/goodflows run ci --config prototypes/blood/demo.toml --output stream
 prototypes/blood/goodflows last --config prototypes/blood/demo.toml --json
+python3 prototypes/blood/check_inspection.py
 python3 prototypes/blood/check_runner.py
 python3 prototypes/blood/check_detach.py
 python3 prototypes/blood/check_timings.py
@@ -24,6 +25,33 @@ The [repo layer](demo.repo.toml) adds `ci` to the [base file](demo.toml).
 Run `ci` twice. The second run skips `install`, checks the cached file and
 calls `default` again. Remove `prototypes/blood/demo-deps` between runs to
 see a restore from the local store instead of a hit in the working tree.
+
+## Inspect a workflow without running it
+
+```sh
+prototypes/blood/goodflows validate --config prototypes/blood/demo.toml
+prototypes/blood/goodflows list --workflows --config prototypes/blood/demo.toml
+prototypes/blood/goodflows list default --jobs=test --env=small --config prototypes/blood/demo.toml
+prototypes/blood/goodflows run ci --dry-run --env=small --config prototypes/blood/demo.toml --json
+```
+
+With named workflows, `validate` checks every workflow and environment. Name
+a workflow to check a selection with `--jobs`, or use `--env` to check one
+profile. Invalid configs exit 2. Blood groups common job and dependency
+errors in the JSON `problems` array. Some other errors stop at the first fault.
+
+`list --workflows` summarizes the workflows and their effective settings.
+`list` shows each selected job once, including dependencies that the planner
+added. In the example above, `test` needs `detect` and has two partitions.
+Blood's `run --dry-run` expands both partitions and shows which ones `join`
+waits for. It includes each reachable child workflow definition once. The
+plan follows declaration order, not a predicted start order.
+
+All three commands accept `--json`. They can read local timing files and
+show assignments. They never execute commands or conditions, fetch secrets,
+access cache stores, send reports or save runs. A dry run cannot confirm
+credentials, cache hits or condition outcomes. Inspection prints secret
+names only, but commands and plain `env` values appear as written.
 
 ## Resolve config layers and calls
 
@@ -337,7 +365,8 @@ no Blood record. With neither record it reports `no_last_run` and exits 2.
 Use `demo.toml` rather than this repo's CI config. The reporting and remote
 cache checks use loopback servers and synthetic credentials. After building
 the Rust CLI, pass `target/debug/goodflows` to `check_runner.py` or
-`check_detach.py` to run the same cases against Rust, or to
+`check_detach.py` to run the same cases against Rust, to
+`check_inspection.py` to compare `validate` and `list` JSON, or to
 `check_remote_cache.py` to exchange archives
 in both directions.
 

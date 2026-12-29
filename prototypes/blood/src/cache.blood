@@ -25,7 +25,7 @@ priv fn parse_caches(row: toml.Value, available: Map<str, std.json.Value>) -> Ve
         let timeout = table.get_int("timeout_secs") ?? 300
         if timeout <= 0 { fail Invalid { message: "cache timeout_secs must be positive" } }
         let name = table.get_str("name") ?? ""
-        if name.trim().is_empty() || name.len() > 64 || !seen.insert(name.clone()) { fail Invalid { message: "invalid or duplicate cache '$name'" } }
+        if !valid_name(name) || !seen.insert(name.clone()) { fail Invalid { message: "invalid or duplicate cache '$name'" } }
         let paths = string_list(table, "paths")?
         if paths.is_empty() { fail Invalid { message: "cache '$name' needs paths" } }
         for path in paths { check_cache_path(path)? }

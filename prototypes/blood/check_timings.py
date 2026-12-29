@@ -57,9 +57,13 @@ name='other'
 command='true'
 '''
     config.write_text(source)
+    preview = run('run', '--dry-run', '--jobs=join')['jobs']
+    assert [job['name'] for job in preview] == ['test', 'test', 'join']
+    assert not (root / 'part1').exists() and not (root / 'part2').exists()
     result = run('run', '--jobs=join')['results']
     for i, files in enumerate([['a', 'd d'], ['b', 'c']], 1):
         assert json.loads((root / f'part{i}').read_text()) == files
+        assert preview[i-1]['assignment'] == result[i-1]['assignment']
         assert result[i-1]['assignment'] == dict(files=files, estimated_us=11000)
     assert run('last')['results'] == result
     config.write_text(source.replace("'c'", "'new'"))

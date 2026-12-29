@@ -1,14 +1,8 @@
 namespace goodflows
 
 priv fn history_name(name: str, masks: Vec<str>) -> std.json.Value fails { Invalid } {
-    if name.trim().is_empty() || name.len() > 64 || mask_text(name, masks) != name {
+    if !valid_name(name) || mask_text(name, masks) != name {
         fail Invalid { message: "invalid or sensitive run history name" }
-    }
-    for i in 0..name.len() {
-        let b = name.byte(i)
-        if b < 32 || b == 127 || (b == 194 && name.byte(i + 1) < 160) {
-            fail Invalid { message: "control character in run history name" }
-        }
     }
     .Str(name.clone())
 }

@@ -1,6 +1,12 @@
 namespace goodflows
 
-priv struct Invalid { message: str, code: str = "invalid_config" }
+priv struct Invalid { message: str, code: str = "invalid_config", problems: Vec<str> = [] }
+
+priv fn valid_name(name: str) -> bool {
+    if name.trim().is_empty() || name.len() > 64 { return false }
+    for c in std.text.chars(name) { if c < 32 || (c >= 127 && c <= 159) { return false } }
+    true
+}
 @derive(std.Json, Copy)
 priv struct Partition { index: u64, count: u64 }
 priv enum Condition { Always, Shell(str), Expression(str) }
@@ -19,6 +25,7 @@ priv struct Job {
     assignment: Option<Assignment> = .None,
 }
 priv struct Plan {
+    env: Map<str, str>, defined: u64,
     history: HistoryOptions = HistoryOptions {},
     jobs: Vec<Job>, limit: u64, fail_fast: bool, dir: str, write: bool, local: bool,
     required: Vec<str>, cli: Vec<str> = [], log_runs: u64, balanced: Map<str, toml.Value>,
@@ -79,10 +86,10 @@ priv fn unit(row: toml.Value, id: str, inherited: Map<str, str>) -> Unit fails {
     Unit { id: id.clone(), command, condition, env }
 }
 
-priv fn project(layers: Layers, mode: str, dir: str, workflow: str, limit: u64, keep_going: bool, profile: Option<str>, selection: Selection, history: HistoryOptions) -> Project needs { std.sys.Env, std.sys.Fs } fails { Invalid } {
+priv fn project(layers: Layers, mode: str, dir: str, workflow: str, limit: u64, keep_going: bool, profile: Option<str>, selection: Selection, history: HistoryOptions, offline: bool) -> Project needs { std.sys.Env, std.sys.Fs } fails { Invalid } {
     let root = layers.root
-    let remote = reporting(root, dir)?
-    if selection.reporting && (!remote.history || remote.project.is_empty() || remote.token.is_empty() || remote.origin.is_empty()) {
+    let remote = reporting(root, dir, offline)?
+    if selection.reporting && (!remote.history || (!offline && (remote.project.is_empty() || remote.token.is_empty() || remote.origin.is_empty()))) {
         fail Invalid { code: "reporting_unavailable", message: "--require-reporting needs history, project, URL and token" }
     }
     if root.get("jobs").is_none() && !(root.get_array("require_passed") ?? []).is_empty() { fail Invalid { message: "top-level require_passed needs top-level jobs" } }
@@ -90,29 +97,57 @@ priv fn project(layers: Layers, mode: str, dir: str, workflow: str, limit: u64, 
     let selected = if profile is .Some(name) { profiles.get_table(name) ?? fail Invalid { message: "unknown environment '$name'" } } else { toml.Value.Table([]) }
     let defined = Map.new<str, str>()
     let sources: Vec<toml.Value> = [root.clone()]
-    if root.get("workflows") is .Some(.Table(named)) { for entry in named { sources.push(entry.value.clone()) } }
-    for source in sources { check_settings(source, remote, mut defined, false)? }
+    let workflows = Vec.new<str>()
+    if root.get("jobs").is_some() { workflows.push("default") }
+    if root.get("workflows") is .Some(.Table(named)) {
+        for entry in named {
+            if !valid_name(entry.key) { fail Invalid { message: "invalid workflow name '${entry.key}'" } }
+            workflows.push(entry.key.clone())
+            sources.push(entry.value.clone())
+        }
+    }
+    if workflows.is_empty() { fail Invalid { message: "no workflows or jobs defined" } }
+    let job_names = Set.new<str>()
+    let partitioned = Set.new<str>()
+    for source in sources {
+        check_settings(source, remote, mut defined, false)?
+        for row in source.get_array("jobs") ?? [] {
+            let name = row.get_str("name") ?? ""
+            let _ = job_names.insert(name.clone())
+            if row.get("partitions").is_some() { let _ = partitioned.insert(move name) }
+        }
+    }
     if profiles is .Table(entries) {
         for entry in entries {
-            if entry.key.trim().is_empty() { fail Invalid { message: "empty environment name" } }
+            if !valid_name(entry.key) { fail Invalid { message: "invalid environment name '${entry.key}'" } }
             check_settings(entry.value, remote, mut defined, true)?
             if entry.value.get("partitions") is .Some(.Table(counts)) {
                 for item in counts {
-                    if item.value is .Int(n) && (n < 1 || n > 64) { fail Invalid { message: "profile partition count must be from 1 to 64" } }
+                    if item.value is .Int(n) && (n < 1 || n > 64) { fail Invalid { message: "environment '${entry.key}': '${item.key}' partition count must be from 1 to 64" } }
+                    if !job_names.contains(item.key) { fail Invalid { message: "environment '${entry.key}': unknown job '${item.key}'" } }
+                    if !partitioned.contains(item.key) { fail Invalid { message: "environment '${entry.key}': job '${item.key}' is not partitioned" } }
                 }
             }
         }
     }
     let plans = Map.new<str, Plan>()
-    if root.get("jobs").is_some() { plans.insert("default", plan_workflow(root, "default", dir, limit, keep_going, selected, remote)?) }
-    if root.get("workflows") is .Some(named) {
-        let .Table(entries) = named else { fail Invalid { message: "workflows must be a table" } }
-        for entry in entries {
-            if entry.key.trim().is_empty() { fail Invalid { message: "empty workflow name" } }
-            plans.insert(entry.key.clone(), plan_workflow(root, entry.key, dir, limit, keep_going, selected, remote)?)
+    let problems = Vec.new<str>()
+    for name in workflows {
+        let result = try plan_workflow(root, name, dir, limit, keep_going, selected, remote)
+        match move result {
+            .Ok(plan) => plans.insert(name.clone(), move plan),
+            .Err(err) => {
+                if err.problems.is_empty() { problems.push("workflow '$name': ${err.message}") }
+                else { for problem in err.problems { problems.push("workflow '$name': $problem") } }
+            },
         }
     }
-    if !plans.contains(workflow) { fail Invalid { message: "unknown workflow '$workflow'" } }
+    if !problems.is_empty() { fail Invalid { code: "config_invalid", message: std.text.join(problems, "\n"), problems } }
+    if !workflow.is_empty() && !plans.contains(workflow) {
+        let available = std.text.join(workflows, ", ")
+        if workflow == "default" { fail Invalid { code: "no_default_workflow", message: "no default workflow (available: $available)" } }
+        fail Invalid { code: "unknown_workflow", message: "unknown workflow '$workflow' (available: $available)" }
+    }
     let checked = Set.new<str>()
     while checked.len() < plans.len() {
         let before = checked.len()
@@ -130,10 +165,15 @@ priv fn project(layers: Layers, mode: str, dir: str, workflow: str, limit: u64, 
         }
         if checked.len() == before { fail Invalid { message: "workflow call cycle" } }
     }
-    let .Some(root_plan) = plans.remove(workflow) else { fail Invalid { message: "missing workflow" } }
-    let scope = select_jobs(mut root_plan, selection)?
-    plans.insert(workflow.clone(), move root_plan)
-    let reachable: Vec<str> = [workflow.clone()]
+    let scope = "full"
+    let reachable = Vec.new<str>()
+    if workflow.is_empty() { reachable = workflows.clone() }
+    else {
+        let .Some(root_plan) = plans.remove(workflow) else { fail Invalid { message: "missing workflow" } }
+        scope = select_jobs(mut root_plan, selection)?
+        plans.insert(workflow.clone(), move root_plan)
+        reachable.push(workflow.clone())
+    }
     let refs = Vec.new<str>()
     let i = 0u64
     while i < reachable.len() {
@@ -142,6 +182,9 @@ priv fn project(layers: Layers, mode: str, dir: str, workflow: str, limit: u64, 
         let .Some(plan) = plans.remove(name) else { continue }
         plan.history = history_options(root, dir, name, profile, history)?
         for j in 0..plan.jobs.len() {
+            if plan.jobs[j].partition.is_none() && selected.get_table("partitions") is .Some(counts) && counts.get(plan.jobs[j].name).is_some() {
+                fail Invalid { message: "workflow '$name': job '${plan.jobs[j].name}' is not partitioned in environment '${profile ?? ""}'" }
+            }
             let .Some(spec) = plan.balanced.remove(plan.jobs[j].name) else { continue }
             let .Some(p) = plan.jobs[j].partition else { continue }
             let assignments = balance_files(spec, plan.dir, p.count)?
@@ -149,7 +192,6 @@ priv fn project(layers: Layers, mode: str, dir: str, workflow: str, limit: u64, 
         }
         for job in plan.jobs {
             if job.target is .Some(target) && !reachable.contains(target) { reachable.push(target.clone()) }
-            if job.partition.is_none() && selected.get_table("partitions") is .Some(counts) && counts.get(job.name).is_some() { fail Invalid { message: "${job.name} is not partitioned in $name" } }
             for key in job.secrets.keys_view() {
                 let reference = job.secrets.get(key) ?? ""
                 if !refs.contains(reference) { refs.push(move reference) }
@@ -180,9 +222,9 @@ priv fn check_settings(source: toml.Value, remote: Reporting, mut defined: Map<s
     }
 }
 
-priv fn plan_workflow(root: toml.Value, workflow: str, dir: str, limit: u64, keep_going: bool, profile: toml.Value, remote: Reporting) -> Plan fails { Invalid } {
+priv fn workflow_source(root: toml.Value, workflow: str) -> toml.Value fails { Invalid } {
     let named = root.get_table("workflows") ?? toml.Value.Table([])
-    let selected = if workflow == "default" && root.get("jobs").is_some() {
+    if workflow == "default" && root.get("jobs").is_some() {
         if named.get("default").is_some() { fail Invalid { message: "duplicate default workflow" } }
         root.clone()
     } else {
@@ -190,6 +232,10 @@ priv fn plan_workflow(root: toml.Value, workflow: str, dir: str, limit: u64, kee
         check_keys(w, ["settings", "jobs", "cache", "require_passed"])?
         w
     }
+}
+
+priv fn plan_workflow(root: toml.Value, workflow: str, dir: str, limit: u64, keep_going: bool, profile: toml.Value, remote: Reporting) -> Plan fails { Invalid } {
+    let selected = workflow_source(root, workflow)?
     let parallelism: u64 = 4
     let log_runs: u64 = 10
     let balanced = Map.new<str, toml.Value>()
@@ -233,6 +279,26 @@ priv fn plan_workflow(root: toml.Value, workflow: str, dir: str, limit: u64, kee
     let rows = selected.get_array("jobs") ?? []
     if rows.is_empty() { fail Invalid { message: "workflow '$workflow' needs jobs" } }
     let names = Map.new<str, u64>()
+    let problems = Vec.new<str>()
+    for i in 0..rows.len() {
+        let row = rows[i]
+        let name = row.get_str("name") ?? ""
+        if !valid_name(name) { problems.push("invalid job name '$name': expected 1 to 64 UTF-8 bytes without control characters") }
+        names.insert(name.clone(), i)
+        if row.get("workflow").is_none() && row.get("command").is_some() == row.get("steps").is_some() { problems.push("'$name' needs command, steps or workflow") }
+        if row.get_str("command") is .Some(cmd) && cmd.trim().is_empty() { problems.push("job '$name': empty command") }
+        if (row.get_int("timeout_secs") ?? 1) <= 0 { problems.push("job '$name': timeout_secs must be positive") }
+    }
+    for row in rows {
+        let name = row.get_str("name") ?? ""
+        let seen = Set.new<str>()
+        for dep in string_list(row, "depends_on")? {
+            if dep == name { problems.push("job '$name' depends on itself") }
+            else if !seen.insert(dep.clone()) { problems.push("job '$name' has duplicate dependency '$dep'") }
+            else if !names.contains(dep) { problems.push("job '$name' depends on unknown job '$dep'") }
+        }
+    }
+    if !problems.is_empty() { fail Invalid { message: "invalid jobs", problems } }
     let jobs = Vec.new<Job>()
     for row in rows {
         let target = row.get_str("workflow")
@@ -243,8 +309,6 @@ priv fn plan_workflow(root: toml.Value, workflow: str, dir: str, limit: u64, kee
             check_keys(row, ["name", "command", "depends_on", "timeout_secs", "condition", "steps", "partitions", "env", "outputs", "caches", "secrets", "reports"])?
         }
         let name = row.get_str("name") ?? ""
-        if name.trim().is_empty() { fail Invalid { message: "each job needs a name" } }
-        if target.is_none() && row.get("command").is_some() == row.get("steps").is_some() { fail Invalid { message: "'$name' needs command, steps or workflow" } }
         let units = Vec.new<Unit>()
         units.push(unit(row, "", env)?)
         if row.get("steps").is_some() {
@@ -254,7 +318,7 @@ priv fn plan_workflow(root: toml.Value, workflow: str, dir: str, limit: u64, kee
             for step in steps {
                 check_keys(step, ["id", "command", "condition", "env"])?
                 let id = step.get_str("id") ?? ""
-                if id.trim().is_empty() || !ids.insert(id.clone()) { fail Invalid { message: "missing or duplicate step id in '$name'" } }
+                if !valid_name(id) || !ids.insert(id.clone()) { fail Invalid { message: "invalid or duplicate step id in '$name'" } }
                 let part = unit(step, id, units[0].env)?
                 units.push(move part)
             }
@@ -283,14 +347,7 @@ priv fn plan_workflow(root: toml.Value, workflow: str, dir: str, limit: u64, kee
         let outputs = Map.new<str, str>()
         strings(row, "outputs", mut outputs)?
         if !outputs.is_empty() && (units.len() == 1 || row.get("partitions").is_some()) { fail Invalid { message: "only unpartitioned step jobs can map outputs" } }
-        if names.contains(name) { fail Invalid { message: "duplicate job '$name'" } }
-        names.insert(name.clone(), jobs.len())
-        let timeout: u64 = 0
-        if row.get("timeout_secs") is .Some(value) {
-            let .Int(seconds) = value else { fail Invalid { message: "timeout_secs must be an integer" } }
-            if seconds <= 0 { fail Invalid { message: "timeout_secs must be positive" } }
-            timeout = seconds.to_u64()
-        }
+        let timeout = (row.get_int("timeout_secs") ?? 0).to_u64()
         let partition: Option<Partition> = .None
         if row.get("partitions") is .Some(value) {
             let count = if value is .Int(n) { n } else {
@@ -332,6 +389,7 @@ priv fn plan_workflow(root: toml.Value, workflow: str, dir: str, limit: u64, kee
             if !part.id.is_empty() { prior.insert(part.id.clone(), .Null) }
         }
         for key in jobs[i].outputs.keys_view() {
+            if !valid_name(key) { fail Invalid { message: "invalid output name in '${jobs[i].name}'" } }
             check_expression(jobs[i].outputs.get(key) ?? "", prior, available, hits)?
         }
     }
@@ -346,7 +404,19 @@ priv fn plan_workflow(root: toml.Value, workflow: str, dir: str, limit: u64, kee
             if !blocked { let _ = ready.insert(i) }
         }
         if ready.len() == jobs.len() { break }
-        if ready.len() == before { fail Invalid { message: "dependency cycle in '$workflow'" } }
+        if ready.len() == before {
+            let at = 0u64
+            while ready.contains(at) { at += 1 }
+            let path = Vec.new<str>()
+            while !path.contains(jobs[at].name) {
+                path.push(jobs[at].name.clone())
+                for dep in jobs[at].deps { if !ready.contains(dep) { at = dep; break } }
+            }
+            let cycle = Vec.new<str>()
+            for name in path { if !cycle.is_empty() || name == jobs[at].name { cycle.push(name.clone()) } }
+            cycle.push(jobs[at].name.clone())
+            fail Invalid { message: "dependency cycle detected: ${std.text.join(cycle, " -> ")}" }
+        }
     }
     // An edge to a partitioned job waits for all its instances, including forward references.
     let offsets: Vec<u64> = [0]
@@ -370,5 +440,5 @@ priv fn plan_workflow(root: toml.Value, workflow: str, dir: str, limit: u64, kee
             }
         } else { instances.push(move job) }
     }
-    Plan { jobs: move instances, limit: if limit > 0 { limit } else { parallelism }, fail_fast: fail_fast && !keep_going, dir: workdir, write, local, required, log_runs, balanced }
+    Plan { jobs: move instances, env, defined: rows.len(), limit: if limit > 0 { limit } else { parallelism }, fail_fast: fail_fast && !keep_going, dir: workdir, write, local, required, log_runs, balanced }
 }

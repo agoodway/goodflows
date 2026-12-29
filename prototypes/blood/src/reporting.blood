@@ -6,7 +6,7 @@ priv struct Reporting {
     cache_key: str, cache_scope: str, shared: bool, dir: str,
 }
 
-priv fn reporting(root: toml.Value, dir: str) -> Reporting needs { std.sys.Env } fails { Invalid } {
+priv fn reporting(root: toml.Value, dir: str, offline: bool = false) -> Reporting needs { std.sys.Env } fails { Invalid } {
     let enabled = root.get("reporting").is_some()
     let table = root.get_table("reporting") ?? toml.Value.Table([])
     let url_key = table.get_str("url_env") ?? "GOODFLOWS_URL"
@@ -20,16 +20,16 @@ priv fn reporting(root: toml.Value, dir: str) -> Reporting needs { std.sys.Env }
     for key in [url_key.clone(), token_key.clone(), table.get_str("project_env") ?? "unused"] {
         if !valid_env_key(key) { fail Invalid { message: "invalid reporting variable" } }
     }
-    let project = if project_key.is_empty() { table.get_str("project") ?? "" } else { std.sys.Env.var(project_key) ?? "" }
+    let project = if project_key.is_empty() { table.get_str("project") ?? "" } else if offline { "" } else { std.sys.Env.var(project_key) ?? "" }
     if enabled && (!project.is_empty() || project_key.is_empty()) && !valid_project(project) { fail Invalid { message: "invalid reporting project" } }
     let spool = ""
-    if !project.is_empty() {
+    if enabled {
         let base = table.get_str("spool_dir") ?? ".goodflows"
         if base.trim().is_empty() || base.contains("\0") { fail Invalid { message: "invalid spool_dir" } }
-        spool = std.path.normalize(std.path.join(dir, "$base/blood-reports"))
+        if offline || !project.is_empty() { spool = std.path.normalize(std.path.join(dir, "$base/blood-reports")) }
     }
-    let origin = if enabled { std.sys.Env.var(url_key) ?? "" } else { "" }
-    let token = if enabled { std.sys.Env.var(token_key) ?? "" } else { "" }
+    let origin = if enabled && !offline { std.sys.Env.var(url_key) ?? "" } else { "" }
+    let token = if enabled && !offline { std.sys.Env.var(token_key) ?? "" } else { "" }
     let cache = root.get_table("cache") ?? toml.Value.Table([])
     let shared = cache.get("remote").is_some()
     if shared && (!enabled || (cache.get_str("remote") ?? "") != "goodflows") { fail Invalid { message: "remote cache needs remote = 'goodflows' and [reporting]" } }
