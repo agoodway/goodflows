@@ -123,7 +123,17 @@ pub fn Instance.finish(mut state: Instance, job: Job, mut live: Live) needs { st
     state.stderr = Channel { bytes: std.bytes.Bytes.new() }
     state.capture = Capture {}
     state.done = true
-    Live.event(mut live, "job_finished", job, "", as_value(state.result))
+    let result = as_value(state.result)
+    if result is .Object { keys, values } {
+        let event = std.json.object()
+        for i in 0..keys.len() {
+            match keys[i] {
+                "started" | "executed" | "blocked_ms" | "queued_ms" | "commands" | "caches" | "stdout_log" | "stderr_log" => continue,
+                _ => event.push(keys[i], values[i]),
+            }
+        }
+        Live.event(mut live, "job_finished", job, "", event.finish())
+    }
 }
 
 priv fn environment(job: Job, position: u64, base: Map<str, str>) -> Map<str, str> {
@@ -179,7 +189,8 @@ priv fn read_outputs(path: str, masks: Vec<str>) -> std.json.Value needs { std.s
     let obj = std.json.Value.parse_bytes(bytes) ?? std.json.Value.Null
     let .Object { keys, values } = obj else { fail Invalid { message: "expected a JSON object in GOODFLOWS_OUTPUT" } }
     for i in 0..keys.len() {
-        if keys[i].trim().is_empty() || values[i].is_object() || values[i].is_array() || values[i].is_null() {
+        if !valid_name(keys[i]) { fail Invalid { message: "output name must be nonempty, at most 64 UTF-8 bytes, and contain no control characters" } }
+        if values[i].is_object() || values[i].is_array() || values[i].is_null() {
             fail Invalid { message: "invalid job output" }
         }
     }

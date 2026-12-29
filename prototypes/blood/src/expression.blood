@@ -165,7 +165,7 @@ priv fn ExprParser.atom(mut p: ExprParser, active: bool) -> std.json.Value fails
     let outputs = if root == "steps" { p.steps.get_view(id) } else { p.needs.get_view(id) }
     let .Some(obj) = outputs else { fail Invalid { message: "missing $root outputs for '$id'" } }
     if p.validating { return .Null }
-    let .Some(value) = obj.get_view(key) else { fail Invalid { message: "missing $root output '$id.$key'" } }
+    let .Some(value) = obj.get_view(key) else { fail Invalid { message: "missing output $root.$id.outputs.$key" } }
     if value.is_array() || value.is_object() { fail Invalid { message: "expression output must be scalar" } }
     value.to_owned()
 }

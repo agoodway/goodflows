@@ -191,6 +191,34 @@ def check(jobs, expected, *args, code=0, interrupt=None):
         return event
 
 
+with TemporaryDirectory() as tmp:
+    root = Path(tmp)
+    (root / 'args.py').write_text('import json, sys\nopen("args", "w").write(json.dumps(sys.argv[1:]))\n')
+    command = r'''python3 args.py 'two words' "" pre'fix' a\ b "$HOME" "\q" λ * ; touch escaped # ignored'''
+    config = root / 'goodflows.toml'
+    config.write_text(f'''[[jobs]]
+name='direct'
+shell=false
+condition={{shell='test ! -f escaped'}}
+[[jobs.steps]]
+id='capture'
+command={json.dumps(command)}
+[[jobs.steps]]
+id='override'
+shell=true
+command='test -s args && echo done > marker'
+''')
+    events = list(map(json.loads, subprocess.check_output([binary, 'run', '--json'], cwd=root, timeout=5).splitlines()))
+    assert json.loads((root / 'args').read_text()) == ['two words', '', 'prefix', 'a b', '$HOME', r'\q', 'λ', '*', ';', 'touch', 'escaped']
+    assert not (root / 'escaped').exists() and (root / 'marker').read_text() == 'done\n'
+    finished = next(e['result'] for e in events if e['type'] == 'job_finished')
+    assert 'commands' not in finished and len(events[-1]['results'][0]['commands']) == 3
+    for bad in ["echo 'unclosed", "'' arg", '# no program']:
+        config.write_text(f"[[jobs]]\nname='first'\ncommand='touch escaped'\n[[jobs]]\nname='bad'\nshell=false\ncommand={json.dumps(bad)}\n")
+        p = subprocess.run([binary, 'run', '--json'], cwd=root, capture_output=True, timeout=5)
+        assert p.returncode == 2 and not (root / 'escaped').exists(), p
+
+
 # A serial runner or one that waits for a whole batch deadlocks here.
 parallel = check('''
 [[jobs]]
@@ -250,7 +278,9 @@ depends_on=['bad']
 name='independent'
 command='true'
 '''
-check(failure, ['failed', 'skipped', 'skipped', 'skipped'], '--parallelism', '1', code=1)
+stopped = check(failure, ['failed', 'skipped', 'skipped', 'skipped'], '--parallelism', '1', code=1)
+assert [r['error'] for r in stopped['results'][1:]] == [
+    'fail_fast: previous job failed', 'dependency did not pass', 'fail_fast: previous job failed']
 continued = check(failure, ['failed', 'skipped', 'skipped', 'passed'], '--parallelism=1', '--no-fail-fast', code=1)
 assert continued['results'][0]['exit_code'] == 7 and 'broken' in continued['results'][0]['stderr_tail']
 

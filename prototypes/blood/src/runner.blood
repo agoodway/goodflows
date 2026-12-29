@@ -5,13 +5,18 @@ priv struct Running {
     peak: u64 = 0, reaped: bool = false,
 }
 
-priv fn launch(scope: u64, index: u64, script: str, dir: str, env: Map<str, str>, outputs: bool) -> Running needs { std.sys.Process, std.sys.Fs, std.sys.Env } fails { std.sys.IoError } {
-    let cmd = std.sys.command("sh")
-    std.sys.arg(mut cmd, "-c")
-    std.sys.arg(mut cmd, script)
+priv fn launch(scope: u64, index: u64, script: str, argv: Vec<str>, dir: str, env: Map<str, str>, outputs: bool) -> Running needs { std.sys.Process, std.sys.Fs, std.sys.Env } fails { std.sys.IoError } {
+    let cmd = std.sys.command(if argv.is_empty() { "sh" } else { argv[0].clone() })
+    if argv.is_empty() {
+        std.sys.arg(mut cmd, "-c")
+        std.sys.arg(mut cmd, script)
+    } else {
+        for i in 1..argv.len() { std.sys.arg(mut cmd, argv[i]) }
+    }
     std.sys.in_dir(mut cmd, dir)
     let vars = Vec.new<str>()
     for key in env.keys_view() {
+        if key == "GOODFLOWS_OUTPUT" { continue }
         let value = env.get(key) ?? ""
         vars.push("$key=$value")
     }
@@ -89,7 +94,7 @@ priv fn poll_job(mut task: Running, mut state: Instance, job: Job, mut live: Liv
                     let values = try read_outputs(task.file.path(), live.masks)
                     match values {
                         .Ok(obj) => Instance.complete(mut state, job, mut live, "passed", .Some(0), .None, obj),
-                        .Err(e) => Instance.complete(mut state, job, mut live, "failed", .Some(0), .Some(e.message.clone()), empty),
+                        .Err(e) => Instance.complete(mut state, job, mut live, "failed", .Some(0), .Some("invalid job outputs: ${e.message}"), empty),
                     }
                 }
             },
@@ -138,12 +143,13 @@ priv fn advance(index: u64, mut state: Instance, job: Job, plan: Plan, base: Map
         }
         let outputs = !state.checking && (pos > 0 || job.partition.is_none())
         state.launched = std.sys.Clock.now()
-        let launched = try launch(live.scope, index, command, plan.dir, env, outputs)
+        let argv = if state.checking { [] } else { job.units[pos].argv.clone() }
+        let launched = try launch(live.scope, index, command, argv, plan.dir, env, outputs)
         if move launched is .Ok(task) {
             active.push(move task)
             state.result.status = "running"
             if !state.checking { state.result.executed = true }
-        } else { Instance.complete(mut state, job, mut live, "failed", .None, .Some("could not start command"), std.json.object().finish()) }
+        } else { Instance.complete(mut state, job, mut live, "failed", .None, .Some("failed to spawn '${job.name}'"), std.json.object().finish()) }
     }
 }
 
@@ -246,12 +252,24 @@ priv fn schedule_jobs(project: Project, workflow: str, watcher: std.sys.SignalWa
                     }
                     let waiting = false
                     let blocked = false
+                    let settling = false
+                    let unfinished = false
+                    let failed = false
                     for dep in job.deps {
-                        if !scopes[s].states[dep].done { waiting = true; break }
-                        if scopes[s].states[dep].result.status != "passed" { blocked = true }
+                        let state = scopes[s].states[dep]
+                        if !state.done {
+                            unfinished = true
+                            if state.result.status == "failed" || state.result.status == "timed_out" { settling = true }
+                        } else if state.result.status != "passed" { failed = true }
+                        // Expanded siblings form one dependency until the last partition.
+                        if plan.jobs[dep].partition is .Some(p) && p.index < p.count { continue }
+                        if unfinished { waiting = true; if failed { settling = true } }
+                        else if failed { blocked = true }
+                        unfinished = false
+                        failed = false
                     }
-                    if waiting { continue }
-                    if status == "pending" && !blocked && scopes[s].states[i].ready_at == 0 {
+                    if waiting && !blocked && (!stopped || settling || job.reaches_call) { continue }
+                    if status == "pending" && !waiting && !blocked && scopes[s].states[i].ready_at == 0 {
                         let ready = if job.deps.is_empty() { scopes[s].start } else { std.sys.Clock.now() }
                         scopes[s].states[i].ready_at = ready
                     }

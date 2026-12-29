@@ -16,14 +16,21 @@ priv fn inspect_settings(plan: Plan, logs: LogOptions) -> std.json.Value {
 
 priv fn inspect_unit(unit: Unit, source: toml.Value, mut row: Map<str, std.json.Value>) fails { Invalid } {
     let env = Map.new<str, str>()
-    strings(source, "env", mut env)?
+    strings(source, "env", mut env, true)?
     row.insert("env", as_value(env))
     row.insert("command", if unit.command.is_empty() { .Null } else { .Str(unit.command.clone()) })
-    row.insert("shell", if unit.id.is_empty() { .Bool(true) } else { .Null })
+    row.insert("shell", as_value(unit.shell))
     if !unit.id.is_empty() { row.insert("id", .Str(unit.id.clone())) }
     match unit.condition {
         .Always => row.insert("condition", .Null),
-        .Shell(script) => row.insert("condition", .Str(script.clone())),
+        .Shell(script) => {
+            if source.get_str("condition").is_some() { row.insert("condition", .Str(script.clone())) }
+            else {
+                let condition = std.json.object()
+                condition.push("shell", .Str(script.clone()))
+                row.insert("condition", condition.finish())
+            }
+        },
         .Expression(expr) => {
             let condition = std.json.object()
             condition.push("expression", .Str(expr.clone()))
@@ -55,6 +62,14 @@ priv fn inspect_jobs(plan: Plan, source: toml.Value, dry: bool, mut text: str) -
         let name = if dry { label(job.name, job.partition) } else { job.name.clone() }
         let after = if deps.is_empty() { "none" } else { std.text.join(deps, ", ") }
         text.push("\n  $name  depends_on: $after")
+        if job.target is .Some(target) { row.insert("workflow", .Str(target.clone())); text.push("\n    workflow: $target") }
+        else { text.push("\n    ${std.text.escape_term_hazards(job.units[0].command)}") }
+        let timeout = if job.timeout > 0 { "${job.timeout}" } else { "none" }
+        let shell = job.units[0].shell ?? true
+        text.push("\n    timeout_secs=$timeout shell=$shell env=${std.json.encode(row.get("env") ?? .Null)}")
+        let condition = row.get("condition") ?? .Null
+        if !condition.is_null() { text.push("\n    condition: ${std.text.escape_term_hazards(condition.as_str() ?? std.json.encode(condition))}") }
+        if !job.outputs.is_empty() { row.insert("outputs", as_value(job.outputs)); text.push("\n    outputs: ${std.json.encode(job.outputs)}") }
         if job.partition is .Some(p) {
             if dry { row.insert("partition", as_value(p)) }
             else {
@@ -63,22 +78,16 @@ priv fn inspect_jobs(plan: Plan, source: toml.Value, dry: bool, mut text: str) -
                 parts.push("count", as_value(p.count))
                 parts.push("strategy", .Str(strategy.clone()))
                 row.insert("partitions", parts.finish())
-                text.push("\n    partitions: ${p.count} ($strategy)")
+                text.push("\n    partitions: ${p.count} (strategy=$strategy)")
             }
         }
         if dry && job.assignment is .Some(bin) {
             row.insert("assignment", as_value(bin))
             text.push("\n    files: ${std.json.encode(bin.files)}")
         }
-        if job.target is .Some(target) { row.insert("workflow", .Str(target.clone())); text.push("\n    workflow: $target") }
-        if !job.units[0].command.is_empty() { text.push("\n    ${std.text.escape_term_hazards(job.units[0].command)}") }
-        if job.timeout > 0 { text.push("\n    timeout_secs=${job.timeout}") }
-        if !job.outputs.is_empty() { row.insert("outputs", as_value(job.outputs)) }
-        if !job.secrets.is_empty() { row.insert("secrets", as_value(job.secrets.keys())) }
-        if job.reports { row.insert("reports", as_value(string_list(rows[at], "reports")?)) }
-        for key in ["condition", "env", "outputs", "secrets", "reports"] {
-            let value = row.get(key) ?? .Null
-            if !value.is_null() && (key != "env" || value.len() > 0) { text.push("\n    $key: ${std.json.encode(value)}") }
+        for key in ["reports", "secrets"] {
+            let values = string_list(rows[at], key)?
+            if !values.is_empty() { row.insert(key.clone(), as_value(values)); text.push("\n    $key: ${std.text.join(values, ", ")}") }
         }
         let caches = Vec.new<std.json.Value>()
         for cache in job.caches {
@@ -93,7 +102,9 @@ priv fn inspect_jobs(plan: Plan, source: toml.Value, dry: bool, mut text: str) -
             key.push("values", as_value(cache.values))
             key.push("unique", as_value(cache.unique))
             let inputs = key.finish()
-            text.push("\n    cache ${cache.name}: ${std.json.encode(cache.paths)} key=${std.json.encode(inputs)}")
+            text.push("\n    cache ${cache.name}: paths: ${std.text.escape_term_hazards(std.text.join(cache.paths, ", "))}")
+            text.push("\n      key.files: ${std.text.escape_term_hazards(std.text.join(cache.files, ", "))}  key.values: ${std.text.escape_term_hazards(std.text.join(cache.values, ", "))}  key.unique: ${std.text.escape_term_hazards(std.text.join(cache.unique, ", "))}")
+            text.push("\n      fallback=${cache.fallback} save=${if cache.always { "always" } else { "passed" }} timeout_secs=${cache.timeout}")
             c.push("key", inputs)
             caches.push(c.finish())
         }
@@ -105,10 +116,7 @@ priv fn inspect_jobs(plan: Plan, source: toml.Value, dry: bool, mut text: str) -
             let part = job.units[i]
             inspect_unit(part, raw[i-1], mut step)?
             text.push("\n    step ${part.id}: ${std.text.escape_term_hazards(part.command)}")
-            for key in ["condition", "env"] {
-                let value = step.get(key) ?? .Null
-                if !value.is_null() && (key != "env" || value.len() > 0) { text.push("  $key=${std.json.encode(value)}") }
-            }
+            text.push("\n      shell=${part.shell ?? shell} env=${std.json.encode(step.get("env") ?? .Null)} condition=${std.json.encode(step.get("condition") ?? .Null)}")
             steps.push(as_value(step))
         }
         if !steps.is_empty() { row.insert("steps", as_value(steps)) }
@@ -123,8 +131,11 @@ priv fn inspect_plan(project: Project, workflow: str, root: toml.Value, kind: st
     event.insert("schema_version", as_value(1u64))
     let dry = kind == "dry_run"
     let aggregate = workflow.is_empty()
-    let text = if dry { "Dry run: no commands or conditions executed." } else if kind == "config_valid" { "Config valid" } else { "" }
-    if project.profile is .Some(profile) { event.insert("environment", .Str(profile.clone())); text.push("\nEnvironment: $profile") }
+    let text = if dry { "Dry run: no commands or conditions executed." } else { "" }
+    if project.profile is .Some(profile) {
+        event.insert("environment", .Str(profile.clone()))
+        if dry { text.push("\nEnvironment: $profile") }
+    }
     let names: Vec<str> = [workflow.clone()]
     if aggregate {
         names = project.plans.keys()
@@ -132,7 +143,7 @@ priv fn inspect_plan(project: Project, workflow: str, root: toml.Value, kind: st
         if kind == "workflows" {
             let has_default = names.contains("default")
             event.insert("default_workflow", if has_default { .Str("default") } else { .Null })
-            text.push(if has_default { "\nDefault workflow: default" } else { "\nNo default workflow" })
+            text.push(if has_default { "\nWorkflows (default: default)" } else { "\nWorkflows (default: none)" })
         }
     } else { event.insert("workflow", .Str(workflow.clone())) }
     if dry {
@@ -165,10 +176,21 @@ priv fn inspect_plan(project: Project, workflow: str, root: toml.Value, kind: st
             }
         }
         total += plan.defined
-        text.push("\nWorkflow: $name (${selected.len()} selected, ${plan.defined} defined)\n  ${std.text.join(selected, ", ")}")
-        text.push("\n  parallelism=${plan.limit} fail_fast=${plan.fail_fast} workdir=${std.text.escape_term_hazards(plan.dir)}")
-        text.push("\n  history=${plan.history.enabled ?? false} history_dir=${std.text.escape_term_hazards(std.path.parent(plan.history.dir) ?? ".")} history_runs=${plan.history.runs} history_bytes=${plan.history.bytes}")
-        text.push("\n  log_runs=${if logs.keep > 0 { logs.keep } else { plan.log_runs }} env=${std.json.encode(plan.env)}")
+        if kind == "config_valid" {
+            if aggregate { text.push("\n  $name: ${selected.len()} jobs") }
+            else {
+                text.push("Config valid (${selected.len()} selected / ${plan.defined} defined jobs)")
+                text.push("\n  requested: ${if requested.is_empty() { "(all)" } else { std.text.join(requested, ", ") }}\n  selected: ${std.text.join(selected, ", ")}")
+                for call in calls { text.push("\n  call: ${field(call, "job")} -> workflow ${field(call, "workflow")}") }
+            }
+        } else {
+            let indent = if aggregate { "    " } else { "" }
+            if aggregate { text.push("\n  $name: ${selected.len()} jobs  parallelism=${plan.limit} fail_fast=${plan.fail_fast}") }
+            else { text.push("\nWorkflow: $name\nSettings: fail_fast=${plan.fail_fast} parallelism=${plan.limit}") }
+            text.push(" env=${std.json.encode(plan.env)}\n${indent}workdir: ${std.text.escape_term_hazards(plan.dir)}")
+            text.push("\n${indent}History: history=${plan.history.enabled ?? false} history_runs=${plan.history.runs} history_bytes=${plan.history.bytes} log_runs=${if logs.keep > 0 { logs.keep } else { plan.log_runs }}")
+            text.push("\n${indent}history_dir: ${std.text.escape_term_hazards(std.path.parent(plan.history.dir) ?? ".")}")
+        }
         let detail = Map.new<str, std.json.Value>()
         detail.insert("settings", settings)
         if kind != "jobs" {
@@ -198,6 +220,7 @@ priv fn inspect_plan(project: Project, workflow: str, root: toml.Value, kind: st
             }
             if kind == "jobs" || dry {
                 let source = workflow_source(root, name)?
+                text.push("\nJobs")
                 detail.insert("jobs", inspect_jobs(plan, source, dry, mut text)?)
             }
         }
@@ -209,6 +232,7 @@ priv fn inspect_plan(project: Project, workflow: str, root: toml.Value, kind: st
         }
     }
     if aggregate && kind == "config_valid" {
+        text = "Config valid (${names.len()} workflows / $total defined jobs)$text"
         event.insert("jobs", as_value(total))
         event.insert("total_defined_jobs", as_value(total))
         event.insert("requested_jobs", as_value(Vec.new<str>()))

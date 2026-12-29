@@ -1,6 +1,6 @@
 # GoodFlows in Blood
 
-This prototype runs local shell jobs, saves the latest summary and can replay
+This prototype runs local jobs, saves the latest summary and can replay or retry
 records from the Rust CLI. Remote reporting requires `[reporting]`. Only run
 trusted configs. Jobs execute with your privileges and inherit your environment
 except for `GOODFLOWS_*` variables and the configured reporting and cache tokens.
@@ -241,8 +241,9 @@ before their callers.
 ## Run local jobs
 
 `run` selects `[[jobs]]` or `[[workflows.default.jobs]]`. Use `run ci` for
-`[[workflows.ci.jobs]]`. Each job runs its `command` through `sh -c` in the
-configured working directory once all jobs in `depends_on` pass. `timeout_secs` starts
+`[[workflows.ci.jobs]]`. Jobs start in the configured working directory once
+all jobs in `depends_on` pass. Blood checks working directories before starting
+any commands, including directories in unselected profiles. `timeout_secs` starts
 when the job launches. Ctrl-C and SIGTERM stop running process groups and
 cancel queued jobs. The CLI exits 130 and 143 respectively.
 
@@ -255,8 +256,11 @@ Without it, unrelated jobs continue. A failure or timeout returns 1. An
 invalid graph returns 2 before any commands start.
 
 Use `[[jobs.steps]]` with an `id` and `command` instead of a job command.
-Steps run in order in separate shells. A failed step stops the job. Set `env`
-on settings, jobs or steps. A shell `condition` that exits nonzero skips
+Steps run in order in separate processes. A failed step stops the job. Set `env`
+on settings, jobs or steps. Commands use `sh -c` by default. Set `shell = false`
+to run a program directly. Quotes group arguments, but `$HOME`, `*` and `|`
+stay literal. Steps inherit the job's `shell` setting unless they override it.
+Shell conditions always use `sh -c`. A nonzero exit skips
 the job or step. Expression conditions must return a boolean.
 
 Commands can write a JSON object of scalar values to `$GOODFLOWS_OUTPUT`
@@ -323,10 +327,11 @@ Use `--require-complete` for a full run with required jobs. Use
 in called workflows. With history enabled, `--require-reporting` makes an
 otherwise successful run exit 1 if the server does not acknowledge delivery.
 
-`run --failed` retries failures, timeouts and unmet jobs from the last Blood
+`run --failed` retries failures, timeouts and unmet jobs from the last
 record, including blocked dependents and prerequisites. It keeps the previous
 profile, config mode and reporting requirement. If the configured required
-jobs changed, run the full workflow again. Rust records support replay only.
+jobs changed, run the full workflow again. Jobs skipped solely by fail-fast
+do not count as blocked dependents.
 
 Failed local runs, `last` and `wait` show a `rerun_command` for the root
 workflow. If you used `--require-complete`, `rerun_workflow_command` also
@@ -420,7 +425,7 @@ from the median. A workflow, job or partition must slow down by at least
 both 20% and 100 ms by default. Queue time and time waiting on dependencies
 help explain delays but never trigger the gate on their own. The JSON summary
 and history records include wall time and user and system CPU milliseconds
-for each shell command and condition. On Linux, Blood records total and
+for each command and shell condition. On Linux, Blood records total and
 available host memory before scheduling and samples each command's process
 group for peak resident bytes. Short commands can finish between samples.
 
@@ -797,8 +802,9 @@ exceed the limit and a hard crash can leave a directory for manual cleanup.
 
 Blood atomically replaces `.goodflows/blood-last/<config filename>.json`
 beside the config. `last` returns the saved summary and exit code, even
-after cancellation. It reads Rust's `.goodflows/last/` only when there is
-no Blood record. With neither record it reports `no_last_run` and exits 2.
+after cancellation. Both `last` and `run --failed` read Rust's `.goodflows/last/`
+only when there is no Blood record. An invalid Blood record stops the command.
+With neither record the CLI reports `no_last_run` and exits 2.
 
 ## Run on a Sprite
 
@@ -934,7 +940,8 @@ to compare the generated job plans, to
 in both directions.
 
 Compare `--json` with Rust by parsing each line as a JSON object. The order
-of keys can differ. `check_output.py` compares live text and replays Rust
-records in both text and JSON. Blood prints nested summaries after cache saves,
+of keys can differ. `check_output.py` compares live text, replays Rust
+records in both text and JSON and checks retries against Rust records.
+Blood prints nested summaries after cache saves,
 so they can appear later than in Rust. Sprite rerun commands keep the selected
 Sprite and enforcement options. Use Rust for production and enforcement decisions.

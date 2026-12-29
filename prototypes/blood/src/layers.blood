@@ -119,8 +119,12 @@ priv fn read_layer(path: str, file: str, completion: bool = false) -> toml.Value
         check_layer(table, "root", "")?
         move table
     } catch {
-        toml.Error { line, col, msg, .. } => fail Invalid { message: "$file:$line:$col: $msg" },
-        Invalid { message, .. } => fail Invalid { message: "$file: $message" },
+        toml.Error { line, col, msg, .. } => fail Invalid { code: "config_parse", message: "$file:$line:$col: $msg" },
+        Invalid { code, message, .. } => {
+            let detail = "$file: $message"
+            if code == "config_invalid" { fail Invalid { code: code.clone(), message: detail.clone(), problems: [detail] } }
+            fail Invalid { code: "config_parse", message: detail }
+        },
     }
 }
 
@@ -155,13 +159,13 @@ priv fn check_layer(table: toml.Value, kind: str, prefix: str) fails { Invalid }
             ("cache", "local_bytes") => "integer",
             ("settings", "parallelism" | "log_runs") | ("jobs" | "caches", "timeout_secs") | ("partitions", "count") => "integer",
             ("partitions", "files" | "timings") => "list",
-            ("settings", "fail_fast") | ("cache", "local" | "write") | ("caches", "fallback") => "boolean",
+            ("jobs" | "steps", "shell") | ("settings", "fail_fast") | ("cache", "local" | "write") | ("caches", "fallback") => "boolean",
             ("jobs", "steps" | "caches" | "partitions") | ("jobs" | "steps", "condition") | ("caches", "key") => key.clone(),
             ("settings" | "jobs" | "steps", "env") | ("jobs", "outputs") => "strings",
             ("jobs", "depends_on") | ("caches", "paths") | ("key", "files" | "values" | "unique") => "list",
             ("strings", _) | ("settings", "workdir") | ("jobs", "name" | "workflow") | ("jobs" | "steps", "command") |
             ("steps", "id") | ("partitions", "strategy") | ("condition", "shell" | "expression") | ("caches", "name" | "save") => "string",
-            _ => fail Invalid { message: "Blood runner does not support '$path'" },
+            _ => fail Invalid { message: "unknown field '$path'" },
         }
         match (expected, value) {
             ("integer", .Int(n)) if kind == "cache" && n <= 0 => fail Invalid { message: "$path must be positive" },
@@ -176,7 +180,7 @@ priv fn check_layer(table: toml.Value, kind: str, prefix: str) fails { Invalid }
                 for i in 0..items.len() {
                     if expected == "jobs" {
                         let .Some(name) = items[i].get_str("name") else { fail Invalid { message: "$path entry ${i+1} has no name" } }
-                        if !names.insert(name.clone()) { fail Invalid { message: "$path entry ${i+1} repeats job name '$name'" } }
+                        if !names.insert(name.clone()) { fail Invalid { code: "config_invalid", message: "$path entry ${i+1}: duplicate job name '$name'" } }
                     }
                     check_layer(items[i], expected, "$path.")?
                 }

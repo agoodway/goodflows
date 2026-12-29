@@ -46,6 +46,29 @@ with TemporaryDirectory() as tmp:
         assert run(command, 2)['code'] == 'usage'
     layer.unlink()
 
+    config.write_text('''[[jobs]]
+name='checks'
+shell=false
+[[jobs.steps]]
+id='direct'
+condition={shell='test -f input'}
+command='touch evaluated'
+[[jobs.steps]]
+id='script'
+shell=true
+command='echo ok > result'
+''')
+    listed = run('list')
+    assert listed['jobs'] == run('run --dry-run')['jobs']
+    if rust:
+        assert listed == run('list', binary=rust)
+        for command in ['list', 'validate']:
+            assert subprocess.check_output([blood, command], cwd=root) == subprocess.check_output([rust, command], cwd=root)
+    for path in ['missing', 'goodflows.toml']:
+        config.write_text(f"[environments.unused.settings]\nworkdir='{path}'\n[[jobs]]\nname='a'\ncommand='touch evaluated'\n")
+        assert run('run', 2)['code'] == 'config_invalid'
+    assert not (root / 'evaluated').exists()
+
     op = root / 'op'
     op.write_text('#!/bin/sh\ntouch read-secret\nexit 1\n')
     op.chmod(0o700)
@@ -78,11 +101,16 @@ command='true'
 [[workflows.single.jobs]]
 name='test'
 command='true'
+[[workflows.single.jobs]]
+name='lint'
+command='touch ran'
 ''')
     for binary in [blood, rust] if rust else [blood]:
         run('list --workflows', binary=binary)
         run('validate split --env=small', binary=binary)
         run('validate single --env=small', 2, binary)
+        run('run single --env=small --jobs=lint', 2, binary)
+        assert not (root / 'ran').exists()
         run('validate', 2, binary)
 
     config.write_text("[[jobs]]\nname='bad'\ncommand=''\ntimeout_secs=0\ndepends_on=['missing']\n")

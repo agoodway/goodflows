@@ -58,7 +58,7 @@ priv fn history_graph(plan: Plan, masks: Vec<str>, upload: bool) -> std.json.Val
         } else { row.push("partitions", .Null) }
         if job.timeout > 0 { row.push("timeout_secs", std.json.Value.from_u64(job.timeout)) }
         else { row.push("timeout_secs", .Null) }
-        row.push("shell", .Bool(true))
+        row.push("shell", .Bool(job.units[0].shell ?? true))
         row.push("condition", history_condition(job.units[0].condition, masks, upload))
         let steps = Vec.new<std.json.Value>()
         for i in 1..job.units.len() {
@@ -66,7 +66,7 @@ priv fn history_graph(plan: Plan, masks: Vec<str>, upload: bool) -> std.json.Val
             let step = std.json.object()
             step.push("id", history_name(part.id, masks)?)
             step.push("command", history_text(part.command, masks, upload))
-            step.push("shell", .Null)
+            step.push("shell", as_value(part.shell))
             step.push("condition", history_condition(part.condition, masks, upload))
             steps.push(step.finish())
         }

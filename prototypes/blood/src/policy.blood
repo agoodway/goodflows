@@ -6,28 +6,27 @@ priv struct Selection {
     diagnostic: bool = false, complete: bool = false, reporting: bool = false,
 }
 
-priv fn retry_selection(path: str, mut selection: Selection, mut workflow: str, mut profile: Option<str>, mut mode: str) needs { std.sys.Fs } fails { Invalid } {
-    if !selection.jobs.is_empty() || selection.complete { fail Invalid { code: "usage", message: "--failed conflicts with --jobs and --require-complete" } }
-    let bytes = std.sys.Fs.read_regular_bounded_nofollow(path, 67108864) ?? fail Invalid { code: "no_last_run", message: "no previous Blood run" }
-    let record = std.json.decode_bytes<Record>(bytes) ?? fail Invalid { code: "invalid_record", message: "invalid last run" }
-    if record.summaries.is_empty() { fail Invalid { code: "invalid_record", message: "missing root summary" } }
+priv fn retry_selection(record: Record, rust: bool, mut selection: Selection, mut workflow: str, mut profile: Option<str>, mut mode: str) fails { Invalid } {
     let root = record.summaries[record.summaries.len()-1]
     if (!workflow.is_empty() && workflow != root.workflow) || (profile.is_some() && profile != root.environment) { fail Invalid { code: "no_last_run", message: "workflow or environment differs from last run" } }
     workflow = root.workflow.clone()
     profile = root.environment.clone()
     let execution = root.event.get("execution") ?? .Null
-    let original = field(execution, "config_mode")
+    let flags = record.enforcement ?? .Null
+    let original = (flags.get("config_mode") ?? .Null).as_str() ?? (if rust { "layered" } else { (execution.get("config_mode") ?? .Null).as_str() ?? "layered" })
     if mode != "layered" && mode != original { fail Invalid { code: "usage", message: "--failed keeps the previous config mode" } }
     if original != "layered" && original != "base_only" && original != "reject_overrides" { fail Invalid { code: "invalid_record", message: "invalid config mode" } }
     mode = original
-    selection.diagnostic = selection.diagnostic || field(execution, "scope") == "diagnostic"
+    let diagnostic = (flags.get("diagnostic") ?? .Null).as_bool() ?? (!rust && field(execution, "scope") == "diagnostic")
+    selection.diagnostic = selection.diagnostic || diagnostic
     let req = root.event.get("requirements") ?? .Null
     let sources = req.get("sources") ?? .Null
-    if record.enforcement is .Some(flags) {
+    if record.enforcement.is_some() {
         selection.reporting = selection.reporting || ((flags.get("require_reporting") ?? .Null).as_bool() ?? false)
         let prior = Vec.new<str>()
         for source in ["config", "cli"] {
             let names = sources.get(source) ?? .Null
+            if source == "cli" { names = flags.get("cli_required") ?? (if rust { .Null } else { names.clone() }) }
             for i in 0..names.len() {
                 let name = (names.at(i) ?? .Null).as_str() ?? fail Invalid { code: "invalid_record", message: "invalid requirement" }
                 if source == "config" { prior.push(move name) } else { selection.inherited.push(move name) }
