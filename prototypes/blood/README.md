@@ -671,10 +671,18 @@ and resolution check the server's OpenAPI document before writing. Use
 registration, pipe one URL on standard input to `cr webhooks add -n 7`.
 Use `cr webhooks list -n 7` to find the ID for `cr webhooks delete ID`.
 
-## Cache local directories
+## Cache files and directories
 
-Declare `[[jobs.caches]]` with a `name` and literal workdir-relative directory
-`paths`. Blood restores missing directories after the job condition passes.
+Declare `[[jobs.caches]]` with a `name` and one or more `paths`. For example,
+`paths = ["build/*.bin", "apps/**/deps", "~/.cargo/registry"]` saves matching
+files and directories in the workdir and a directory under the runner's `HOME`.
+Use literal names under `~/`. Blood rejects home globs, paths containing `..`,
+and home paths containing `.ssh`, `.aws` or `.gnupg`. It won't follow symlinks.
+
+After the job condition passes, Blood leaves existing content alone if every
+path has a match. Otherwise, a restore replaces the live matches for each
+pattern that has entries in the archive. For example, restoring `build/*.bin`
+removes stale `.bin` files but leaves `build/notes.txt` alone.
 Only exact hits set `caches.NAME.hit` to true in step conditions and outputs.
 `key.values` expressions group entries. Changes to `key.files` or `key.unique`
 can restore an older entry unless `fallback = false`.
@@ -685,9 +693,7 @@ for any sequence, `?` for one character, and `[a-z]` or `[!0-9]` for a class.
 matches both `apps/web/mix.lock` and `apps/web/vendor/mix.lock`. Blood hashes
 each matched file once in 64 KiB chunks. It skips symlinked directories,
 `.git` and `.goodflows`. Recursive `**` also skips `goodflows/history`.
-These patterns select **key inputs**. The directories to save in `paths`
-still require literal names. Rust also accepts `paths` like `deps/*/local`
-and `~/.cargo/registry`.
+Workdir destinations in `paths` use the same pattern syntax.
 
 Blood saves after a pass, or also after a failure with `save = "always"`.
 Jobs release their slots before saving. Blood waits until all commands in
@@ -695,7 +701,8 @@ the root and called workflows finish so snapshots include dependent jobs'
 changes. The final summaries include the save results.
 
 Up to four independent cache operations can run at once. Blood serializes
-overlapping paths and caches that share a name in a workdir. A restore holds
+overlapping paths and caches that share a name in a workdir. A cache with a
+glob or a home destination runs alone among cache operations. A restore holds
 its job slot without using the command timeout. Other jobs can run and stream
 output while it waits.
 
@@ -902,8 +909,11 @@ long option names for 99 command paths against Rust 0.20.0. It checks global
 option names once at the root. Try
 `goodflows help cr scenarios upload` or `goodflows cr scenarios upload --help`.
 Matching help does not guarantee identical behavior. Blood accepts attached
-values such as `-p2` and `-cbuild.toml`. Rust also lets a subcommand override
-some global options, such as `--config`, that Blood accepts only once.
+values such as `-p2` and `-cbuild.toml`. In `goodflows -cbase.toml run -cci.toml`,
+the subcommand's `ci.toml` wins. Giving `--config` twice at the same level is
+an error. A subcommand's `--jobs` or `--require-passed` list replaces the
+whole outer list. Keep repeated `--ticket` or `--thread-url` values on one
+side of the subcommand.
 
 Offline validation groups diagnostics for changes, claims, scenarios,
 archive summaries, verification runs and feature files. Blood checks ticket and

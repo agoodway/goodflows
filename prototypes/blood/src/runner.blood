@@ -383,6 +383,11 @@ priv fn schedule_jobs(project: Project, workflow: str, watcher: std.sys.SignalWa
     let summaries = Vec.new<Summary>()
     for (s, requirements) in move finished {
         let summary = summarize(scopes[s], project, scopes[0].id, live.dropped)
+        // A diagnostic run can pass every job without satisfying --require-complete.
+        if s == 0 && code == 0 && project.require_complete && (requirements.get("complete") ?? .Null).as_bool() == .Some(false) {
+            code = 1
+            summary.event.insert("exit_code", std.json.Value.from_u64(1))
+        }
         if !requirements.is_null() { summary.event.insert("requirements", requirements) }
         summaries.push(move summary)
     }

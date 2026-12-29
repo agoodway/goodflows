@@ -280,10 +280,14 @@ priv fn run(args: Vec<str>, worker: str = "") -> u8 needs { std.tasks.Tasks, std
     let fail_fast: Option<bool> = .None
     let output = ""
     let config = ""
+    // clap checks duplicates within each command, then propagates the deepest
+    // explicit value of each global (including an entire repeated list).
+    let nested = ""
     let single = Set.new<str>()
     let i: u64 = 0
     loop {
         if i == args.len() { break }
+        let scope = "$action:$nested"
         let raw = args[i]
         let arg = if raw.len() > 2 && (raw.starts_with("-c") || raw.starts_with("-p")) {
             let flag = if raw.starts_with("-c") { "--config" } else { "--parallelism" }
@@ -296,6 +300,7 @@ priv fn run(args: Vec<str>, worker: str = "") -> u8 needs { std.tasks.Tasks, std
             break
         }
         if arg == "--" && (action == "run" || action == "validate" || action == "list" || action == "status" || action == "wait" || action == "cancel") {
+            if i == args.len() { break }
             if !workflow.is_empty() || i+1 != args.len() || args[i].is_empty() { return error(json, "usage", "expected a single name after --", "")? }
             workflow = args[i].clone()
             break
@@ -313,13 +318,34 @@ priv fn run(args: Vec<str>, worker: str = "") -> u8 needs { std.tasks.Tasks, std
             return 0
         }
         if arg == "--json" || arg == "--json=summary" || arg == "--json=all" {
-            if !single.insert("$action:json") { return error(json, "usage", "--json specified twice", "")? }
+            if !single.insert("$scope:json") { return error(json, "usage", "--json specified twice", "")? }
+            if arg != "--json" {
+                match action {
+                    "init" | "cr" | "policy" | "config" | "features" | "events" | "last" | "status" | "cancel" | "skills" => return error(json, "usage", "--json takes no value here", "")?,
+                    _ => {},
+                }
+            }
+            continue
+        }
+        if arg == "--config" || arg == "-c" || arg.starts_with("--config=") {
+            if !single.insert("$scope:config") { return error(json, "usage", "--config specified twice", "")? }
+            config = if arg.starts_with("--config=") { arg[9..].clone() } else {
+                if i == args.len() || args[i].starts_with("-") { return error(json, "usage", "expected a config path", "")? }
+                i += 1
+                args[i-1].clone()
+            }
+            if config.is_empty() { return error(json, "usage", "expected a config path", "")? }
+            continue
+        }
+        if arg == "--base-only" || arg == "--reject-overrides" {
+            let next = if arg == "--base-only" { "base_only" } else { "reject_overrides" }
+            if !single.insert("$scope:$arg") || (mode != "layered" && mode != next) { return error(json, "usage", usage, "")? }
+            mode = move next
             continue
         }
         if action.is_empty() && arg == "mcp" { action = "mcp"; continue }
         if action.is_empty() && arg == "sprite" { action = "sprite"; continue }
         if action.is_empty() && (arg == "schema" || arg == "agents" || arg == "skills") { action = arg.clone(); continue }
-        if action == "schema" || action == "agents" || action == "skills" { cr_args.push(arg.clone()); continue }
         if action.is_empty() && (arg == "cr" || arg == "change" || arg == "features" || arg == "policy" || arg == "config" || arg == "events") {
             action = arg.clone()
             continue
@@ -330,7 +356,13 @@ priv fn run(args: Vec<str>, worker: str = "") -> u8 needs { std.tasks.Tasks, std
             continue
         }
         let project = action == "cr" || action == "change" || action == "features" || action == "policy" || action == "config" || action == "events" || action == "sprite"
-        if project && arg != "--config" && arg != "-c" && !arg.starts_with("--config=") && arg != "--base-only" && arg != "--reject-overrides" {
+        let cr_ticket = action == "cr" && nested.is_empty() && (arg == "--ticket" || arg.starts_with("--ticket="))
+        if (project && !cr_ticket) || action == "schema" || action == "agents" || action == "skills" {
+            if !arg.starts_with("-") && action != "events" {
+                if cr_args.is_empty() { nested = arg.clone() }
+                else if (action == "cr" && (nested == "scenarios" || nested == "runs" || nested == "webhooks" || nested == "lease" || (nested == "tasks" && arg == "done"))) ||
+                    (action == "change" && (nested == "tags" || nested == "specs")) { nested.push(" $arg") }
+            }
             cr_args.push(arg.clone())
             continue
         }
@@ -345,7 +377,7 @@ priv fn run(args: Vec<str>, worker: str = "") -> u8 needs { std.tasks.Tasks, std
             continue
         }
         if action.is_empty() && arg == "logs" { query.action = "local_logs"; action = "read"; continue }
-        if action == "read" && arg != "--config" && arg != "-c" && !arg.starts_with("--config=") && arg != "--base-only" && arg != "--reject-overrides" {
+        if action == "read" {
             if !arg.starts_with("-") {
                 if !query.id.is_empty() || !log_id(arg) { return error(json, "usage", "expected a single lowercase run UUID", "")? }
                 query.id = arg.clone()
@@ -379,7 +411,7 @@ priv fn run(args: Vec<str>, worker: str = "") -> u8 needs { std.tasks.Tasks, std
                 else { return error(json, "usage", init_usage, "")? }
                 continue
             }
-            if option[0] != "--config" && arg != "-c" { return error(json, "usage", init_usage, "")? }
+            return error(json, "usage", init_usage, "")?
         }
         if action.is_empty() && (arg == "status" || arg == "wait" || arg == "cancel") { action = arg.clone(); continue }
         if action == "run" && (arg == "--sprite" || arg.starts_with("--sprite=")) {
@@ -406,9 +438,10 @@ priv fn run(args: Vec<str>, worker: str = "") -> u8 needs { std.tasks.Tasks, std
             continue
         }
         if action.is_empty() && (arg == "last" || arg == "run" || arg == "history" || arg == "list" || arg == "validate") { action = arg.clone(); continue }
-        if action.is_empty() && arg == "reports" && i < args.len() && args[i] == "upload" {
-            action = "reports"
-            i += 1
+        if action.is_empty() && arg == "reports" { action = "reports"; continue }
+        if action == "reports" && nested.is_empty() {
+            if arg != "upload" { return error(json, "usage", usage, "")? }
+            nested = "upload"
             continue
         }
         if action == "reports" && (arg == "--budget" || arg.starts_with("--budget=")) {
@@ -426,51 +459,61 @@ priv fn run(args: Vec<str>, worker: str = "") -> u8 needs { std.tasks.Tasks, std
         }
         if action == "reports" && retry.is_empty() && !arg.starts_with("-") { retry = arg.clone(); continue }
         if arg == "--env" || arg.starts_with("--env=") {
-            if profile.is_some() { return error(json, "usage", usage, "")? }
+            if !single.insert("$scope:env") { return error(json, "usage", usage, "")? }
             let name = if arg == "--env" {
-                if i == args.len() { return error(json, "usage", usage, "")? }
+                if i == args.len() || args[i].starts_with("-") { return error(json, "usage", usage, "")? }
                 i += 1
                 args[i - 1].clone()
             } else { arg[6..arg.len()].clone() }
-            if name.trim().is_empty() { return error(json, "usage", usage, "")? }
             profile = .Some(move name)
             continue
         }
         if arg == "--jobs" || arg.starts_with("--jobs=") || arg == "--require-passed" || arg.starts_with("--require-passed=") || arg == "--ticket" || arg.starts_with("--ticket=") || arg == "--thread-url" || arg.starts_with("--thread-url=") {
             let parts = std.text.splitn(arg, "=", 2)
             let value = if parts.len() == 2 { parts[1].clone() } else {
-                if i == args.len() || args[i].starts_with("--") { return error(json, "usage", usage, "")? }
+                if i == args.len() || args[i].starts_with("-") { return error(json, "usage", usage, "")? }
                 i += 1
                 args[i-1].clone()
             }
+            let first = single.insert("$scope:${parts[0]}")
             if parts[0] == "--ticket" || parts[0] == "--thread-url" {
+                if first && ((parts[0] == "--ticket" && !links.tickets.is_empty()) || (parts[0] == "--thread-url" && !links.threads.is_empty())) {
+                    return error(json, "usage", "${parts[0]} must be given on one side of the subcommand", "")?
+                }
                 try { link_flag(mut links, parts[0], value)? } catch {
                     Invalid { message, .. } => return error(json, "usage", message, "")?,
                 }
                 continue
             }
+            if parts[0] == "--require-passed" && single.contains("$scope:--no-require-passed") { return error(json, "usage", usage, "")? }
+            if first {
+                if parts[0] == "--jobs" { selection.jobs = [] } else { selection.cli = [] }
+            }
             for name in std.text.split(value, ",") {
-                if name.trim().is_empty() { return error(json, "usage", "expected a job name", "")? }
                 if parts[0] == "--jobs" { selection.jobs.push(name.clone()) } else { selection.cli.push(name.clone()) }
             }
             continue
         }
-        if arg == "--failed" && single.insert("$action:$arg") { selection.retry = true; continue }
-        if arg == "--no-require-passed" && single.insert("$action:$arg") { selection.diagnostic = true; continue }
-        if arg == "--require-complete" && single.insert("$action:$arg") { selection.complete = true; continue }
-        if arg == "--require-reporting" && single.insert("$action:$arg") { selection.reporting = true; continue }
-        if arg == "--no-fail-fast" || arg == "--fail-fast" {
-            if fail_fast.is_some() { return error(json, "usage", "use only one of --fail-fast and --no-fail-fast", "")? }
-            fail_fast = .Some(arg == "--fail-fast")
+        if action == "run" && arg == "--failed" && single.insert("$scope:$arg") { selection.retry = true; continue }
+        if arg == "--no-require-passed" && single.insert("$scope:$arg") {
+            if single.contains("$scope:--require-passed") || single.contains("$scope:--require-complete") { return error(json, "usage", usage, "")? }
+            selection.diagnostic = true
             continue
         }
-        if arg == "--base-only" || arg == "--reject-overrides" {
-            if mode != "layered" { return error(json, "usage", usage, "")? }
-            mode = if arg == "--base-only" { "base_only" } else { "reject_overrides" }
+        if arg == "--require-complete" && single.insert("$scope:$arg") {
+            if single.contains("$scope:--no-require-passed") { return error(json, "usage", usage, "")? }
+            selection.complete = true
+            continue
+        }
+        if arg == "--require-reporting" && single.insert("$scope:$arg") { selection.reporting = true; continue }
+        if arg == "--no-fail-fast" || arg == "--fail-fast" {
+            if !single.insert("$scope:fail-fast") { return error(json, "usage", "use only one of --fail-fast and --no-fail-fast", "")? }
+            fail_fast = .Some(arg == "--fail-fast" || fail_fast == .Some(true))
             continue
         }
         if arg == "--output" || arg.starts_with("--output=") {
-            if !single.insert("$action:output") { return error(json, "usage", "--output specified twice", "")? }
+            if !action.is_empty() && action != "run" { return error(json, "usage", usage, "")? }
+            if !single.insert("$scope:output") { return error(json, "usage", "--output specified twice", "")? }
             if arg == "--output" {
                 if i == args.len() { return error(json, "usage", usage, "")? }
                 output = args[i].clone()
@@ -480,38 +523,37 @@ priv fn run(args: Vec<str>, worker: str = "") -> u8 needs { std.tasks.Tasks, std
             continue
         }
         if arg == "--history" || arg == "--no-history" {
-            if history.enabled.is_some() { return error(json, "usage", usage, "")? }
-            history.enabled = .Some(arg == "--history")
+            if !single.insert("$scope:history") { return error(json, "usage", usage, "")? }
+            history.enabled = .Some(arg == "--history" && history.enabled != .Some(false))
             continue
         }
         if arg == "--fail-on-regression" { gate = true; continue }
         let parts = std.text.splitn(arg, "=", 2)
         let flag = parts[0]
         if flag == "--log-dir" || flag == "--log-runs" || flag == "--history-dir" || flag == "--history-runs" || flag == "--history-bytes" || flag == "--regression-percent" || flag == "--min-delta-ms" {
+            if !single.insert("$scope:$flag") { return error(json, "usage", "repeated $flag", "")? }
             let value = if parts.len() == 2 { parts[1].clone() } else {
-                if i == args.len() || args[i].starts_with("--") { return error(json, "usage", usage, "")? }
+                if i == args.len() || args[i].starts_with("-") { return error(json, "usage", usage, "")? }
                 i += 1
                 args[i-1].clone()
             }
             if flag == "--log-dir" || flag == "--history-dir" {
                 if value.trim().is_empty() { return error(json, "usage", usage, "")? }
                 let path = std.path.normalize(std.path.join(std.sys.cwd()?, value))
-                if flag == "--log-dir" && logs.base.is_empty() { logs.base = path.clone() }
-                else if flag == "--history-dir" && history.dir.is_empty() { history.dir = path.clone() }
-                else { return error(json, "usage", usage, "")? }
+                if flag == "--log-dir" { logs.base = move path } else { history.dir = move path }
             } else {
                 let n = std.num.parse_u64(value) ?? return error(json, "usage", "expected an integer for $flag", "")?
                 if flag == "--regression-percent" && percent.is_none() && n <= 1000000 { percent = .Some(n) }
                 else if flag == "--min-delta-ms" && minimum.is_none() { minimum = .Some(n) }
-                else if flag == "--log-runs" && logs.keep == 0 && n > 0 { logs.keep = n }
-                else if flag == "--history-runs" && history.runs == 0 && n > 0 { history.runs = n }
-                else if flag == "--history-bytes" && history.bytes == 0 && n > 0 { history.bytes = n }
+                else if flag == "--log-runs" && n > 0 { logs.keep = n }
+                else if flag == "--history-runs" && n > 0 { history.runs = n }
+                else if flag == "--history-bytes" && n > 0 { history.bytes = n }
                 else { return error(json, "usage", "invalid or repeated $flag", "")? }
             }
             continue
         }
         if arg == "--parallelism" || arg.starts_with("--parallelism=") || arg == "-p" {
-            if limit != 0 { return error(json, "usage", "parallelism specified twice", "")? }
+            if !single.insert("$scope:parallelism") { return error(json, "usage", "parallelism specified twice", "")? }
             let value = if arg == "--parallelism" || arg == "-p" {
                 if i == args.len() { return error(json, "usage", usage, "")? }
                 i = i + 1
@@ -522,25 +564,29 @@ priv fn run(args: Vec<str>, worker: str = "") -> u8 needs { std.tasks.Tasks, std
             if limit == 0 { limit = std.os.cpu_count() }
             continue
         }
-        if (arg == "--config" || arg == "-c") && i < args.len() && config.is_empty() {
-            if args[i].is_empty() || args[i].starts_with("--") { return error(json, "usage", "expected a config path", "")? }
-            config = args[i].clone()
-            i = i + 1
-            continue
-        }
-        if arg.starts_with("--config=") && arg.len() > 9 && config.is_empty() {
-            config = arg[9..arg.len()].clone()
-            continue
-        }
         if !action.is_empty() && action != "last" && action != "reports" && workflow.is_empty() && !arg.starts_with("-") { workflow = arg.clone(); continue }
         return error(json, "usage", usage, "")?
+    }
+    if profile is .Some(name) && name.trim().is_empty() { return error(json, "usage", usage, "")? }
+    for name in selection.cli { if name.trim().is_empty() { return error(json, "usage", "expected a job name", "")? } }
+    // These subcommands share the run flags' names, but accept just one filter.
+    if action == "read" && query.action == "list" {
+        try {
+            for ticket in links.tickets { add_filter(mut query, "--ticket", ticket)? }
+            for url in links.threads { add_filter(mut query, "--thread-url", url)? }
+        } catch { Invalid { message, .. } => return error(json, "usage", message, "")? }
+        links = RunLinks {}
+    }
+    if action == "cr" && nested == "defect" && links.tickets.len() == 1 {
+        cr_args.push("--ticket=${links.tickets[0]}")
+        links.tickets = []
     }
     let selecting = !selection.jobs.is_empty() || !selection.cli.is_empty() || selection.retry || selection.complete || selection.diagnostic || selection.reporting || !logs.base.is_empty() || logs.keep != 0
     if action.is_empty() && !detach && !dry && !selection.retry { action = "run" }
     let planning = action == "list" || action == "validate" || action == "run"
     let offline = action == "list" || action == "validate" || dry
-    let plan_flags = selecting || limit != 0 || fail_fast.is_some() || history.enabled.is_some() || history.runs != 0 || history.bytes != 0
-    let run_only = selection.retry || !logs.base.is_empty() || !output.is_empty() || (dry && action != "migrate") || detach || !links.tickets.is_empty() || !links.threads.is_empty()
+    let plan_flags = selecting || limit != 0 || fail_fast.is_some() || history.enabled.is_some() || history.runs != 0 || history.bytes != 0 || !output.is_empty() || !links.tickets.is_empty() || !links.threads.is_empty()
+    let run_only = selection.retry || !logs.base.is_empty() || (dry && action != "migrate") || detach
     let control = action == "status" || action == "wait" || action == "cancel"
     if !sprite.is_empty() && (detach || selection.retry || dry) { return error(json, "usage", "--sprite conflicts with --detach, --failed and --dry-run", "")? }
     if action == "sprite" && mode != "layered" { return error(json, "usage", SPRITE_USAGE, "")? }

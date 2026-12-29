@@ -40,7 +40,6 @@ priv fn retry_selection(path: str, mut selection: Selection, mut workflow: str, 
 }
 
 priv fn select_jobs(mut plan: Plan, selection: Selection) -> str fails { Invalid } {
-    if selection.diagnostic && (selection.complete || !selection.cli.is_empty()) { fail Invalid { code: "usage", message: "diagnostic runs cannot enforce jobs" } }
     if selection.previous is .Some(before) && before != plan.required { fail Invalid { code: "required_jobs_changed", message: "configured requirements changed; rerun the whole workflow" } }
     if selection.complete && (!selection.jobs.is_empty() || (plan.required.is_empty() && selection.cli.is_empty())) {
         fail Invalid { code: "usage", message: "--require-complete needs a full run with required jobs" }

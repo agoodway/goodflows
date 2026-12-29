@@ -88,6 +88,74 @@ command='true'
     assert invoke('--json=summary')[0]['parallelism'] == events[0]['parallelism'] > 0
 
 
+with TemporaryDirectory() as tmp:
+    root = Path(tmp)
+    (root / 'chosen.toml').write_text('''[environments.ci.settings]
+parallelism=1
+[[jobs]]
+name='a'
+command='exit 1'
+[[jobs]]
+name='b'
+command='true'
+[[jobs]]
+name='c'
+command='true'
+''')
+
+    def globals_cli(*args, code=0):
+        result = subprocess.run([binary, *args], cwd=root, capture_output=True, timeout=5)
+        assert result.returncode == code, result
+        return list(map(json.loads, result.stdout.splitlines()))
+
+    before = ['--config=missing.toml', '-p1', '--env=missing', '--jobs=a', '--jobs=missing',
+              '--require-passed=missing', '--history-dir=old', '--history-runs=1', '--history-bytes=2',
+              '--log-runs=3', '--no-history', '--fail-fast', '--base-only', '--json=summary']
+    after = ['-cchosen.toml', '--parallelism=3', '--env', 'ci', '--jobs=b', '--jobs', 'c',
+             '--require-passed=c', '--require-passed=b', '--history-dir=new', '--history-runs=4',
+             '--history-bytes=5', '--log-runs=6', '--history', '--no-fail-fast', '--base-only', '--json']
+    for command in ['list', 'validate']:
+        event, = globals_cli(*before, command, *after, '--', 'default')
+        assert event['environment'] == 'ci'
+        settings = event['settings']
+        assert settings['parallelism'] == 3 and settings['fail_fast'] and not settings['history']
+        assert settings['history_dir'] == str(root / 'new')
+        assert [settings[k] for k in ('history_runs', 'history_bytes', 'log_runs')] == [4, 5, 6]
+        if command == 'validate':
+            assert event['requirements']['sources']['cli'] == ['c', 'b']
+            assert event['requested_jobs'] == event['selected_jobs'] == ['b', 'c']
+        else:
+            assert [job['name'] for job in event['jobs']] == ['b', 'c']
+    events = globals_cli(*before, 'run', *after)
+    assert len(events) > 2 and events[0]['parallelism'] == 3 and events[-1]['passed'] == 2
+    start, summary = globals_cli('-cmissing', '--log-dir=old', '--json', 'run', '--config=chosen.toml',
+                                 '--log-dir=logs', '--json=summary', '--jobs=a', code=1)
+    assert (root / 'logs').is_dir() and not (root / 'old').exists()
+    assert '--config=chosen.toml' in shlex.split(summary['rerun_command'])
+    event, = globals_cli('-cmissing', '--json', 'config', '--config=other', '--json', 'show',
+                         '--json', '-c', 'chosen.toml')
+    assert event['config']['jobs'][0]['name'] == 'a'
+    event, = globals_cli('-cchosen.toml', '--no-require-passed', 'validate', '--require-passed=b,c', '--json')
+    assert not event['requirements']['enforced'] and event['requirements']['required'] == ['b', 'c']
+    (root / 'clean.toml').write_text("[[jobs]]\nname='ok'\ncommand='true'\n")
+    _, summary = globals_cli('-cclean.toml', '--require-complete', '--require-passed=ok', 'run',
+                             '--no-require-passed', '--json=summary', code=1)
+    assert summary['success'] and not summary['requirements']['complete'] and summary['exit_code'] == 1
+    globals_cli('-cchosen.toml', '--ticket=A', '--ticket=B', 'list', '--thread-url=https://example.org', '--json')
+    for args in [('-cchosen.toml', '--config=other', 'run', '-cchosen.toml'),
+                 ('run', '-cchosen.toml', '--config=other'), ('config', '-cx', '-cy', 'show', '-cchosen.toml'),
+                 ('config', 'show', '-cx', '-cchosen.toml'), ('config', 'show', '--json', '-cchosen.toml'),
+                 ('-p0', '-p1', 'validate', '-p2'), ('list', '--history', '--no-history'),
+                 ('--fail-fast', '--no-fail-fast', 'run'), ('--base-only', 'run', '--reject-overrides'),
+                 ('--ticket=A', 'run', '--ticket=B'), ('--thread-url=https://example.org', 'run', '--thread-url=https://example.net'),
+                 ('run', '--require-passed=a', '--no-require-passed'), ('--history-runs=0', 'run', '--history-runs=2')]:
+        error, = globals_cli(*args, '--json', code=2)
+        assert error['code'] == 'usage', (args, error)
+    literal = subprocess.run([binary, '-cmissing', 'list', '-cchosen.toml', '--', '--json'],
+                             cwd=root, capture_output=True, timeout=5)
+    assert literal.returncode == 2 and not literal.stdout and b'--json' in literal.stderr, literal
+
+
 def check(jobs, expected, *args, code=0, interrupt=None):
     with TemporaryDirectory() as tmp:
         root = Path(tmp)

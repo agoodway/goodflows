@@ -2,11 +2,13 @@
 
 import fcntl
 import hashlib
+import io
 import json
 from pathlib import Path
 import shutil
 import subprocess
 import sys
+import tarfile
 from tempfile import TemporaryDirectory
 
 
@@ -91,5 +93,67 @@ key.files=['lock']
     config.write_text(config.read_text().replace('local_bytes=2', 'local_bytes=0'))
     p = subprocess.run([binary, 'validate', 'build'], cwd=root, capture_output=True, text=True)
     assert p.returncode == 2 and 'local_bytes' in p.stdout + p.stderr, p
+
+with TemporaryDirectory() as tmp:
+    root = Path(tmp, 'checkout')
+    home = Path(tmp, 'home')
+    root.mkdir()
+    home.mkdir()
+    env = dict(HOME=str(home), PATH='/bin:/usr/bin', GOODFLOWS_CACHE_COMPRESSION='gzip')
+    config = root / 'goodflows.toml'
+    template = "[[jobs]]\nname='tool'\ncommand='true'\n[[jobs.caches]]\nname='out'\npaths="
+    for path in ['~', '~/', '~/.', '~//tmp', '~/../out', '~/private/.ssh/key', '~/.aws', '~/.gnupg',
+                 '~/.cargo/*', '~/pkg[1]', '/absolute', 'src/../*', './.git/objects']:
+        config.write_text(template + repr([path]))
+        p = subprocess.run([binary, 'validate'], cwd=root, env=env, capture_output=True, timeout=5)
+        assert p.returncode == 2, (path, p)
+
+    config.write_text(template + repr(['out/**/pkg?', '~/.tool/pkg']))
+    output = root / 'out/a/pkg1'
+    output.parent.mkdir(parents=True)
+    output.write_text('cached')
+    tool = home / '.tool/pkg/tool'
+    tool.parent.mkdir(parents=True)
+    tool.write_text('tool')
+
+    def restore(expected):
+        result = subprocess.check_output([binary, 'run', '--json'], cwd=root, env=env, timeout=8)
+        events = list(map(json.loads, result.splitlines()))
+        hit = next(e for e in events if e['type'] == 'cache_restored')
+        assert hit['result'] == expected, events
+        assert not list(Path(tmp).rglob('.stage-*'))
+        return events
+
+    restore('present')
+    tool.write_text('mine')
+    restore('exact')
+    assert tool.read_text() == 'mine'
+    shutil.rmtree(root / 'out')
+    outside = Path(tmp, 'outside')
+    outside.mkdir()
+    (root / 'out').symlink_to(outside)
+    assert any(e['type'] == 'cache_warning' for e in restore('miss'))
+    assert not list(outside.iterdir()) and tool.read_text() == 'mine'
+    (root / 'out').unlink()
+    restore('exact')
+    assert output.read_text() == 'cached' and tool.read_text() == 'tool'
+
+    # Valid transport checksum, but the archive attempts an undeclared home write.
+    archive, = home.rglob('*.tgz')
+    sidecar = archive.with_suffix('.meta')
+    with tarfile.open(archive) as src:
+        members = [(m, src.extractfile(m).read() if m.isfile() else b'') for m in src]
+    with tarfile.open(archive, 'w:gz', format=tarfile.GNU_FORMAT) as dst:
+        for member, data in members:
+            if member.name == 'workdir/out/a/pkg1':
+                member.name = 'home/.other/pkg1'
+            dst.addfile(member, io.BytesIO(data))
+    meta = json.loads(sidecar.read_text())
+    sidecar.write_text(json.dumps(dict(meta, size=archive.stat().st_size,
+                                       sha256=hashlib.sha256(archive.read_bytes()).hexdigest())))
+    output.unlink()
+    tool.write_text('mine')
+    assert any(e['type'] == 'cache_warning' for e in restore('miss'))
+    assert not (home / '.other').exists() and not output.exists() and tool.read_text() == 'mine'
 
 print('Local cache checks passed')

@@ -2,7 +2,7 @@ namespace goodflows
 
 @derive(Copy, std.Eq)
 priv struct CacheId { scope: u64, job: u64, index: u64 }
-priv struct CacheHost { base: str, cpu: str }
+priv struct CacheHost { base: str, cpu: str, home: str }
 
 priv struct Transfers { restores: Vec<CacheId> = [], saves: Vec<CacheId> = [], active: Vec<CacheId> = [] }
 
@@ -28,11 +28,15 @@ priv fn cache_conflict(plan: Plan, cache: Cache, active: Vec<CacheId>, scopes: V
         let .Some(other) = project.plans.get_view(scopes[id.scope].workflow) else { continue }
         let running = other.jobs[id.job].caches[id.index]
         if plan.dir == other.dir && cache.name == running.name { return true }
+        // A glob's concrete targets can change during another restore. Home
+        // directories are shared across workflows, even with different workdirs.
+        for path in cache.paths { if key_wildcard(path) || path.starts_with("~/") { return true } }
+        for path in running.paths { if key_wildcard(path) || path.starts_with("~/") { return true } }
         for path in cache.paths {
-            let a = "${plan.dir}/$path"
+            let a = std.path.normalize("${plan.dir}/$path")
             if reads_cache(other.dir, running.files, a) { return true }
             for target in running.paths {
-                let b = "${other.dir}/$target"
+                let b = std.path.normalize("${other.dir}/$target")
                 if reads_cache(plan.dir, cache.files, b) { return true }
                 if a == b || a.starts_with("$b/") || b.starts_with("$a/") { return true }
             }
@@ -92,7 +96,7 @@ priv fn cache_worker(project: Project, host: CacheHost, requests: std.sync.Chann
                 check_budget(budget)?
                 if work.save {
                     if work.entry is .Some(entry) && work.skipped.is_empty() {
-                        work.skipped = save_cache(plan, cache, entry, mut work.remote, budget, mut work.bytes, mut work.saved)?
+                        work.skipped = save_cache(plan, cache, entry, host.home, mut work.remote, budget, mut work.bytes, mut work.saved)?
                     }
                 } else if work.warning.is_empty() && (plan.local || !work.remote.disabled) {
                     let entry = restore_cache(plan, cache.name, cache.paths, cache.files, work.values, work.unique, cache.fallback, budget, mut work.remote, host)?
@@ -112,9 +116,11 @@ priv fn schedule(project: Project, workflow: str, watcher: std.sys.SignalWatcher
     let requests = std.sync.Channel.new<CacheWork>(4)
     let replies = std.sync.Channel.new<CacheWork>(4)
     let base = std.sys.Env.var("XDG_CACHE_HOME") ?? ""
-    if base.is_empty() && std.sys.Env.var("HOME") is .Some(home) { base = "$home/.cache" }
+    let home = std.sys.Env.var("HOME") ?? ""
+    if home.starts_with("/") { home = std.path.normalize(home) }
+    if base.is_empty() && !home.is_empty() { base = "$home/.cache" }
     let cpu = match std.os.host_arch() { .Some(.X86_64) => "x86_64", .Some(_) => "aarch64", .None => "" }
-    let host = CacheHost { base, cpu }
+    let host = CacheHost { base, cpu, home }
     let record = scope {
         let first = fork { cache_worker(project, host, requests, replies) }
         let second = fork { cache_worker(project, host, requests, replies) }

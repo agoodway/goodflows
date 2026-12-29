@@ -28,7 +28,7 @@ priv fn parse_caches(row: toml.Value, available: Map<str, std.json.Value>) -> Ve
         if !valid_name(name) || !seen.insert(name.clone()) { fail Invalid { message: "invalid or duplicate cache '$name'" } }
         let paths = string_list(table, "paths")?
         if paths.is_empty() { fail Invalid { message: "cache '$name' needs paths" } }
-        for path in paths { check_cache_path(path)? }
+        archive_paths(paths)?
         let key = table.get_table("key") ?? toml.Value.Table([])
         let files = string_list(key, "files")?
         for i in 0..files.len() {

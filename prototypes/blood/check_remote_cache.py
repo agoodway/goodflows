@@ -159,10 +159,23 @@ with ThreadingHTTPServer(('127.0.0.1', 0), CacheStore) as server:
         server.gets = Counter()
         server.reservations = []
 
-    def run(binary, lock, expected, content, *, readonly=False, credentials=True, dual=False, gzip=False):
+    def run(binary, lock, expected, content, *, readonly=False, credentials=True, dual=False, gzip=False, mixed=False):
         with TemporaryDirectory() as tmp:
             root = Path(tmp) / 'repo'
             root.mkdir()
+            paths = ['deps']
+            if mixed:
+                paths += ['apps/[ab]*/**/lib', 'apps/a/lib', 'build/*.bin', '~/.tool/pkg']
+                targets = [root / 'apps/a/lib/x', root / 'apps/beta/sub/lib/y', root / 'build/a.bin',
+                           Path(tmp, '.tool/pkg/tool')]
+                if expected == 'miss':
+                    for target in targets:
+                        target.parent.mkdir(parents=True, exist_ok=True)
+                        target.write_text(target.name)
+                else:
+                    (root / 'build').mkdir()
+                    (root / 'build/obsolete.bin').write_text('stale')
+                    (root / 'build/keep.txt').write_text('mine')
             (root / 'goodflows.toml').write_text(f'''
 [reporting]
 project='demo'
@@ -178,7 +191,7 @@ name='build'
 command='test -z "$CACHE_AUTH" && {{ test -d deps || {{ mkdir deps && cp mix.lock deps/built; }}; }}'
 [[jobs.caches]]
 name='deps'
-paths=['deps']
+paths={paths!r}
 key.files=['**/m*x.l*ck', './apps//[a-c]*/**/lib[!0-3]?.lock', 'apps/a/lib4é.lock', 'apps.lock']
 key.values=['env.PLATFORM']
 ''')
@@ -220,6 +233,11 @@ key.values=['env.PLATFORM']
             if expected != 'miss':
                 assert restored['tier'] == 'remote'
             assert (root / 'deps/built').read_text() == content
+            if mixed and expected == 'exact':
+                assert all(target.read_text() == target.name for target in targets)
+                assert not (root / 'build/obsolete.bin').exists()
+                assert (root / 'build/keep.txt').read_text() == 'mine'
+                assert not list(Path(tmp).rglob('.stage-*'))
             assert not list(root.glob('.stage-*'))
             if dual and expected == 'exact':
                 count = len(requests)
@@ -233,6 +251,9 @@ key.values=['env.PLATFORM']
 
     for writer, reader in [(blood, peer), (peer, blood)]:
         for gzip in (False, True):
+            reset()
+            run(writer, 'mixed', 'miss', 'mixed', gzip=gzip, mixed=True)
+            run(reader, 'mixed', 'exact', 'mixed', gzip=gzip, mixed=True)
             reset()
             initial = run(writer, 'first', 'miss', 'first', gzip=gzip)
             assert len(entries) == 1 and any(e['type'] == 'cache_saved' and 'remote' in e['tiers'] for e in initial), initial

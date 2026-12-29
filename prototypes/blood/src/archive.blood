@@ -8,16 +8,66 @@ priv const CACHE_HEADER_LIMIT: u64 = 1_048_576
 @derive(std.Json)
 priv struct CacheHeader { format: u64, key: str, partial: str, paths: Vec<str>, size: u64 }
 
+// Preserve the original spelling in the archive header. Only the expansion
+// uses normalized components and the wire format's two root names.
+priv fn archive_path(path: str) -> str fails { Invalid } {
+    let home = path.starts_with("~/")
+    let rest = if home { path[2..].clone() } else { path.clone() }
+    if rest.starts_with("/") || (!home && path.starts_with("~")) || (home && key_wildcard(rest)) {
+        fail Invalid { message: "expected a workdir pattern or literal ~/ directory: $path" }
+    }
+    let parts = Vec.new<str>()
+    for part in std.text.split(rest, "/") {
+        if part == "." || part.is_empty() { continue }
+        if part == "**" && !parts.is_empty() && parts[parts.len()-1] == "**" { continue }
+        parts.push(part.clone())
+    }
+    let root = if home { "home" } else { "workdir" }
+    if parts.is_empty() { fail Invalid { message: "cache path must name a target below $root" } }
+    let name = "$root/${std.text.join(parts, "/")}"
+    check_cache_path(name)?
+    name
+}
+
 priv fn archive_paths(paths: Vec<str>) fails { Invalid } {
     if paths.is_empty() { fail Invalid { message: "empty cache paths" } }
-    for i in 0..paths.len() {
-        check_cache_path(paths[i])?
-        for j in 0..i {
-            if paths[i] == paths[j] || paths[i].starts_with("${paths[j]}/") || paths[j].starts_with("${paths[i]}/") {
-                fail Invalid { message: "overlapping cache paths" }
-            }
+    for path in paths { let _ = archive_path(path)? }
+}
+
+priv fn cache_target(dir: str, home: str, name: str) -> str {
+    if name.starts_with("home/") { return "$home/${name[5..]}" }
+    "$dir/${name[8..]}"
+}
+
+priv fn cache_roots(dir: str, home: str, path: str, budget: CacheBudget) -> Vec<str> needs { std.sys.Fs, std.sys.Clock, std.os.Libc } fails { Invalid } {
+    check_budget(budget)?
+    let name = archive_path(path)?
+    if key_wildcard(name) {
+        let found = Vec.new<str>()
+        if cache_dir(dir, false)? {
+            cache_matches(dir, "", std.text.split(name, "/"), [1], 0, mut found, budget, true)?
+            for i in 0..found.len() { found[i] = "workdir/${found[i]}" }
         }
+        return found
     }
+    let target = cache_target(dir, home, name)
+    if !cache_dir(std.path.parent(target) ?? "", false)? { return [] }
+    let .Some(info) = cache_stat(target)? else { return [] }
+    if !(info.kind is .Dir) && (name.starts_with("home/") || !(info.kind is .File)) { fail Invalid { message: "unsafe cache target: $path" } }
+    [move name]
+}
+
+priv fn outer_roots(mut names: Vec<str>) -> Vec<str> {
+    names.sort_by { a, b => std.bytes.cmp(a.replace("/", "\0"), b.replace("/", "\0")) }
+    let roots = Vec.new<str>()
+    for name in names {
+        if !roots.is_empty() {
+            let last = roots[roots.len()-1]
+            if name == last || name.starts_with("$last/") { continue }
+        }
+        roots.push(name.clone())
+    }
+    roots
 }
 
 priv fn tar_end(size: u64) -> u64 { (size + 511) / 512 * 512 }
@@ -116,14 +166,13 @@ priv fn cache_flush(mut writer: CacheWriter, fd: std.os.Fd, last: bool) needs { 
 
 // The first walk counts data bytes for the JSON header. The second streams
 // those bytes from no-follow descriptors, never retaining the tree or a file.
-priv fn tar_tree(dir: str, path: str, mut writer: CacheWriter, fd: std.os.Fd, count: bool, budget: CacheBudget) -> u64 needs { std.sys.Fs, std.sys.Clock, std.os.Libc } fails { Invalid } {
+priv fn tar_tree(source: str, path: str, mut writer: CacheWriter, fd: std.os.Fd, count: bool, budget: CacheBudget) -> u64 needs { std.sys.Fs, std.sys.Clock, std.os.Libc } fails { Invalid } {
     check_budget(budget)?
     check_cache_path(path)?
-    let source = "$dir/$path"
     let info = cache_stat(source)? ?? fail Invalid { message: "missing cache source" }
     if !count {
         if writer.pending.len() >= ARCHIVE_CHUNK { cache_flush(mut writer, fd, false)? }
-        tar_header(mut writer.pending, "workdir/$path", info.kind is .Dir, info.mode.to_u64() % 512, if info.kind is .File { info.len } else { 0 })?
+        tar_header(mut writer.pending, path, info.kind is .Dir, info.mode.to_u64() % 512, if info.kind is .File { info.len } else { 0 })?
     }
     if info.kind is .File {
         if count { return info.len }
@@ -144,16 +193,21 @@ priv fn tar_tree(dir: str, path: str, mut writer: CacheWriter, fd: std.os.Fd, co
         return info.len
     }
     if !(info.kind is .Dir) { fail Invalid { message: "symlink or special file in cache" } }
-    if path.len() > 92 { fail Invalid { message: "cache tar name too large" } }
+    if path.len() > 100 { fail Invalid { message: "cache tar name too large" } }
     let items = std.sys.Fs.list(source) ?? fail Invalid { message: "cannot list cache directory" }
     let size: u64 = 0
-    for item in items { size += tar_tree(dir, "$path/${item.name}", mut writer, fd, count, budget)? }
+    for item in items { size += tar_tree("$source/${item.name}", "$path/${item.name}", mut writer, fd, count, budget)? }
     size
 }
 
-priv fn pack_cache(dir: str, paths: Vec<str>, key: str, partial: str, file: str, budget: CacheBudget, format: u64) needs { std.sys.Fs, std.sys.Clock, std.os.Libc } fails { Invalid } {
+priv fn pack_cache(dir: str, home: str, paths: Vec<str>, key: str, partial: str, file: str, budget: CacheBudget, format: u64) needs { std.sys.Fs, std.sys.Clock, std.os.Libc } fails { Invalid } {
     if format != 1 && format != 2 { fail Invalid { message: "unsupported cache format" } }
-    archive_paths(paths)?
+    let found = Vec.new<str>()
+    for path in paths {
+        for name in cache_roots(dir, home, path, budget)? { found.push(name.clone()) }
+    }
+    let roots = outer_roots(mut found)
+    if roots.is_empty() { fail Invalid { message: "no matching cache paths" } }
     let scratch = cache_stage(std.path.parent(file) ?? ".")?
     defer { let _ = try std.sys.Fs.remove_tree(scratch) }
     let bad = Invalid { message: "cannot write cache archive" }
@@ -165,9 +219,10 @@ priv fn pack_cache(dir: str, paths: Vec<str>, key: str, partial: str, file: str,
         errdefer std.sys.Fs.close_quiet(move fd)
         for count in [true, false] {
             let total: u64 = 0
-            for path in paths {
-                if !cache_dir("$dir/$path", false)? { fail Invalid { message: "missing cache directory" } }
-                total += tar_tree(dir, path, mut writer, fd, count, budget)?
+            for path in roots {
+                let source = cache_target(dir, home, path)
+                if !cache_dir(std.path.parent(source) ?? "", false)? { fail bad }
+                total += tar_tree(source, path, mut writer, fd, count, budget)?
             }
             if count {
                 size = total
@@ -290,14 +345,16 @@ priv fn unpack_cache(file: str, paths: Vec<str>, key: str, partial: str, stage: 
     let header = std.json.decode_bytes<CacheHeader>(json.view_range(0, length)) ?? fail Invalid { message: "invalid cache header" }
     if header.format != format || header.key != key || header.partial != partial || header.paths != paths { fail Invalid { message: "cache header mismatch" } }
 
-    // Exclusive creation in a fresh tree rejects duplicates and requires
-    // explicit parent directories. Publish only after checking the trailer.
+    // Stage only regular files and directories. Compare the explicit roots
+    // with the declarations expanded against this tree, never the live tree.
     if !cache_dir(stage, false)? { fail Invalid { message: "missing cache stage" } }
     let items = std.sys.Fs.list(stage) ?? fail Invalid { message: "cannot list cache stage" }
     if !items.is_empty() { fail Invalid { message: "cache stage is not empty" } }
     let scratch = cache_stage(std.path.parent(stage) ?? fail bad)?
     defer { let _ = try std.sys.Fs.remove_tree(scratch) }
     let left = header.size
+    let directories = Set.new<str>()
+    let roots = Vec.new<str>()
     loop {
         let block = cache_read(mut reader, input, 512, budget)?
         if block.byte(0) == 0 {
@@ -309,16 +366,15 @@ priv fn unpack_cache(file: str, paths: Vec<str>, key: str, partial: str, stage: 
         if size > left { fail Invalid { message: "cache expands past declared size" } }
         left -= size
         check_cache_path(entry.name)?
-        let target = ""
-        for i in 0..paths.len() {
-            let root = "workdir/${paths[i]}"
-            if entry.name == root && entry.directory { target = "$i"; break }
-            if entry.name.starts_with("$root/") { target = "$i${entry.name[root.len()..]}"; break }
+        let parent = std.path.parent(entry.name) ?? fail bad
+        if !directories.contains(parent) {
+            let _ = cache_dir("$scratch/$parent", true)?
+            roots.push(entry.name.clone())
         }
-        if target.is_empty() { fail Invalid { message: "undeclared tar entry" } }
-        let dest = "$scratch/$target"
+        let dest = "$scratch/${entry.name}"
         if entry.directory {
             std.sys.Fs.create_dir_mode(dest, 448) ?? fail Invalid { message: "cannot stage cache directory" }
+            let _ = directories.insert(entry.name.clone())
         } else {
             let fd = std.sys.Fs.open_mode_os(std.path.OsPath.from_str(dest), .CreateNew, entry.mode) ?? fail Invalid { message: "cannot create staged file" }
             {
@@ -334,11 +390,17 @@ priv fn unpack_cache(file: str, paths: Vec<str>, key: str, partial: str, stage: 
             std.sys.Fs.close(move fd) ?? fail Invalid { message: "cannot close staged file" }
         }
     }
-    if left != 0 { fail Invalid { message: "incorrect cache size" } }
     let tail = cache_pull(mut reader, input, 16_385, budget)?
     if !reader.done || tail.len() < 512 || tail.len() % 512 != 0 { fail Invalid { message: "invalid tar terminator" } }
     for byte in tail.view_of() { if byte != 0 { fail Invalid { message: "trailing tar data" } } }
-    for i in 0..paths.len() { if !cache_dir("$scratch/$i", false)? { fail Invalid { message: "missing cache directory" } } }
+    let declared = Vec.new<str>()
+    for path in paths {
+        for name in cache_roots("$scratch/workdir", "$scratch/home", path, budget)? { declared.push(name.clone()) }
+    }
+    let allowed = outer_roots(mut declared)
+    if roots.is_empty() || outer_roots(mut roots) != allowed { fail Invalid { message: "undeclared or missing cache root" } }
+    // Rust counts overlapping path declarations before deduplicating entries.
+    if left != 0 && declared.len() == allowed.len() { fail Invalid { message: "incorrect cache size" } }
     check_budget(budget)?
     std.sys.Fs.rename(scratch, stage) ?? fail Invalid { message: "cannot stage cache" }
 }
