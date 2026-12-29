@@ -1,0 +1,59 @@
+namespace goodflows
+
+// WNOWAIT pins the process group until we have signalled it, even when
+// the shell has already exited and descendants still hold its pipes.
+priv fn command_done(mut task: Running) -> bool needs { std.os.Libc } {
+    let info = std.sys.WaitSigInfo.zero()
+    provide { std.sys.ProcSys } {
+        let flags = std.sys.WEXITED | std.sys.WNOHANG | std.sys.WNOWAIT
+        if (try std.sys.ProcSys.waitid(std.sys.P_PID, task.child.pid(), mut info, flags)) is .Err(e) {
+            task.reaped = e.code == std.os.ECHILD
+            return e.code != std.os.EINTR
+        }
+    }
+    std.sys.decode_waitid_siginfo(std.os.target() is .Linux, info).is_some()
+}
+
+priv fn reap_command(mut task: Running, mut cost: CommandCost) -> std.sys.Exit needs { std.os.Libc, std.sys.Process } {
+    let pid = task.child.pid().to_i32()
+    if task.reaped || pid <= 1 { return .Unknown }
+    provide { std.sys.ProcSys } {
+        let _ = std.sys.ProcSys.kill(-pid, 9)
+        let _ = std.sys.ProcSys.kill(pid, 9)
+    }
+    let (exit, usage) = match try std.perf.wait4_rusage(pid) {
+        .Ok(result) => result,
+        .Err(e) => { task.reaped = e.code == std.os.ECHILD; return .Unknown },
+    }
+    task.reaped = true
+    cost.cpu_user_ms = .Some(usage.user_ns / 1000000)
+    cost.cpu_system_ms = .Some(usage.sys_ns / 1000000)
+    exit
+}
+
+// AT_PAGESZ in the Linux auxiliary vector (64-bit x86 and ARM).
+priv fn rss_page_size() -> u64 needs { std.sys.Fs } {
+    if !(std.os.target() is .Linux) { return 0 }
+    let aux = std.sys.Fs.read("/proc/self/auxv") ?? return 0
+    for i in 0..(aux.len() / 16) {
+        if std.bytes.load_u64_le(aux, i * 16) == 6 { return std.bytes.load_u64_le(aux, i * 16 + 8) }
+    }
+    0
+}
+
+priv fn sample_groups(mut active: Vec<Running>, page: u64) needs { std.sys.Fs } {
+    let groups = Map.new<str, u64>()
+    for task in active { groups.insert("${task.child.pid()}", 0) }
+    for entry in std.sys.Fs.list("/proc") ?? [] {
+        let _ = std.num.parse_u64(entry.name) ?? continue
+        let fields = agent_stat(entry.name)
+        if fields.len() < 22 || fields[0] == "Z" || fields[0] == "X" || fields[0] == "x" { continue }
+        let sum = groups.get(fields[2]) ?? continue
+        let pages = std.num.parse_u64(fields[21]) ?? continue
+        groups.insert(fields[2].clone(), sum + pages * page)
+    }
+    for i in 0..active.len() {
+        let bytes = groups.get("${active[i].child.pid()}") ?? 0
+        active[i].peak = std.num.max(active[i].peak, bytes)
+    }
+}

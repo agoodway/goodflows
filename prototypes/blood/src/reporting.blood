@@ -5,6 +5,7 @@ priv struct Reporting {
     origin: str, token: str, history: bool, spool: str,
     cache_key: str, cache_scope: str, shared: bool, dir: str,
     source: std.json.Value = .Null,
+    links: std.json.Value = .Null, ci: std.json.Value = .Null, host: std.json.Value = .Null,
 }
 
 priv fn reporting(root: toml.Value, dir: str, offline: bool = false) -> Reporting needs { std.sys.Env } fails { Invalid } {
@@ -141,7 +142,7 @@ priv fn timing(path: str, manifest: Manifest, job: Job, status: str, masks: Vec<
     (id, body)
 }
 
-priv fn collect_run(remote: Reporting, summary: Summary, plan: Plan, masks: Vec<str>, dir: str, id: str) -> Manifest needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.os.Libc } fails { Invalid } {
+priv fn collect_run(remote: Reporting, summary: Summary, plan: Plan, masks: Vec<str>, dir: str, id: str) -> Manifest needs { std.sys.Fs, std.sys.Stdio, std.os.Libc } fails { Invalid } {
     let manifest = Manifest { project: remote.project.clone(), run_id: id.clone(), workflow: summary.workflow.clone(), environment: summary.environment.clone(), items: [] }
     let results = summary.event.get("results") ?? .Null
     for i in 0..plan.jobs.len() {
@@ -158,7 +159,7 @@ priv fn collect_run(remote: Reporting, summary: Summary, plan: Plan, masks: Vec<
     }
     if remote.history {
         let _ = cache_dir(dir, true)?
-        let body = try history_body(summary, plan, masks)
+        let body = try history_body(summary, plan, masks, remote)
         if body is .Ok(text) { snapshot(dir, mut manifest, true, id, text)? }
         else { std.sys.Stdio.eprintln("Warning: cannot encode run history") }
     }
@@ -215,7 +216,7 @@ priv fn history_delivery(previous: str, manifest: Manifest, status: str) -> str 
     "acknowledged"
 }
 
-priv fn report_runs(project: Project, record: Record, masks: Vec<str>, json: bool) -> str needs { std.sys.Fs, std.sys.Clock, std.sys.Env, std.sys.Process, std.sys.Stdio, std.os.Libc } {
+priv fn report_runs(project: Project, record: Record, masks: Vec<str>, json: bool) -> str needs { std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Stdio, std.os.Libc } {
     let remote = project.remote
     if remote.project.is_empty() { report_status(json, "", "project_unset"); return "disabled" }
     let delivery = if remote.history { "acknowledged" } else { "disabled" }

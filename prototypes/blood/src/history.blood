@@ -86,7 +86,33 @@ priv fn history_id(id: str) -> std.json.Value fails { Invalid } {
     .Str(uuid.text())
 }
 
-priv fn history_body(summary: Summary, plan: Plan, masks: Vec<str>, fingerprint: str = "") -> str needs { std.sys.Env, std.os.Libc } fails { Invalid } {
+priv fn run_host() -> std.json.Value needs { std.sys.Fs, std.sys.Env, std.os.Libc } {
+    let host = std.json.object()
+    let arch = std.os.host_arch() ?? return .Null
+    let os = if std.os.target() is .MacOs { "macos" } else if std.os.target() is .Windows { "windows" } else { "linux" }
+    host.push("os", .Str(os.clone()))
+    host.push("arch", .Str(if arch is .X86_64 { "x86_64" } else { "aarch64" }))
+    host.push("logical_cpus", std.json.Value.from_u64(std.os.cpu_count()))
+    if os == "linux" {
+        let total = 0u64
+        let available: Option<u64> = .None
+        for line in (std.sys.Fs.read_text("/proc/meminfo") ?? "").lines() {
+            let parts = std.text.splitn(line, ":", 2)
+            if parts.len() != 2 || (parts[0] != "MemTotal" && parts[0] != "MemAvailable") { continue }
+            let text = std.text.strip_suffix(parts[1], " kB") ?? continue
+            let kb = std.num.parse_u64(text.trim()) ?? continue
+            if kb > 8796093022207 { continue }
+            if parts[0] == "MemTotal" { total = kb * 1024 } else { available = .Some(kb * 1024) }
+        }
+        if total > 0 && available is .Some(free) && free <= total {
+            host.push("mem_total_bytes", std.json.Value.from_u64(total))
+            host.push("mem_available_bytes", std.json.Value.from_u64(free))
+        }
+    }
+    host.finish()
+}
+
+priv fn history_body(summary: Summary, plan: Plan, masks: Vec<str>, remote: Reporting, fingerprint: str = "") -> str fails { Invalid } {
     let local = !fingerprint.is_empty()
     let doc = std.json.object()
     doc.push("schema_version", std.json.Value.from_u64(1))
@@ -107,14 +133,10 @@ priv fn history_body(summary: Summary, plan: Plan, masks: Vec<str>, fingerprint:
     }
     if summary.event.get_view("requirements") is .Some(req) { doc.push("requirements", req) }
     if plan.limit > 9007199254740991 { fail Invalid { message: "parallelism exceeds history limit" } }
-    let host = std.json.object()
-    let arch = std.os.host_arch() ?? fail Invalid { message: "unknown host architecture" }
-    let os = if std.os.target() is .MacOs { "macos" } else if std.os.target() is .Windows { "windows" } else { "linux" }
-    host.push("os", .Str(os))
-    host.push("arch", .Str(if arch is .X86_64 { "x86_64" } else { "aarch64" }))
-    let cpus = std.os.cpu_count()
-    host.push("logical_cpus", std.json.Value.from_u64(cpus))
-    doc.push("host", host.finish())
+    if remote.host.is_null() { fail Invalid { message: "unknown host architecture" } }
+    doc.push("host", remote.host)
+    if !remote.links.is_null() { doc.push("links", remote.links) }
+    if !local && !remote.ci.is_null() { doc.push("ci", remote.ci) }
     let .Some(results) = summary.event.get_view("results") else { fail Invalid { message: "missing run history results" } }
     let rows = Vec.new<std.json.Value>()
     for i in 0..results.len() {
@@ -130,11 +152,8 @@ priv fn history_body(summary: Summary, plan: Plan, masks: Vec<str>, fingerprint:
             } else { row.push(key, .Null) }
         }
         for key in ["blocked_ms", "queued_ms"] { row.push(key, result.get(key) ?? std.json.Value.from_u64(0)) }
-        if local {
-            for key in ["commands", "caches"] {
-                if result.get_view(key) is .Some(value) { row.push(key, value) }
-            }
-        }
+        if result.get_view("commands") is .Some(commands) { row.push("commands", commands) }
+        if local && result.get_view("caches") is .Some(caches) { row.push("caches", caches) }
         rows.push(row.finish())
     }
     doc.push("results", as_value(rows))

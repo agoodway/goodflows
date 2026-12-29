@@ -151,7 +151,7 @@ priv fn error(json: bool, code: str, message: str, hint: str, problems: Vec<str>
 
 priv fn run(args: Vec<str>, worker: str = "") -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sys.FsSys, std.sys.Process, std.sys.Clock, std.sys.Signals, std.sys.Env, std.sys.Random, std.os.Libc } fails { std.sys.IoError } {
     let usage = "Usage: goodflows last [--json] [--config PATH]\n       goodflows run [WORKFLOW] [--jobs A,B|--failed] [--require-passed A,B|--no-require-passed] [--require-complete] [--require-reporting] [--env NAME] [--parallelism N] [--no-fail-fast] [--output stream|failures] [--log-dir DIR] [--log-runs N] [--json] [--config PATH] [--base-only|--reject-overrides]\n       goodflows reports upload RUN_DIR [--config PATH] [--json]\n       goodflows timings REPORT.jsonl... [--json]"
-    usage.push("\n       run options: [--history|--no-history] [--history-dir DIR] [--history-runs N] [--history-bytes N]\n       goodflows history [WORKFLOW] [--config PATH] [--env NAME] [--history-dir DIR] [--regression-percent N] [--min-delta-ms N] [--fail-on-regression] [--json]")
+    usage.push("\n       run options: [--ticket ID] [--thread-url HTTPS_URL] [--history|--no-history] [--history-dir DIR] [--history-runs N] [--history-bytes N]\n       goodflows history [WORKFLOW] [--config PATH] [--env NAME] [--history-dir DIR] [--regression-percent N] [--min-delta-ms N] [--fail-on-regression] [--json]")
     usage.push("\n       goodflows run [WORKFLOW] --detach [run options]\n       goodflows status|wait|cancel RUN_ID [--config PATH] [--json] (wait accepts --timeout SECONDS)")
     usage.push("\n       goodflows validate [WORKFLOW] [--jobs A,B] [--env NAME] [--config PATH] [--json]\n       goodflows list [WORKFLOW | --workflows] [--jobs A,B] [--env NAME] [--config PATH] [--json]\n       goodflows run [WORKFLOW] --dry-run [run options]")
     let init_usage = "goodflows init [--interactive] [--template rust|elixir|node|go|generic] [--workflow NAME] [--config PATH] [--force] [--json]"
@@ -186,6 +186,7 @@ priv fn run(args: Vec<str>, worker: str = "") -> u8 needs { std.sys.Stdio, std.s
     let gate = false
     let logs = LogOptions {}
     let selection = Selection {}
+    let links = RunLinks {}
     let mode = "layered"
     let profile: Option<str> = .None
     let retry = ""
@@ -361,12 +362,18 @@ priv fn run(args: Vec<str>, worker: str = "") -> u8 needs { std.sys.Stdio, std.s
             profile = .Some(move name)
             continue
         }
-        if arg == "--jobs" || arg.starts_with("--jobs=") || arg == "--require-passed" || arg.starts_with("--require-passed=") {
+        if arg == "--jobs" || arg.starts_with("--jobs=") || arg == "--require-passed" || arg.starts_with("--require-passed=") || arg == "--ticket" || arg.starts_with("--ticket=") || arg == "--thread-url" || arg.starts_with("--thread-url=") {
             let parts = std.text.splitn(arg, "=", 2)
             let value = if parts.len() == 2 { parts[1].clone() } else {
                 if i == args.len() || args[i].starts_with("--") { return error(json, "usage", usage, "")? }
                 i += 1
                 args[i-1].clone()
+            }
+            if parts[0] == "--ticket" || parts[0] == "--thread-url" {
+                try { link_flag(mut links, parts[0], value)? } catch {
+                    Invalid { message, .. } => return error(json, "usage", message, "")?,
+                }
+                continue
             }
             for name in std.text.split(value, ",") {
                 if name.trim().is_empty() { return error(json, "usage", "expected a job name", "")? }
@@ -458,7 +465,7 @@ priv fn run(args: Vec<str>, worker: str = "") -> u8 needs { std.sys.Stdio, std.s
     let planning = action == "list" || action == "validate" || action == "run"
     let offline = action == "list" || action == "validate" || dry
     let plan_flags = selecting || limit != 0 || fail_fast.is_some() || history.enabled.is_some() || history.runs != 0 || history.bytes != 0
-    let run_only = selection.retry || !logs.base.is_empty() || !output.is_empty() || (dry && action != "migrate") || detach
+    let run_only = selection.retry || !logs.base.is_empty() || !output.is_empty() || (dry && action != "migrate") || detach || !links.tickets.is_empty() || !links.threads.is_empty()
     let control = action == "status" || action == "wait" || action == "cancel"
     if !sprite.is_empty() && (detach || selection.retry || dry) { return error(json, "usage", "--sprite conflicts with --detach, --failed and --dry-run", "")? }
     if action == "sprite" && mode != "layered" { return error(json, "usage", SPRITE_USAGE, "")? }
@@ -706,6 +713,16 @@ priv fn run(args: Vec<str>, worker: str = "") -> u8 needs { std.sys.Stdio, std.s
             std.sys.Stdio.write_out("$result\n")?
             return 0
         }
+        if !detach || !worker.is_empty() {
+            let recording = for name in plan.plans.keys_view() {
+                if plan.plans.get_view(name) is .Some(p) && p.history.enabled == .Some(true) { break true }
+            } else { plan.remote.history && !plan.remote.project.is_empty() }
+            if recording && plan.plans.get_view(workflow) is .Some(selected) {
+                let settings = layers.root.get_table("settings") ?? toml.Value.Table([])
+                let prefixes = string_list(settings, "ticket_prefixes") ?? []
+                plan.remote.links = run_links(links, prefixes, selected.dir)
+            }
+        }
         if !sprite.is_empty() {
             if selection.reporting && publish_origin(plan.remote.origin).is_empty() {
                 return error(json, "reporting_unavailable", "--require-reporting needs a valid reporting origin", "")?
@@ -727,7 +744,7 @@ priv fn run(args: Vec<str>, worker: str = "") -> u8 needs { std.sys.Stdio, std.s
         }
         if !worker.is_empty() && (std.path.parent(worker) ?? "") != group { return error(json, "usage", usage, "")? }
         let stream = output == "stream" || (output.is_empty() && std.sys.Stdio.is_tty(1))
-        return execute(plan, workflow, saved, json, summary_only, stream, logs, worker)?
+        return execute(mut plan, workflow, saved, json, summary_only, stream, logs, worker)?
     }
     let rust = !std.sys.Fs.exists(saved)?
     let path = if rust { std.path.join(dir, ".goodflows/last/$name.json") } else { saved.clone() }

@@ -242,7 +242,7 @@ command = 'cp timings "$GOODFLOWS_REPORT_DIR/report.jsonl"'
         creds = dict(GOODFLOWS_API_KEY=publisher, GOODFLOWS_URL=origin, PROJECT='demo', BRANCH='topic/cache')
         build = ('run', 'build', '--sprite', identity)
         assert run(*build, '--require-reporting', code=2)[0]['code'] == 'reporting_unavailable'
-        first = run(*build, '--require-reporting', **creds)
+        first = run(*build, '--require-reporting', '--ticket=GF-32', GITHUB_ACTIONS='true', **creds)
         assert first[-1]['delivery'] == 'acknowledged'
         assert requests[0][1] == 'cache-keys' and requests[0][3] == dict(name='goodflows sprite run',
             access='read_write', scope='topic/cache', ttl_seconds=86400)
@@ -251,6 +251,8 @@ command = 'cp timings "$GOODFLOWS_REPORT_DIR/report.jsonl"'
             ('test-reports', 'suite'), ('workflow-runs', 'suite'), ('workflow-runs', 'build')], requests
         assert all(b['source'] == dict(commit=commit, branch='fixture', dirty=True)
                    for _, p, _, b in requests if p in ('workflow-runs', 'test-reports'))
+        assert all(b['links'] == {'tickets': ['GF-32']} and 'ci' not in b
+                   for _, p, _, b in requests if p == 'workflow-runs')
         assert api.ready
         count = len(requests)
         assert run('sprite', 'collect', identity, '--run', first[-1]['run_id'], **creds)[0]['already_collected']
@@ -294,9 +296,12 @@ command = 'cp timings "$GOODFLOWS_REPORT_DIR/report.jsonl"'
         again = run(*build, **creds)
         assert any(e['type'] == 'cache_restored' and e.get('tier') == 'local' for e in again), again
         ProjectAPI.mint, ProjectAPI.revoke, ProjectAPI.pending = 201, 503, ''
-        config.write_text(cached + '\n[environments.ro.cache]\nwrite = false\n')
+        readonly = cached + '\n[environments.ro.cache]\nwrite = false\n'
+        config.write_text(readonly.replace("['FORWARD']", "['FORWARD', 'GITHUB_ACTIONS', 'GITHUB_RUN_ID']"))
         requests.clear()
-        read = run(*build, '--env=ro', **creds)
+        read = run(*build, '--env=ro', GITHUB_ACTIONS='true', GITHUB_RUN_ID='78124', **creds)
+        assert [b['ci'] for _, p, _, b in requests if p == 'workflow-runs'] == [dict(provider='github_actions', run_id='78124')] * 2
+        config.write_text(readonly)
         assert requests[0][3]['access'] == 'read' and read[-1]['delivery'] == 'acknowledged'
         receipt = Path(next(e['receipt'] for e in read if e['type'] == 'sprite_run')).parent
         assert (receipt / 'cache-key.json').exists()
@@ -401,10 +406,11 @@ command = 'cp timings "$GOODFLOWS_REPORT_DIR/report.jsonl"'
             assert not any(e['type'] == 'sprite_runner_fallback' for e in failed)
         requests.clear()
         config.write_text(cached.replace(' && echo "$FORWARD"', ''))
-        fallback = run(*build, '--require-reporting', FAKE_SPRITE_BROKEN_RUNNER=native, **creds)
+        fallback = run(*build, '--require-reporting', '--ticket=GF-50', FAKE_SPRITE_BROKEN_RUNNER=native, **creds)
         event = next(e for e in fallback if e['type'] == 'sprite_runner_fallback')
         assert event['cached'] and event['release_runner'] == version + '-' + digest[:16] and fallback[-1]['success']
         assert fallback[-1]['delivery'] == 'acknowledged'
+        assert all(b['links'] == {'tickets': ['GF-50']} for _, p, _, b in requests if p == 'workflow-runs')
         assert any(e['type'] == 'cache_restored' and e.get('tier') == 'remote' for e in fallback)
         assert [(p, b['workflow']) for _, p, _, b in requests if p in ('workflow-runs', 'test-reports')] == [
             ('test-reports', 'suite'), ('workflow-runs', 'suite'), ('workflow-runs', 'build')], requests

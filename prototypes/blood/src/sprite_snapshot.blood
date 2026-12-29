@@ -185,7 +185,7 @@ priv fn snapshot_dirty(root: str, commit: str, files: Map<str, SnapshotFile>, st
     count != files.len()
 }
 
-priv fn snapshot_provenance(root: str, files: Map<str, SnapshotFile>, stage: std.bytes.Bytes) -> std.json.Value needs { std.sys.Process, std.sys.Env } {
+priv fn snapshot_provenance(root: str, files: Map<str, SnapshotFile>, stage: std.bytes.Bytes, links: std.json.Value) -> std.json.Value needs { std.sys.Process, std.sys.Env } {
     let out = std.json.object()
     let commit = (snapshot_git(root, ["rev-parse", "--verify", "-q", "HEAD^{commit}"]) ?? "").trim()
     let branch_name = std.json.Value.Null
@@ -201,6 +201,7 @@ priv fn snapshot_provenance(root: str, files: Map<str, SnapshotFile>, stage: std
     out.push("branch", branch_name)
     out.push("dirty", changed)
     out.push("controller_version", .Str(bundle_version()))
+    if !links.is_null() { out.push("links", links) }
     out.finish()
 }
 
@@ -235,7 +236,7 @@ priv fn snapshot_config(file: SnapshotFile, stage: std.bytes.Bytes) -> toml.Valu
     toml.parse(text) ?? fail bad
 }
 
-priv fn sprite_snapshot(full: str, document: toml.Value, secrets: Vec<str>, dir: str, base_only: bool) -> (std.json.Value, str) needs { std.sys.Fs, std.sys.FsSys, std.sys.Process, std.sys.Env, std.os.Libc } fails { Invalid } {
+priv fn sprite_snapshot(full: str, document: toml.Value, secrets: Vec<str>, dir: str, base_only: bool, links: std.json.Value) -> (std.json.Value, str) needs { std.sys.Fs, std.sys.FsSys, std.sys.Process, std.sys.Env, std.os.Libc } fails { Invalid } {
     let bad = Invalid { message: "invalid Sprite snapshot config or staging path" }
     if !full.starts_with("/") || !dir.starts_with("/") || cache_stat("$dir/source.tar")?.is_some() { fail bad }
     let base = std.sys.Fs.resolve(std.path.parent(full) ?? fail bad) ?? fail bad
@@ -284,7 +285,7 @@ priv fn sprite_snapshot(full: str, document: toml.Value, secrets: Vec<str>, dir:
     let out = std.json.object()
     out.push("config_path", .Str(std.text.replace(config, "%", "%25")))
     out.push("workdirs", workdirs)
-    out.push("provenance", snapshot_provenance(root, files, stage))
+    out.push("provenance", snapshot_provenance(root, files, stage, links))
     let manifest = std.json.Value.List(rows)
     out.push("manifest_sha256", .Str(std.enc.hex_32(std.crypto.sha256(std.json.encode(manifest)))))
     out.push("manifest", manifest)

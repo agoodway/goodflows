@@ -1,0 +1,73 @@
+namespace goodflows
+
+priv fn ci_id(text: str) -> bool {
+    if text.is_empty() || text.len() > 256 { return false }
+    for c in std.text.chars(text) { if c < 32 || (c >= 127 && c <= 159) { return false } }
+    true
+}
+
+priv fn ci_digits(text: str) -> bool {
+    if text.is_empty() { return false }
+    for i in 0..text.len() { if !std.text.is_ascii_digit(text.byte(i)) { return false } }
+    true
+}
+
+priv fn ci_url(server: str, repo: str, id: str) -> str {
+    let origin = publish_origin(server)
+    if !origin.starts_with("https://") || !ci_digits(id) { return "" }
+    let segments = std.text.split(repo, "/")
+    if segments.len() != 2 { return "" }
+    for part in segments {
+        if part.is_empty() || part == "." || part == ".." { return "" }
+        for i in 0..part.len() {
+            let b = part.byte(i)
+            if !std.text.is_ascii_alnum(b) && b != '_' && b != '.' && b != '-' { return "" }
+        }
+    }
+    let url = "$origin/$repo/actions/runs/$id"
+    if url.len() <= 2048 { url } else { "" }
+}
+
+priv fn github_ci(masks: Vec<str>) -> std.json.Value needs { std.sys.Env } {
+    if (std.sys.Env.var("GITHUB_ACTIONS") ?? "") != "true" { return .Null }
+    let ci = std.json.object()
+    ci.push("provider", .Str("github_actions"))
+    for key in ["event", "runner", "run_id", "attempt", "pull_request", "url"] {
+        let value = match key {
+            "event" => std.sys.Env.var("GITHUB_EVENT_NAME") ?? "",
+            "runner" => std.sys.Env.var("RUNNER_NAME") ?? "",
+            "run_id" => std.sys.Env.var("GITHUB_RUN_ID") ?? "",
+            "attempt" => std.sys.Env.var("GITHUB_RUN_ATTEMPT") ?? "",
+            "pull_request" => {
+                let tail = std.text.strip_prefix(std.sys.Env.var("GITHUB_REF") ?? "", "refs/pull/") ?? continue
+                std.text.strip_suffix(tail, "/merge") ?? ""
+            },
+            _ => ci_url(std.sys.Env.var("GITHUB_SERVER_URL") ?? "", std.sys.Env.var("GITHUB_REPOSITORY") ?? "", std.sys.Env.var("GITHUB_RUN_ID") ?? ""),
+        }
+        if value.is_empty() || mask_text(value, masks) != value { continue }
+        if key == "attempt" || key == "pull_request" {
+            let n = std.num.parse_u64(value) ?? continue
+            if ci_digits(value) && n > 0 && n <= 9007199254740991 { ci.push(key, std.json.Value.from_u64(n)) }
+        } else if key == "url" || (key == "run_id" && ci_id(value)) || valid_name(value) { ci.push(key, .Str(value)) }
+    }
+    ci.finish()
+}
+
+priv fn validate_ci(ci: std.json.Value) fails { Invalid } {
+    let bad = Invalid { message: "invalid Sprite CI metadata" }
+    submission_fields(ci, ["provider", "event", "runner", "run_id", "attempt", "pull_request", "url"])?
+    if field(ci, "provider") != "github_actions" { fail bad }
+    for key in ["event", "runner"] { if ci.get_view(key).is_some() && !valid_name(field(ci, key)) { fail bad } }
+    if ci.get_view("run_id").is_some() && !ci_id(field(ci, "run_id")) { fail bad }
+    for key in ["attempt", "pull_request"] {
+        let .Some(value) = ci.get_view(key) else { continue }
+        let n = value.as_u64() ?? fail bad
+        if n == 0 || n > 9007199254740991 { fail bad }
+    }
+    if ci.get_view("url").is_some() {
+        let text = field(ci, "url")
+        let url = std.url.parse(text) ?? fail bad
+        let parts = std.text.split(url.path, "/")
+        if parts.len() != 6 || ci_url(url.origin(), "${parts[1]}/${parts[2]}", field(ci, "run_id")) != text { fail bad }
+    }
+}

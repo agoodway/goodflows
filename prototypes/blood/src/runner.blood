@@ -1,6 +1,9 @@
 namespace goodflows
 
-priv struct Running { scope: u64, index: u64, child: std.sys.IoChild, file: std.fs_ops.TempFile }
+priv struct Running {
+    scope: u64, index: u64, child: std.sys.IoChild, file: std.fs_ops.TempFile,
+    peak: u64 = 0, reaped: bool = false,
+}
 
 priv fn launch(scope: u64, index: u64, script: str, dir: str, env: Map<str, str>, outputs: bool) -> Running needs { std.sys.Process, std.sys.Fs, std.sys.Env } fails { std.sys.IoError } {
     let cmd = std.sys.command("sh")
@@ -51,22 +54,23 @@ priv fn drain(mut task: Running, mut state: Instance, job: Job, mut live: Live, 
     busy
 }
 
-priv fn poll_job(mut task: Running, mut state: Instance, job: Job, mut live: Live, cancelled: bool) -> bool needs { std.sys.Clock, std.sys.Fs, std.os.Libc } {
+priv fn poll_job(mut task: Running, mut state: Instance, job: Job, mut live: Live, cancelled: bool) -> bool needs { std.sys.Clock, std.sys.Fs, std.sys.Process, std.os.Libc } {
     let elapsed = std.sys.Clock.now() - state.start
     let timeout = job.timeout > 0 && elapsed / 1000000000 >= job.timeout
-    let exit = task.child.try_wait() ?? Option.Some(std.sys.Exit.Unknown)
-    let done = cancelled || timeout || exit.is_some()
+    let done = command_done(mut task) || cancelled || timeout
     let busy = drain(mut task, mut state, job, mut live, done)
     if !done { return busy }
     let kind = if state.checking { "condition" } else { "command" }
     let cost = CommandCost { kind, wall_ms: (std.sys.Clock.now() - state.launched) / 1000000 }
+    let status = reap_command(mut task, mut cost)
+    if task.peak > 0 { cost.peak_rss_bytes = .Some(task.peak) }
     if state.position > 0 { cost.step = .Some(job.units[state.position].id.clone()) }
     state.result.commands.push(move cost)
     let empty = std.json.object().finish()
     if cancelled { Instance.complete(mut state, job, mut live, "cancelled", .None, .Some("cancelled by signal"), empty) }
     else if timeout { Instance.complete(mut state, job, mut live, "timed_out", .None, .Some("timed out after ${job.timeout}s"), empty) }
     else if state.stdout.log_failed || state.stderr.log_failed { Instance.complete(mut state, job, mut live, "failed", .None, .Some("cannot write job log"), empty) }
-    else if exit is .Some(status) {
+    else {
         match status {
             .Code(code) => {
                 if state.checking {
@@ -153,6 +157,9 @@ priv fn schedule(project: Project, workflow: str, watcher: std.sys.SignalWatcher
     let signal: u8 = 0
     let pause: u64 = 0
     let check_cancel = 0u64
+    let page = rss_page_size()
+    let sampled = 0u64
+    let requested = false
     loop {
         Live.flush(mut live)
         save_progress(mut live, scopes)
@@ -166,6 +173,12 @@ priv fn schedule(project: Project, workflow: str, watcher: std.sys.SignalWatcher
         }
         let received = std.sys.Signals.wait(watcher, .Some(pause)) ?? Option.Some(std.sys.Signal.Term)
         if received is .Some(sig) { signal = if sig is .Int { 130 } else { 143 } }
+        let now = std.sys.Clock.now()
+        if page > 0 && !active.is_empty() && (sampled == 0 || now - sampled >= (if requested { 50000000 } else { 200000000 })) {
+            sample_groups(mut active, page)
+            sampled = now
+            requested = false
+        }
         let busy = false
         let running = Vec.new<Running>()
         for task in move active {
@@ -177,7 +190,11 @@ priv fn schedule(project: Project, workflow: str, watcher: std.sys.SignalWatcher
             }
             let status = scopes[s].states[i].result.status
             if status == "running" { running.push(move task); continue }
-            task.child.abort()
+            // After wait4 only close descriptors, never signal a reusable PID.
+            if task.reaped {
+                let result = task.child.detach()
+                if move result is .Err(std.sys.IoDetachError { child: remaining, error: _ }) { remaining.abort() }
+            } else { task.child.abort() }
             task.file.remove()
             if status == "failed" || status == "timed_out" { mark_failed(mut scopes, s) }
         }
@@ -328,6 +345,7 @@ priv fn schedule(project: Project, workflow: str, watcher: std.sys.SignalWatcher
                 } else { scopes[owner].states[index].result.status = "passed" }
             }
         }
+        if busy { requested = true }
         pause = if busy || signal != 0 { 0 } else { 5000000 }
     }
     let code: u8 = if signal != 0 { signal } else if scopes[0].failed { 1 } else { 0 }

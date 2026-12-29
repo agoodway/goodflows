@@ -59,6 +59,8 @@ project_env='PROJECT'
 token_env='AUTH'
 url_env='ENDPOINT'
 history=true
+[settings]
+ticket_prefixes=['ABC']
 [settings.secrets]
 KEY='op://dev/demo/key'
 UNUSED='op://dev/demo/unused'
@@ -102,7 +104,20 @@ command='exit 1'
         assert p.returncode == code, (p.stdout, p.stderr)
         return [json.loads(line) for line in p.stdout.splitlines()]
 
-    events = run('run', '--env=ci', '--log-dir=logs', '--history')
+    subprocess.run(['git', 'init', '-q', '-b', 'fix/abc-4'], cwd=root, env=env, check=True)
+    thread = 'T-12345678-0000-4000-8000-000000000002'
+    subprocess.run(['git', '-c', 'user.name=Test', '-c', 'user.email=test@example.org', 'commit',
+                    '--no-gpg-sign', '-q', '--allow-empty', '-m', f'Fix ABC-3\n\nAmp-Thread-ID: {thread}'],
+                   cwd=root, env=env, check=True)
+    for flags in [('--ticket=a,b',), ('--thread-url', 'https://example.org/?secret'), ('--ticket=x',) * 33]:
+        assert run('run', *flags, code=2)[0]['code'] == 'usage'
+    env.update(GITHUB_ACTIONS='true', GITHUB_EVENT_NAME='pull_request', GITHUB_RUN_ID='123456',
+               GITHUB_HEAD_REF='feat/abc-5',
+               GITHUB_RUN_ATTEMPT='03', GITHUB_REF='refs/pull/42/merge', RUNNER_NAME='host-1',
+               GITHUB_SERVER_URL='https://GITHUB.com/', GITHUB_REPOSITORY='org/demo',
+               GOODFLOWS_TICKETS='abc-1,ABC-2', GOODFLOWS_THREAD_URLS='https://example.org/thread')
+    events = run('run', '--env=ci', '--log-dir=logs', '--history', '--ticket', 'ABC-1',
+                 '--thread-url=https://EXAMPLE.org:443/thread')
     summary = events[-1]
     local = Path(summary['history_file']).read_text()
     assert secret not in local and token not in local
@@ -124,6 +139,17 @@ command='exit 1'
         assert body['environment'] == 'ci' and body['workflow'] == 'default'
         assert body.get('run_id', body.get('workflow_run_id')) == folder.name
     assert json.loads(requests[0][2])['report']['records'] == [header]
+    saved = json.loads(local)
+    assert saved['links'] == body['links'] == dict(tickets=['ABC-1', 'ABC-2', 'ABC-3', 'ABC-4', 'ABC-5'],
+        threads=['https://example.org/thread', f'https://ampcode.com/threads/{thread}'])
+    assert 'ci' not in saved and 'ci' not in summary
+    assert body['ci'] == dict(provider='github_actions', event='pull_request', run_id='123456', attempt=3,
+                              pull_request=42, runner='host-1', url='https://github.com/org/demo/actions/runs/123456')
+    assert saved['host'] == body['host'] == summary['host']
+    costs = body['results'][0]['commands']
+    assert costs == saved['results'][0]['commands'] == summary['results'][0]['commands']
+    assert [c['kind'] for c in costs] == ['condition', 'command']
+    assert all(c['cpu_user_ms'] >= 0 and c['cpu_system_ms'] >= 0 for c in costs)
     assert 'outputs' not in json.loads(requests[1][2])['results'][0]
     server.offline = False
     retry = ('reports', 'upload', folder)
@@ -139,13 +165,20 @@ command='exit 1'
     assert len(requests) == 4 and [d for d in folder.parent.iterdir() if d.is_dir()] == [folder]
     assert run('run', code=1)[0]['code'] == 'secret_unavailable'
     env['PROJECT'] = 'demo'
+    env.update(GITHUB_SERVER_URL='https://example.org/path', GITHUB_RUN_ATTEMPT='9007199254740992',
+               GITHUB_REF='refs/pull/0/merge', RUNNER_NAME=token, GOODFLOWS_TICKETS=token)
     server.offline = True
     pending = run('run', '--jobs=plain', '--require-passed=plain', '--require-reporting', code=1)[-1]
     assert pending['delivery'] == 'pending' and pending['success'] and pending['exit_code'] == 1
     assert run('last', code=1) == [pending]
     assert json.loads(requests[-1][2])['requirements'] == pending['requirements']
+    invalid = json.loads(requests[-1][2])
+    assert invalid['ci'] == dict(provider='github_actions', event='pull_request', run_id='123456')
+    assert 'links' not in invalid and token.encode() not in requests[-1][2]
+    env['GITHUB_ACTIONS'] = 'TRUE'
     server.offline = False
     assert run('run', '--jobs=plain', '--require-reporting')[-1]['delivery'] == 'acknowledged'
+    assert 'ci' not in json.loads(requests[-1][2])
     server.shutdown()
 
 print('Blood secret and reporting checks passed')

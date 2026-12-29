@@ -84,6 +84,7 @@ priv fn summarize(scope: Scope, project: Project, root_id: str, code: u8, droppe
     event.insert("success", .Bool(code == 0))
     event.insert("exit_code", std.json.Value.from_u64(code.to_u64()))
     event.insert("run_id", .Str(scope.id.clone()))
+    event.insert("host", project.remote.host.clone())
     if !project.remote.source.is_null() { event.insert("source", project.remote.source.clone()) }
     if !scope.log_dir.is_empty() { event.insert("log_dir", .Str(scope.log_dir.clone())) }
     event.insert("started_at", .Str(scope.started_at.clone()))
@@ -108,11 +109,12 @@ priv fn summarize(scope: Scope, project: Project, root_id: str, code: u8, droppe
     Summary { workflow: scope.workflow.clone(), environment: project.profile.clone(), invocation: scope.invocation.clone(), interrupted, event }
 }
 
-priv fn execute(project: Project, workflow: str, path: str, json: bool, summary_only: bool, stream: bool, logs: LogOptions, worker: str) -> u8 needs { std.sys.Stdio, std.sys.Process, std.sys.Clock, std.sys.Signals, std.sys.Env, std.sys.Fs, std.sys.Random, std.os.Libc } fails { std.sys.IoError } {
+priv fn execute(mut project: Project, workflow: str, path: str, json: bool, summary_only: bool, stream: bool, logs: LogOptions, worker: str) -> u8 needs { std.sys.Stdio, std.sys.Process, std.sys.Clock, std.sys.Signals, std.sys.Env, std.sys.Fs, std.sys.Random, std.os.Libc } fails { std.sys.IoError } {
     let masks = Vec.new<str>()
+    let public_ci = Vec.new<str>()
     let forwarded: Option<RemoteCache> = .None
     let values = try {
-        if project.sprite_id.is_empty() { resolve_secrets(project.refs)? } else { agent_secrets(project, mut masks, mut forwarded)? }
+        if project.sprite_id.is_empty() { resolve_secrets(project.refs)? } else { agent_secrets(project, mut masks, mut public_ci, mut forwarded)? }
     } catch {
         Invalid { code, message } => return error(json, code, message, "")?,
     }
@@ -122,6 +124,13 @@ priv fn execute(project: Project, workflow: str, path: str, json: bool, summary_
         else { std.sys.Stdio.eprintln("Warning: secret shorter than 4 bytes will not be masked") }
     }
     if !project.remote.token.is_empty() { masks.push(project.remote.token.clone()) }
+    project.remote.host = run_host()
+    if project.remote.history { project.remote.ci = github_ci(masks) }
+    for value in public_ci { masks.push(value.clone()) }
+    if !project.remote.links.is_null() && (try check_link_secrets(project.remote.links, masks)).is_err() {
+        project.remote.links = .Null
+        std.sys.Stdio.eprintln("Warning: omitted sensitive history links")
+    }
     let cache = RemoteCache { origin: project.remote.origin.clone(), project: project.remote.project.clone(), token: "", scope: "", disabled: true }
     let live = Live { workflow: workflow.clone(), json, summary_only, stream, queue: std.bytes.Bytes.new(), values, masks, profile: project.profile.clone(), spool: project.remote.spool.clone(), cache, logs: logs.clone() }
     if !live.spool.is_empty() && (cache_dir(live.spool, true) ?? false) {
@@ -142,7 +151,7 @@ priv fn execute(project: Project, workflow: str, path: str, json: bool, summary_
         let fingerprints = Map.new<str, str>()
         for i in 0..record.summaries.len() {
             let .Some(plan) = project.plans.get_view(record.summaries[i].workflow) else { continue }
-            if (try save_history(mut record.summaries[i], plan, live.masks, mut fingerprints)) is .Err(err) {
+            if (try save_history(mut record.summaries[i], plan, live.masks, project.remote, mut fingerprints)) is .Err(err) {
                 std.sys.Stdio.eprintln("Warning: cannot save local history: ${std.text.escape_term_hazards(err.message)}")
             }
         }

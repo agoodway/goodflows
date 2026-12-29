@@ -15,6 +15,9 @@ priv struct StepResult {
 priv struct CommandCost {
     kind: str, wall_ms: u64,
     @std.Json(omit_empty) step: Option<str> = .None,
+    @std.Json(omit_empty) cpu_user_ms: Option<u64> = .None,
+    @std.Json(omit_empty) cpu_system_ms: Option<u64> = .None,
+    @std.Json(omit_empty) peak_rss_bytes: Option<u64> = .None,
 }
 
 @derive(std.Json)

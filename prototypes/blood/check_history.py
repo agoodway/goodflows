@@ -112,4 +112,21 @@ command='echo extra'
     run('run', '--history')
     assert run('history', '--fail-on-regression')['status'] == 'no_work'
 
+    config.write_text('''[settings]
+parallelism=2
+[[jobs]]
+name='busy'
+command="python3 -c 'import time; data=bytearray(24*1024*1024); sum(range(6000000)); time.sleep(.4)'"
+[[jobs]]
+name='idle'
+command='sleep .5'
+''')
+    measured = run('run', '--history')
+    busy, idle = [row['commands'][0] for row in measured['results']]
+    assert busy['cpu_user_ms'] > idle['cpu_user_ms'] and busy['cpu_system_ms'] >= 0
+    if Path('/proc/meminfo').exists():
+        host = measured['host']
+        assert 0 <= host['mem_available_bytes'] <= host['mem_total_bytes']
+        assert busy['peak_rss_bytes'] > 24 * 1024 * 1024 > idle['peak_rss_bytes']
+
 print('Local history, retention and regression checks passed')

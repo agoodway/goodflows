@@ -28,7 +28,7 @@ priv fn complete_args(args: Vec<str>) -> str needs { std.sys.Fs, std.sys.FsSys, 
         else if !word.starts_with("-") { workflow = word.clone() }
         else if !word.contains("=") && i < args.len() {
             match word {
-                "-c" | "-p" | "--config" | "--env" | "--jobs" | "--require-passed" | "--parallelism" | "--output" | "--timeout" | "--log-dir" | "--log-runs" | "--history-dir" | "--history-runs" | "--history-bytes" | "--regression-percent" | "--min-delta-ms" => {
+                "-c" | "-p" | "--config" | "--env" | "--jobs" | "--require-passed" | "--ticket" | "--thread-url" | "--parallelism" | "--output" | "--timeout" | "--log-dir" | "--log-runs" | "--history-dir" | "--history-runs" | "--history-bytes" | "--regression-percent" | "--min-delta-ms" => {
                     // Bash can split --flag=value into three words.
                     if args[i] == "=" { i += 1 }
                     if i < args.len() && (word == "--config" || word == "-c") { config = args[i].clone() }
@@ -93,7 +93,7 @@ priv fn completion_flags(command: str) -> str {
     match command {
         "init" => "$common --interactive --template --workflow --force",
         "migrate" => "--dry-run --json --help -h",
-        "run" => "$plan --failed --detach --dry-run --output --log-dir --sprite",
+        "run" => "$plan --failed --detach --dry-run --output --log-dir --sprite --ticket --thread-url",
         "sprite" => "$common --run --output --yes",
         "validate" => plan.clone(),
         "list" => "$plan --workflows",

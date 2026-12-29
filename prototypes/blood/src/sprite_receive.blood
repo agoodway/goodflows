@@ -152,14 +152,7 @@ priv fn submission_invocation(header: std.json.Value) fails { Invalid } {
         let value = if key == "commit" || key == "branch" { provenance.get(key) ?? .Null } else { request.get(key) ?? .Null }
         if !(value is .Null) && !(value is .Str(_)) { fail bad }
     }
-    let links = provenance.get("links") ?? .Null
-    if !(links is .Null) {
-        submission_fields(links, ["threads", "tickets"])?
-        for key in ["threads", "tickets"] {
-            let values = links.get(key) ?? continue
-            let _ = std.json.decode<Vec<str>>(std.json.encode(values)) ?? fail bad
-        }
-    }
+    if !(provenance.get("links") ?? .Null).is_null() { validate_links(provenance)? }
 }
 
 priv fn agent_header(digest: str) -> std.json.Value needs { std.sys.Stdio } fails { Invalid } {

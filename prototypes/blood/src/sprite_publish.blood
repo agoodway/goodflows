@@ -85,7 +85,10 @@ priv fn sprite_history_snapshot(doc: std.json.Value, event: std.json.Value, proj
     let bad = Invalid { message: "Sprite history does not match this invocation" }
     let workflow = field(event, "workflow")
     let plan = project.plans.get_view(workflow) ?? fail bad
-    submission_fields(doc, ["schema_version", "workflow", "environment", "source", "parent_run_id", "caller_job", "run_id", "started_at", "outcome", "duration_ms", "parallelism", "max_in_flight", "execution", "requirements", "host", "results", "graph_sha256", "graph", "requested_jobs"])?
+    submission_fields(doc, ["schema_version", "workflow", "environment", "source", "parent_run_id", "caller_job", "run_id", "started_at", "outcome", "duration_ms", "parallelism", "max_in_flight", "execution", "requirements", "host", "results", "graph_sha256", "graph", "requested_jobs", "links", "ci"])?
+    validate_links(doc)?
+    if !sprite_same(doc.get("links") ?? .Null, project.remote.links) { fail bad }
+    if doc.get_view("ci") is .Some(ci) { validate_ci(ci)? }
     if doc.get_view("requested_jobs") is .Some(requested) {
         if !rust || project.scope != "selected" || event.get_view("parent_run_id").is_some() { fail bad }
         let .List(names) = requested else { fail bad }

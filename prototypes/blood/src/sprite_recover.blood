@@ -45,6 +45,7 @@ priv fn sprite_recover_reports(path: str, layers: Layers, dir: str, mode: str) -
     let jobs = std.json.decode<Vec<str>>(std.json.encode(request.get("jobs") ?? fail bad)) ?? fail bad
     let selection = Selection { jobs, diagnostic: (flags.get("diagnostic") ?? .Null).as_bool() ?? false }
     let plan = project(layers, mode, dir, workflow, 0, .None, profile, selection, HistoryOptions {}, false)?
+    plan.remote.links = (header.get("provenance") ?? .Null).get("links") ?? .Null
     if plan.remote.spool.is_empty() || plan.remote.spool.starts_with("$base/") { fail bad }
     for index in sprite_report_tree(root, workflow, plan, stream)? {
         let event = if index == stream.children.len() { stream.summary } else { stream.children[index] }

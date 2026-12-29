@@ -88,6 +88,14 @@ priv fn load_layers(full: str, mode: str, completion: bool = false, provenance: 
         }
     }
     if root.get_table("settings") is .Some(settings) && settings.get_str("sprite_prefix") is .Some(prefix) { sprite_check_prefix(prefix)? }
+    if root.get_table("settings") is .Some(settings) {
+        let seen = Set.new<str>()
+        for prefix in string_list(settings, "ticket_prefixes")? {
+            let bad = Invalid { message: "settings.ticket_prefixes must contain unique 1-16 character ASCII alphanumeric prefixes starting with a letter" }
+            if prefix.is_empty() || prefix.len() > 16 || std.text.is_ascii_digit(prefix.byte(0)) || !seen.insert(std.text.ascii_lower_str(prefix)) { fail bad }
+            for i in 0..prefix.len() { if !std.text.is_ascii_alnum(prefix.byte(i)) { fail bad } }
+        }
+    }
     if root.get_table("sprite") is .Some(options) {
         for key in ["setup", "resume"] {
             if options.get_str(key) is .Some(hook) && (hook.trim().is_empty() || hook.contains("\0")) { fail Invalid { message: "invalid sprite.$key" } }
@@ -127,6 +135,7 @@ priv fn check_layer(table: toml.Value, kind: str, prefix: str) fails { Invalid }
         let expected = match (kind, key) {
             ("root", "workflows" | "environments" | "reporting" | "sprite") => key.clone(),
             ("settings", "sprite_prefix") if prefix == "settings." => "string",
+            ("settings", "ticket_prefixes") if prefix == "settings." => "list",
             ("sprite", "setup" | "resume") => "string",
             ("sprite", "pass_env") => "list",
             ("environments", _) => "profile",

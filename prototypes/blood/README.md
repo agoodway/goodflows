@@ -409,8 +409,11 @@ when possible. Blood cannot tell whether other processes slowed it down.
 The report shows current wall time, baseline median and p95, and the change
 from the median. A workflow, job or partition must slow down by at least
 both 20% and 100 ms by default. Queue time and time waiting on dependencies
-help explain delays but never trigger the gate on their own. Blood records
-shell command and condition wall times. It does not measure CPU or peak memory.
+help explain delays but never trigger the gate on their own. The JSON summary
+and history records include wall time and user and system CPU milliseconds
+for each shell command and condition. On Linux, Blood records total and
+available host memory before scheduling and samples each command's process
+group for peak resident bytes. Short commands can finish between samples.
 
 `--fail-on-regression` returns 1 for a regression. Without it, findings are
 advisory. Fewer than three comparable passes or a latest run that failed,
@@ -430,6 +433,15 @@ profiles. Override them with `--history-runs` and `--history-bytes`. Blood
 always keeps the newest record and leaves Rust files alone. A write failure
 prints a warning without changing the run outcome.
 
+To link a run to its work, use `goodflows run ci --history --ticket GF-42
+--thread-url https://example.org/threads/42`. Both flags repeat. Blood takes
+up to 32 unique tickets and 32 HTTPS thread URLs, starting with the flags,
+then `GOODFLOWS_TICKETS` and `GOODFLOWS_THREAD_URLS`, the current Amp thread
+and Git commit messages. Set `ticket_prefixes = ["GF"]` in `[settings]`
+to find ticket numbers in commit subjects, the branch and `GITHUB_HEAD_REF`.
+Called workflows and Sprite workers use the same links. The flags alone
+do not enable recording.
+
 ## Send timings and history
 
 Set `[reporting] project = "my-project"` or use `project_env` to name a
@@ -441,7 +453,11 @@ Blood uses `/usr/bin/curl` directly, without redirects or proxies. Use curl
 Jobs with `reports = ["test-timings"]` get a `GOODFLOWS_RUN_ID` and a
 `GOODFLOWS_REPORT_DIR` for `test-timings/1` JSONL files. `history = true`
 in `[reporting]` also sends each invocation's graph, commands and results.
-History excludes output objects, logs and environment values. Blood checks
+With `GITHUB_ACTIONS=true`, uploads include valid GitHub event, run, attempt,
+pull request and runner fields and a run URL when available. Local history
+omits this CI metadata. Sprite workers see only the GitHub variables you
+forward through `sprite.pass_env`. History excludes output objects, logs
+and the job environment. Blood checks
 timing fields and IDs but leaves detailed record types and event pairing to
 the server. Local runs send null Git metadata. Sprite runs use the snapshot's
 commit, branch and dirty flag when Git can resolve `HEAD`. Remote parent graph hashes use the
@@ -824,9 +840,7 @@ already acknowledged there. Use the child run ID for a called workflow.
 Blood implements all 21 top-level commands in Rust's `--help`, excluding
 generated help. This counts command names, not full compatibility.
 
-For existing commands, the next gaps are `run --ticket` and `--thread-url`
-for history links and command-specific help.
-Blood lacks zstd and multipart cache transfers, CPU and peak memory metrics,
+Blood lacks command-specific help for some commands, zstd and multipart cache transfers,
 and cross-branch inheritance of change sync records. Offline validation can
 stop after the first error. Blood also has commands Rust lacks, including
 `migrate`, `completions`, `timings` and `logs`, plus `run --dry-run`.

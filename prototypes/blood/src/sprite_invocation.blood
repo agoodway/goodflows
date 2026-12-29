@@ -1,6 +1,6 @@
 namespace goodflows
 
-priv fn agent_secrets(project: Project, mut masks: Vec<str>, mut cache: Option<RemoteCache>) -> Map<str, str> needs { std.sys.Stdio } fails { Invalid } {
+priv fn agent_secrets(project: Project, mut masks: Vec<str>, mut public_ci: Vec<str>, mut cache: Option<RemoteCache>) -> Map<str, str> needs { std.sys.Stdio } fails { Invalid } {
     let bad = Invalid { code: "secret_unavailable", message: "missing or invalid secret forwarded by the Sprite controller" }
     let key = "GOODFLOWS_SPRITE_SECRETS"
     let raw = "{}"
@@ -26,7 +26,11 @@ priv fn agent_secrets(project: Project, mut masks: Vec<str>, mut cache: Option<R
             for name in env.keys_view() {
                 if name == key || name == "GOODFLOWS_SPRITE_CACHE" { continue }
                 let value = env.get(name) ?? ""
-                if value.len() >= 4 { masks.push(move value) }
+                if value.len() < 4 { continue }
+                match name {
+                    "GITHUB_ACTIONS" | "GITHUB_EVENT_NAME" | "GITHUB_RUN_ID" | "GITHUB_RUN_ATTEMPT" | "GITHUB_REF" | "RUNNER_NAME" | "GITHUB_SERVER_URL" | "GITHUB_REPOSITORY" => public_ci.push(move value),
+                    _ => masks.push(move value),
+                }
             }
         }
     }
@@ -109,7 +113,8 @@ priv fn agent_workflow(run: str) -> u8 needs { std.sys.Stdio, std.sys.Process, s
     let fast = (request.get("fail_fast") ?? .Null).as_bool()
     let plan = project(layers, flags.config_mode, "$run/source", workflow, limit, fast, profile, selection, history, true, field(header, "run_id"))?
     plan.remote.source = sprite_source(header)
+    plan.remote.links = (header.get("provenance") ?? .Null).get("links") ?? .Null
     if !plan.remote.spool.is_empty() { plan.remote.spool = "$run/results/reports" }
     if flags.selected && plan.scope == "full" { plan.scope = "selected" }
-    execute(plan, workflow, "", true, false, true, logs, "")?
+    execute(mut plan, workflow, "", true, false, true, logs, "")?
 }

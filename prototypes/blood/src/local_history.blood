@@ -70,7 +70,7 @@ priv fn prune_history(options: HistoryOptions, older: Vec<HistoryFile>, size: u6
     }
 }
 
-priv fn save_history(mut summary: Summary, plan: Plan, masks: Vec<str>, mut fingerprints: Map<str, str>) needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.os.Libc } fails { Invalid } {
+priv fn save_history(mut summary: Summary, plan: Plan, masks: Vec<str>, remote: Reporting, mut fingerprints: Map<str, str>) needs { std.sys.Fs, std.sys.Stdio, std.os.Libc } fails { Invalid } {
     let options = plan.history
     let id = (summary.event.get("run_id") ?? .Null).as_str() ?? ""
     // Summaries arrive child first, even when only the parent keeps history.
@@ -98,7 +98,7 @@ priv fn save_history(mut summary: Summary, plan: Plan, masks: Vec<str>, mut fing
     let fingerprint = std.enc.hex_32(std.crypto.sha256(bytes.view_of()))
     fingerprints.insert(id.clone(), fingerprint.clone())
     if options.enabled != .Some(true) { return }
-    let body = history_body(summary, plan, masks, fingerprint)?
+    let body = history_body(summary, plan, masks, remote, fingerprint)?
     let _ = cache_dir(options.dir, true)?
     let path = std.path.join(options.dir, "blood-$id.json")
     let older = try history_files(options.dir)

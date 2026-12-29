@@ -132,7 +132,8 @@ priv fn sprite_run(full: str, root: toml.Value, plan: Project, workflow: str, id
     let dir = "${std.sys.temp_dir()}/goodflows-sprite-$id"
     std.sys.Fs.create_dir_mode(dir, 448)?
     defer { let _ = try std.sys.Fs.remove_tree(dir) }
-    let (snapshot, git_root) = sprite_snapshot(full, root, sensitive, dir, plan.mode == "base_only")?
+    check_link_secrets(plan.remote.links, sensitive)?
+    let (snapshot, git_root) = sprite_snapshot(full, root, sensitive, dir, plan.mode == "base_only", plan.remote.links)?
     let config = root.clone()
     if !plan.remote.project_key.is_empty() && !plan.remote.project.is_empty() {
         let override = toml.parse("[reporting]\nproject = ${config_string(plan.remote.project)}") ?? fail Invalid { message: "invalid project" }
