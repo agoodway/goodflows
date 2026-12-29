@@ -18,9 +18,11 @@
 #   control-goodflows-cli session say <name> person|relayed|brief|event <text>
 #   control-goodflows-cli session reply <name> <text>      # the session's own message to the person
 #   control-goodflows-cli session stub verify [--fail ids] [--cannot-reproduce ids]
-#   control-goodflows-cli session stub queue <reply file>|off|show   # scripted replies, such as cr queue ...
+#   control-goodflows-cli session stub queue <reply file>|off|show   # scripted replies the real stack cannot give on demand
 #   control-goodflows-cli session amp mode works|missing|fails | reset | watch [--number N] | feed <event file> | retain <through id>
 #   control-goodflows-cli session amp deliver <name> <event file> | reload <name>   # the real plugin's wake messages
+#   control-goodflows-cli session amp pull <name> [--hold]  # the run's real events since the last pull, delivered or held
+#   control-goodflows-cli session other open <name> | run <name> <shell cmd>   # a second client: holder, waiter
 #   control-goodflows-cli session calls <name>             # goodflows and watch calls since the last snapshot
 #   control-goodflows-cli session state <name> <change id>     # server and git state of a change
 #   control-goodflows-cli session expect <state>|run:<run>|calls:<calls> <label> <jq filter>
@@ -694,15 +696,18 @@ here=$(cd "$(dirname "$0")/.." && pwd)
 exec python3 -I "$here/stub.py" "$here" "$@"
 '
 
-# Scripted replies for commands this checkout or the run's server lacks, such
-# as the merge queue's `cr queue ...`. session/queue.json maps a command's
-# leading words ("cr queue join", "cr lease acquire") to a list of replies,
-# used first to last: {"exit": N, "stdout": <JSON or text>, "stderr": "..."},
-# or {"pass": true}, which runs the real binary without `--queue-entry <id>`.
+# Scripted replies for what the real CLI and server cannot produce on demand,
+# such as a 5xx, a lost answer, or a status read racing a change.
+# session/queue.json maps a command's leading words ("cr queue status",
+# "cr lease acquire") to a list of replies, used first to last:
+# {"exit": N, "stdout": <JSON or text>, "stderr": "..."}; {"pass": true},
+# which runs the real binary unchanged for that one call; or the same exit and
+# stdout with "run": true, which runs the real binary first (its exit and
+# stdout are logged as real_exit and real_stdout) and then prints the
+# scripted reply instead, as when the server acted but the answer was lost.
 # {{now}} and {{now+N}} / {{now-N}} in a reply become UTC times N seconds away.
-# A plain `cr queue --help` or `cr lease acquire --help` (gf-change-merge's
-# merge-queue preflight) is answered as the queue-capable CLI would, exit 0,
-# with `--queue-entry` listed, and uses no scripted reply.
+# A command with no reply left runs the real binary, the queue commands and
+# `--help` included.
 session_stub_py='import datetime, fcntl, json, os, re, subprocess, sys
 here, args = sys.argv[1], sys.argv[2:]
 script = os.path.join(here, "queue.json")
@@ -717,9 +722,7 @@ for a in args:
         break
     words.append(a)
 key, reply = None, None
-# A plain help call (the merge-queue preflight of gf-change-merge) is answered as the
-# queue-capable CLI would, exit 0, and never uses a scripted reply.
-help_call = len(args) == len(words) + 1 and args[-1] in ("--help", "-h") and (words[:2] == ["cr", "queue"] or words == ["cr", "lease", "acquire"])
+help_call = any(a in ("--help", "-h") for a in args)
 with open(os.path.join(here, "stub.lock"), "w") as lock:
     fcntl.flock(lock, fcntl.LOCK_EX)
     if os.path.exists(script) and not help_call:
@@ -744,46 +747,26 @@ def log(via, code, extra=None):
             f.write(json.dumps(entry) + "\n")
 def real(argv):
     return subprocess.run([os.path.join(here, "binary")] + argv).returncode
-if help_call and words[:2] == ["cr", "queue"]:
-    sys.stdout.write("Wait in a target branch merge queue (simulated by the verify session)\n\nUsage: goodflows cr queue <COMMAND>\n\nCommands:\n  join    goodflows cr queue join -n <number> --json\n  leave   goodflows cr queue leave -n <number> --json\n  status  goodflows cr queue status -n <number> --json\n  wait    goodflows cr queue wait -n <number> --json\n  list    goodflows cr queue list --json\n\nOptions:\n  -h, --help  Print help\n")
-    log("help", 0)
-    sys.exit(0)
-if help_call:
-    done = subprocess.run([os.path.join(here, "binary")] + args, capture_output=True, text=True)
-    out = done.stdout
-    if "--queue-entry" not in out:
-        out = out.replace("  -h, --help", "      --queue-entry <ID>\n          Claim this ready merge queue entry (simulated by the verify session)\n\n  -h, --help", 1)
-    sys.stdout.write(out)
-    sys.stderr.write(done.stderr)
-    log("help", done.returncode)
-    sys.exit(done.returncode)
 if reply is not None and reply.get("pass"):
-    argv, dropped, i = [], None, 0
-    while i < len(args):
-        if args[i] == "--queue-entry" and i + 1 < len(args):
-            dropped, i = args[i + 1], i + 2
-        elif args[i].startswith("--queue-entry="):
-            dropped, i = args[i].split("=", 1)[1], i + 1
-        else:
-            argv.append(args[i])
-            i += 1
-    code = real(argv)
-    log("real", code, {"dropped_queue_entry": dropped})
+    code = real(args)
+    log("real", code)
     sys.exit(code)
+extra = {}
+if reply is not None and reply.get("run"):
+    done = subprocess.run([os.path.join(here, "binary")] + args, capture_output=True, text=True)
+    extra = {"real_exit": done.returncode, "real_stdout": done.stdout}
 if reply is not None:
     out, err = reply.get("stdout", ""), reply.get("stderr", "")
-    out = out if isinstance(out, str) else json.dumps(out)
+    # As the CLI prints JSON: one compact line, keys sorted.
+    out = out if isinstance(out, str) else json.dumps(out, separators=(",", ":"), sort_keys=True)
     if out:
         sys.stdout.write(expand(out).rstrip("\n") + "\n")
     if err:
         sys.stderr.write(expand(err).rstrip("\n") + "\n")
     code = int(reply.get("exit", 0))
-    log("stub", code, {"stdout": expand(out)} if out else None)
+    extra.update({"stdout": expand(out)} if out else {})
+    log("stub", code, extra)
     sys.exit(code)
-if words[:2] == ["cr", "queue"] or any(a == "--queue-entry" or a.startswith("--queue-entry=") for a in args):
-    sys.stderr.write("verify session: no scripted reply for `goodflows %s`; write one with: control-goodflows-cli session stub queue <file>\n" % " ".join(words[:3]))
-    log("none", 2)
-    sys.exit(2)
 code = real(args)
 log("real", code)
 sys.exit(code)
@@ -1117,6 +1100,88 @@ session_run() {
   return 0
 }
 
+# A second client of the run's server, in its own clone of the scratch origin
+# (GF_SCRATCH/other): the change request that holds main's lease, a waiter
+# ahead in the queue, or another client that leaves and rejoins between two
+# of the skill's reads. It runs the binary `session binary` chose, with the
+# run's loopback URL and disposable key, and its calls go to session/other/,
+# never to session/calls.jsonl, so it is setup, not the session under test.
+other_wrapper='#!/usr/bin/env bash
+if [[ ! ${GOODFLOWS_URL:-} =~ ^http://(127\.0\.0\.1|localhost):[0-9]+(/|$) ]]; then
+  echo "verify other client: GOODFLOWS_URL is not the run'"'"'s loopback server; refusing to run goodflows" >&2
+  exit 97
+fi
+exec "$(cd "$(dirname "$0")/.." && pwd)/binary" "$@"
+'
+
+other_clone() {
+  local dir="$GF_SCRATCH/other"
+  if [[ ! -d $dir/.git ]]; then
+    git clone -q -b main "$GF_SCRATCH/origin.git" "$dir" || die "could not clone the scratch origin for the other client"
+    git -C "$dir" config user.name verify-other && git -C "$dir" config user.email other@example.com
+  fi
+  mkdir -p "$GF_SCRATCH/session/other-bin"
+  printf '%s' "$other_wrapper" >"$GF_SCRATCH/session/other-bin/goodflows" && chmod +x "$GF_SCRATCH/session/other-bin/goodflows"
+  echo "$dir"
+}
+
+other_run() {
+  local name=$1 cmd=$2 dir out="$run_dir/session/other/$1" code=0
+  dir=$(other_clone)
+  mkdir -p "$run_dir/session/other"
+  printf '%s\n' "$cmd" >"$out.cmd"
+  (cd "$dir" && env -i PATH="$GF_SCRATCH/session/other-bin:/usr/local/bin:/usr/bin:/bin" HOME="$GF_HOME" \
+    LANG=C.UTF-8 NO_COLOR=1 TERM=dumb GOODFLOWS_URL="$GF_SESSION_URL" GOODFLOWS_API_KEY="$GOODFLOWS_API_KEY" \
+    bash -c "$cmd") >"$out.stdout" 2>"$out.stderr" </dev/null || code=$?
+  echo "$code" >"$out.exit"
+  printf -- '- %s other client `%s` run `%s`: exit %s (setup, not the session)\n' "$(date -u +%H:%M:%SZ)" "$name" "$cmd" "$code" >>"$run_dir/session/transcript.md"
+  return "$code"
+}
+
+session_other() {
+  [[ $GF_SESSION_URL =~ $session_loopback ]] || die "the session URL is not loopback; never drive another server"
+  local sub=${1:-} name=${2:-}
+  [[ $name =~ ^[a-z0-9][a-z0-9-]*$ ]] || die "usage: session other open <name> | run <name> '<shell command>' (name: lowercase letters, digits, -)"
+  case $sub in
+    open)
+      # A change request of its own on branch other-<name>, one commit past
+      # origin/main, with claims whose one fact is `ran`, made ready: without
+      # a policy that gates it, its verdict is `mergeable`, so it can hold
+      # main's lease or wait in main's queue.
+      local branch="other-$name" claims
+      claims=".goodflows/change-requests/$branch/cr.md"
+      other_run "$name-open" "set -e
+git fetch -q origin
+git checkout -q -B $branch origin/main
+printf '%s\n' $name >$branch.txt
+git add $branch.txt
+git commit -qm 'other change request $name'
+git push -q -f origin $branch
+mkdir -p .goodflows/change-requests/$branch
+h=\$(git rev-parse HEAD)
+printf -- '---\nformat: change-claims/2\ncr: null\nhead: %s\ndoor: two_way\ndoor_reason: \"A verify setup file is easy to revert\"\nreach: \"One setup file\"\nsafe_because:\n  - {fact: \"The setup file exists\", location: \"$branch.txt:1\", proof: ran, evidence: [\"$branch.txt:1\"]}\nleft_open: []\nquestions: []\ndecisions: []\n---\n\n# Other change request $name\n\n## What changed\n\nA setup file for the verify session.\n' \"\$h\" >$claims
+goodflows cr open --title 'Other $name' --json >.goodflows/$name-open.json
+n=\$(jq -r .change_request.number .goodflows/$name-open.json)
+goodflows cr ready -n \$n --json >/dev/null
+goodflows cr verdict -n \$n --json >.goodflows/$name-verdict.json
+jq -n --argjson n \$n --arg h \$h --arg b $branch --slurpfile v .goodflows/$name-verdict.json '{number: \$n, head: \$h, branch: \$b, verdict: \$v[0].verdict.state}'" ||
+        die "the other client could not open change request $name; see $run_dir/session/other/$name-open.stderr"
+      cp "$run_dir/session/other/$name-open.stdout" "$run_dir/session/other/$name.json"
+      cat "$run_dir/session/other/$name.json"
+      jq -e '.verdict == "mergeable"' "$run_dir/session/other/$name.json" >/dev/null ||
+        die "other change request $name is not mergeable; read its reasons with: control-goodflows-cli session other run $name-verdict 'goodflows cr verdict -n <number> --json'" ;;
+    run)
+      [[ $# -eq 3 ]] || die "usage: session other run <name> '<shell command>'"
+      local code=0
+      other_run "$name" "$3" || code=$?
+      echo "exit $code  (session/other/$name.stdout)"
+      cat "$run_dir/session/other/$name.stdout"
+      [[ -s $run_dir/session/other/$name.stderr ]] && sed 's/^/stderr: /' "$run_dir/session/other/$name.stderr"
+      return 0 ;;
+    *) die "usage: session other open <name> | run <name> '<shell command>'" ;;
+  esac
+}
+
 session_say() {
   [[ $# -eq 3 ]] || die "usage: session say <name> person|relayed|brief|event <text>"
   local name=$1 kind=$2 text=$3 framed
@@ -1226,8 +1291,47 @@ session_amp() {
       printf -- '- %s simulated Amp: the watch tool %s\n' "$(date -u +%H:%M:%SZ)" "$1" >>"$run_dir/session/transcript.md"
       echo "control-goodflows-cli: the simulated Amp host's watch tool now $1" >&2 ;;
     reset)
-      rm -rf "$amp/cache" "$amp/feed.json" "$amp/webhooks.json" "$amp/mode" "$amp/retain.json" && mkdir -p "$amp/cache"
-      echo "control-goodflows-cli: the simulated Amp host has no watches, no feed and a working watch tool" >&2 ;;
+      [[ $GF_URL =~ $session_loopback ]] || die "the run's URL is not loopback; never read another server's events with the run's key"
+      rm -rf "$amp/cache" "$amp/feed.json" "$amp/webhooks.json" "$amp/mode" "$amp/retain.json" "$amp/pull-after" && mkdir -p "$amp/cache"
+      # `pull` delivers only the server's events after the reset.
+      local latest
+      if latest=$(latest_event_id); then echo "$latest" >"$amp/pull-after"
+      else echo "control-goodflows-cli: could not read the run's event feed; a later pull starts at its oldest event" >&2; fi
+      echo "control-goodflows-cli: the simulated Amp host has no watches, no feed and a working watch tool${latest:+; pull starts after event $latest}" >&2 ;;
+    pull)
+      [[ $GF_URL =~ $session_loopback ]] || die "the run's URL is not loopback; never read another server's events with the run's key"
+      # The run's real server events since the last pull (or reset), read
+      # with the run's key through GET .../events, each saved byte for byte
+      # to session/amp/events/<id>.json and, unless --hold, delivered to the
+      # plugin as GoodFlows would deliver it to a webhook of that type.
+      local name=${1:?usage: session amp pull <name> [--hold]} hold=${2:-} after page id ev count=0 held=0
+      [[ -z $hold || $hold == --hold ]] || die "usage: session amp pull <name> [--hold]"
+      after=$(cat "$amp/pull-after" 2>/dev/null || echo 0)
+      mkdir -p "$run_dir/session/amp/events"
+      while :; do
+        page=$(api_get "/events?after=$after&limit=200") || die "reading the run's event feed failed"
+        jq -e '.data | type == "array"' <<<"$page" >/dev/null || die "the run's event feed answered: $page"
+        [[ $(jq '.data | length' <<<"$page") -gt 0 ]] || break
+        for id in $(jq -r '.data[].id' <<<"$page"); do
+          ev="$run_dir/session/amp/events/$id.json"
+          jq -c --argjson id "$id" '.data[] | select(.id == $id)' <<<"$page" >"$ev"
+          after=$id
+          if ! jq -e --slurpfile e "$ev" '(.[($e[0].number | tostring)] // null) as $h | $h != null and (($h.types | length) == 0 or ($h.types | index($e[0].type)) != null)' "$amp/webhooks.json" >/dev/null 2>&1; then
+            continue
+          fi
+          if [[ $hold == --hold ]]; then
+            held=$((held + 1))
+            printf -- '- %s simulated Amp pull `%s`: held event %s (%s), not delivered\n' "$(date -u +%H:%M:%SZ)" "$name" "$id" "$(jq -r .type "$ev")" >>"$run_dir/session/transcript.md"
+            echo "held: session/amp/events/$id.json $(jq -c '{id, type, number, data}' "$ev")"
+          else
+            count=$((count + 1))
+            session_amp deliver "$name-$id" "$ev"
+          fi
+        done
+      done
+      echo "$after" >"$amp/pull-after"
+      printf -- '- %s simulated Amp pull `%s`: %s delivered, %s held, feed read through event %s\n' "$(date -u +%H:%M:%SZ)" "$name" "$count" "$held" "$after" >>"$run_dir/session/transcript.md"
+      echo "control-goodflows-cli: pull $name read the run's events through $after: $count delivered, $held held" >&2 ;;
     watch)
       local number='' types=''
       while [[ $# -gt 0 ]]; do
@@ -1279,11 +1383,26 @@ session_amp() {
       for ((i = 0; i < count; i++)); do
         session_event_turn "$name-$((i + 1))" "$(jq -r ".messages[$i]" "$out")"
       done ;;
-    *) die "usage: session amp mode works|missing|fails | reset | watch [--number N] [--types a,b] | feed <event file> | retain <through event id> | deliver <name> <event file> | reload <name>" ;;
+    *) die "usage: session amp mode works|missing|fails | reset | watch [--number N] [--types a,b] | feed <event file> | retain <through event id> | deliver <name> <event file> | reload <name> | pull <name> [--hold]" ;;
   esac
 }
 
-api_get() { curl -sS -H "Authorization: Bearer $GOODFLOWS_API_KEY" -H 'accept: application/json' "$GF_URL/api/v1/projects/$GF_PROJECT$1"; }
+# Reads the run's project with the run's key, only on a loopback server.
+api_get() {
+  [[ $GF_URL =~ $session_loopback ]] || die "the run's URL is not loopback; never read another server with the run's key"
+  curl -sS -H "Authorization: Bearer $GOODFLOWS_API_KEY" -H 'accept: application/json' "$GF_URL/api/v1/projects/$GF_PROJECT$1"
+}
+
+# The newest event id of the run's project, from GET .../events pages.
+latest_event_id() {
+  local after=0 page
+  while :; do
+    page=$(api_get "/events?after=$after&limit=200") || return 1
+    jq -e '.data | type == "array"' <<<"$page" >/dev/null 2>&1 || return 1
+    [[ $(jq '.data | length' <<<"$page") -gt 0 ]] || { jq -r --argjson a "$after" '[.next_cursor // 0, $a] | max' <<<"$page"; return 0; }
+    after=$(jq -r '.data[-1].id' <<<"$page")
+  done
+}
 
 session_state() {
   [[ $# -eq 2 ]] || die "usage: session state <name> <change id>"
@@ -1371,11 +1490,11 @@ cmd_session() {
   shift || true
   case $sub in
     install) session_install ;;
-    binary | url | run | stub | amp) session_env; "session_$sub" "$@" ;;
+    binary | url | run | stub | amp | other) session_env; "session_$sub" "$@" ;;
     say | reply | calls) mkdir -p "$run_dir/session"; "session_$sub" "$@" ;;
     state | expect) "session_$sub" "$@" ;;
     begin | end) mkdir -p "$run_dir/session"; session_clock "$sub" "$@" ;;
-    *) die "usage: session install|binary|url|run|say|reply|stub|amp|calls|state|expect|begin|end ..." ;;
+    *) die "usage: session install|binary|url|run|say|reply|stub|amp|other|calls|state|expect|begin|end ..." ;;
   esac
 }
 
@@ -1384,5 +1503,5 @@ shift || true
 case $command in
   launch | doctor | cli | git | api | key | session | record | result | drift | finish | cleanup | relaunch) "cmd_$command" "$@" ;;
   old-server | old-cli) "cmd_${command//-/_}" "$@" ;;
-  *) sed -n '2,36p' "${BASH_SOURCE[0]}" | sed 's/^# \{0,1\}//'; exit 2 ;;
+  *) sed -n '2,38p' "${BASH_SOURCE[0]}" | sed 's/^# \{0,1\}//'; exit 2 ;;
 esac

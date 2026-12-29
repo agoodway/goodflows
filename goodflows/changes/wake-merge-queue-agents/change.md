@@ -135,6 +135,30 @@ decisions:
     by: agent
     why: "Found while building: the person's repeat request is the newest authorization, given in the session they chose, so that session must be the one that can claim, and the old one must not claim the same turn."
     rejected: [keep the session that first wrote the attempt as owner]
+  - id: D21
+    question: What does a `cr queue status` read that finds no entry tell gf-change-merge?
+    answer: "Status exits 0 with data null and never prints a queue code; those codes come only from cr queue wait. Null with a claim in flight (claimed set, a lease held, or a push or merge record for the attempt) is the consumed turn, except for a claim D24 calls unknown, so a late or repeated wake is a duplicate that reports no removal. Null with no claim in flight is a confirmed removal, with the reason of a matching removal wake or wait, else none guessed."
+    by: agent
+    why: "Found while building: the CLI at add-merge-queue-cli answers status with data null for an entry that is gone, expired or claimed, and a successful claim records no removal, so reading null as a removal after a claim would end an attempt that holds the lease or has merged."
+    rejected: [treat every null status as a removal, wait for status to fail with a queue code]
+  - id: D22
+    question: How does gf-change-merge tell slot_taken, stale_queue_entry and the other acquire refusals from a lost answer?
+    answer: "By the JSON error's message, since the CLI reports every server conflict of cr lease acquire with code runtime. slot_taken is either the message that another lease holds the merge slot of the target branch or the message that the slot is not available (kept for a queue turn), and both join. A message that carries the server's answer is a refusal; only a timeout, an unreachable server or a 5xx is no answer. The CLI's own prefix is read before any fragment: the command's failed: timed out, failed: could not reach the server, or a message starting with its failed: server error (HTTP 5, is no answer whatever the appended server body holds. An outcome after the request may have reached the server that is not a server answer naming a refusal (the response is not JSON, the response exceeds 16 MiB, interrupted, or any other message naming no refusal) is an unknown outcome handled as no answer: the one retry, then status, release of any returned lease id, and a report of a lease that may hold the target until its TTL ends."
+    by: agent
+    why: "Found while building: the add-merge-queue-cli contract gives slot_taken two messages without the token and stale_queue_entry only inside the message, so a rule keyed on code would never join and could take the no-answer retry path and acquire twice. The CLI can also fail after the server took the lease (a 2xx that is not JSON, an oversize response, an interrupt), and reading those as refusals would end the attempt without telling the person a lease may hold the target."
+    rejected: [match the error code]
+  - id: D23
+    question: What does gf-change-merge do when the server refuses its join?
+    answer: "It ends the attempt, quotes the message (not_open, stale_head, target_changed, not_mergeable or already_leased), says who acts next, and never retries or joins again; nothing is queued, so there is nothing to leave. already_leased on this attempt's own lease never goes on under it: the attempt releases that lease again (ignoring lease_not_active) and joins once more, and a second already_leased ends the attempt, reporting the lease. already_leased on any other lease stops."
+    by: agent
+    why: "Found while building: cr queue join can refuse with those codes, and without a rule the attempt would stay open on an entry that does not exist. An own lease at the join means a restart's cleanup release did not land, and going on under it would merge ahead of the waiters on the old lease and base, against D6."
+    rejected: [retry the join, keep the attempt open, go on from the heartbeat loop under the own lease]
+  - id: D24
+    question: What does a wake do when the attempt records a claim but this thread holds no lease and has neither pushed nor recorded the merge?
+    answer: The claim's outcome is unknown. It acquires nothing, ends the attempt and reports that the outcome is unknown, what status shows, that a lease the claim may have taken holds the target until its TTL ends, and that the person's new merge request starts a new attempt.
+    by: agent
+    why: "Found while building: a session that ends between writing claimed and the acquire's answer leaves claimed set with no lease, and reading every later wake as a duplicate of that claim would leave the person never told where the merge stands (G2)."
+    rejected: [ignore every later wake as a duplicate]
 left_to_builder:
   - Provide isolated verification support for scripted queue replies, deadlines and simulated Amp delivery and reload, recording commands, thread messages, queue state and disposable Git refs without real credentials.
   - How to retain the authorized attempt and restart count across turns without treating event data as authorization.

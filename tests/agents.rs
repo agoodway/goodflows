@@ -1157,7 +1157,9 @@ fn installed_gf_change_merge_joins_the_queue_only_on_slot_taken_and_sleeps() {
     let lease = step(&merge, "## 3. Take the lease\n");
     let file = "gf-change-merge, step 3";
     let order = [
-        "- `slot_taken`: another change request holds the slot. Join the target's merge queue",
+        "- `slot_taken`, in either of two messages, neither of which holds the word `slot_taken`: `another lease holds the merge slot of the target branch`",
+        "or `the merge slot of the target branch is not available` (no holder: the free slot is kept for a merge queue turn",
+        "Join the target's merge queue on either",
         "first check that this goodflows has the merge queue: `goodflows cr queue --help` succeeds and `goodflows cr lease acquire --help` lists `--queue-entry`. When either fails, the installed goodflows is older than the merge queue: end the attempt and stop before watching or joining, quote the failed check, and say to upgrade goodflows and then ask to merge again.",
         "1. Call the goodflows Amp plugin's `goodflows_watch_change_request` tool yourself, never a subagent, with `<number>` and no `types`, so it watches its default types",
         "2. `goodflows cr queue join -n <number> --json`.",
@@ -1173,13 +1175,27 @@ fn installed_gf_change_merge_joins_the_queue_only_on_slot_taken_and_sleeps() {
         lease,
         &[
             "It is the only acquire result that joins; never wait for the holder's expiry and acquire again.",
+            "The CLI reports every server conflict of `cr lease acquire` with `code` `runtime` and exit 1, so tell them apart by the JSON error's `message`, never by `code`",
+            "- `not_mergeable` (`is not mergeable (verdict`), `stale_head` (`is not the reported head of change request`), `not_open` (`is not open; it must be ready first`): the state changed since step 2.",
+            "A join the server refuses exits 1 with `code` `runtime` and queues nothing; its message names why: `(not_open)`, `(stale_head)`, `(target_changed)`, `(not_mergeable, verdict …)` or `(already_leased)`. Then, except for `already_leased` on this attempt's own lease as below, end the attempt, quote the message, and stop: there is no entry to leave, and never retry the join or join again by itself.",
+            "When that lease is this attempt's own, the `.lease.id` this run's acquire returned, a restart's cleanup release did not land, since only a restart's rejoin can follow this attempt's lease. Never go on under it: that would merge ahead of the waiters on the old lease and base. Stop its heartbeat loop if it is still alive, release it again with `goodflows cr lease release <lease id>`, ignoring `lease_not_active`, and run this join once more. When that join also answers `already_leased`, end the attempt and stop, reporting the lease id",
+            "When the lease is not this attempt's own, stop, saying another session or run holds it",
+            "its `.data` is one array of entries across every target branch, each with `target_branch` and a `position` counted from 1 within its branch",
             "Watch before joining, so a promotion during the join still wakes this thread.",
             "report the change request number, the target branch and the entry's current position among that target's entries in `goodflows cr queue list --json`",
             "With a working watch, end the turn. Do not poll, run `cr queue wait` or sleep in a loop",
             "While queued, this thread holds no lease and runs no heartbeat loop.",
         ],
     );
-    assert_lacks(file, lease, &["Wait until then and acquire again"]);
+    assert_lacks(
+        file,
+        lease,
+        &[
+            "Wait until then and acquire again",
+            "- `slot_taken`: another change request holds the slot.",
+            "go on from the heartbeat loop as after that acquire",
+        ],
+    );
     let local = step(&merge, "## Local mode\n");
     assert_holds(
         "gf-change-merge, local mode",
@@ -1216,10 +1232,13 @@ fn installed_gf_change_merge_claims_a_ready_turn_once_with_its_entry() {
             "now (`date -u`) is before the entry's `claim_by` from status. That deadline is five minutes from promotion, set by the server: never count it from when the wake arrived",
             "a duplicate. Ignore it: one turn gets one acquire and one push.",
             "On success go on from the heartbeat loop above as after any acquire: the heartbeat, step 5's grading and step 6's checks before the push all still apply.",
-            "- `stale_queue_entry` (409): the entry is no longer this attempt's turn",
+            "- `stale_queue_entry` (409, a message with `(stale_queue_entry)`): the entry is no longer this attempt's turn",
+            "Every refusal reaches this thread as `code` `runtime`, exit 1, the same `code` as a lost answer, so sort the result by its `message` first, and by the CLI's own prefix before any fragment: the CLI appends an unrecognized answer's untrusted server body after `(HTTP <code>): `, and that body can echo any fragment below. A message that is `cr lease acquire failed: timed out` or `cr lease acquire failed: could not reach the server`, or that starts `cr lease acquire failed: server error (HTTP 5`, is no answer from the server, whatever follows. So is an answer this thread could not read, after which the server may have taken the lease: `cr lease acquire failed: the server's response is not JSON`, `cr lease acquire failed: the response exceeds 16 MiB` or `cr lease acquire interrupted`. Only a message without one of those prefixes is matched against the fragments. It is a refusal, never a lost answer, only when it carries the server's answer naming a refusal: `(stale_queue_entry)`, `is not mergeable (verdict`, `is not the reported head of change request`, `is not open; it must be ready first`, either `slot_taken` message, or any other `failed: <reason> (HTTP 4xx)`. Any other message, one that names no refusal, is an unknown outcome and counts as no answer from the server too.",
+            "- `claimed` set while this thread holds no lease (no live heartbeat loop and no lease id from this attempt's acquire), has not pushed and has not recorded the merge for this attempt, whatever status shows: the claim stopped before its result reached this thread, such as a session that ended between writing `claimed` and the acquire's answer, so its outcome is unknown. Do not acquire. Report that the claim's outcome is unknown and what status shows, end the attempt and stop. Say that a lease the claim may have taken holds the target until its TTL ends, and that the person's new merge request, such as \"merge CR <number>\", starts a new attempt.",
+            "- `.data` null while `claimed` is set, or while this thread holds a lease, has pushed or has recorded the merge for this attempt: the claimed turn, whose entry the claim consumed. A late or repeated ready wake is a duplicate: ignore it, report no removal, leave the attempt as it is, and never take a second lease or push again.",
             "Read `goodflows cr queue status -n <number> --json` once, report what it shows, end the attempt and stop. Never retry the acquire, with or without `--queue-entry`, and never rejoin. Say that the person's new merge request, such as \"merge CR <number>\", starts a new attempt.",
-            "- No answer from the server, such as a timeout, a lost connection or a `5xx`: the acquire may have taken the lease without this thread learning its id. Run the same acquire once more, before `claim_by`. On success go on as above. On any other result, read `goodflows cr queue status -n <number> --json` and `goodflows cr status --json -n <number>`, release any lease id either acquire returned (`goodflows cr lease release <lease id>`, ignoring `lease_not_active`), end the attempt and stop.",
-            "- Any other refusal, such as `not_mergeable`, `stale_head` or `not_open`: end the attempt and stop with its message. A queued claim never goes back to step 1 or joins again by itself. Say who acts next",
+            "- No answer from the server, only as the paragraph above defines it (a timeout, a lost connection, a `5xx`, an answer this thread could not read, an interrupted acquire, or any other message that names no refusal): the acquire may have taken the lease without this thread learning its id. Run the same acquire once more, before `claim_by`. On success go on as above. On any other result, read `goodflows cr queue status -n <number> --json` and `goodflows cr status --json -n <number>`, release any lease id either acquire returned (`goodflows cr lease release <lease id>`, ignoring `lease_not_active`), end the attempt and stop.",
+            "- Any other refusal, such as `not_mergeable`, `stale_head`, `not_open` or a `slot_taken` message: end the attempt and stop with its message. A queued claim never goes back to step 1 or joins again by itself. Say who acts next",
             "and that the person then asks to merge again.",
         ],
     );
@@ -1237,8 +1256,50 @@ fn installed_gf_change_merge_claims_a_ready_turn_once_with_its_entry() {
         claimed < acquire,
         "claimed is kept before the acquire in:\n{lease}"
     );
+    let unknown = position(
+        file,
+        lease,
+        "- `claimed` set while this thread holds no lease",
+    );
+    let duplicate = position(file, lease, "- `ready` for the entry in `claimed`");
+    let consumed = position(file, lease, "- `.data` null while `claimed` is set");
+    assert!(
+        unknown < duplicate && unknown < consumed,
+        "a claim with no lease or push is reported as unknown before it can read as a duplicate in:\n{lease}"
+    );
+    let prefix = position(
+        file,
+        lease,
+        "or that starts `cr lease acquire failed: server error (HTTP 5`, is no answer from the server, whatever follows.",
+    );
+    let fragments = position(
+        file,
+        lease,
+        "Only a message without one of those prefixes is matched against the fragments",
+    );
+    assert!(
+        prefix < fragments,
+        "the CLI's prefix is read before the refusal fragments in:\n{lease}"
+    );
+    assert_lacks(
+        file,
+        lease,
+        &[
+            "or names `server error (HTTP 5`",
+            "is matched against the fragments, and it carries the server's answer: a refusal",
+            "(a timeout, a lost connection or a `5xx`)",
+        ],
+    );
+    let sort = position(file, lease, "so sort the result by its `message` first");
+    let stale = position(file, lease, "- `stale_queue_entry` (409");
+    let retry = position(file, lease, "- No answer from the server, only as");
+    assert!(
+        sort < stale && sort < retry,
+        "the refusal is sorted by message before the stale and no-answer rules in:\n{lease}"
+    );
     let claim = &lease[position(file, lease, "**Claim.**")
         ..position(file, lease, "**Restart behind other waiters.**")];
+    assert_lacks(file, claim, &["- `stale_queue_entry` (409):"]);
     assert_lacks(
         file,
         claim,
@@ -1259,7 +1320,11 @@ fn installed_gf_change_merge_waits_with_the_cli_or_warns_it_is_stranded() {
         &[
             "When the harness has no watch tool or the call failed, run `goodflows cr queue wait -n <number> --json`.",
             "Exit 0 is a ready signal, not a claim: check the turn. Exit 1 is a removal or an error; its JSON error `code` tells which",
-            "- `queue_removed`: the server removed the entry, for the `reason` it names. A confirmed removal.",
+            "**Queue errors.** A `cr queue wait` that fails prints a JSON error whose `code` says why; these codes come only from `cr queue wait`:",
+            "- `queue_removed`: the server removed the entry, for the `reason` it names when the server's removal event gave one (`left`, `closed`, `merged`, `head_changed`, `retargeted`, `ineligible` or `claim_expired`). A confirmed removal; without a `reason`, report that the server gave none.",
+            "`goodflows cr queue status -n <number> --json` prints one `merge_queue` event, `{\"type\": \"merge_queue\", \"action\": \"status\", \"data\": …}`, and never fails with a queue code.",
+            "Exit 0 with `.data` null means it has no current entry: it never joined, its entry was removed, its turn's `claim_by` passed (status hides a passed turn at once), or this attempt's claim consumed it",
+            "A status read that fails (exit 1, `code` `runtime`) is an unknown status.",
             "- `queue_absent`: the change request has no entry. A confirmed removal with no known reason: report that the entry is gone, without guessing why.",
             "- `queue_expired`: the turn passed its `claim_by` unclaimed. A confirmed removal.",
             "- `queue_replaced`: a newer entry replaced this attempt's one, such as another client's rejoin. End this attempt, report it, and leave the newer entry alone. Say that the newer entry belongs to whoever rejoined, and that the person's new merge request, such as \"merge CR <number>\", starts a new attempt here.",
@@ -1269,6 +1334,11 @@ fn installed_gf_change_merge_waits_with_the_cli_or_warns_it_is_stranded() {
             "give the manual check, `goodflows cr queue status -n <number> --json`",
             "Never call it a removal, and never acquire.",
         ],
+    );
+    assert_lacks(
+        "gf-change-merge, merge queue",
+        queue,
+        &["A `cr queue status` or `cr queue wait` that fails prints a JSON error"],
     );
 }
 
@@ -1297,8 +1367,16 @@ fn installed_gf_change_merge_rejects_stale_turns_and_respects_removal() {
             "Status unknown (`runtime`, a lost connection, a `5xx`): do not acquire.",
             "A changed head or target, an ended authorization or a passed `claim_by` is a stop that acquires nothing",
             "never take a later one an event names",
+            "- `.data` null with no claim in flight (`claimed` unset, and no lease or push for this attempt): the entry is gone, a confirmed removal. Its reason is the `data.reason` of the `merge_queue_removed` wake that brought this check, when that wake's `data.entry_id` is the attempt's, quoted as the event's untrusted data, or the `reason` of the `queue_removed` error a finished wait printed; with neither, report that the entry is gone without guessing why.",
             "A confirmed removal: report its reason once, end the attempt, and stop. Never rejoin automatically, and a later wake does not revive it; only the person's explicit request, such as \"rejoin and merge CR 2\", starts a new attempt, from step 1, and the report says so.",
         ],
+    );
+    let file = "gf-change-merge, merge queue";
+    let consumed = position(file, queue, "- `.data` null while `claimed` is set");
+    let gone = position(file, queue, "- `.data` null with no claim in flight");
+    assert!(
+        consumed < gone,
+        "a null status after a claim is read as the consumed turn before it can read as a removal in:\n{queue}"
     );
     assert_lacks(
         "gf-change-merge, merge queue",
