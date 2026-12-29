@@ -41,9 +41,9 @@ decisions:
     rejected: [live delivery only, polling]
   - id: D5
     question: What if the plan changes?
-    answer: Watch change_pushed as well as change_state_changed. Notify on a newer version and require a new handoff even if that version is approved.
+    answer: Watch change_pushed as well as change_state_changed. Notify on a newer version and require a new handoff even if that version is approved, unless the change is already in_progress, in_review or done, which retires the watch without a message.
     by: user
-    why: "Accepted recommendation: a push can replace the plan without moving it on the board."
+    why: "Accepted recommendation: tbrewer answered \"Yes\" on 2026-12-29 to adding \"unless the change is already in_progress, in_review or done, which retires the watch without a message\" to the superseded clause, since a started or finished build ends the watch quietly."
     rejected: [following the latest version automatically]
   - id: D6
     question: When does the registration end?
@@ -105,6 +105,12 @@ decisions:
     by: agent
     why: "Found while building: the tool's first check can end the watch, so a skill that read the result as a success would promise a wake that never comes, and one that read an early approval as a failure would ask the person to continue a build the appended message already starts."
     rejected: [treating every not-watched result alike, reading it as a success]
+  - id: D16
+    question: What starts the build once another member approves after approver_forbidden?
+    answer: The person's request to build starts it, or, when this thread watches that version, a verified wake does.
+    by: user
+    why: "Accepted recommendation: tbrewer answered \"Yes\" on 2026-12-29 to the recommended edit."
+    rejected: [only the person's request to build]
 left_to_builder:
   - Extend isolated verification to exercise the plugin against the disposable server, expose or refuse the watch in skill sessions, inject deliveries and failures, capture messages and reload with the same cache.
   - Cache layout, synchronization and message wording. Errors must identify the failing input or state and the next action without exposing credentials.

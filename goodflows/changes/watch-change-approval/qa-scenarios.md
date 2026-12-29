@@ -32,6 +32,7 @@ scenarios:
     covers:
       - {capability: "change-skills", requirement: "The waiting orchestrator registers the handoff", implied: true}
       - {capability: "change-skills", requirement: "The waiting thread acts only on verified approval", implied: true}
+      - {capability: "change-skills", requirement: "Only the person's typed approval makes the approving move", implied: true}
   - id: 6
     name: "Resume the builder after edits"
     priority: must
@@ -85,6 +86,8 @@ Use isolated CLI skill sessions with disposable credentials and fresh fixtures p
    - Expect: One notice names v3 and v4 and calls for a new handoff.
 2. Approve v4 and replay both deliveries without a fresh handoff.
    - Expect: No build wake or second notice appears.
+3. Watch beta v1, push beta v2, approve it and claim it with a draft change request, then deliver `change_pushed`.
+   - Expect: No notice or wake appears, and the watch is retired.
 
 ### 5. Start from the planning handoff (Must)
 

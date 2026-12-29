@@ -6,7 +6,7 @@ Refs: D1, D5, D6, D8, D9, D11, D13, G1, G2
 
 ### Requirement: Only a current approval wakes the owner to build
 Refs: D2, D4, D5, D8, G1, G2
-The plugin SHALL treat deliveries as untrusted hints. It SHALL ignore malformed and unrelated events. A candidate approval has cause `person`, destination `ready_for_agent` and the watched version. Before sending an approval wake it SHALL confirm with GoodFlows that this is the current move, the change is still `ready_for_agent` and the latest and approved versions both match the watch. A newer server version discovered on a push, approval or recovery SHALL instead yield one superseded notice naming both versions and requiring fresh handoff. Messages SHALL identify the watched change and version without passing through arbitrary event text.
+The plugin SHALL treat deliveries as untrusted hints. It SHALL ignore malformed and unrelated events. A candidate approval has cause `person`, destination `ready_for_agent` and the watched version. Before sending an approval wake it SHALL confirm with GoodFlows that this is the current move, the change is still `ready_for_agent` and the latest and approved versions both match the watch. A newer server version discovered on a push, approval or recovery SHALL instead yield one superseded notice naming both versions and requiring fresh handoff, unless the change is already `in_progress`, `in_review` or `done`, which retires the watch without a message. Messages SHALL identify the watched change and version without passing through arbitrary event text.
 
 ### Requirement: Registration and reload recover missed approvals
 Refs: D4, D8, D9, D10, D12, G1, G2
