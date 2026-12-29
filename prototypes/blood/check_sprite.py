@@ -1,6 +1,7 @@
 """Exercise the native Sprite service and both CLIs through the local Sprite fixture."""
 
 from http.server import BaseHTTPRequestHandler, HTTPServer
+import hashlib
 import json
 import os
 from pathlib import Path
@@ -52,7 +53,8 @@ class ProjectAPI(BaseHTTPRequestHandler):
         elif path.startswith('caches/entries/') and self.command == 'POST':
             self.server.entry = dict(body, key=path.split('/')[-1], download_url=origin + '/object')
             status, data = 201, dict(upload_id='first', upload_url=origin + '/object',
-                                     upload_headers={'content-type': 'application/gzip'})
+                                     upload_headers={'content-type': 'application/' + body.get('compression', 'gzip'),
+                                                     'content-length': str(body['size'])})
         elif path == '/object' and self.command == 'PUT':
             self.server.archive = raw
         elif path == '/object':
@@ -148,7 +150,9 @@ command = 'exit 17'
         assert run(*status)[0]['prepared'] is None
         Tasks.unavailable = False
         config.write_text(text + "[reporting]\nproject = 'demo'\nhistory = true\n")
+        (root / 'fail-once-ops').write_text('hello')
         events = run('run', 'ci', '--sprite', identity, '--log-dir', 'out')
+        assert not any(e['type'] == 'sprite_runner_fallback' for e in events)
         config.write_text(text)
         assert events[-1]['type'] == 'summary' and events[-1]['success']
         uid = events[-1]['run_id']
@@ -251,6 +255,20 @@ command = 'cp timings "$GOODFLOWS_REPORT_DIR/report.jsonl"'
         count = len(requests)
         assert run('sprite', 'collect', identity, '--run', first[-1]['run_id'], **creds)[0]['already_collected']
         assert len(requests) == count
+        # A different controller has only the collected bundle, no local spool.
+        recovered = Path(next(e['bundle'] for e in first if e['type'] == 'sprite_collected'))
+        suite = next(e['run_id'] for e in first if e['type'] == 'summary' and e.get('parent_run_id'))
+        spool = recovered / 'results/reports' / suite
+        shutil.rmtree(project / '.goodflows/blood-reports' / suite)
+        original_report = (spool / '0.json').read_bytes()
+        (spool / '0.json').write_bytes(original_report + b' ')
+        run('reports', 'upload', spool, code=1, **creds)
+        assert len(requests) == count
+        (spool / '0.json').write_bytes(original_report)
+        for _ in range(2):
+            assert run('reports', 'upload', spool, **creds)[-1]['status'] == 'acknowledged'
+        assert [p for _, p, *_ in requests[count:]] == ['test-reports', 'workflow-runs']
+        assert run('sprite', 'collect', identity, '--run', first[-1]['run_id'])[0]['already_collected']
         ProjectAPI.pending = 'suite'
         second = run(*build, '--require-reporting', code=1, **creds)
         assert second[-1]['delivery'] == 'pending' and second[-1]['exit_code'] == 1
@@ -326,6 +344,9 @@ command = 'cp timings "$GOODFLOWS_REPORT_DIR/report.jsonl"'
                     assert time.monotonic() < deadline, holds
                     time.sleep(.1)
                 run('run', 'ci', '--sprite', identity, code=1)
+                installed = set(owner.parent.glob('runners/*/goodflows'))
+                run('run', 'ci', '--sprite', identity, code=1, GOODFLOWS_SPRITE_RUNNER=str(rust))
+                assert set(owner.parent.glob('runners/*/goodflows')) == installed
                 run('sprite', 'destroy', identity, '--yes', code=1)
                 assert run(*status)[0]['active_run_id'] == active
                 assert not run('sprite', 'collect', identity, '--run', active, **creds)[0]['complete']
@@ -347,6 +368,56 @@ command = 'cp timings "$GOODFLOWS_REPORT_DIR/report.jsonl"'
             assert child.returncode == 143 and any(e['type'] == 'sprite_cancel' and e['acknowledged'] for e in rows)
             assert [path for method, path, *_ in requests if method == 'DELETE'] == ['cache-keys/key-1']
         # A version-matched Rust agent can resume an idle Blood-owned Sprite.
+        config.write_text(text.replace(' && echo "$FORWARD"', ''))
+        hello = json.loads(subprocess.check_output([blood, '__sprite-agent', 'hello']))
+        version = hello['version']
+        native = version + '-' + hashlib.sha256(blood.read_bytes()).hexdigest()[:16]
+        cache = project / f".goodflows/sprites/runners/v{version}-{hello['arch']}"
+        assert not cache.exists()
+        # Simulate the opposite architecture with an executable that answers
+        # for the wrong machine. A successful but incompatible hello is final.
+        other, alias = ('aarch64', 'arm64') if hello['arch'] == 'x86_64' else ('x86_64', 'amd64')
+        foreign = cache.parent / f'v{version}-{other}'
+        foreign.mkdir(mode=0o700, parents=True)
+        probe = f"#!/bin/sh\necho '{json.dumps(hello)}'\n".encode()
+        (foreign / 'goodflows').write_bytes(probe)
+        probe_hash = hashlib.sha256(probe).hexdigest()
+        (foreign / 'goodflows.sha256').write_text(probe_hash)
+        uname = root / 'bin/uname'
+        uname.write_text(f'#!/bin/sh\necho {alias}\n')
+        uname.chmod(0o755)
+        mismatch = run('run', 'ci', '--sprite', identity, code=1)
+        uname.unlink()
+        assert 'does not match' in mismatch[-1]['message']
+        runners = owner.parent / 'runners'
+        assert (runners / f'{version}-{probe_hash[:16]}/goodflows').read_bytes() == probe
+        assert (runners / 'current').read_text().strip() == native
+        cache.mkdir(mode=0o700, parents=True)
+        shutil.copyfile(rust, cache / 'goodflows')
+        digest = hashlib.sha256(rust.read_bytes()).hexdigest()
+        (cache / 'goodflows.sha256').write_text(digest + '\n')
+        for extra in [dict(GOODFLOWS_SPRITE_RUNNER=str(blood)), dict(FAKE_SPRITE_FAIL_OPS='true')]:
+            failed = run('run', 'ci', '--sprite', identity, FAKE_SPRITE_BROKEN_RUNNER=native, code=3, **extra)
+            assert not any(e['type'] == 'sprite_runner_fallback' for e in failed)
+        requests.clear()
+        config.write_text(cached.replace(' && echo "$FORWARD"', ''))
+        fallback = run(*build, '--require-reporting', FAKE_SPRITE_BROKEN_RUNNER=native, **creds)
+        event = next(e for e in fallback if e['type'] == 'sprite_runner_fallback')
+        assert event['cached'] and event['release_runner'] == version + '-' + digest[:16] and fallback[-1]['success']
+        assert fallback[-1]['delivery'] == 'acknowledged'
+        assert any(e['type'] == 'cache_restored' and e.get('tier') == 'remote' for e in fallback)
+        assert [(p, b['workflow']) for _, p, _, b in requests if p in ('workflow-runs', 'test-reports')] == [
+            ('test-reports', 'suite'), ('workflow-runs', 'suite'), ('workflow-runs', 'build')], requests
+        recovered = Path(next(e['bundle'] for e in fallback if e['type'] == 'sprite_collected'))
+        rid = fallback[-1]['run_id']
+        shutil.rmtree(project / '.goodflows/blood-reports' / rid)
+        assert run('reports', 'upload', recovered / 'results/reports' / rid, **creds)[-1]['status'] == 'acknowledged'
+        assert requests[-1][3]['run_id'] == rid
+        api.ready = False
+        requests.clear()
+        cold = run(*build, GOODFLOWS_SPRITE_RUNNER=str(rust), **creds)
+        assert any(p == 'caches/uploads/first/commit' and auth == 'Bearer ' + grant for _, p, auth, _ in requests), (
+            [p for _, p, *_ in requests], [e for e in cold if e['type'].startswith('cache_')])
         config.write_text(text.replace(' && echo "$FORWARD"', ''))
         resumed = run('run', 'ci', '--sprite', identity, GOODFLOWS_SPRITE_RUNNER=str(rust))
         assert resumed[-1]['success'] and any(e.get('phase') == 'resume' for e in resumed)

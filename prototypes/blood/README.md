@@ -720,8 +720,8 @@ no Blood record. With neither record it reports `no_last_run` and exits 2.
 
 ## Run on a Sprite
 
-Blood copies its own Linux executable to the Sprite. `sprite-env` runs it
-as a supervisor that admits one run at a time. A separate Blood worker
+On matching Linux hosts, Blood copies its own executable to the Sprite.
+`sprite-env` runs a supervisor that admits one run at a time. A separate worker
 renews the wake hold, runs setup or resume, then starts the workflow with
 `/usr/bin/setpriv`. If the controller disconnects, the worker keeps running.
 Use `status`, `logs` and `collect` to recover the result.
@@ -731,10 +731,20 @@ a local Tasks API socket. It uses the Rust debug binary to check protocol 2
 compatibility. It needs no account and creates no cloud resources.
 
 For a live run, authenticate the `sprite` CLI and select the organization
-with `SPRITE_ORG`. If the local binary cannot run on the Sprite, set
-`GOODFLOWS_SPRITE_RUNNER` to a trusted Linux GoodFlows executable matching
-the bundled version and the Sprite's architecture. Use a regular file, not
-a symlink. Blood does not download a runner.
+with `SPRITE_ORG`. For a different CPU architecture, Blood downloads the
+exact bundled GoodFlows version for Linux x86-64 or ARM64 from GitHub.
+Those releases use the Rust supervisor and worker. Blood also tries this
+fallback if its own runner fails to respond twice but the Sprite still
+answers a plain command. A reply with the wrong version, protocol or
+architecture stops the run before setup.
+
+Blood checks the archive against its published SHA-256 before extracting
+`goodflows`. It caches the executable under the config's Git root in
+`.goodflows/sprites/runners/v<version>-<arch>/`. It checks the digest on
+reuse and skips the cache if it isn't private or Git tracks files there.
+For offline use, set `GOODFLOWS_SPRITE_RUNNER` to a trusted regular file
+matching the bundled version and the Sprite's architecture. This override
+disables automatic downloads.
 
 Configure `[settings] sprite_prefix` and `[sprite]` `setup` and
 `resume` as in the [Sprite guide](../../docs/sprites.md). `run` can create
@@ -765,10 +775,10 @@ with `--sprite`.
 
 ### Cache jobs across Sprite runs
 
-Each run gets a fresh source tree. Declared job caches persist under
+Each run gets a fresh source tree. The Blood worker keeps job caches under
 `$GOODFLOWS_SPRITE_STATE_DIR/caches/goodflows-blood-v1/` until you destroy
-the Sprite. Set `local = false` to skip this store or `write = false` to
-restore without saving.
+the Sprite. The Rust worker has its own store. Set `local = false` to skip
+the local store or `write = false` to restore without saving.
 
 With `[cache] remote = "goodflows"`, the controller requests a cache key
 that expires within 24 hours. It evaluates `scope` locally and falls back to
@@ -795,8 +805,19 @@ leave the exit code alone.
 bundle stays unchanged. For an attached run, retry the controller's local
 copy with `goodflows reports upload .goodflows/blood-reports/<run-id>`.
 Use the `run_dir` from `reporting_finished` for a custom spool directory.
-Automatic delivery needs the Blood worker's manifest format. The Rust
-runner override uses a different format.
+
+After a disconnect, collect the completed bundle and retry each invocation
+you want to publish. For example, to upload the root run after collecting
+to `artifacts`:
+
+```sh
+goodflows reports upload "artifacts/result/results/reports/$RUN_ID"
+```
+
+Use the original config and layer mode. Blood checks the bundle hashes,
+the selected workflow and the reporting settings before copying Blood or
+Rust reports into its local retry directory. It skips reports the server
+already acknowledged there. Use the child run ID for a called workflow.
 
 ## Compare with Rust
 

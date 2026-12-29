@@ -1,0 +1,126 @@
+namespace goodflows
+
+// Rust workers freeze envelopes without a digest. Bind each to its manifest
+// slot, then hash the validated bytes for the controller's private retry spool.
+priv struct SpriteInput { path: str, job: str = "", partition: Option<Partition> = .None }
+
+priv fn sprite_job_component(name: str) -> str {
+    let component = ""
+    let digits = "0123456789ABCDEF"
+    for i in 0..name.len() {
+        let b = name.byte(i)
+        if std.text.is_ascii_digit(b) || std.text.is_ascii_lower(b) || b == 45 || b == 95 { component.push(name[i..i+1]) }
+        else {
+            let hi = b.to_u64() / 16
+            let lo = b.to_u64() % 16
+            component.push("%${digits[hi..hi+1]}${digits[lo..lo+1]}")
+        }
+    }
+    component
+}
+
+priv fn sprite_rust_manifest(doc: std.json.Value, project: Project, event: std.json.Value, expected: std.json.Value, mut inputs: Vec<SpriteInput>) -> Manifest fails { Invalid } {
+    let bad = Invalid { message: "Rust Sprite report manifest does not match this invocation" }
+    submission_fields(doc, ["version", "state", "workflow_run_id", "project", "workflow", "environment", "url_env", "token_env", "source", "jobs", "run_record"])?
+    let remote = project.remote
+    let id = field(event, "run_id")
+    let workflow = field(event, "workflow")
+    if field(doc, "state") != "finalized" || field(doc, "workflow_run_id") != id || field(doc, "project") != remote.project || field(doc, "workflow") != workflow || std.json.encode(doc.get("environment") ?? fail bad) != std.json.encode(project.profile) { fail bad }
+    if field(doc, "url_env") != remote.url_key || field(doc, "token_env") != remote.token_key { fail bad }
+    let source = doc.get_view("source") ?? fail bad
+    if !source.is_object() { fail bad }
+    sprite_provenance(source, expected)?
+    let plan = project.plans.get_view(workflow) ?? fail bad
+    let rows = event.get_view("results") ?? fail bad
+    let .List(jobs) = doc.get_view("jobs") ?? fail bad else { fail bad }
+    if jobs.len() > plan.jobs.len() { fail bad }
+    let manifest = Manifest { project: remote.project.clone(), run_id: id.clone(), workflow: workflow.clone(), environment: project.profile.clone(), items: [] }
+    let version = 1u64
+    let slots = Set.new<u64>()
+    let ids = Set.new<str>()
+    for j in 0..jobs.len() {
+        let job = jobs[j]
+        submission_fields(job, ["name", "dir", "partition", "status", "executed", "collection"])?
+        let name = field(job, "name")
+        let partition = std.json.encode(job.get("partition") ?? .Null)
+        let index = for i in 0..plan.jobs.len() {
+            let selected = plan.jobs[i]
+            if selected.reports && selected.name == name && std.json.encode(selected.partition) == partition { break i }
+        } else { fail bad }
+        let row = rows.at_view(index) ?? fail bad
+        let executed = (job.get("executed") ?? fail bad).as_bool() ?? fail bad
+        if !slots.insert(index) || field(job, "status").is_empty() || field(job, "status") != field(row, "status") || (row.get("executed") ?? fail bad).as_bool() != .Some(executed) { fail bad }
+        let base = sprite_job_component(name)
+        if field(job, "dir") != base { fail bad }
+        if plan.jobs[index].partition is .Some(p) { version = 2; base = "$base/p${p.index}" }
+        let collection = job.get_view("collection") ?? fail bad
+        if collection.is_null() { continue }
+        submission_fields(collection, ["outcome", "rejected", "reports"])?
+        if field(collection, "outcome").is_empty() { fail bad }
+        let .Object { values, .. } = collection.get_view("rejected") ?? fail bad else { fail bad }
+        for k in 0..values.len() { if values[k].as_u64().is_none() { fail bad } }
+        let .List(reports) = collection.get_view("reports") ?? fail bad else { fail bad }
+        if !executed && reports.len() != 0 { fail bad }
+        let indexes = Set.new<u64>()
+        for r in 0..reports.len() {
+            let report = reports[r]
+            submission_fields(report, ["report_id", "index"])?
+            let key = field(report, "report_id")
+            let n = (report.get("index") ?? fail bad).as_u64() ?? fail bad
+            if n > 4294967295 || !indexes.insert(n) || !timing_id(key) || !ids.insert("$name/$key") || inputs.len() >= 1024 { fail bad }
+            let file = if n < 10 { "00$n" } else if n < 100 { "0$n" } else { "$n" }
+            inputs.push(SpriteInput { path: "$base/pending/$file.json", job: name.clone(), partition: plan.jobs[index].partition })
+            manifest.items.push(Snapshot { history: false, id: key.clone(), digest: "" })
+        }
+    }
+    if doc.get_view("run_record") is .Some(record) {
+        submission_fields(record, ["schema_version"])?
+        if !remote.history || (record.get("schema_version") ?? fail bad).as_u64() != .Some(1) { fail bad }
+        version = 3
+        inputs.push(SpriteInput { path: "run-record.json" })
+        manifest.items.push(Snapshot { history: true, id: id.clone(), digest: "" })
+    }
+    if (doc.get("version") ?? fail bad).as_u64() != .Some(version) { fail bad }
+    manifest
+}
+
+// Rust hashes a call's complete target graph, even when the call was skipped.
+priv fn sprite_rust_hash(project: Project, workflow: str, mut hashes: Map<str, str>) -> str fails { Invalid } {
+    if hashes.get_view(workflow) is .Some(hash) { return hash.to_owned() }
+    let bad = Invalid { message: "invalid Sprite workflow graph" }
+    let plan = project.plans.get_view(workflow) ?? fail bad
+    let graph = history_graph(plan, [], false)?
+    let .List(jobs) = graph.get_view("jobs") ?? fail bad else { fail bad }
+    let rows = Vec.new<std.json.Value>()
+    for j in 0..jobs.len() {
+        let .Object { keys, values } = jobs[j] else { fail bad }
+        let row = std.json.object()
+        for i in 0..keys.len() {
+            if keys[i] != "workflow" { row.push(keys[i], values[i].clone()); continue }
+            let target = values[i].as_str() ?? fail bad
+            let call = std.json.object()
+            call.push("workflow", values[i].clone())
+            call.push("graph_sha256", .Str(sprite_rust_hash(project, target, mut hashes)?))
+            row.push("call", call.finish())
+        }
+        rows.push(row.finish())
+    }
+    let result = std.json.object()
+    result.push("jobs", as_value(rows))
+    let hash = std.enc.hex_32(std.crypto.sha256(std.json.encode(result.finish())))
+    hashes.insert(workflow.clone(), hash.clone())
+    hash
+}
+
+// Rust serializes summary maps in sorted order but record structs in field order.
+priv fn sprite_same(a: std.json.Value, b: std.json.Value) -> bool {
+    if a is .Object { keys, values } {
+        if !b.is_object() || b.len() != keys.len() { return false }
+        let seen = Set.new<str>()
+        for i in 0..keys.len() {
+            if !seen.insert(keys[i].clone()) || !sprite_same(values[i], b.get_view(keys[i]) ?? return false) { return false }
+        }
+        return true
+    }
+    std.json.encode(a) == std.json.encode(b)
+}

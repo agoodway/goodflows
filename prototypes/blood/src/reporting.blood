@@ -238,10 +238,12 @@ priv fn report_runs(project: Project, record: Record, masks: Vec<str>, json: boo
     delivery
 }
 
-priv fn retry_reports(remote: Reporting, dir: str, json: bool) -> u8 needs { std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Stdio } fails { std.sys.IoError } {
+priv fn retry_reports(remote: Reporting, dir: str, json: bool, recovered: Option<Manifest>) -> u8 needs { std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Stdio } fails { std.sys.IoError } {
     if remote.spool.is_empty() || (std.path.parent(dir) ?? "") != remote.spool || !(cache_dir(dir, false) ?? false) { return error(json, "upload_failed", "expected a Blood run directory for this project", "")? }
-    let data = std.sys.Fs.read_regular_bounded_nofollow("$dir/manifest.json", 1048576) ?? return error(json, "upload_failed", "cannot read report manifest", "")?
-    let manifest = std.json.decode_bytes<Manifest>(data) ?? return error(json, "upload_failed", "invalid report manifest", "")?
+    let manifest = recovered ?? {
+        let data = std.sys.Fs.read_regular_bounded_nofollow("$dir/manifest.json", 1048576) ?? return error(json, "upload_failed", "cannot read report manifest", "")?
+        std.json.decode_bytes<Manifest>(data) ?? return error(json, "upload_failed", "invalid report manifest", "")?
+    }
     let status = deliver(remote, dir, mut manifest) ?? "invalid"
     report_status(json, dir, status)
     if status == "acknowledged" { 0 } else { 1 }

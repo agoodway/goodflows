@@ -660,10 +660,21 @@ priv fn run(args: Vec<str>, worker: str = "") -> u8 needs { std.sys.Stdio, std.s
         return if gate && regressed { 1 } else { 0 }
     }
     if action == "reports" {
-        let settings = try { reporting(load_layers(full, mode)?.root, dir)? } catch {
+        let path = std.path.normalize(std.path.join(std.sys.cwd()?, retry))
+        let sprite_bundle = (std.path.parent(path) ?? "").ends_with("/results/reports")
+        let layers = try { load_layers(full, mode, false, false, sprite_bundle)? } catch {
             Invalid { code, message } => return error(json, code, message, "")?,
         }
-        return retry_reports(settings, std.path.normalize(std.path.join(std.sys.cwd()?, retry)), json)?
+        if sprite_bundle {
+            let (remote, manifest) = try { sprite_recover_reports(path, layers, dir, mode)? } catch {
+                Invalid { message, .. } => return error(json, "upload_failed", message, "")?,
+            }
+            return retry_reports(remote, "${remote.spool}/${manifest.run_id}", json, .Some(move manifest))?
+        }
+        let settings = try { reporting(layers.root, dir)? } catch {
+            Invalid { code, message } => return error(json, code, message, "")?,
+        }
+        return retry_reports(settings, path, json, .None)?
     }
     if planning {
         let layers = try {

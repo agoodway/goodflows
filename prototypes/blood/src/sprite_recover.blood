@@ -1,0 +1,56 @@
+namespace goodflows
+
+// A recovered bundle supplies run facts, never config, commands or credentials.
+// Authorize just the requested invocation using the controller's current plan.
+priv fn sprite_recover_reports(path: str, layers: Layers, dir: str, mode: str) -> (Reporting, Manifest) needs { std.sys.Fs, std.sys.Env, std.os.Libc } fails { Invalid } {
+    let bad = Invalid { message: "expected an intact, complete Sprite bundle matching this configuration" }
+    let id = std.path.file_name(path) ?? fail bad
+    if !log_id(id) || !cache_dir(path, false)? { fail bad }
+    let base = std.text.strip_suffix(path, "/results/reports/$id") ?? fail bad
+    let data = std.sys.Fs.read_regular_bounded_nofollow("$base/bundle.json", 16777216) ?? fail bad
+    let inventory = std.json.decode_bytes<SpriteInventory>(data) ?? fail bad
+    let root = inventory.run_id
+    if !log_id(root) || inventory.schema != 1 || !inventory.complete || inventory.phase != "completed" || inventory.files.len() > 10000 { fail bad }
+    let header = std.json.Value.Null
+    let stream = SpriteStream {}
+    let remaining = 536870912u64
+    let hashes = Map.new<str, str>()
+    for file in inventory.files {
+        let name = file.path
+        if name != "header.json" && name != "workflow.jsonl" && !name.starts_with("results/reports/$id/") { continue }
+        if !sprite_relative(name) || hashes.contains(name) || file.size > remaining { fail bad }
+        remaining -= file.size
+        hashes.insert(name.clone(), file.sha256.clone())
+        if name.starts_with("results/") { continue }
+        let bytes = std.sys.Fs.read_regular_bounded_nofollow("$base/$name", file.size) ?? fail bad
+        if file.size != bytes.len() || std.enc.hex_32(std.crypto.sha256(bytes.view_of())) != file.sha256 { fail bad }
+        if name == "header.json" { header = std.json.Value.parse_bytes(bytes) ?? fail bad }
+        if name == "workflow.jsonl" {
+            let text = std.text.from_utf8_slice(bytes) ?? fail bad
+            for line in text.lines() {
+                let row = std.json.Value.parse(line) ?? fail bad
+                if field(row, "type") != "summary" { continue }
+                if field(row, "run_id") == root {
+                    if !stream.summary.is_null() { fail bad }
+                    stream.summary = move row
+                } else { stream.children.push(move row) }
+            }
+        }
+    }
+    if field(header, "run_id") != root { fail bad }
+    let request = header.get("request") ?? fail bad
+    let flags = header.get("enforcement") ?? fail bad
+    let workflow = (request.get("workflow") ?? .Null).as_str() ?? "default"
+    let profile = (request.get("environment") ?? .Null).as_str()
+    let jobs = std.json.decode<Vec<str>>(std.json.encode(request.get("jobs") ?? fail bad)) ?? fail bad
+    let selection = Selection { jobs, diagnostic: (flags.get("diagnostic") ?? .Null).as_bool() ?? false }
+    let plan = project(layers, mode, dir, workflow, 0, .None, profile, selection, HistoryOptions {}, false)?
+    if plan.remote.spool.is_empty() || plan.remote.spool.starts_with("$base/") { fail bad }
+    for index in sprite_report_tree(root, workflow, plan, stream)? {
+        let event = if index == stream.children.len() { stream.summary } else { stream.children[index] }
+        if field(event, "run_id") != id { continue }
+        let manifest = sprite_report_copy(base, plan, event, sprite_source(header), .Some(hashes))? ?? fail bad
+        return (plan.remote, move manifest)
+    }
+    fail bad
+}

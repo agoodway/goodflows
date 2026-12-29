@@ -35,7 +35,7 @@ priv fn sprite_report_tree(id: str, workflow: str, plan: Project, result: Sprite
         for i in 0..selected.jobs.len() {
             let row = rows.at_view(i) ?? fail bad
             let job = selected.jobs[i]
-            if field(row, "name") != job.name || std.json.encode(row.get("partition") ?? .Null) != std.json.encode(job.partition) || std.json.encode(row.get("workflow") ?? .Null) != std.json.encode(job.target) { fail bad }
+            if field(row, "name") != job.name || !sprite_same(row.get("partition") ?? .Null, as_value(job.partition)) || std.json.encode(row.get("workflow") ?? .Null) != std.json.encode(job.target) { fail bad }
             if row.get_view("child_run_id").is_none() { continue }
             let target = job.target ?? fail bad
             let index = children.remove(field(row, "child_run_id")) ?? fail bad
@@ -81,15 +81,30 @@ priv fn sprite_timing_snapshot(doc: std.json.Value, item: Snapshot, event: std.j
     }
 }
 
-priv fn sprite_history_snapshot(doc: std.json.Value, event: std.json.Value, plan: Plan) fails { Invalid } {
+priv fn sprite_history_snapshot(doc: std.json.Value, event: std.json.Value, project: Project, rust: bool) fails { Invalid } {
     let bad = Invalid { message: "Sprite history does not match this invocation" }
-    submission_fields(doc, ["schema_version", "workflow", "environment", "source", "parent_run_id", "caller_job", "run_id", "started_at", "outcome", "duration_ms", "parallelism", "max_in_flight", "execution", "requirements", "host", "results", "graph_sha256", "graph"])?
-    let hash = std.enc.hex_32(std.crypto.sha256(std.json.encode(history_graph(plan, [], false)?)))
+    let workflow = field(event, "workflow")
+    let plan = project.plans.get_view(workflow) ?? fail bad
+    submission_fields(doc, ["schema_version", "workflow", "environment", "source", "parent_run_id", "caller_job", "run_id", "started_at", "outcome", "duration_ms", "parallelism", "max_in_flight", "execution", "requirements", "host", "results", "graph_sha256", "graph", "requested_jobs"])?
+    if doc.get_view("requested_jobs") is .Some(requested) {
+        if !rust || project.scope != "selected" || event.get_view("parent_run_id").is_some() { fail bad }
+        let .List(names) = requested else { fail bad }
+        if names.len() == 0 || names.len() > 1024 { fail bad }
+        for i in 0..names.len() {
+            let name = names[i].as_str() ?? fail bad
+            let found = for job in plan.jobs { if name == job.name { break true } } else { false }
+            if !found { fail bad }
+        }
+    }
+    let hashes = Map.new<str, str>()
+    let hash = if rust { sprite_rust_hash(project, workflow, mut hashes)? } else { std.enc.hex_32(std.crypto.sha256(std.json.encode(history_graph(plan, [], false)?))) }
+    if rust && field(event, "graph_sha256") != hash { fail bad }
     if (doc.get("schema_version") ?? .Null).as_u64() != .Some(1) || field(doc, "graph_sha256") != hash { fail bad }
     let start = field(event, "started_at")
     if start.len() < 20 || !start.ends_with("Z") || std.text.floor_char_boundary(start, 19) != 19 || field(doc, "started_at") != "${start[0..19]}Z" { fail bad }
     for key in ["run_id", "parent_run_id", "caller_job", "outcome", "duration_ms", "parallelism", "max_in_flight", "execution", "requirements"] {
-        if std.json.encode(doc.get(key) ?? .Null) != std.json.encode(event.get(key) ?? .Null) { fail bad }
+        let summary_key = if rust && key == "duration_ms" { "execute_ms" } else { key.clone() }
+        if !sprite_same(doc.get(key) ?? .Null, event.get(summary_key) ?? .Null) { fail bad }
     }
     let rows = doc.get_view("results") ?? fail bad
     let expected = event.get_view("results") ?? fail bad
@@ -101,7 +116,7 @@ priv fn sprite_history_snapshot(doc: std.json.Value, event: std.json.Value, plan
         let row = rows.at_view(i) ?? fail bad
         let original = expected.at_view(i) ?? fail bad
         for key in ["name", "workflow", "partition", "child_run_id", "status", "exit_code", "duration_ms", "started", "executed"] {
-            if std.json.encode(row.get(key) ?? .Null) != std.json.encode(original.get(key) ?? .Null) { fail bad }
+            if !sprite_same(row.get(key) ?? .Null, original.get(key) ?? .Null) { fail bad }
         }
         if plan.jobs[i].partition is .Some(p) && p.index != 1 { continue }
         if field(jobs.at_view(index) ?? fail bad, "name") != plan.jobs[i].name { fail bad }
@@ -110,40 +125,71 @@ priv fn sprite_history_snapshot(doc: std.json.Value, event: std.json.Value, plan
     if index != jobs.len() { fail bad }
 }
 
+priv fn sprite_provenance(provenance: std.json.Value, expected: std.json.Value) fails { Invalid } {
+    if !provenance.is_null() { submission_fields(provenance, ["commit", "branch", "dirty"])? }
+    for key in ["commit", "branch", "dirty"] {
+        if std.json.encode(provenance.get(key) ?? .Null) != std.json.encode(expected.get(key) ?? .Null) { fail Invalid { message: "Sprite report source does not match this invocation" } }
+    }
+}
+
 // Validate the whole manifest before the first POST. Only a fresh private
 // directory in the local retry spool gets mutable acknowledgement state.
-priv fn sprite_report_copy(path: str, plan: Project, event: std.json.Value, expected: std.json.Value) -> Option<Manifest> needs { std.sys.Fs } fails { Invalid } {
+priv fn sprite_report_copy(path: str, plan: Project, event: std.json.Value, expected: std.json.Value, inventory: Option<Map<str, str>> = .None) -> Option<Manifest> needs { std.sys.Fs } fails { Invalid } {
     let id = field(event, "run_id")
     let source = "$path/results/reports/$id"
     let remote = plan.remote
     let bad = Invalid { message: "Sprite report manifest does not match this invocation" }
     if !cache_dir(source, false)? || cache_stat("$source/manifest.json")?.is_none() { return .None }
     let data = std.sys.Fs.read_regular_bounded_nofollow("$source/manifest.json", 1048576) ?? fail bad
-    let manifest = std.json.decode_bytes<Manifest>(data) ?? fail bad
-    if std.json.encode(manifest) != (std.text.from_utf8_slice(data) ?? fail bad) || manifest.run_id != id || manifest.project != remote.project || manifest.environment != plan.profile || manifest.workflow != field(event, "workflow") || manifest.items.is_empty() || manifest.items.len() > 1024 { fail bad }
+    if inventory is .Some(hashes) && (hashes.get("results/reports/$id/manifest.json") ?? fail bad) != std.enc.hex_32(std.crypto.sha256(data.view_of())) { fail bad }
+    let header = std.json.Value.parse_bytes(data) ?? fail bad
+    let rust = header.get_view("version").is_some()
+    let inputs = Vec.new<SpriteInput>()
+    let manifest = if rust { sprite_rust_manifest(header, plan, event, expected, mut inputs)? } else {
+        let native = std.json.decode_bytes<Manifest>(data) ?? fail bad
+        if std.json.encode(native) != (std.text.from_utf8_slice(data) ?? fail bad) { fail bad }
+        native
+    }
+    if manifest.run_id != id || manifest.project != remote.project || manifest.environment != plan.profile || manifest.workflow != field(event, "workflow") || manifest.items.is_empty() || manifest.items.len() > 1024 { fail bad }
     let selected = plan.plans.get_view(manifest.workflow) ?? fail bad
     let dir = "${remote.spool}/$id"
     if remote.spool.is_empty() || dir.starts_with("$path/") || !cache_dir(remote.spool, true)? { fail bad }
-    std.sys.Fs.create_dir_mode(dir, 448) ?? fail Invalid { message: "cannot create private Sprite retry directory" }
-    defer { if !(std.sys.Fs.exists("$dir/manifest.json") ?? true) { let _ = try std.sys.Fs.remove_tree(dir) } }
+    let reuse = inventory.is_some() && cache_dir(dir, false)?
+    if !reuse { std.sys.Fs.create_dir_mode(dir, 448) ?? fail Invalid { message: "cannot create private Sprite retry directory" } }
+    defer { if !reuse && !(std.sys.Fs.exists("$dir/manifest.json") ?? true) { let _ = try std.sys.Fs.remove_tree(dir) } }
     let history = false
     for i in 0..manifest.items.len() {
-        let item = manifest.items[i]
+        let item = manifest.items[i].clone()
         if item.status != "pending" || history || (item.history && (!remote.history || item.id != id)) { fail bad }
         let limit = if item.history { 4194304u64 } else { 33554432u64 }
-        let bytes = std.sys.Fs.read_regular_bounded_nofollow("$source/$i.json", limit) ?? fail bad
+        let relative = if rust { inputs[i].path.clone() } else { "$i.json" }
+        let file = "$source/$relative"
+        if rust && !cache_dir(std.path.parent(file) ?? fail bad, false)? { fail bad }
+        let bytes = std.sys.Fs.read_regular_bounded_nofollow(file, limit) ?? fail bad
+        if inventory is .Some(hashes) && (hashes.get("results/reports/$id/$relative") ?? fail bad) != std.enc.hex_32(std.crypto.sha256(bytes.view_of())) { fail bad }
         let body = std.text.from_utf8_slice(bytes) ?? fail bad
-        if cache_hash(body) != item.digest { fail bad }
+        let digest = cache_hash(body)
+        if rust { manifest.items[i].digest = digest.clone() } else if digest != item.digest { fail bad }
         let doc = std.json.Value.parse(body) ?? fail bad
-        let provenance = doc.get("source") ?? .Null
-        if !provenance.is_null() { submission_fields(provenance, ["commit", "branch", "dirty"])? }
-        for key in ["commit", "branch", "dirty"] {
-            if std.json.encode(provenance.get(key) ?? .Null) != std.json.encode(expected.get(key) ?? .Null) { fail bad }
-        }
+        sprite_provenance(doc.get("source") ?? .Null, expected)?
         if field(doc, "workflow") != manifest.workflow || std.json.encode(doc.get("environment") ?? .Null) != std.json.encode(plan.profile) { fail bad }
-        if item.history { sprite_history_snapshot(doc, event, selected)?; history = true }
-        else { sprite_timing_snapshot(doc, item, event, selected)? }
-        freeze("$dir/$i.json", body)?
+        if item.history { sprite_history_snapshot(doc, event, plan, rust)?; history = true }
+        else {
+            if rust {
+                if field(doc, "job") != inputs[i].job { fail bad }
+                if inputs[i].partition is .Some(p) && field(doc.get("report") ?? fail bad, "partition") != "${p.index}" { fail bad }
+            }
+            sprite_timing_snapshot(doc, item, event, selected)?
+        }
+        if !reuse { freeze("$dir/$i.json", body)? }
+    }
+    if reuse {
+        let prior = std.sys.Fs.read_regular_bounded_nofollow("$dir/manifest.json", 1048576) ?? fail bad
+        let saved = std.json.decode_bytes<Manifest>(prior) ?? fail bad
+        if saved.items.len() != manifest.items.len() { fail bad }
+        for i in 0..manifest.items.len() { manifest.items[i].status = saved.items[i].status.clone() }
+        if std.json.encode(saved) != std.json.encode(manifest) { fail bad }
+        return .Some(move manifest)
     }
     freeze("$dir/manifest.json", std.json.encode(manifest))?
     .Some(move manifest)
