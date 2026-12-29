@@ -8,17 +8,17 @@ with `cargo +1.88.0 check --locked`. HTTPS uses rustls on the ring provider, so
 release binaries need no OpenSSL.
 
 CI runs formatting, Clippy, tests, a release build, and goodflows's own checks on
-Linux and macOS with Rust 1.88 and stable. Release builds run checks on all four
-native platform and architecture combinations before packaging. The release then
-compiles Linux archives with Rust 1.88.0 in a Debian 12 container, so the binary
-runs on Ampcode orbs (glibc 2.36).
+Linux and macOS with Rust 1.88 and stable. The release workflow builds both
+implementations for Linux and macOS on x86-64 and ARM64. Blood builds both
+macOS targets on Apple Silicon and runs the Intel binary under Rosetta.
+Both packagers enforce the Debian 12 glibc ceiling (2.36).
 
 The CLI and each reporter have their own versions and their own releases, each
 from its own tag:
 
 | Tag                           | Releases             | Version in                              |
 | ----------------------------- | -------------------- | --------------------------------------- |
-| `v<version>`                  | the CLI              | `Cargo.toml`                            |
+| `v<version>`                  | both CLI builds      | `Cargo.toml` and `prototypes/blood/VERSION` |
 | `exunit-reporter-v<version>`  | the ExUnit reporter  | `reporters/exunit/mix.exs` (`@version`) |
 | `jest-reporter-v<version>`    | the Jest reporter    | `reporters/jest/package.json`           |
 | `nextest-reporter-v<version>` | the nextest reporter | `reporters/nextest/Cargo.toml`          |
@@ -31,22 +31,22 @@ matching CLI.
 
 ## CLI releases
 
-You can dispatch the Release workflow manually to build artifacts without
-publishing. Pushing a `v<version>` tag that matches `Cargo.toml` builds and
-publishes archives, individual SHA-256 checksums, and `SHA256SUMS`.
+Dispatch **Release** manually to inspect the `cli-release` artifact without
+publishing. It contains eight archives, their individual SHA-256 checksums,
+the version-pinned `install.sh` and `SHA256SUMS`. The installer defaults to
+Blood after v0.20.0. Keep the original Rust filenames for existing download
+links, Rust Sprite controllers and `install.sh --rust`.
 
 On a tag push the jobs run in this order, and each stops the release if it fails:
 
-1. `verify-versions` checks that the tag names the `Cargo.toml` version.
-2. `build` runs, and `reporters` runs the same reporter drift guard as CI
-   alongside it. A CLI that rejects the bundled reporters' output therefore
-   never ships.
-3. `publish` creates the GitHub release.
+1. `verify-versions` checks that the tag names both CLI versions.
+2. `build` runs the Rust matrix, `blood` runs the [Blood matrix and parity checks](../prototypes/blood/README.md#release-checks-in-ci), and `reporters` checks the bundled reporters.
+3. `prepare` verifies every expected archive against its sidecar and creates the release artifact.
+4. Only a tag push runs `publish`, which verifies the manifest and creates one GitHub release.
 
 To cut a CLI release:
 
-1. Bump the version in `Cargo.toml` and run `cargo update -p goodflows`. Check
-   locally with `scripts/verify-versions.sh v<version>`.
+1. Bump `Cargo.toml` and `prototypes/blood/VERSION` together. Run `cargo update -p goodflows` and `python3 prototypes/blood/refresh_bundle.py`. Check locally with `scripts/verify-versions.sh v<version>`.
 2. Review CI on `main`.
 3. Push the tag from `main` with `git tag v<version> origin/main`, then
    `git push origin v<version>`.

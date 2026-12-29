@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
-# Tests scripts/verify-versions.sh and scripts/mirror-reporters.sh without
-# GitHub: versions are checked in a scratch copy of the four manifests, and
+# Tests version checks, release assembly, installation and mirrors without
+# GitHub: versions are checked in a scratch copy of the manifests, and
 # mirrors are local bare repositories reached through MIRROR_URL_BASE, with a
 # local bare repository as the source `origin`. Covers independent CLI and
 # reporter versions, tags that do not match what they release, missing deploy
@@ -62,10 +62,10 @@ check() {
 # ---- verify-versions.sh ----
 
 versions="$work/versions"
-mkdir -p "$versions/scripts" "$versions/reporters/exunit" "$versions/reporters/jest" "$versions/reporters/nextest"
-cp "$root/scripts/verify-versions.sh" "$versions/scripts/"
-# Writes the four manifests with the given CLI, ExUnit, Jest and nextest versions.
+mkdir -p "$versions/scripts" "$versions/prototypes/blood" "$versions/reporters/exunit" "$versions/reporters/jest" "$versions/reporters/nextest"
+cp "$root"/scripts/{verify-versions,prepare-release,install}.sh "$versions/scripts/"
 manifests() {
+  printf '%s\n' "$1" >"$versions/prototypes/blood/VERSION"
   printf '[package]\nname = "goodflows"\nversion = "%s"\n' "$1" >"$versions/Cargo.toml"
   printf 'defmodule X.MixProject do\n  @version "%s"\nend\n' "$2" >"$versions/reporters/exunit/mix.exs"
   printf '{"name": "goodflows-jest-reporter", "version": "%s"}\n' "$3" >"$versions/reporters/jest/package.json"
@@ -76,6 +76,8 @@ verify="$versions/scripts/verify-versions.sh"
 manifests 0.7.0 0.6.1 0.6.0 0.1.0
 expect 0 "Cargo.toml: 0.7.0" "independent versions pass without a tag" -- bash "$verify"
 expect 0 "tag: v0.7.0" "a CLI tag that names the CLI version passes" -- bash "$verify" v0.7.0
+echo 0.8.0 >"$versions/prototypes/blood/VERSION"
+expect 1 'blood/VERSION' 'a CLI tag cannot ship mismatched implementations' -- bash "$verify" v0.7.0
 expect 1 "tag v0.6.0 does not match Cargo.toml version v0.7.0" "a CLI tag that does not match the CLI version fails" -- \
   bash "$verify" v0.6.0
 expect 0 "tag: exunit-reporter-v0.6.1" "an ExUnit reporter tag that names its version passes" -- \
@@ -96,6 +98,43 @@ expect 1 "every version must be set" "a missing version fails" -- bash "$verify"
 manifests 0.7.0 0.6.1 0.6.0 ""
 expect 1 "every version must be set" "a missing version fails" -- bash "$verify"
 expect 0 "" "this checkout's versions are set" -- bash "$root/scripts/verify-versions.sh"
+
+# Exercise the published installer with local archives and no GitHub credentials.
+echo 1.2.3 >"$versions/prototypes/blood/VERSION"
+dist="$work/dist"
+mkdir "$dist"
+(
+  cd "$dist"
+  for prefix in goodflows goodflows-blood; do
+    printf '#!/bin/sh\necho goodflows 1.2.3\n# %s\n' "$prefix" >goodflows
+    for target in {x86_64,aarch64}-{unknown-linux-gnu,apple-darwin}; do
+      asset=$prefix-v1.2.3-$target.tar.gz
+      tar czf "$asset" goodflows
+      sha256sum "$asset" >"$asset.sha256"
+    done
+  done
+)
+prepare="$versions/scripts/prepare-release.sh"
+expect 0 '' 'prepare both release matrices' -- bash "$prepare" "$dist"
+cat >"$versions/scripts/curl" <<'EOF'
+#!/usr/bin/env bash
+url=${!#}
+[[ $url == https://github.com/agoodway/goodflows/releases/download/v1.2.3/* ]] || exit 22
+cp "$FIXTURES/${url##*/}" .
+EOF
+chmod +x "$versions/scripts/curl"
+install_cli=(env PATH="$versions/scripts:$PATH" FIXTURES="$dist" GOODFLOWS_INSTALL_DIR="$work/installed bin" bash "$dist/install.sh")
+expect 0 'v1.2.3 \(blood\)' 'the pinned installer defaults to Blood' -- "${install_cli[@]}"
+check 'installed the Blood executable' grep -q 'goodflows-blood' "$work/installed bin/goodflows"
+expect 0 'v1.2.3 \(rust\)' 'explicit Rust rollback works' -- "${install_cli[@]}" --rust
+missing="$dist/goodflows-v1.2.3-aarch64-apple-darwin.tar.gz"
+mv "$missing" "$work/missing"
+expect 1 '' 'an incomplete release cannot publish' -- bash "$prepare" "$dist"
+mv "$work/missing" "$missing"
+for archive in "$dist"/goodflows-blood-*.tar.gz; do echo corrupt >> "$archive"; done
+expect 1 '' 'a corrupt release cannot publish' -- bash "$prepare" "$dist"
+expect 1 '' 'a corrupt upgrade fails' -- "${install_cli[@]}"
+check 'the old executable survived' grep -qx '# goodflows' "$work/installed bin/goodflows"
 
 # ---- mirror-reporters.sh: deploy keys ----
 

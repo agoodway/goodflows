@@ -4,7 +4,7 @@
 # the version of what it releases. The CLI and each reporter are versioned on
 # their own:
 #
-#   v<version>                  the CLI, Cargo.toml
+#   v<version>                  the CLI, Cargo.toml and prototypes/blood/VERSION
 #   exunit-reporter-v<version>  the ExUnit reporter, reporters/exunit/mix.exs
 #   jest-reporter-v<version>    the Jest reporter, reporters/jest/package.json
 #   nextest-reporter-v<version> the nextest reporter, reporters/nextest/Cargo.toml
@@ -23,6 +23,13 @@ echo "reporters/exunit/mix.exs: ${exunit:-<missing>}"
 echo "reporters/jest/package.json: ${jest:-<missing>}"
 echo "reporters/nextest/Cargo.toml: ${nextest:-<missing>}"
 status=0
+if [[ -z $tag || $tag == v* ]]; then
+  blood=$(cat "$root/prototypes/blood/VERSION")
+  if [[ $blood != "$cli" ]]; then
+    echo "error: prototypes/blood/VERSION ($blood) must match Cargo.toml ($cli)" >&2
+    status=1
+  fi
+fi
 if [ -z "$cli" ] || [ -z "$exunit" ] || [ -z "$jest" ] || [ -z "$nextest" ]; then
   echo "error: every version must be set: Cargo.toml (version), reporters/exunit/mix.exs (@version), reporters/jest/package.json (version) and reporters/nextest/Cargo.toml (version)" >&2
   status=1

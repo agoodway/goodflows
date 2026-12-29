@@ -71,15 +71,16 @@ Sprite. Neither command needs Cargo or a Rust executable.
 ## Release checks in CI
 
 [Blood release checks](../../.github/workflows/blood.yml) runs on pull
-requests, pushes to `main`, version tags and manual dispatch. Each job
+requests, pushes to `main`, manual dispatch and calls from Release. Each job
 verifies the compiler checksum, packages one target, checks the archive
 checksum and runs the extracted CLI. Both macOS builds use Apple Silicon
 hosts. Rosetta runs the Intel executable. Both Linux jobs test downloads
 and cache reuse with a local Sprite fixture.
 
-Download the archives and checksums from the workflow run. The workflow
-has read-only repository access and does not publish a GitHub release or
-gate the existing Rust release.
+The [Release workflow](../../.github/workflows/release.yml) requires these
+checks before publishing Blood and Rust together. A manual Release run
+produces the same `cli-release` artifact without publishing. See the
+[installer and rollback instructions](../../docs/install.md).
 
 ## Rust compatibility audit
 

@@ -77,7 +77,7 @@ The binary the generated skill's commands invoke:
 
 - `goodflows` on `PATH`, when it is already installed.
 - If this checkout is the goodflows package (`Cargo.toml` `name = "goodflows"`), build this checkout and invoke `./target/release/goodflows` after `cargo build --release --locked`.
-- Otherwise install with `cargo install --git https://github.com/agoodway/goodflows.git --locked` and say the repo did not pin a version.
+- Otherwise follow the [release installer instructions](https://github.com/agoodway/goodflows#install), use `~/.local/bin/goodflows` and say the repo did not pin a version.
 
 ## 3. Generate the skill
 

@@ -5,7 +5,8 @@ goodflows runs the jobs in a `goodflows.toml` file. A job is a shell command, a 
 ## TLDR
 
 ```bash
-cargo install --git https://github.com/agoodway/goodflows.git --locked  # install (Rust 1.88+)
+curl -fsSL https://raw.githubusercontent.com/agoodway/goodflows/main/scripts/install.sh -o install-goodflows.sh && bash install-goodflows.sh
+export PATH="$HOME/.local/bin:$PATH"
 
 goodflows init                     # write a goodflows.toml for this project
 goodflows validate                 # check the config without running anything
@@ -66,21 +67,17 @@ goodflows keeps local state, such as the last run record and detached runs, in a
 
 ## Install
 
-With Rust 1.88 or newer:
+On Linux or macOS (x86-64 or ARM64), download the [installer](scripts/install.sh) and run it with Bash. It verifies the archive checksum and CLI version before replacing `~/.local/bin/goodflows`. You don't need a compiler.
 
 ```bash
-cargo install --git https://github.com/agoodway/goodflows.git --locked
+curl -fsSL https://raw.githubusercontent.com/agoodway/goodflows/main/scripts/install.sh -o install-goodflows.sh && bash install-goodflows.sh
+export PATH="$HOME/.local/bin:$PATH"
+goodflows --version
 ```
 
-[GitHub Releases](https://github.com/agoodway/goodflows/releases) also has archives for Linux and macOS, on `x86_64` and `aarch64`. Check the archive against its `.sha256` file, unpack it, and put `goodflows` on your `PATH`:
+The installer selects Blood for releases after v0.20.0. Older releases, including v0.20.0, use Rust. Run `bash install-goodflows.sh --rust` to switch back to Rust. If you installed with Cargo, put `~/.local/bin` before `~/.cargo/bin` on your `PATH`.
 
-```bash
-sha256sum -c goodflows-v0.20.0-x86_64-unknown-linux-gnu.tar.gz.sha256
-tar -xzf goodflows-v0.20.0-x86_64-unknown-linux-gnu.tar.gz
-install -m 755 goodflows ~/.local/bin/goodflows
-```
-
-The v0.6.0 Linux archives need glibc 2.34 or newer. [docs/install.md](docs/install.md) lists every archive name and covers checksums, glibc, and building from source for musl.
+See [installation and upgrades](docs/install.md) for pinned versions, manual downloads, glibc requirements and building from source.
 
 ## Quick start
 

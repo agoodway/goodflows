@@ -9,11 +9,11 @@ permissions:
   contents: read
 
 # Releases the CLI. Order on a tag push: verify-versions, then the reporters
-# drift guard and build, then publish. Nothing is published unless every check
+# drift guard and both builds, then publish. Nothing is published unless every check
 # passed. A workflow_dispatch run builds without publishing. The reporters are
 # versioned on their own and released by Reporter release, not by this workflow.
 jobs:
-  # A tag must name the CLI version in Cargo.toml.
+  # A tag must name both CLI versions.
   verify-versions:
     runs-on: ubuntu-24.04
     timeout-minutes: 5
@@ -29,12 +29,18 @@ jobs:
           else
             scripts/verify-versions.sh
           fi
+      - name: Test release assembly, installation and rollback
+        run: scripts/test-release-scripts.sh
 
   # The same reporter drift guard as CI, so a release never ships a CLI that
   # rejects the published reporters' output.
   reporters:
     needs: verify-versions
     uses: ./.github/workflows/reporters.yml
+
+  blood:
+    needs: verify-versions
+    uses: ./.github/workflows/blood.yml
 
   build:
     needs: verify-versions
@@ -101,25 +107,43 @@ jobs:
           path: dist/*
           if-no-files-found: error
 
+  prepare:
+    needs: [build, blood, reporters]
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@v8
+        with:
+          pattern: goodflows-*
+          merge-multiple: true
+          path: dist
+      - name: Verify both sets of archives and prepare the installer
+        run: bash scripts/prepare-release.sh dist
+      - uses: actions/upload-artifact@v7
+        with:
+          name: cli-release
+          path: dist/*
+          if-no-files-found: error
+
   publish:
     if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')
-    needs: [build, reporters]
+    needs: prepare
     runs-on: ubuntu-24.04
     permissions:
       contents: write
     steps:
       - uses: actions/download-artifact@v8
         with:
-          pattern: goodflows-*
-          merge-multiple: true
+          name: cli-release
           path: dist
-      - name: Verify checksums and publish
+      - name: Publish the verified release
         env:
           GH_TOKEN: ${{ github.token }}
           GH_REPO: ${{ github.repository }}
           RELEASE_TAG: ${{ github.ref_name }}
         run: |
           cd dist
-          cat ./*.sha256 > SHA256SUMS
           sha256sum --check SHA256SUMS
-          gh release create "$RELEASE_TAG" ./*.tar.gz ./*.sha256 SHA256SUMS --verify-tag --generate-notes --title "$RELEASE_TAG"
+          gh release create "$RELEASE_TAG" ./*.tar.gz ./*.sha256 install.sh SHA256SUMS --verify-tag --generate-notes --title "$RELEASE_TAG"

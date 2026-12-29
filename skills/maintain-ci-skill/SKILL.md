@@ -113,7 +113,7 @@ Keep the `goodflows` invocations the skill already uses. Do not retype a job's `
 
 `goodflows --jobs a,b` with no workflow name selects `default` in the file that command reads. A named workflow is `goodflows run NAME --jobs a,b`. Keep `--config`, `--env`, and `--sprite` on that command when the skill's scenario already used them and the file that command selects still supports them.
 
-Use the binary the skill's scenario map already uses, with the build or install line next to its default scenario. If the skill names none, use the same rule as `create-ci-skill`: `goodflows` on `PATH` when it is installed; `./target/release/goodflows` after `cargo build --release --locked` when this checkout's `Cargo.toml` has `name = "goodflows"`; otherwise `cargo install --git https://github.com/agoodway/goodflows.git --locked`.
+Use the binary the skill's scenario map already uses, with the build or install line next to its default scenario. If the skill names none, use the same rule as `create-ci-skill`: `goodflows` on `PATH` when it is installed; `./target/release/goodflows` after `cargo build --release --locked` when this checkout's `Cargo.toml` has `name = "goodflows"`; otherwise follow the [release installer instructions](https://github.com/agoodway/goodflows#install) and use `~/.local/bin/goodflows`.
 
 ## 4. Verify the update with the default scenario
 
