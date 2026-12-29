@@ -27,6 +27,7 @@ python3 prototypes/blood/check_cr_sync.py
 python3 prototypes/blood/check_cr_actions.py
 python3 prototypes/blood/check_resolution.py
 # Build the Rust reference first with cargo build.
+python3 prototypes/blood/check_bundle.py target/debug/goodflows
 python3 prototypes/blood/check_uploads.py target/debug/goodflows
 python3 prototypes/blood/check_change_store.py target/debug/goodflows
 python3 prototypes/blood/check_change_read.py
@@ -42,6 +43,35 @@ The [repo layer](demo.repo.toml) adds `ci` to the [base file](demo.toml).
 Run `ci` twice. The second run skips `install`, checks the cached file and
 calls `default` again. Remove `prototypes/blood/demo-deps` between runs to
 see a restore from the local store instead of a hit in the working tree.
+
+## Read formats and install project skills offline
+
+`goodflows schema list` shows six file formats and their validators.
+`goodflows schema show review-policy` accepts the name alone or a version
+such as `review-policy/1`. For `qa-scenarios/2`, add `--source intent` or
+`--source diff`. Both commands accept `--json`. `goodflows agents` prints
+the bundled Rust reference guide as text. It also describes commands Blood
+does not implement yet, including `mcp` and `sprite`.
+
+`goodflows skills install` writes eight skills into the current project.
+It detects the harness from the environment and defaults to `.agents/skills`.
+Claude Code uses `.claude/skills` and Grok uses `.grok/skills`. If detected
+harnesses disagree, pass `--harness amp|claude|codex|cursor|gemini|grok|opencode|t3`.
+Amp also installs `.amp/plugins/goodflows.ts`.
+
+`goodflows skills update` replaces bundled files in each existing installation,
+removes the retired `gf-change-explore` directory and refreshes an existing
+Amp plugin. Both commands maintain a marked formats block in `AGENTS.md`
+and, for Claude, `CLAUDE.md` unless it imports `@AGENTS.md`. They report
+changed guidance files and written skills with `--json`. Blood refuses linked
+skill directories and guidance files. Amp plugin directories may link within
+the project. A plugin write failure leaves the installed skills in place.
+
+The checked-in `src/bundle.blood` lets Blood build and run without Rust.
+After changing the reference schemas, version, guide, skills or plugin, run
+`cargo build` and `python3 prototypes/blood/refresh_bundle.py target/debug/goodflows`
+from the repository root. Rebuild Blood and run `check_bundle.py` against Rust
+to compare the output and installed files in temporary projects.
 
 ## Start a project
 
@@ -650,13 +680,12 @@ no Blood record. With neither record it reports `no_last_run` and exits 2.
 
 ## Compare with Rust
 
-Blood implements 16 of the 21 top-level commands in Rust's `--help`,
+Blood implements 19 of the 21 top-level commands in Rust's `--help`,
 excluding generated help. This counts command names, not full compatibility.
-The remaining commands are `schema list|show`, `agents`, `skills install|update`,
-`mcp` and `sprite status|logs|collect|cancel|destroy`.
+The remaining commands are `mcp` and `sprite status|logs|collect|cancel|destroy`.
 
 For existing commands, the next gaps are `run --ticket` and `--thread-url`
-for history links, `run --sprite`, and command-specific help and version output.
+for history links, `run --sprite`, and command-specific help.
 Blood lacks zstd and multipart cache transfers, CPU and peak memory metrics,
 and cross-branch inheritance of change sync records. Offline validation can
 stop after the first error. Blood also has commands Rust lacks, including
