@@ -1,8 +1,13 @@
 namespace goodflows
 
 // Only the private contract binary reads the fixture's environment.
-priv fn sprite_seconds(name: str, fallback: u64) -> u64 needs { std.sys.Env } {
+priv fn contract_seconds(name: str, fallback: u64) -> u64 needs { std.sys.Env } {
     std.num.parse_u64(std.sys.Env.var("GOODFLOWS_TEST_${name}_SECS") ?? "") ?? fallback
+}
+
+priv fn contract_part_size(part: u64) -> u64 needs { std.sys.Env } {
+    let size = std.num.parse_u64(std.sys.Env.var("GOODFLOWS_TEST_CACHE_PART_BYTES") ?? "") ?? 0
+    if size > 0 && size < part { size } else { part }
 }
 
 priv fn sprite_fault(name: str) -> bool needs { std.sys.Env, std.sys.Fs } {

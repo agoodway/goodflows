@@ -9,7 +9,7 @@ Install [Blood 0.0.26](https://github.com/anomalyco/blood/releases/tag/v0.0.26)
 and Clang (tested with Clang 19 on Linux x86-64). From the repository root:
 
 ```sh
-(cd prototypes/blood && blood build --release -o goodflows)
+(cd prototypes/blood && blood pkg fetch && blood build --release --frozen -o goodflows)
 prototypes/blood/goodflows run ci --config prototypes/blood/demo.toml --output stream
 prototypes/blood/goodflows last --config prototypes/blood/demo.toml --json
 python3 prototypes/blood/check_init.py
@@ -48,11 +48,31 @@ Run `ci` twice. The second run skips `install`, checks the cached file and
 calls `default` again. Remove `prototypes/blood/demo-deps` between runs to
 see a restore from the local store instead of a hit in the working tree.
 
+## Build release archives without Rust
+
+From the repository root, choose the target for your host. The packager
+requires Python 3, Blood 0.0.26 and Clang. It checks the generated bundle,
+lints the package and builds against `package.lock`. It rejects fixture
+binaries, wrong architectures and Linux builds that need glibc newer than
+2.36. Linux needs `readelf` and macOS needs `lipo`.
+
+```sh
+python3 prototypes/blood/package_release.py x86_64-unknown-linux-gnu dist
+python3 prototypes/blood/check_sprite.py --release-dir dist
+```
+
+The other targets are `aarch64-unknown-linux-gnu`, `aarch64-apple-darwin`
+and `x86_64-apple-darwin`. Cross-compiling requires a matching linker and
+sysroot. The first command writes `goodflows-blood-v<VERSION>-<target>.tar.gz`
+and its `.sha256` file. It never publishes them. The second command runs
+on Linux and tests the native archive with a local release server and fake
+Sprite. Neither command needs Cargo or a Rust executable.
+
 ## Rust compatibility audit
 
 Blood passed 820 of 821 unchanged Rust integration tests on Linux. The
-release build passed all 716 tests outside Sprite. The Sprite suite uses
-a private build so the fixture can pause workers and inject failures.
+release build runs 646 tests. The other 175 use a private build so the
+fixtures can pause workers, shorten timeouts and shrink multipart transfers.
 
 | Suites | Passed |
 | --- | ---: |
@@ -61,12 +81,12 @@ a private build so the fixture can pause workers and inject failures.
 | Local caches | 32/32 |
 | Detached runs | 8/8 |
 | Initialization | 18/18 |
-| Secrets | 22/22 |
+| Secrets, private test build | 22/22 |
 | Output | 34/34 |
 | History and config show | 39/39 |
 | Schema, agents and process handling | 77/77 |
 | Change requests | 66/66 |
-| Remote cache | 48/48 |
+| Remote cache, private test build | 48/48 |
 | Reporting | 108/108 |
 | Stored changes | 78/78 |
 | Sprite, private test build | 104/105 |
@@ -76,12 +96,11 @@ value in plaintext in `job_output`. Blood prints `[redacted]`. The release
 check in `check_sprite.py` compares a digest from the job with the original
 value's digest and checks that the output and collected files omit the value.
 
-Run `prototypes/blood/sprite-test/run.sh` from the repository root with
-Blood, Rust and `jq` installed. It builds a temporary copy with shorter
-fixture timeouts and loopback-only runner downloads, then compiles
-`tests/sprite.rs` against it. The script exits nonzero for the mismatch
-above. The normal CLI ignores the Sprite fixture controls and downloads
-published runners over HTTPS.
+Run `prototypes/blood/sprite-test/run.sh` with `sprite`, `remote_cache` or
+`secrets` from the repository root with Blood, Rust and `jq` installed.
+It compiles the selected Rust tests against a temporary Blood build with
+loopback-only runner downloads. The Sprite suite exits nonzero for the
+mismatch above. Normal builds ignore the fixture environment variables.
 
 ## Read formats and install project skills offline
 
@@ -106,11 +125,13 @@ changed guidance files and written skills with `--json`. Blood refuses linked
 skill directories and guidance files. Amp plugin directories may link within
 the project. A plugin write failure leaves the installed skills in place.
 
-The checked-in `src/bundle.blood` lets Blood build and run without Rust.
-After changing Rust's command help, schemas, version, guide, skills, plugin or MCP tools, run
-`cargo build` and `python3 prototypes/blood/refresh_bundle.py target/debug/goodflows`
-from the repository root. Rebuild Blood and run `check_bundle.py` and
-`check_mcp.py` against Rust to compare installed files and tool catalogs.
+Edit Blood's help, schema index and MCP catalog in `src/catalog.blood`.
+After changing `VERSION`, `schema_rules.json`, `skills.txt`, the listed
+skills, the shared agent guide, the formats block in `AGENTS.md` or the
+Amp plugin, run `python3 prototypes/blood/refresh_bundle.py` from the
+repository root. Use `--check` to detect stale `src/bundle.blood` without
+writing it. `check_bundle.py` and `check_mcp.py` accept an optional Rust
+binary for comparison.
 
 ## Connect an agent over MCP
 
@@ -930,14 +951,17 @@ compatibility. It needs no account and creates no cloud resources.
 For a live run, authenticate the `sprite` CLI and select the organization
 with `SPRITE_ORG`. For a different CPU architecture, Blood downloads the
 exact bundled GoodFlows version for Linux x86-64 or ARM64 from GitHub.
-Those releases use the Rust supervisor and worker. Blood also tries this
-fallback if its own runner fails to respond twice but the Sprite still
-answers a plain command. A reply with the wrong version, protocol or
+On a cache miss it requests the Blood archive first. Only an HTTP 404 for
+that archive allows the original `goodflows-v<version>-<target>.tar.gz`
+runner, which uses Rust on existing releases. A missing or invalid checksum
+stops the run. Blood also tries this fallback if its own runner fails to
+respond twice but the Sprite still answers a plain command. A reply with the wrong version, protocol or
 architecture stops the run before setup.
 
 Blood checks the archive against its published SHA-256 before extracting
 `goodflows`. It caches the executable under the config's Git root in
-`.goodflows/sprites/runners/v<version>-<arch>/`. It checks the digest on
+`.goodflows/sprites/runners/blood-v<version>-<arch>/`. It can also reuse
+the original `v<version>-<arch>/` cache. It checks the digest on
 reuse and skips the cache if it isn't private or Git tracks files there.
 For offline use, set `GOODFLOWS_SPRITE_RUNNER` to a trusted regular file
 matching the bundled version and the Sprite's architecture. This override

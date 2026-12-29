@@ -26,28 +26,43 @@ priv fn runner_cache(root: str, relative: str) -> bool needs { std.sys.Fs, std.s
     true
 }
 
-priv fn runner_fetch(arch: str, asset: str, limit: u64, budget: CacheBudget) -> std.bytes.Bytes needs { std.sys.Env, std.sys.Process, std.sys.Clock, std.os.Libc } fails { Invalid } {
+priv fn runner_fetch(arch: str, asset: str, limit: u64, budget: CacheBudget, optional: bool = false) -> std.bytes.Bytes needs { std.sys.Process, std.sys.Clock, std.os.Libc } fails { Invalid } {
     let (base, policy) = sprite_release_source()
     let bad = host_refused("cannot download $asset from GitHub; set GOODFLOWS_SPRITE_RUNNER to a matching Linux executable")
     let config = "url = \"$base/v${bundle_version()}/$asset\"\n$policy\nconnect-timeout = 30\n"
     let reply = http_request(config, "", limit, budget, false, 300) ?? fail bad
+    if optional && reply.status == "404" { fail Invalid { code: "asset_absent", message: "missing $asset" } }
     if reply.status != "200" { fail host_refused("no published Linux $arch runner for goodflows v${bundle_version()} ($asset returned HTTP ${reply.status})") }
     reply.body
 }
 
 priv fn release_runner(root: str, arch: str, stage: str, signal_fd: i32) -> SpriteRunner needs { std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Clock, std.os.Libc } fails { Invalid } {
     let name = "v${bundle_version()}-$arch"
-    let relative = ".goodflows/sprites/runners/$name"
-    let dir = "$root/$relative"
-    let trusted = runner_cache(root, relative)
-    if trusted && (try runner_file("$dir/goodflows")) is .Ok(runner) {
-        if (try std.sys.Fs.read_regular_bounded_nofollow("$dir/goodflows.sha256", 4096)) is .Ok(record) && (std.text.from_utf8_slice(record) ?? "").trim() == runner.digest {
+    // Read existing protocol-compatible caches, but never put a Blood
+    // executable where a Rust controller expects its own release.
+    let prefix = ".goodflows/sprites/runners"
+    for candidate in ["blood-$name", name.clone()] {
+        let relative = "$prefix/$candidate"
+        let dir = "$root/$relative"
+        if !(cache_dir(dir, false) ?? false) || !runner_cache(root, relative) { continue }
+        let runner = runner_file("$dir/goodflows") ?? continue
+        let record = std.sys.Fs.read_regular_bounded_nofollow("$dir/goodflows.sha256", 4096) ?? continue
+        if (std.text.from_utf8_slice(record) ?? "").trim() == runner.digest {
             return SpriteRunner { path: runner.path.clone(), digest: runner.digest.clone(), cached: true }
         }
     }
-    let asset = "goodflows-$name-unknown-linux-gnu.tar.gz"
+    let variant = "blood-$name"
+    let asset = "goodflows-$variant-unknown-linux-gnu.tar.gz"
     let budget = CacheBudget { start: std.sys.Clock.now(), seconds: 300, signal_fd }
-    let gzip = runner_fetch(arch, asset, 67108864, budget)?
+    // Older releases have only the original protocol-compatible archive.
+    let gzip = try { runner_fetch(arch, asset, 67108864, budget, true)? } catch {
+        Invalid { code: "asset_absent", .. } => {
+            variant = name.clone()
+            asset = "goodflows-$variant-unknown-linux-gnu.tar.gz"
+            runner_fetch(arch, asset, 67108864, budget)?
+        },
+        _ => ?
+    }
     let checksum = std.text.split_whitespace(runner_fetch(arch, "$asset.sha256", 4096, budget)?.to_str() ?? "")
     if checksum.is_empty() || checksum[0] != std.enc.hex_32(std.crypto.sha256(gzip.view_of())) { fail host_refused("$asset does not match its published checksum") }
     let bad = host_refused("invalid Linux runner archive $asset")
@@ -60,7 +75,8 @@ priv fn release_runner(root: str, arch: str, stage: str, signal_fd: i32) -> Spri
         let data = tar.view_range(entry.start, entry.end)
         let digest = std.enc.hex_32(std.crypto.sha256(data))
         let path = "$stage/runner"
-        if trusted && (try std.sys.Fs.write_atomic("$dir/goodflows", data)) is .Ok(_) && (try freeze("$dir/goodflows.sha256", "$digest\n")) is .Ok(_) {
+        let dir = "$root/$prefix/$variant"
+        if runner_cache(root, "$prefix/$variant") && (try std.sys.Fs.write_atomic("$dir/goodflows", data)) is .Ok(_) && (try freeze("$dir/goodflows.sha256", "$digest\n")) is .Ok(_) {
             path = "$dir/goodflows"
         } else { std.sys.Fs.write_atomic(path, data) ?? fail host_refused("cannot stage the verified Linux runner") }
         return SpriteRunner { path, digest }

@@ -11,6 +11,7 @@ import signal
 import socketserver
 import subprocess
 import sys
+import tarfile
 from tempfile import TemporaryDirectory
 import threading
 import time
@@ -19,7 +20,8 @@ import uuid
 
 here = Path(__file__).resolve().parent
 blood = here / 'goodflows'
-rust = Path(sys.argv[1]).resolve() if len(sys.argv) > 1 else here.parents[1] / 'target/debug/goodflows'
+release_dir = Path(sys.argv[2]).resolve() if sys.argv[1:2] == ['--release-dir'] else None
+rust = Path(sys.argv[1]).resolve() if not release_dir and len(sys.argv) > 1 else here.parents[1] / 'target/debug/goodflows'
 fixture = here.parents[1] / 'tests/fixtures/fake-sprite'
 identity = 'T-42; echo not-a-command'
 holds = []
@@ -42,7 +44,11 @@ class ProjectAPI(BaseHTTPRequestHandler):
         body = json.loads(raw) if raw and path != '/object' else {}
         requests.append((self.command, path, self.headers.get('Authorization'), body))
         status, data = 200, {}
-        if path == 'cache-keys':
+        if release_dir and path == asset:
+            status, data = self.server.archive_status, archive.read_bytes() if self.server.archive_status == 200 else b''
+        elif release_dir and path == asset + '.sha256':
+            data = self.server.checksum
+        elif path == 'cache-keys':
             status, data = self.mint, dict(id='key-1', token=grant)
         elif path == 'cache-keys/key-1':
             status = self.revoke
@@ -140,6 +146,37 @@ command = 'echo visible-output; echo "$FORWARD" >&2'
         return [json.loads(line) for line in result.stdout.splitlines()]
 
     try:
+        if release_dir:
+            subprocess.run([here / 'sprite-test/build.sh', root / 'controller'], check=True)
+            controller = root / 'controller/goodflows'
+            hello = json.loads(subprocess.check_output([controller, '__sprite-agent', 'hello']))
+            version, arch = hello['version'], hello['arch']
+            archive = release_dir / f'goodflows-blood-v{version}-{arch}-unknown-linux-gnu.tar.gz'
+            asset = f'/v{version}/{archive.name}'
+            broken = version + '-' + hashlib.sha256(controller.read_bytes()).hexdigest()[:16]
+            flags = dict(binary=controller, GOODFLOWS_TEST_RELEASE_URL=origin, FAKE_SPRITE_BROKEN_RUNNER=broken)
+            api.archive_status = 503
+            run('run', 'ci', '--sprite', identity, code=1, **flags)
+            assert [r[1] for r in requests] == [asset]
+            api.archive_status = 200
+            api.checksum = b'0' * 64
+            rejected = run('run', 'ci', '--sprite', identity, code=1, **flags)
+            assert 'checksum' in rejected[-1]['message']
+            assert [r[1] for r in requests] == [asset, asset, asset + '.sha256']
+            api.checksum = Path(str(archive) + '.sha256').read_bytes()
+            with tarfile.open(archive) as package:
+                expected = package.extractfile('goodflows').read()
+            assert b'GOODFLOWS_TEST_' not in expected
+            for cached in (False, True):
+                events = run('run', 'ci', '--sprite', identity, **flags)
+                event = next(e for e in events if e['type'] == 'sprite_runner_fallback')
+                assert event['cached'] == cached and events[-1]['success']
+                assert Path(run('sprite', 'status', identity, binary=controller)[0]['supervisor']['runner']).read_bytes() == expected
+                assert len(requests) == 5 and all(r[2] is None for r in requests)
+            assert not (project / f'.goodflows/sprites/runners/v{version}-{arch}').exists()
+            print('Blood release verification, installation and cache reuse passed')
+            raise SystemExit(0)
+
         run('run', 'ci', '--sprite', identity, '--detach', code=2)
         run('sprite', 'logs', identity, '--run', '../oops', code=2)
         config.write_text(text.replace("['FORWARD']", "['UNSET_NAME']"))

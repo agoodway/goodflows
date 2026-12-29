@@ -127,8 +127,7 @@ priv fn configure_cache(mut live: Live) needs { std.sys.Env } {
         if compression != "gzip" { cache_warning(mut live, "GOODFLOWS_CACHE_COMPRESSION must be empty, gzip or zstd; saving gzip archives") }
     }
     if !live.cache.disabled && publish_origin(live.cache.origin).starts_with("http://") {
-        let size = std.num.parse_u64(std.sys.Env.var("GOODFLOWS_TEST_CACHE_PART_BYTES") ?? "") ?? 0
-        if size > 0 && size < live.cache.part { live.cache.part = size }
+        live.cache.part = contract_part_size(live.cache.part)
     }
 }
 

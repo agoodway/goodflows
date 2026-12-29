@@ -78,10 +78,10 @@ priv fn sprite_line(mut state: SpriteStream, mut seen: u64, line: str, id: str, 
     if !message.is_empty() { std.sys.Stdio.write_out("${std.text.escape_term_hazards(message)}\n")? }
 }
 
-priv fn sprite_follow(host: SpriteHost, id: str, watcher: std.sys.SignalWatcher, json: bool, brief: bool, stream: bool) -> SpriteStream needs { std.sys.Env, std.sys.Process, std.sys.Clock, std.sys.Signals, std.sys.Stdio, std.os.Libc } fails { Invalid, std.sys.IoError } {
+priv fn sprite_follow(host: SpriteHost, id: str, watcher: std.sys.SignalWatcher, json: bool, brief: bool, stream: bool) -> SpriteStream needs { std.sys.Process, std.sys.Clock, std.sys.Signals, std.sys.Stdio, std.os.Libc } fails { Invalid, std.sys.IoError } {
     let state = SpriteStream {}
-    let seconds = sprite_seconds("FOLLOW_BUDGET", 300)
-    let idle = sprite_seconds("FOLLOW_IDLE", 120)
+    let seconds = contract_seconds("FOLLOW_BUDGET", 300)
+    let idle = contract_seconds("FOLLOW_IDLE", 120)
     let budget = seconds*1000000000
     let diagnostic = "no diagnostic"
     let deadline = std.sys.Clock.now()+budget

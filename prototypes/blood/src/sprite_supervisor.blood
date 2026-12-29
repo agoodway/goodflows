@@ -50,7 +50,7 @@ priv fn supervisor_ensure(root: str) -> std.json.Value needs { std.sys.Unix, std
 
 // A Sprite belongs to one scope. The service reaps its one worker before
 // accepting more work. Status, follow and cancellation use the durable record.
-priv fn supervisor_request(socket: std.os.Fd, info: std.json.Value) needs { std.sys.Net, std.os.Libc, std.sys.Clock, std.sys.Process, std.sys.Fs, std.sys.Env } fails { Invalid, std.sys.IoError } {
+priv fn supervisor_request(socket: std.os.Fd, info: std.json.Value) needs { std.sys.Net, std.os.Libc, std.sys.Clock, std.sys.Process } fails { Invalid, std.sys.IoError } {
     let request = supervisor_line(socket)?
     if field(request, "op") == "ping" {
         std.sys.Net.send(socket, "${std.json.encode(info)}\n")?
@@ -82,7 +82,7 @@ priv fn supervisor_request(socket: std.os.Fd, info: std.json.Value) needs { std.
     if sent is .Err(err) { fail err }
 }
 
-priv fn supervisor_serve(root: str) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Random, std.sys.Net, std.sys.Unix, std.sys.Clock, std.sys.Stdio, std.os.Libc } fails { Invalid, std.sys.IoError } {
+priv fn supervisor_serve(root: str) -> u8 needs { std.sys.Fs, std.sys.Process, std.sys.Random, std.sys.Net, std.sys.Unix, std.sys.Clock, std.sys.Stdio, std.os.Libc } fails { Invalid, std.sys.IoError } {
     let guard = agent_lock("$root/control/service.lock", false)?
     defer std.sys.Fs.close_quiet(move guard)
     let path = "$root/control/supervisor.sock"

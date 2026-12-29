@@ -114,7 +114,7 @@ priv fn worker_cleanup() needs { std.sys.Process, std.sys.Fs, std.sys.Clock } {
 }
 
 // Serialize the final cancellation check and launch with the cancel acknowledgement.
-priv fn worker_spawn(run: str, cmd: std.sys.Command, hook: str) -> Option<std.sys.IoChild> needs { std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Clock } fails { Invalid, std.sys.IoError } {
+priv fn worker_spawn(run: str, cmd: std.sys.Command, hook: str) -> Option<std.sys.IoChild> needs { std.sys.Fs, std.sys.Process } fails { Invalid, std.sys.IoError } {
     let guard = agent_lock("$run/record.lock")?
     defer std.sys.Fs.close_quiet(move guard)
     if std.sys.Fs.exists("$run/cancel")? { return .None }

@@ -67,8 +67,8 @@ priv fn sprite_host(prefix: str, identity: str, preflight: bool = false) -> Spri
     scope.push("prefix", .Str(prefix.clone()))
     scope.push("identity", .Str(identity.clone()))
     let host = SpriteHost { org, prefix: prefix.clone(), identity: identity.clone(), name, digest, scope: std.enc.hex_str(std.json.encode(scope.finish())) }
-    if preflight { host.owner_wait = sprite_seconds("OWNER_WAIT", 60) }
-    host.call_timeout = sprite_seconds("CALL_TIMEOUT", 120)
+    if preflight { host.owner_wait = contract_seconds("OWNER_WAIT", 60) }
+    host.call_timeout = contract_seconds("CALL_TIMEOUT", 120)
     host.id = sprite_lookup(host)?
     if !host.id.is_empty() { host_verify(host)? }
     host

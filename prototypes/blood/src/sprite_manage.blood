@@ -99,7 +99,7 @@ priv fn sprite_abort_destroy(host: SpriteHost, token: str) needs { std.sys.Proce
     } else { std.sys.Stdio.eprintln("The destruction claim was removed; nothing was deleted.") }
 }
 
-priv fn sprite_destroy(host: SpriteHost, json: bool, watcher: std.sys.SignalWatcher, signal_fd: i32) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock, std.sys.Signals, std.sys.Stdio, std.os.Libc } fails { Invalid, std.sys.IoError } {
+priv fn sprite_destroy(host: SpriteHost, json: bool, watcher: std.sys.SignalWatcher, signal_fd: i32) -> u8 needs { std.sys.Process, std.sys.Clock, std.sys.Signals, std.sys.Stdio, std.os.Libc } fails { Invalid, std.sys.IoError } {
     // Finish the ownership check even on interruption: only its reply gives us the token to abort.
     let reply = try { sprite_reply(host, ["prepare-destroy", host.scope.clone()])? } catch {
         Invalid { code, message, .. } => {
@@ -153,7 +153,7 @@ priv fn sprite_destroy(host: SpriteHost, json: bool, watcher: std.sys.SignalWatc
         if !accepted && !out.truncated { rejected = sprite_delete_rejected(std.text.from_utf8_lossy(out.stderr.view_of())) }
     }
     sprite_pause("destroy-issued")
-    let budget = sprite_seconds("DESTROY_POLL", 60) * 1000
+    let budget = contract_seconds("DESTROY_POLL", 60) * 1000
     let poll = std.sys.Clock.now()
     let listings = 0u64
     while std.sys.Clock.now() - started < 600000000000 {

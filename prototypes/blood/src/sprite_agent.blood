@@ -37,7 +37,7 @@ priv fn agent_active(caller: str) -> std.json.Value needs { std.sys.Fs } fails {
 
 // Only the admission lock holder may repair a stale pointer. Inspect orphan
 // records too: the submitter can die between the two atomic writes.
-priv fn agent_reconcile(root: str, digest: str, starting: bool) -> std.json.Value needs { std.sys.Fs, std.sys.Clock, std.sys.Env } fails { Invalid, std.sys.IoError } {
+priv fn agent_reconcile(root: str, digest: str, starting: bool) -> std.json.Value needs { std.sys.Fs, std.sys.Clock } fails { Invalid, std.sys.IoError } {
     let caller = "$root/callers/$digest"
     let active = agent_active(caller)?
     let found = active.is_null()
@@ -132,7 +132,7 @@ priv fn agent_destroy(root: str, owner: std.json.Value, op: str, token: str) -> 
     agent_reply("ok", "cleared", .Bool(cleared))?
 }
 
-priv fn agent_submit(root: str, header: std.json.Value, private: str, lock: std.os.Fd) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Clock, std.sys.Random, std.sys.Process, std.sys.Unix, std.sys.Net, std.os.Libc } fails { Invalid, std.sys.IoError } {
+priv fn agent_submit(root: str, header: std.json.Value, private: str, lock: std.os.Fd) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Clock, std.sys.Random, std.sys.Process, std.sys.Unix, std.sys.Net, std.os.Libc } fails { Invalid, std.sys.IoError } {
     let id = field(header, "run_id")
     let run = "$root/runs/$id"
     let digest = field(header, "scope_digest")

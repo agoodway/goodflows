@@ -114,7 +114,7 @@ priv fn snapshot_sensitive(data: [u8], secrets: Vec<str>) -> bool {
 @derive(std.Json)
 priv struct SpriteExclusion { path: str, reason: str }
 
-priv fn snapshot_files(root: str, local: str, secrets: Vec<str>, mut stage: std.bytes.Bytes, mut excluded: Vec<SpriteExclusion>) -> Map<str, SnapshotFile> needs { std.sys.Process, std.sys.Fs, std.sys.Env, std.sys.Clock } fails { Invalid } {
+priv fn snapshot_files(root: str, local: str, secrets: Vec<str>, mut stage: std.bytes.Bytes, mut excluded: Vec<SpriteExclusion>) -> Map<str, SnapshotFile> needs { std.sys.Process, std.sys.Fs, std.sys.Env } fails { Invalid } {
     let index = snapshot_git(root, ["ls-files", "-z", "--stage"])?
     for entry in std.text.split(index, "\0") {
         if entry.starts_with("160000 ") {
@@ -311,7 +311,7 @@ priv fn snapshot_config(file: SnapshotFile, stage: std.bytes.Bytes) -> toml.Valu
     toml.parse(text) ?? fail bad
 }
 
-priv fn sprite_snapshot(full: str, document: toml.Value, secrets: Vec<str>, dir: str, plan: Project, mut excluded: Vec<SpriteExclusion>) -> (std.json.Value, str, toml.Value) needs { std.sys.Fs, std.sys.FsSys, std.sys.Process, std.sys.Env, std.sys.Clock, std.os.Libc } fails { Invalid } {
+priv fn sprite_snapshot(full: str, document: toml.Value, secrets: Vec<str>, dir: str, plan: Project, mut excluded: Vec<SpriteExclusion>) -> (std.json.Value, str, toml.Value) needs { std.sys.Fs, std.sys.FsSys, std.sys.Process, std.sys.Env, std.os.Libc } fails { Invalid } {
     let bad = Invalid { message: "invalid Sprite snapshot config or staging path" }
     if !full.starts_with("/") || !dir.starts_with("/") || cache_stat("$dir/source.tar")?.is_some() { fail bad }
     let base = std.sys.Fs.resolve(std.path.parent(full) ?? fail bad) ?? fail bad

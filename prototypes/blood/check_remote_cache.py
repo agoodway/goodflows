@@ -13,7 +13,10 @@ from threading import Event, Lock, Thread
 from urllib.parse import parse_qs, urlsplit
 
 
-blood = Path(__file__).with_name('goodflows').resolve()
+release = Path(__file__).with_name('goodflows').resolve()
+contract = TemporaryDirectory()
+subprocess.run([release.parent / 'sprite-test/build.sh', contract.name], check=True)
+blood = Path(contract.name) / 'goodflows'
 peer = Path(sys.argv[1]).resolve() if len(sys.argv) > 1 else blood
 api = '/api/v1/projects/demo/caches/'
 token = 'ck_synthetic_key'
@@ -248,6 +251,13 @@ key.values=['env.PLATFORM']
                 assert hit['tier'] == 'local' and hit['result'] == 'exact' and len(requests) == count
                 assert (root / 'deps/built').read_text() == content
             return events
+
+    # A release must ignore the fixture's 512-byte part size, even on loopback.
+    reset()
+    run(release, payload, 'miss', payload)
+    assert len(server.reservations) == 1 and 'parts' not in server.reservations[0]
+    run(release, payload, 'exact', payload, readonly=True)
+    assert server.gets == {None: 1}
 
     for writer, reader in [(blood, peer), (peer, blood)]:
         for gzip in (False, True):
