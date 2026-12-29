@@ -411,6 +411,15 @@ Examples:
         #[command(subcommand)]
         command: LeaseCommand,
     },
+    /// Join, read, leave or wait for a turn in the merge queue of the target branch
+    #[command(after_help = "Examples:
+  goodflows cr queue join -n 42               # queue change request 42 at its reported head
+  goodflows cr queue wait -n 42               # wait until it is 42's turn to acquire the lease
+  goodflows cr queue list                     # every queue of the project")]
+    Queue {
+        #[command(subcommand)]
+        command: QueueCommand,
+    },
     /// Record a defect found after a merge, by change request number or commit
     #[command(after_help = "Examples:
   goodflows cr defect --commit 3f2a9c1 --ticket GOO-400 --severity high   # by commit
@@ -631,6 +640,9 @@ pub enum LeaseCommand {
         /// Skip git fetch origin <target> when resolving the default base
         #[arg(long, conflicts_with = "base")]
         no_fetch: bool,
+        /// Acquire only while this merge queue entry (the entry_id cr queue wait printed) has the turn
+        #[arg(long, value_name = "ID")]
+        queue_entry: Option<String>,
     },
     /// Extend a lease by the policy's lease TTL; run it before the lease expires
     #[command(after_help = "Examples:
@@ -668,6 +680,62 @@ Examples:
         #[arg(long, value_name = "REV")]
         commit: String,
     },
+}
+
+#[derive(Subcommand, Debug)]
+pub enum QueueCommand {
+    /// Queue a change request at its reported head for its target branch
+    #[command(after_help = "Examples:
+  goodflows cr queue join                     # the current branch's change request
+  goodflows cr queue join -n 42 --json        # change request 42; print the entry as JSON
+  goodflows cr queue wait -n 42               # then wait for its turn")]
+    Join {
+        #[command(flatten)]
+        pick: Pick,
+    },
+    /// Take a change request out of the merge queue; succeeds when it is not queued
+    #[command(after_help = "Examples:
+  goodflows cr queue leave                    # the current branch's change request
+  goodflows cr queue leave -n 42 --json       # change request 42; data is null
+  goodflows cr queue status -n 42             # then check that it is gone")]
+    Leave {
+        #[command(flatten)]
+        pick: Pick,
+    },
+    /// Show a change request's merge queue entry, or that it is not queued
+    #[command(after_help = "Examples:
+  goodflows cr queue status                   # the current branch's change request
+  goodflows cr queue status -n 42 --json      # data is the entry, or null when not queued
+  goodflows cr queue list                     # every queue, to compare positions")]
+    Status {
+        #[command(flatten)]
+        pick: Pick,
+    },
+    /// Wait until the queued entry is ready to acquire the lease (exit 1 when it leaves the queue)
+    #[command(
+        after_help = "Exits 0 with the entry only while the server shows that same entry ready
+and its claim_by has not passed; then acquire with
+goodflows cr lease acquire --queue-entry <entry_id>. Exits 1 with code
+queue_absent, queue_removed, queue_replaced or queue_expired when the turn
+is gone, and runtime when the server cannot be read. queue_removed carries
+reason only when the server's removal event supplies one. It never joins the
+queue again by itself.
+
+Examples:
+  goodflows cr queue wait                     # the current branch's change request
+  goodflows cr queue wait -n 42 --json        # change request 42; print the ready entry as JSON
+  goodflows cr lease acquire -n 42 --queue-entry e1   # then claim the turn of entry e1"
+    )]
+    Wait {
+        #[command(flatten)]
+        pick: Pick,
+    },
+    /// List the project's merge queues, in order within each target branch
+    #[command(after_help = "Examples:
+  goodflows cr queue list                     # every queued change request
+  goodflows cr queue list --json              # data is the server's list
+  goodflows cr queue status -n 42             # one change request's entry")]
+    List,
 }
 
 #[derive(Subcommand, Debug)]
@@ -1577,6 +1645,7 @@ pub async fn cr(
             Ok(0)
         }
         CrCommand::Lease { command } => lease(&ctx, command).await,
+        CrCommand::Queue { command } => queue(&ctx, command).await,
         CrCommand::Webhooks { command } => webhooks(&ctx, command, webhook_url).await,
         CrCommand::Defect {
             number,
@@ -1844,6 +1913,13 @@ fn command_name(command: &CrCommand) -> &'static str {
             LeaseCommand::Heartbeat { .. } => "lease heartbeat",
             LeaseCommand::Release { .. } => "lease release",
             LeaseCommand::Resolution { .. } => "lease resolution",
+        },
+        CrCommand::Queue { command } => match command {
+            QueueCommand::Join { .. } => "queue join",
+            QueueCommand::Leave { .. } => "queue leave",
+            QueueCommand::Status { .. } => "queue status",
+            QueueCommand::Wait { .. } => "queue wait",
+            QueueCommand::List => "queue list",
         },
         CrCommand::Defect { .. } => "defect",
         CrCommand::Webhooks { command } => match command {
@@ -2855,6 +2931,7 @@ async fn lease(ctx: &Ctx<'_>, command: &LeaseCommand) -> Result<u8> {
             pick,
             base,
             no_fetch,
+            queue_entry,
         } => {
             let number = ctx.number(*pick).await?;
             let head = ctx.git.head().await?;
@@ -2871,11 +2948,15 @@ async fn lease(ctx: &Ctx<'_>, command: &LeaseCommand) -> Result<u8> {
                     ctx.git.target_commit(target).await?
                 }
             };
+            let mut request = json!({"head": head, "base": base});
+            if let Some(entry) = queue_entry {
+                request["queue_entry"] = json!(entry);
+            }
             let body = ctx
                 .api
                 .post(
                     &["change-requests", &number.to_string(), "merge-lease"],
-                    Body::Json(json!({"head": head, "base": base})),
+                    Body::Json(request),
                 )
                 .await
                 .map_err(|e| explain_conflict(e, |errors| lease_conflict(ctx, number, errors)))?;
@@ -2999,6 +3080,287 @@ async fn resolution(ctx: &Ctx<'_>, lease_id: &str, revision: &str) -> Result<u8>
     Ok(0)
 }
 
+/// Why `cr queue wait` stopped without a turn: the error event's `code`
+/// (`queue_absent`, `queue_removed`, `queue_replaced` or `queue_expired`)
+/// and, for a removal, the server's `reason`.
+#[derive(Debug)]
+pub(crate) struct QueueEnd {
+    pub code: &'static str,
+    pub reason: Option<String>,
+    message: String,
+}
+
+impl std::fmt::Display for QueueEnd {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.message)
+    }
+}
+
+impl std::error::Error for QueueEnd {}
+
+/// `cr queue`: one `merge_queue` event whose `data` is the server's result.
+async fn queue(ctx: &Ctx<'_>, command: &QueueCommand) -> Result<u8> {
+    let (action, data) = match command {
+        QueueCommand::List => {
+            let body = ctx.api.get(&["merge-queue"], &[]).await?;
+            let list = body.get("data").filter(|d| d.is_array()).cloned();
+            let list = list.ok_or_else(|| {
+                anyhow!(
+                    "{} failed: the server's response is not a list of merge queue entries; check that GOODFLOWS_URL points at a GoodFlows server with the merge queue, then try again",
+                    ctx.api.command()
+                )
+            })?;
+            ("list", list)
+        }
+        QueueCommand::Join { pick } => ("join", queue_join(ctx, ctx.number(*pick).await?).await?),
+        QueueCommand::Status { pick } => {
+            ("status", queue_status(ctx, ctx.number(*pick).await?).await?)
+        }
+        QueueCommand::Leave { pick } => {
+            let number = ctx.number(*pick).await?.to_string();
+            ctx.api
+                .send(
+                    Method::DELETE,
+                    &["change-requests", &number, "merge-queue"],
+                    &[],
+                    Body::None,
+                )
+                .await?;
+            ("leave", Value::Null)
+        }
+        QueueCommand::Wait { pick } => ("wait", queue_wait(ctx, ctx.number(*pick).await?).await?),
+    };
+    ctx.emit(json!({"type": "merge_queue", "action": action, "data": data}))
+        .await?;
+    Ok(0)
+}
+
+/// Queues change request `number` at the head and target the server
+/// reports for it, never this checkout's.
+async fn queue_join(ctx: &Ctx<'_>, number: u64) -> Result<Value> {
+    let command = ctx.api.command().to_owned();
+    let cr = ctx.show(number).await?;
+    let head = cr["head"].as_str().ok_or_else(|| {
+        anyhow!("{command} failed: change request #{number} has no reported head; from a checkout of its source branch, report HEAD with goodflows cr push -n {number} or goodflows cr claims -n {number}, then join again")
+    })?;
+    let target = cr["target_branch"].as_str().ok_or_else(|| {
+        anyhow!("{command} failed: change request #{number} has no target branch; check it with goodflows cr status -n {number}, set one with goodflows cr retarget <branch> -n {number}, then join again")
+    })?;
+    let body = ctx
+        .api
+        .post(
+            &["change-requests", &number.to_string(), "merge-queue"],
+            Body::Json(json!({"head": head, "target_branch": target})),
+        )
+        .await
+        .map_err(|e| {
+            explain_conflict(e, |errors| {
+                let head = crate::output::visible(head);
+                let target = crate::output::visible(target);
+                let reason = match errors["error"].as_str()? {
+                    "not_open" => format!("change request #{number} is not open (not_open); it must be ready first (goodflows cr ready -n {number}), then join again"),
+                    "stale_head" => format!("{head} is no longer the reported head of change request #{number} (stale_head), which is now {}; nothing was queued; check goodflows cr status -n {number}, then join again", quoted(&errors["head"])),
+                    "target_changed" => format!("change request #{number} no longer targets {target} (target_changed); nothing was queued; check goodflows cr status -n {number}, then join again"),
+                    "not_mergeable" => format!("change request #{number} is not mergeable (not_mergeable, verdict {}); nothing was queued; see goodflows cr verdict -n {number}", quoted(&errors["state"])),
+                    "already_leased" => format!("change request #{number} already holds the merge slot lease of {target} (already_leased); nothing was queued; merge under that lease or release it with goodflows cr lease release <lease_id> (the id goodflows cr lease acquire -n {number} printed), then join again"),
+                    _ => return None,
+                };
+                Some(format!("{command} failed: {reason}"))
+            })
+        })?;
+    data(body, &command)
+}
+
+/// Change request `number`'s queue entry, or null when it is not queued. A
+/// response without `data` is a failure, not absence.
+async fn queue_status(ctx: &Ctx<'_>, number: u64) -> Result<Value> {
+    let body = ctx
+        .api
+        .get(
+            &["change-requests", &number.to_string(), "merge-queue"],
+            &[],
+        )
+        .await?;
+    match body.get("data") {
+        Some(entry) if entry.is_null() || entry.is_object() => Ok(entry.clone()),
+        _ => bail!(
+            "{} failed: the server's response is not a merge queue entry or null; check that GOODFLOWS_URL points at a GoodFlows server with the merge queue, then try again",
+            ctx.api.command()
+        ),
+    }
+}
+
+/// `cr queue wait`: binds the wait to the first status entry and returns it
+/// once current status shows it ready before its `claim_by`. Each matching
+/// event, quiet long-poll or retention gap only triggers a status read.
+async fn queue_wait(ctx: &Ctx<'_>, number: u64) -> Result<Value> {
+    let first = queue_status(ctx, number).await?;
+    if let Some(ready) = queue_turn(ctx, number, &first, None, None)? {
+        return Ok(ready);
+    }
+    let entry_id = first["entry_id"].clone();
+    let mut after: Option<u64> = None;
+    let mut removed: Option<Option<String>> = None;
+    let mut cancel = ctx.api.cancel();
+    loop {
+        let mut query = vec![("wait", "30".to_owned())];
+        if let Some(after) = after {
+            query.insert(0, ("after", after.to_string()));
+        }
+        query.push(("change_request", number.to_string()));
+        let started = tokio::time::Instant::now();
+        let recheck = match ctx.api.get(&["events"], &query).await {
+            Ok(body) => {
+                let events = body["data"].as_array().ok_or_else(|| {
+                    anyhow!(
+                        "{} failed: the server's response is not a list of events; check that GOODFLOWS_URL points at a GoodFlows server with the merge queue, then try again",
+                        ctx.api.command()
+                    )
+                })?;
+                if let Some(next) = body["next_cursor"].as_u64() {
+                    after = Some(next);
+                }
+                let mut matched = events.is_empty();
+                for event in events {
+                    let kind = event["type"].as_str().unwrap_or_default();
+                    if event["number"].as_u64() == Some(number)
+                        && matches!(kind, "merge_queue_ready" | "merge_queue_removed")
+                        && event["data"]["entry_id"] == entry_id
+                    {
+                        matched = true;
+                        if kind == "merge_queue_removed" {
+                            removed = Some(event["data"]["reason"].as_str().map(str::to_owned));
+                        }
+                    }
+                }
+                // A server that answers an empty page at once is not
+                // long-polling; do not read it in a tight loop.
+                if events.is_empty() && started.elapsed() < Duration::from_secs(1) {
+                    tokio::select! {
+                        biased;
+                        _ = cancel.wait_for(Option::is_some) => bail!("{} interrupted", ctx.api.command()),
+                        _ = tokio::time::sleep(Duration::from_secs(1)) => {}
+                    }
+                }
+                matched
+            }
+            Err(error) => {
+                let latest =
+                    HttpError::of(&error, 410).and_then(|e| e.body["latest_cursor"].as_u64());
+                let Some(latest) = latest else {
+                    return Err(error);
+                };
+                after = Some(latest);
+                true
+            }
+        };
+        if !recheck {
+            continue;
+        }
+        let status = queue_status(ctx, number).await?;
+        if let Some(ready) = queue_turn(ctx, number, &status, Some(&first), removed.as_ref())? {
+            return Ok(ready);
+        }
+    }
+}
+
+/// Judges one status read: `Some` with the entry when it is the original
+/// entry (`original`, or `status` itself on the first read) ready before
+/// its `claim_by`, `None` while it waits, and a [`QueueEnd`] when the turn
+/// is gone.
+fn queue_turn(
+    ctx: &Ctx<'_>,
+    number: u64,
+    status: &Value,
+    original: Option<&Value>,
+    removed: Option<&Option<String>>,
+) -> Result<Option<Value>> {
+    let command = ctx.api.command();
+    let end = |code: &'static str, reason: Option<String>, message: String| -> anyhow::Error {
+        QueueEnd {
+            code,
+            reason,
+            message: format!("{command} failed: {message}"),
+        }
+        .into()
+    };
+    if status.is_null() {
+        return Err(match removed {
+            Some(reason) => {
+                let said = match reason {
+                    Some(reason) => format!("reason {}", quoted(&json!(reason))),
+                    None => "the server gave no reason".to_owned(),
+                };
+                end(
+                    "queue_removed",
+                    reason.clone(),
+                    format!("change request #{number} was removed from the merge queue (queue_removed, {said}); goodflows does not join again by itself; fix the cause, then join again with goodflows cr queue join -n {number}"),
+                )
+            }
+            None => end(
+                "queue_absent",
+                None,
+                format!("change request #{number} is not in the merge queue (queue_absent); join it with goodflows cr queue join -n {number}, then wait again"),
+            ),
+        });
+    }
+    if !status["entry_id"].is_string() {
+        bail!("{command} failed: the server's merge queue entry has no entry_id; check that GOODFLOWS_URL points at a GoodFlows server with the merge queue, then try again");
+    }
+    let original = original.unwrap_or(status);
+    if ["entry_id", "head", "target_branch"]
+        .iter()
+        .any(|key| status[key] != original[key])
+    {
+        return Err(end(
+            "queue_replaced",
+            None,
+            format!(
+                "entry {} of change request #{number} in the merge queue was replaced by entry {} (queue_replaced); this wait does not follow it; wait again to wait for the new entry",
+                quoted(&original["entry_id"]),
+                quoted(&status["entry_id"])
+            ),
+        ));
+    }
+    match status["state"].as_str() {
+        Some("waiting") => Ok(None),
+        Some("ready") => {
+            let passed = status["claim_by"]
+                .as_str()
+                .and_then(|claim_by| claim_passed(claim_by, std::time::SystemTime::now()))
+                .ok_or_else(|| {
+                    anyhow!("{command} failed: the server's ready merge queue entry has no readable claim_by; check that GOODFLOWS_URL points at a GoodFlows server with the merge queue, then try again")
+                })?;
+            if passed {
+                return Err(end(
+                    "queue_expired",
+                    None,
+                    format!(
+                        "the turn of entry {} of change request #{number} ended at its claim_by {} (queue_expired); join again with goodflows cr queue join -n {number}",
+                        quoted(&status["entry_id"]),
+                        quoted(&status["claim_by"])
+                    ),
+                ));
+            }
+            Ok(Some(status.clone()))
+        }
+        _ => bail!(
+            "{command} failed: the server's merge queue entry has state {}, not waiting or ready; check that GOODFLOWS_URL points at a GoodFlows server with the merge queue, then try again",
+            quoted(&status["state"])
+        ),
+    }
+}
+
+/// Whether `now` is at or past `claim_by`, to the server's fraction of a
+/// second; `None` when `claim_by` is not an RFC 3339 time.
+fn claim_passed(claim_by: &str, now: std::time::SystemTime) -> Option<bool> {
+    let deadline = stored::unix_nanos(claim_by)?;
+    let now = now
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| d.as_nanos() as i128);
+    Some(now >= deadline)
+}
+
 /// The message for a coded `409` of `POST .../merge-lease`.
 fn lease_conflict(ctx: &Ctx<'_>, number: u64, errors: &Value) -> Option<String> {
     let command = ctx.api.command();
@@ -3009,8 +3371,30 @@ fn lease_conflict(ctx: &Ctx<'_>, number: u64, errors: &Value) -> Option<String> 
                 quoted(&holder["change_request"]),
                 quoted(&holder["expires_at"])
             ),
-            None => "another lease holds the merge slot of the target branch; acquire again".to_owned(),
+            None => {
+                let mut reason =
+                    "the merge slot of the target branch is not available".to_owned();
+                if errors["next_change_request"].is_u64() {
+                    reason.push_str(&format!(
+                        "; change request #{} is next in its merge queue",
+                        errors["next_change_request"]
+                    ));
+                }
+                if errors["position"].is_u64() {
+                    reason.push_str(&format!(
+                        "; change request #{number} is at position {} in that queue",
+                        errors["position"]
+                    ));
+                }
+                reason.push_str(&format!(
+                    "; join the queue with goodflows cr queue join -n {number} if it is not queued, wait for its turn with goodflows cr queue wait -n {number}, then acquire with --queue-entry <entry_id>"
+                ));
+                reason
+            }
         },
+        "stale_queue_entry" => format!(
+            "the merge queue entry no longer has the turn of change request #{number} (stale_queue_entry); nothing was acquired; wait for its turn with goodflows cr queue wait -n {number}, then acquire with --queue-entry <entry_id> using the entry_id it prints"
+        ),
         "not_mergeable" => format!(
             "change request #{number} is not mergeable (verdict {}); see goodflows cr verdict",
             quoted(&errors["state"])
@@ -3473,6 +3857,25 @@ pub async fn events(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_claim_passes_at_its_fraction_of_a_second() {
+        let at = |millis: u64| std::time::UNIX_EPOCH + Duration::from_millis(millis);
+        let claim_by = "1970-01-01T10:00:00.900Z";
+        let deadline = 36_000_900;
+        assert_eq!(claim_passed(claim_by, at(deadline - 800)), Some(false));
+        assert_eq!(claim_passed(claim_by, at(deadline - 1)), Some(false));
+        assert_eq!(claim_passed(claim_by, at(deadline)), Some(true));
+        assert_eq!(
+            claim_passed("1970-01-01T10:00:00Z", at(36_000_000)),
+            Some(true)
+        );
+        assert_eq!(
+            claim_passed("1970-01-01T12:00:00.0009+02:00", at(36_000_000)),
+            Some(false)
+        );
+        assert_eq!(claim_passed("soon", at(0)), None);
+    }
 
     #[test]
     fn blob_refusals_need_only_unknown_fields_on_file_entries() {

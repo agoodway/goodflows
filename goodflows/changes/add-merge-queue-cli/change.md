@@ -57,6 +57,18 @@ decisions:
     by: agent
     why: Only the server can check the turn atomically with the lease grant.
     rejected: ["Read status once more"]
+  - id: D8
+    question: Which events make wait read status again, and what does join do without a reported head?
+    answer: "Only a merge_queue_ready or merge_queue_removed event of the change request whose entry_id is the bound entry. The first long-poll starts at the oldest kept event. Join exits 1 and posts nothing when the change request has no reported head."
+    by: agent
+    why: "Found while building: events of an earlier entry of the same change request must not end or redirect the wait, and reading from the oldest kept event means a promotion just after the first status read is not missed. Join has no revision to send without a reported head."
+    rejected: ["Read status after every event of the change request", "Start the feed at its newest event"]
+  - id: D9
+    question: When else does join refuse, and how often may wait poll a server that does not long-poll?
+    answer: "Join also exits 1 and posts nothing when the change request has no target_branch. When an empty events page returns in under one second, wait pauses one second before the next poll."
+    by: agent
+    why: "Found while building: join has no queue to name without a target branch, and a server that answers an empty page at once would otherwise be polled in a tight loop."
+    rejected: ["Join the project's default branch", "Poll again at once"]
 left_to_builder:
   - "Choose the text layout and error wording. Name the input or state at fault and what to do next."
   - "Choose how to test each requirement. Breaking any Must scenario must fail an automated test."

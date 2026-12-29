@@ -6,8 +6,8 @@ All entries and both queue event payloads SHALL include the server's opaque stri
 `goodflows cr queue join|leave|status|wait` SHALL take `-n N` for one change request. `list` SHALL take no CR number. All five SHALL exit 0 on success and show the result as text or, with `--json`, one event with `type` `merge_queue`, `action` equal to the verb and `data` equal to the result. Each entry SHALL show `change_request`, `head`, `target_branch`, one-based `position`, `state` (`waiting` or `ready`) and `claim_by` (null while waiting, UTC ISO 8601 deadline five minutes from promotion when ready). No queue command SHALL acquire a lease or offer a bypass.
 
 ### Requirement: Join uses the reported revision
-Refs: D1, D2, G1
-`join` SHALL read the selected change request and POST only its reported `head` and `target_branch` to the project's `change-requests/<N>/merge-queue`. It SHALL return the entry in `data` for both 201 and duplicate 200. It SHALL exit 1 and identify the conflict on 409 `not_open`, `stale_head`, `target_changed`, `not_mergeable` or `already_leased`, without resubmitting a different revision.
+Refs: D1, D2, D8, D9, G1
+`join` SHALL read the selected change request and POST only its reported `head` and `target_branch` to the project's `change-requests/<N>/merge-queue`. When the change request has no reported head or no `target_branch`, it SHALL exit 1 and post nothing. It SHALL return the entry in `data` for both 201 and duplicate 200. It SHALL exit 1 and identify the conflict on 409 `not_open`, `stale_head`, `target_changed`, `not_mergeable` or `already_leased`, without resubmitting a different revision.
 
 ### Requirement: Status distinguishes absence from failure
 Refs: D1, D2, G1
@@ -22,9 +22,9 @@ Refs: D1, D2, G1
 `leave` SHALL DELETE `change-requests/<N>/merge-queue` in the project and report null `data` as success whether or not the change request was queued.
 
 ### Requirement: Wait confirms the original turn against current status
-Refs: D1, D3, D4, D5, G2
+Refs: D1, D3, D4, D5, D8, D9, G2
 Bind the wait to the first status entry's `entry_id`. A different ID is a replacement even for identical revisions. For exit 1, the standard JSON error event SHALL use `code` `queue_replaced` on replacement, `queue_expired` on ready status already at or past `claim_by`, `queue_removed` for absence with a matching removal event (include `reason`), `queue_absent` for other absence and `runtime` for operational failure. Never succeed at or past the deadline.
-`wait` SHALL check status first. While waiting it SHALL long-poll the existing project `events` feed for that CR, advancing by `next_cursor`. It SHALL recheck status on a matching event, a quiet poll or a retention gap, resuming after `latest_cursor` on retention loss. Both `merge_queue_ready` and `merge_queue_removed` carry `head` and `target_branch` in `data`. Ready adds `claim_by`. Removed adds `reason` (`left`, `closed`, `merged`, `head_changed`, `retargeted`, `ineligible` or `claim_expired`). Events alone SHALL NOT decide the outcome. Only current `ready` status for the original CR, head and target SHALL return the entry and exit 0. The CLI SHALL never rejoin on its own.
+`wait` SHALL check status first. While waiting it SHALL long-poll the existing project `events` feed for that CR, starting at the oldest kept event and advancing by `next_cursor`. When an empty page returns in under one second, wait SHALL pause one second before the next poll. A matching event is a `merge_queue_ready` or `merge_queue_removed` event of that CR whose `data` `entry_id` is the bound entry's. Other events SHALL NOT trigger a status read. It SHALL recheck status on a matching event, a quiet poll or a retention gap, resuming after `latest_cursor` on retention loss. Both `merge_queue_ready` and `merge_queue_removed` carry `head` and `target_branch` in `data`. Ready adds `claim_by`. Removed adds `reason` (`left`, `closed`, `merged`, `head_changed`, `retargeted`, `ineligible` or `claim_expired`). Events alone SHALL NOT decide the outcome. Only current `ready` status for the original CR, head and target SHALL return the entry and exit 0. The CLI SHALL never rejoin on its own.
 
 ## MODIFIED Requirements
 

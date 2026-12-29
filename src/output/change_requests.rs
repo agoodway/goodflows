@@ -78,6 +78,7 @@ pub fn renders(kind: &str) -> bool {
             | "change_specs_push"
             | "project_events"
             | "merge_lease"
+            | "merge_queue"
             | "merge_resolution"
             | "defect"
             | "webhook"
@@ -639,6 +640,19 @@ pub fn render(event: &Value, out: &mut impl Write) -> Result<()> {
                 webhook(w, out)?;
             }
         }
+        "merge_queue" => match &event["data"] {
+            Value::Array(entries) if entries.is_empty() => {
+                writeln!(out, "No change request is queued.")?
+            }
+            Value::Array(entries) => {
+                for entry in entries {
+                    writeln!(out, "-")?;
+                    dump(entry, 2, out)?;
+                }
+            }
+            Value::Null => writeln!(out, "Not in the merge queue.")?,
+            entry => dump(entry, 0, out)?,
+        },
         "review_answer" | "change_request_task" | "merge_lease" | "merge_resolution" | "defect" => {
             let key = match event["type"].as_str() {
                 Some("review_answer") => "answer",

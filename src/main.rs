@@ -843,12 +843,17 @@ async fn main() -> ExitCode {
             // that the caller asked for correctly, and exits 1 like a failure.
             let config = error.downcast_ref::<ConfigError>();
             let secret = error.downcast_ref::<secrets::Unavailable>();
-            let code = match (config, secret) {
-                (Some(config), _) => config.code,
-                (None, Some(_)) => "secret_unavailable",
-                (None, None) => "runtime",
+            let queue = error.downcast_ref::<change_requests::QueueEnd>();
+            let code = match (config, secret, queue) {
+                (Some(config), _, _) => config.code,
+                (None, Some(_), _) => "secret_unavailable",
+                (None, None, Some(queue)) => queue.code,
+                (None, None, None) => "runtime",
             };
             let mut event = json!({"type":"error", "code":code, "message":format!("{error:#}")});
+            if let Some(reason) = queue.and_then(|q| q.reason.as_ref()) {
+                event["reason"] = json!(reason);
+            }
             if let Some(secret) = secret {
                 event["secret"] = json!(secret.secret);
             }
