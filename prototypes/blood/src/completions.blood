@@ -40,7 +40,7 @@ priv fn complete_args(args: Vec<str>) -> str needs { std.sys.Fs, std.sys.FsSys, 
     }
     if kind == "pos" && (!workflow.is_empty() || args.contains("--workflows") || args.contains("--failed")) { return "" }
     if config.is_empty() { config = if std.sys.Fs.exists("goodflows.toml") ?? false { "goodflows.toml" } else { ".goodflows.toml" } }
-    config = std.path.normalize(std.path.join(std.sys.cwd() ?? return "", config))
+    config = std.sys.Fs.resolve(config) ?? config.clone()
     let names = Vec.new<str>()
     if command == "status" || command == "wait" || command == "cancel" {
         let dir = std.path.parent(config) ?? "."
@@ -109,7 +109,7 @@ priv fn completion_flags(command: str) -> str {
         "change" => "$layers --version --title --force --local --base --no-fetch --file --yes --state --note --assignee --priority --tags --tag --sort --before --after --color --name",
         "cr" => "$layers --number --title --target --change --no-fetch --state --limit --cursor --source-branch --source --head --note --option --digest --until --interval --timeout --base --commit --lease --claims --from --to --untouched --clear --type --all --ticket --severity",
         "logs" => "--log-dir --workflow --job --stream --tail --json --help -h",
-        "reports" => layers.clone(),
+        "reports" => "$layers --budget",
         "timings" => "--json --help -h",
         "wait" => "$common --timeout",
         "completions" => "",
@@ -128,7 +128,7 @@ priv fn completions(shell: str) -> str fails { Invalid } {
     let shells = "bash zsh fish"
     let templates = "rust elixir node go generic"
     let outputs = "stream failures"
-    let values = "--workflow --parallelism --log-runs --history-runs --history-bytes --regression-percent --min-delta-ms --timeout --environment --outcome --branch --commit --event --graph-sha256 --ticket --thread-url --scope --limit --cursor --job --from --to --stream --tail"
+    let values = "--workflow --parallelism --log-runs --history-runs --history-bytes --regression-percent --min-delta-ms --timeout --budget --environment --outcome --branch --commit --event --graph-sha256 --ticket --thread-url --scope --limit --cursor --job --from --to --stream --tail"
     values.push(" -p -n --wait --number --title --target --change --state --source-branch --source --head --note --option --digest --until --interval --base --lease --severity --type")
     values.push(" --version --previous-version --file --assignee --priority --tags --tag --sort --before --after --color --name --sprite --run")
     if shell == "fish" {

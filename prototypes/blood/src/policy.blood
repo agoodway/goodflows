@@ -35,20 +35,8 @@ priv fn retry_selection(path: str, mut selection: Selection, mut workflow: str, 
         }
         selection.previous = .Some(move prior)
     }
-    let unmet = req.get("unmet") ?? .Null
-    if (root.event.get("outcome") ?? .Null).as_str() is .Some("failed") {
-        for i in 0..unmet.len() { selection.jobs.push(field(unmet.at(i) ?? .Null, "job")) }
-    }
-    let results = root.event.get("results") ?? .Null
-    let failed = !selection.jobs.is_empty()
-    for i in 0..results.len() {
-        let row = results.at(i) ?? .Null
-        let status = field(row, "status")
-        if status == "failed" || status == "timed_out" { failed = true }
-        else if field(row, "error") != "dependency did not pass" { continue }
-        selection.jobs.push(field(row, "name"))
-    }
-    if !failed { fail Invalid { code: "no_failed_jobs", message: "the last run has no failed jobs to rerun" } }
+    selection.jobs = retry_jobs(root, root.event.get("results") ?? .Null)
+    if selection.jobs.is_empty() { fail Invalid { code: "no_failed_jobs", message: "the last run has no failed jobs to rerun" } }
 }
 
 priv fn select_jobs(mut plan: Plan, selection: Selection) -> str fails { Invalid } {

@@ -3,6 +3,8 @@
 import json
 import os
 from pathlib import Path
+import pty
+import shlex
 import shutil
 import signal
 import subprocess
@@ -12,6 +14,40 @@ import time
 
 
 binary = Path(sys.argv[1]).resolve() if len(sys.argv) > 1 else Path(__file__).with_name('goodflows').resolve()
+
+
+with TemporaryDirectory() as tmp:
+    Path(tmp, 'goodflows.toml').write_text("[[jobs]]\nname='ok'\ncommand='echo live-marker'\n")
+    for variables, flags, streams in [({'CODEX_HOME': tmp, 'AGENT': ''}, [], True),
+                                      ({'CODEX_SANDBOX': '1'}, [], False),
+                                      ({'AGENT': 'amp'}, [], False),
+                                      ({'AGENT': 'amp'}, ['--output=stream'], True)]:
+        master, slave = pty.openpty()
+        try:
+            subprocess.run([binary, 'run', *flags], cwd=tmp, env=dict(PATH='/usr/bin:/bin', **variables),
+                           stdout=slave, check=True, timeout=5)
+            os.set_blocking(master, False)
+            assert (b'live-marker' in os.read(master, 4096)) == streams, variables
+        finally:
+            os.close(master)
+            os.close(slave)
+
+
+with TemporaryDirectory() as tmp:
+    root = Path(tmp)
+    project = root / 'project'
+    project.mkdir()
+    config = project / 'goodflows.toml'
+    config.write_text("[[jobs]]\nname='check'\ncommand='true'\n")
+    (project / 'goodflows.repo.toml').write_text("[[jobs]]\nname='check'\ncommand='touch ran; exit 1'\n")
+    alias = root / "team's config.toml"
+    alias.symlink_to(config)
+    run = subprocess.run([binary, 'run', '-c', alias.name, '--json=summary'], cwd=root, capture_output=True, timeout=5)
+    assert run.returncode == 1 and (project / 'ran').exists() and not (root / 'ran').exists(), run
+    summary = json.loads(run.stdout.splitlines()[-1])
+    assert shlex.split(summary['rerun_command']) == ['goodflows', 'run', 'default', f'--config={alias.name}', '--jobs=check']
+    last = subprocess.run([binary, 'last', '--json'], cwd=project, capture_output=True, timeout=5)
+    assert last.returncode == 1 and json.loads(last.stdout) == summary
 
 
 with TemporaryDirectory() as tmp:
@@ -34,6 +70,7 @@ command='true'
 
     start, summary = invoke('--json=summary')
     assert start['type'] == 'run_started' and summary['results'][1]['status'] == 'passed'
+    assert shlex.split(summary['rerun_command']) == ['goodflows', 'run', 'default', f'--config={config}', '--jobs=first']
     start, summary = invoke('run', '--json=summary', '--fail-fast')
     assert summary['results'][1]['status'] == 'skipped'
     events = invoke('run', '-p', '0', '--json=all')
@@ -69,6 +106,7 @@ def check(jobs, expected, *args, code=0, interrupt=None):
             assert [row['status'] for row in event['results']] == expected, event
             last = subprocess.run([binary, 'last', '--json'], cwd=root, capture_output=True, text=True, timeout=3)
             summaries = [e for e in events if e['type'] == 'summary']
+            assert all('rerun_command' not in child for child in summaries[:-1])
             assert last.returncode == code and [json.loads(line) for line in last.stdout.splitlines()] == summaries, last
         if interrupt or 'timed_out' in expected:
             time.sleep(0.5)
@@ -541,6 +579,8 @@ steps=[{id='only', condition='false', command='touch escaped'}]
 '''
 floor = check(policy, ['passed', 'skipped', 'passed'], 'ci', '--require-complete', code=1)
 assert floor['failed'] == 0 and floor['requirements']['complete']
+assert floor['rerun_command'] == "goodflows run ci --jobs='test,empty'"
+assert floor['rerun_workflow_command'] == 'goodflows run ci --require-complete'
 assert floor['requirements']['unmet'] == [
     dict(job='test', status='skipped', reason='skipped_condition', partition=dict(index=2, count=2)),
     dict(job='empty', status='passed', reason='no_command_executed')]
@@ -568,7 +608,12 @@ command='test "$GOODFLOWS_ENVIRONMENT" = small'
         assert p.returncode == code, p
         return json.loads(p.stdout.splitlines()[-1])
 
-    retry('--base-only', '--env=small', '--require-passed=once', code=1)
+    failed = retry('--base-only', '--env=small', '--require-passed=once', '--require-complete', code=1)
+    assert failed['rerun_command'] == 'goodflows run default --env=small --jobs=test --base-only'
+    assert failed['rerun_workflow_command'] == 'goodflows run default --env=small --require-passed=once --require-complete --base-only'
+    text = subprocess.run([binary, 'last'], cwd=root, capture_output=True, text=True, timeout=5)
+    assert 'Required not met: test (skipped_condition)' in text.stdout, text
+    assert text.stdout.endswith(f"Rerun failed: {failed['rerun_command']}\nRerun workflow: {failed['rerun_workflow_command']}\n")
     (root / 'ready').touch()
     previous = config.read_text()
     config.write_text(previous.replace("require_passed=['test']", 'require_passed=[]'))

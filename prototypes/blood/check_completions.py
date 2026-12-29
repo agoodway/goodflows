@@ -19,6 +19,7 @@ cases = {
     'reports up': 'reports upload',
     'reports upload ar': 'reports upload artifacts/',
     'reports upload artifacts --con': 'reports upload artifacts --config',
+    'reports upload artifacts --bu': 'reports upload artifacts --budget',
     'init --for': 'init --force',
     'init --wor': 'init --workflow',
     'init --template ge': 'init --template generic',

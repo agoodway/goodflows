@@ -38,20 +38,28 @@ priv fn field(v: std.json.Value, key: str) -> str {
     (v.get(key) ?? std.json.Value.Null).as_str() ?? ""
 }
 
-priv fn rerun(summary: Summary, config: Option<str>, enforcement: Option<std.json.Value>, results: std.json.Value) -> str {
+priv fn retry_jobs(summary: Summary, results: std.json.Value) -> Vec<str> {
     let jobs = Vec.new<str>()
-    let failed = false
-    let selective = true
+    let required = Set.new<str>()
+    let req = summary.event.get("requirements") ?? .Null
+    if (summary.event.get("outcome") ?? .Null).as_str() is .Some("failed") && (req.get("enforced") ?? .Null).as_bool() == .Some(true) {
+        let unmet = req.get("unmet") ?? .Null
+        for i in 0..unmet.len() { let _ = required.insert(field(unmet.at(i) ?? .Null, "job")) }
+    }
+    let failed = !required.is_empty()
     for i in 0..results.len() {
         let row = results.at(i) ?? std.json.Value.Null
+        let name = field(row, "name")
         let status = field(row, "status")
         if status == "failed" || status == "timed_out" { failed = true }
-        else if field(row, "error") != "dependency did not pass" { continue }
-        let name = field(row, "name")
-        if name.contains(",") { selective = false }
+        else if !required.contains(name) && field(row, "error") != "dependency did not pass" { continue }
         if !jobs.contains(name) { jobs.push(move name) }
     }
-    if !failed { return "" }
+    if failed { jobs } else { [] }
+}
+
+priv fn rerun(summary: Summary, config: Option<str>, enforcement: Option<std.json.Value>, jobs: Vec<str>) -> str {
+    let selective = !jobs.is_empty()
     let cmd = "goodflows run"
     if !summary.workflow.starts_with("-") { cmd.push(" ${quote(summary.workflow)}") }
     if config is .Some(path) { cmd.push(" --config=${quote(path)}") }
@@ -89,7 +97,7 @@ priv fn rerun(summary: Summary, config: Option<str>, enforcement: Option<std.jso
     cmd
 }
 
-priv fn replay(move record: Record, json: bool, rust: bool) -> u8 needs { std.sys.Stdio } fails { std.sys.IoError, std.Malformed } {
+priv fn replay(move record: Record, json: bool, rust: bool, local: bool = true) -> u8 needs { std.sys.Stdio } fails { std.sys.IoError, std.Malformed } {
     let count = record.summaries.len()
     if count == 0 { fail std.Malformed { at: 0 } }
     let root = record.summaries[count - 1]
@@ -111,7 +119,17 @@ priv fn replay(move record: Record, json: bool, rust: bool) -> u8 needs { std.sy
             results = replay_logs(dir, results)
             s.event.insert("results", results.clone())
         }
-        let cmd = if rust && index == count { rerun(s, record.config, record.enforcement, results) } else { "" }
+        let jobs = if local && index == count { retry_jobs(s, results) } else { [] }
+        let comma = for name in jobs { if name.contains(",") { break name.clone() } } else { "" }
+        if !jobs.is_empty() {
+            let flags = record.enforcement ?? .Null
+            if comma.is_empty() {
+                s.event.insert("rerun_command", .Str(rerun(s, record.config, record.enforcement, jobs)))
+                if (flags.get("require_complete") ?? .Null).as_bool() == .Some(true) {
+                    s.event.insert("rerun_workflow_command", .Str(rerun(s, record.config, record.enforcement, [])))
+                }
+            } else { s.event.insert("rerun_command", .Str(rerun(s, record.config, record.enforcement, []))) }
+        }
         if json {
             s.event.insert("schema_version", std.json.Value.from_u64(1))
             s.event.insert("workflow", .Str(s.workflow.clone()))
@@ -123,10 +141,9 @@ priv fn replay(move record: Record, json: bool, rust: bool) -> u8 needs { std.sy
                     s.event.insert("caller_job", .Str(pair[1].clone()))
                 }
             }
-            if !cmd.is_empty() { s.event.insert("rerun_command", .Str(cmd.clone())) }
             std.sys.Stdio.write_out("${std.json.encode(s.event)}\n")?
         } else {
-            std.sys.Stdio.write_out(report(s, results, cmd))?
+            std.sys.Stdio.write_out(report(s, results, comma))?
         }
     }
     code
@@ -150,7 +167,7 @@ priv fn error(json: bool, code: str, message: str, hint: str, problems: Vec<str>
 }
 
 priv fn run(args: Vec<str>, worker: str = "") -> u8 needs { std.tasks.Tasks, std.sys.Stdio, std.sys.Fs, std.sys.FsSys, std.sys.Process, std.sys.Clock, std.sys.Signals, std.sys.Env, std.sys.Random, std.os.Libc } fails { std.sys.IoError } {
-    let usage = "Usage: goodflows last [--json] [--config PATH]\n       goodflows run [WORKFLOW] [--jobs A,B|--failed] [--require-passed A,B|--no-require-passed] [--require-complete] [--require-reporting] [--env NAME] [--parallelism N] [--no-fail-fast] [--output stream|failures] [--log-dir DIR] [--log-runs N] [--json] [--config PATH] [--base-only|--reject-overrides]\n       goodflows reports upload RUN_DIR [--config PATH] [--json]\n       goodflows timings REPORT.jsonl... [--json]"
+    let usage = "Usage: goodflows last [--json] [--config PATH]\n       goodflows run [WORKFLOW] [--jobs A,B|--failed] [--require-passed A,B|--no-require-passed] [--require-complete] [--require-reporting] [--env NAME] [--parallelism N] [--no-fail-fast] [--output stream|failures] [--log-dir DIR] [--log-runs N] [--json] [--config PATH] [--base-only|--reject-overrides]\n       goodflows reports upload RUN_DIR [--budget SECONDS] [--config PATH] [--json]\n       goodflows timings REPORT.jsonl... [--json]"
     usage.push("\n       run options: [--ticket ID] [--thread-url HTTPS_URL] [--history|--no-history] [--history-dir DIR] [--history-runs N] [--history-bytes N]\n       goodflows history [WORKFLOW] [--config PATH] [--env NAME] [--history-dir DIR] [--regression-percent N] [--min-delta-ms N] [--fail-on-regression] [--json]")
     usage.push("\n       goodflows run [WORKFLOW] --detach [run options]\n       goodflows status|wait|cancel RUN_ID [--config PATH] [--json] (wait accepts --timeout SECONDS)")
     usage.push("\n       goodflows validate [WORKFLOW] [--jobs A,B] [--env NAME] [--config PATH] [--json]\n       goodflows list [WORKFLOW | --workflows] [--jobs A,B] [--env NAME] [--config PATH] [--json]\n       goodflows run [WORKFLOW] --dry-run [run options]")
@@ -190,6 +207,7 @@ priv fn run(args: Vec<str>, worker: str = "") -> u8 needs { std.tasks.Tasks, std
     let mode = "layered"
     let profile: Option<str> = .None
     let retry = ""
+    let budget: Option<u64> = .None
     let summary_only = args.contains("--json=summary")
     let json = !worker.is_empty() || args.contains("--json") || args.contains("--json=all") || summary_only
     if args == ["--version"] || args == ["-V"] {
@@ -201,9 +219,35 @@ priv fn run(args: Vec<str>, worker: str = "") -> u8 needs { std.tasks.Tasks, std
         std.sys.Stdio.write_out(suggestions)?
         return 0
     }
+    if !args.is_empty() && !args.contains("--") {
+        let last = args[args.len()-1]
+        let help = args[0] == "help"
+        if help || last == "--help" || last == "-h" {
+            let words = args.clone()
+            if help { let _ = words.remove(0) ?? "" }
+            if last == "--help" || last == "-h" { let _ = words.pop() ?? "" }
+            let key = std.text.join(words, " ")
+            let text = command_help(key)
+            match key {
+                "" => text.push("\nBlood also supports migrate, completions, timings, logs, history stats, history logs and run --dry-run.\n"),
+                "run" => text.push("      --dry-run  Show the job plan without executing it\n"),
+                "init" => text.push("      --interactive  Preview the config and confirm before writing\n"),
+                "history" => text.push("\nBlood also supports local history [WORKFLOW], history stats and history logs.\n"),
+                "reports upload" => text.push("  -c, --config <CONFIG>  Read reporting settings from this file\n"),
+                "migrate" => { text = "Usage: $migrate_usage\nCopy .goodflows.toml and its overrides to visible names without replacing files.\n" },
+                "completions" => { text = "Usage: $shell_usage\n" },
+                "timings" => { text = "Usage: goodflows timings REPORT.jsonl... [--json]\n" },
+                "logs" => { text = "Usage: goodflows logs RUN_ID --log-dir DIR [--workflow NAME] [--job NAME] [--stream stdout|stderr|both] [--tail N] [--json]\n" },
+                "history stats" => { text = "Usage: goodflows history stats [--workflow NAME] [--limit N] [--json]\n" },
+                "history logs" => { text = "Usage: goodflows history logs RUN_ID [--job NAME] [--config PATH] [--json]\n" },
+                _ => {},
+            }
+            if !text.is_empty() { std.sys.Stdio.write_out(text)?; return 0 }
+            if help { return error(json, "usage", "unknown help topic", "")? }
+        }
+    }
     if !args.is_empty() && args[0] == "completions" {
         if args.len() != 2 { return error(json, "usage", shell_usage, "")? }
-        if args[1] == "--help" || args[1] == "-h" { std.sys.Stdio.write_out("Usage: $shell_usage\n")?; return 0 }
         let script = completions(args[1]) ?? return error(json, "usage", shell_usage, "")?
         std.sys.Stdio.write_out("$script\n")?
         return 0
@@ -345,12 +389,25 @@ priv fn run(args: Vec<str>, worker: str = "") -> u8 needs { std.tasks.Tasks, std
             continue
         }
         if action.is_empty() && (arg == "last" || arg == "run" || arg == "history" || arg == "list" || arg == "validate") { action = arg.clone(); continue }
-        if action.is_empty() && arg == "reports" && i + 1 < args.len() && args[i] == "upload" {
+        if action.is_empty() && arg == "reports" && i < args.len() && args[i] == "upload" {
             action = "reports"
-            retry = args[i + 1].clone()
-            i += 2
+            i += 1
             continue
         }
+        if action == "reports" && (arg == "--budget" || arg.starts_with("--budget=")) {
+            let hint = "--budget needs 1 to 3600 seconds"
+            if budget.is_some() { return error(json, "usage", "repeated --budget", "")? }
+            let value = if arg == "--budget" {
+                if i == args.len() { return error(json, "usage", hint, "")? }
+                i += 1
+                args[i-1].clone()
+            } else { arg[9..arg.len()].clone() }
+            let seconds = std.num.parse_u64(value) ?? 0
+            if seconds == 0 || seconds > 3600 { return error(json, "usage", hint, "")? }
+            budget = .Some(seconds)
+            continue
+        }
+        if action == "reports" && retry.is_empty() && !arg.starts_with("-") { retry = arg.clone(); continue }
         if arg == "--env" || arg.starts_with("--env=") {
             if profile.is_some() { return error(json, "usage", usage, "")? }
             let name = if arg == "--env" {
@@ -469,7 +526,7 @@ priv fn run(args: Vec<str>, worker: str = "") -> u8 needs { std.tasks.Tasks, std
     let control = action == "status" || action == "wait" || action == "cancel"
     if !sprite.is_empty() && (detach || selection.retry || dry) { return error(json, "usage", "--sprite conflicts with --detach, --failed and --dry-run", "")? }
     if action == "sprite" && mode != "layered" { return error(json, "usage", SPRITE_USAGE, "")? }
-    if (control && (mode != "layered" || !log_id(workflow))) || (timeout.is_some() && action != "wait") ||
+    if (action == "reports" && retry.is_empty()) || (control && (mode != "layered" || !log_id(workflow))) || (timeout.is_some() && action != "wait") ||
         (all && (action != "list" || !workflow.is_empty())) || (dry && detach) || (!planning && plan_flags) ||
         (!worker.is_empty() && !detach) ||
         action.is_empty() || (action != "run" && run_only) || (action != "history" && (percent.is_some() || minimum.is_some() || gate)) ||
@@ -568,13 +625,13 @@ priv fn run(args: Vec<str>, worker: str = "") -> u8 needs { std.tasks.Tasks, std
     if action == "sprite" {
         management = try { sprite_parse(cr_args)? } catch { Invalid { message, .. } => return error(json, "usage", message, "")? }
     }
+    let explicit: Option<str> = if config.is_empty() { .None } else { .Some(config.clone()) }
     if config.is_empty() {
         if std.sys.Fs.exists("goodflows.toml")? { config = "goodflows.toml" }
         else if std.sys.Fs.exists(".goodflows.toml")? { config = ".goodflows.toml" }
         else { return error(json, "missing_config", "no config found (looked for goodflows.toml and .goodflows.toml)", "create one with `goodflows init`, or pass --config PATH")? }
     }
-    if !std.sys.Fs.exists(config)? { return error(json, "missing_config", "cannot read $config", "")? }
-    let full = std.path.normalize(std.path.join(std.sys.cwd()?, config))
+    let full = std.sys.Fs.resolve(config) ?? return error(json, "missing_config", "cannot read $config", "")?
     let dir = std.path.parent(full) ?? "."
     if action == "sprite" {
         try {
@@ -676,12 +733,12 @@ priv fn run(args: Vec<str>, worker: str = "") -> u8 needs { std.tasks.Tasks, std
             let (remote, manifest) = try { sprite_recover_reports(path, layers, dir, mode)? } catch {
                 Invalid { message, .. } => return error(json, "upload_failed", message, "")?,
             }
-            return retry_reports(remote, "${remote.spool}/${manifest.run_id}", json, .Some(move manifest))?
+            return retry_reports(remote, "${remote.spool}/${manifest.run_id}", json, .Some(move manifest), budget ?? 30)?
         }
         let settings = try { reporting(layers.root, dir)? } catch {
             Invalid { code, message } => return error(json, code, message, "")?,
         }
-        return retry_reports(settings, path, json, .None)?
+        return retry_reports(settings, path, json, .None, budget ?? 30)?
     }
     if planning {
         let layers = try {
@@ -743,8 +800,17 @@ priv fn run(args: Vec<str>, worker: str = "") -> u8 needs { std.tasks.Tasks, std
             }
         }
         if !worker.is_empty() && (std.path.parent(worker) ?? "") != group { return error(json, "usage", usage, "")? }
-        let stream = output == "stream" || (output.is_empty() && std.sys.Stdio.is_tty(1))
-        return execute(mut plan, workflow, saved, json, summary_only, stream, logs, worker)?
+        let stream = output == "stream"
+        if output.is_empty() && std.sys.Stdio.is_tty(1) {
+            stream = true
+            let agents: Vec<str> = ["AGENT", "AI_AGENT", "CLAUDECODE", "CURSOR_AGENT", "GEMINI_CLI", "OPENCODE"]
+            for pair in std.sys.Env.vars() {
+                let (key, value) = pair
+                if value.is_empty() { continue }
+                if agents.contains(key) || (key.starts_with("CODEX_") && key != "CODEX_HOME") { stream = false; break }
+            }
+        }
+        return execute(mut plan, workflow, saved, json, summary_only, stream, logs, worker, explicit)?
     }
     let rust = !std.sys.Fs.exists(saved)?
     let path = if rust { std.path.join(dir, ".goodflows/last/$name.json") } else { saved.clone() }

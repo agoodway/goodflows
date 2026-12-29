@@ -111,7 +111,7 @@ priv fn summarize(scope: Scope, project: Project, root_id: str, dropped: bool) -
     Summary { workflow: scope.workflow.clone(), environment: project.profile.clone(), invocation: scope.invocation.clone(), interrupted, event }
 }
 
-priv fn execute(mut project: Project, workflow: str, path: str, json: bool, summary_only: bool, stream: bool, logs: LogOptions, worker: str) -> u8 needs { std.tasks.Tasks, std.sys.Stdio, std.sys.Process, std.sys.Clock, std.sys.Signals, std.sys.Env, std.sys.Fs, std.sys.Random, std.os.Libc } fails { std.sys.IoError } {
+priv fn execute(mut project: Project, workflow: str, path: str, json: bool, summary_only: bool, stream: bool, logs: LogOptions, worker: str, config: Option<str> = .None) -> u8 needs { std.tasks.Tasks, std.sys.Stdio, std.sys.Process, std.sys.Clock, std.sys.Signals, std.sys.Env, std.sys.Fs, std.sys.Random, std.os.Libc } fails { std.sys.IoError } {
     let masks = Vec.new<str>()
     let public_ci = Vec.new<str>()
     let forwarded: Option<RemoteCache> = .None
@@ -145,6 +145,7 @@ priv fn execute(mut project: Project, workflow: str, path: str, json: bool, summ
     if project.remote.shared && (project.sprite_id.is_empty() || forwarded.is_some()) { configure_target(project.remote, mut live, forwarded) }
     configure_cache(mut live)
     let record = schedule(project, workflow, watcher, mut live)
+    record.config = config.clone()
     watcher.close()?
     let flushed = try std.sys.Stdio.write_out_no_sigpipe(live.queue)
     let keep_history = for summary in record.summaries {
@@ -173,7 +174,7 @@ priv fn execute(mut project: Project, workflow: str, path: str, json: bool, summ
     }
     if flushed is .Err(err) { fail err }
     if live.dropped { std.sys.Stdio.eprintln("Warning: slow reader, some live output was dropped") }
-    try { replay(move record, json, false)? } catch {
+    try { replay(move record, json, false, project.sprite_id.is_empty())? } catch {
         std.Malformed { .. } => error(json, "internal", "could not render run", "")?,
         _ => ?
     }

@@ -70,6 +70,7 @@ command='touch escaped'
     release.touch()
     failed = run('wait', uid, code=1)
     assert failed['run_id'] == uid and failed['outcome'] == 'failed'
+    assert failed['rerun_command'] == "goodflows run default --jobs='slow,after'"
     assert run('last', code=1) == failed and run('wait', other) == passed
     status = run('status', uid)
     assert status['failed'] == ['slow'] and status['skipped'] == ['after']

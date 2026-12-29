@@ -72,7 +72,7 @@ skill directories and guidance files. Amp plugin directories may link within
 the project. A plugin write failure leaves the installed skills in place.
 
 The checked-in `src/bundle.blood` lets Blood build and run without Rust.
-After changing the reference schemas, version, guide, skills, plugin or MCP tools, run
+After changing Rust's command help, schemas, version, guide, skills, plugin or MCP tools, run
 `cargo build` and `python3 prototypes/blood/refresh_bundle.py target/debug/goodflows`
 from the repository root. Rebuild Blood and run `check_bundle.py` and
 `check_mcp.py` against Rust to compare installed files and tool catalogs.
@@ -328,6 +328,13 @@ record, including blocked dependents and prerequisites. It keeps the previous
 profile, config mode and reporting requirement. If the configured required
 jobs changed, run the full workflow again. Rust records support replay only.
 
+Failed local runs, `last` and `wait` show a `rerun_command` for the root
+workflow. If you used `--require-complete`, `rerun_workflow_command` also
+shows how to repeat the full check. The selective retry drops that flag and
+keeps only CLI requirements in its selection. An explicit `--config` keeps
+its original spelling in both commands. Blood follows config symlinks before
+looking for overrides, resolving job directories or saving run records.
+
 ## Select a profile and supply credentials
 
 Add `--env small` to the demo run to run two test partitions one at a time.
@@ -467,7 +474,10 @@ child workflow name instead of the recursive digest used for local comparisons.
 
 Uploads never change job exit codes. Retry a pending upload with
 `goodflows reports upload .goodflows/blood-reports/<run-id>` using the same
-config. A custom `spool_dir` replaces `.goodflows` in that path. Blood verifies
+config. Use `--budget 120` to allow two minutes for the timing reports and
+run record together. The default is 30 seconds, with a range of 1 to 3600.
+If time runs out, the next upload retries pending items.
+A custom `spool_dir` replaces `.goodflows` in that path. Blood verifies
 pending snapshots and skips acknowledged and rejected requests. Only retry
 trusted directories. The manifest is specific to Blood. Large requests can
 stay pending if the escaped body exceeds curl's config line limit.
@@ -728,7 +738,8 @@ requires explicit directories and rejects links.
 ## Watch and replay a run
 
 `--output stream` labels live stdout and stderr by job, partition and step.
-Terminals stream by default. Redirected text defaults to `--output failures`.
+Terminals stream by default unless Blood detects a coding agent. Agent runs
+and redirected text default to `--output failures`.
 `--json` and `--json=all` emit one event per line and end with a summary in
 config order. `--json=summary` omits job and step events, including output,
 but keeps run starts, cache events, errors and summaries.
@@ -864,10 +875,13 @@ already acknowledged there. Use the child run ID for a called workflow.
 ## Compare with Rust
 
 Blood implements all 21 top-level commands in Rust's `--help`, excluding
-generated help. This counts command names, not full compatibility.
+generated help. `check_bundle.py` compares usage lines for all 99 command
+paths, including groups and subcommands, against Rust 0.20.0. Try
+`goodflows help cr scenarios upload` or `goodflows cr scenarios upload --help`.
+Matching usage lines do not guarantee identical behavior.
 
-Blood lacks command-specific help for some commands and cross-branch
-inheritance of change sync records. Offline validation can
+Blood does not inherit change sync records across branches from Git's
+reflog. Offline validation can
 stop after the first error. Blood also has commands Rust lacks, including
 `migrate`, `completions`, `timings` and `logs`, plus `run --dry-run`.
 
@@ -883,9 +897,8 @@ to compare the generated job plans, to
 in both directions.
 
 Compare `--json` with Rust by parsing each line as a JSON object. The order
-of keys can differ. The prototype restores invocation IDs and ordinary rerun
-hints, but omits requirement-only retry hints and the second
-full-workflow hint for `--require-complete`. Text mode lists partitions
-separately and omits some requirement, log and timing details. `config show`
-resolves symlinks, but the runner uses the supplied path. Use Rust for
-production and enforcement decisions.
+of keys can differ. Sprite runs lack the local runner's retry hints. Blood
+lists partitions separately in text reports and omits some log and timing
+details. Its report uploader leaves transient failures pending for a manual
+retry rather than using Rust's automatic backoff. Use Rust for production
+and enforcement decisions.

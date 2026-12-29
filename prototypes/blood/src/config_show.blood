@@ -102,8 +102,7 @@ priv fn config_reporting(remote: Reporting, mut text: str) -> std.json.Value nee
     report.finish()
 }
 
-priv fn config_show(full: str, mode: str, sources: bool, json: bool) -> str needs { std.sys.Fs, std.sys.FsSys, std.sys.Env, std.os.Libc } fails { Invalid } {
-    let base = std.sys.Fs.resolve(full) ?? fail Invalid { code: "missing_config", message: "cannot read $full" }
+priv fn config_show(base: str, mode: str, sources: bool, json: bool) -> str needs { std.sys.Fs, std.sys.FsSys, std.sys.Env, std.os.Libc } fails { Invalid } {
     let layers = load_layers(base, mode, false, sources)?
     let dir = std.path.parent(base) ?? "."
     let name = std.path.file_name(base) ?? ""

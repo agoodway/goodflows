@@ -21,7 +21,7 @@ priv fn result_title(row: std.json.Value) -> str {
     label(field(row, "name"), partition)
 }
 
-priv fn report(s: Summary, results: std.json.Value, cmd: str) -> str {
+priv fn report(s: Summary, results: std.json.Value, comma: str) -> str {
     let outcome = (s.event.get("outcome") ?? std.json.Value.Null).as_str() ?? ""
     let width: u64 = 0
     let failed = outcome == "failed"
@@ -96,15 +96,43 @@ priv fn report(s: Summary, results: std.json.Value, cmd: str) -> str {
     if (s.event.get("history_file") ?? .Null).as_str() is .Some(path) { out.push("History: ${std.text.escape_term_hazards(path)}\n") }
     out.push(details)
     if s.event.get_view("requirements") is .Some(req) {
-        if !(req.get("enforced") ?? .Null).as_bool().unwrap_or(false) { out.push("Requirements: diagnostic only\n") }
+        if (req.get("enforced") ?? .Null).as_bool() == .Some(false) {
+            let required = req.get("required") ?? .Null
+            let names = Vec.new<str>()
+            for i in 0..required.len() { names.push((required.at(i) ?? .Null).as_str() ?? "") }
+            out.push("requirements not enforced (--no-require-passed): ${std.text.escape_term_hazards(std.text.join(names, ", "))}\n")
+        }
         let unmet = req.get("unmet") ?? .Null
+        let reasons = Vec.new<str>()
         for i in 0..unmet.len() {
             let row = unmet.at(i) ?? .Null
             let name = std.text.escape_term_hazards(field(row, "job"))
+            let part = row.get("partition") ?? .Null
+            if (part.get("index") ?? .Null).as_u64() is .Some(index) && (part.get("count") ?? .Null).as_u64() is .Some(count) { name.push(" $index/$count") }
             let reason = std.text.escape_term_hazards(field(row, "reason"))
-            out.push("Required job $name: $reason\n")
+            reasons.push("$name ($reason)")
+        }
+        if !reasons.is_empty() { out.push("Required not met: ${std.text.join(reasons, ", ")}\n") }
+        let scope = field(s.event.get("execution") ?? .Null, "scope")
+        if scope == "retry" || scope == "selected" {
+            out.push("scope: $scope")
+            let excluded = req.get("out_of_scope") ?? .Null
+            if excluded.len() > 0 {
+                let names = Vec.new<str>()
+                for i in 0..excluded.len() { names.push(field(excluded.at(i) ?? .Null, "job")) }
+                let noun = if names.len() == 1 { "job" } else { "jobs" }
+                out.push("  partial: ${names.len()} required $noun not selected (${std.text.escape_term_hazards(std.text.join(names, ", "))})")
+            }
+            out.push("\n")
         }
     }
-    if !cmd.is_empty() { out.push("\nRerun failed: ${std.text.escape_term_hazards(cmd)}\n") }
+    if (s.event.get("rerun_command") ?? .Null).as_str() is .Some(cmd) {
+        if comma.is_empty() { out.push("\nRerun failed: ${std.text.escape_term_hazards(cmd)}\n") }
+        else {
+            out.push("\nSelective rerun unavailable: job ${std.text.escape_term_hazards(quote(comma))} contains a comma, which --jobs cannot select.\n")
+            out.push("Rerun workflow: ${std.text.escape_term_hazards(cmd)}\n")
+        }
+        if (s.event.get("rerun_workflow_command") ?? .Null).as_str() is .Some(full) { out.push("Rerun workflow: ${std.text.escape_term_hazards(full)}\n") }
+    }
     out
 }

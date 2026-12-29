@@ -49,7 +49,7 @@ priv fn publish_result(output: str, history: bool, id: str) -> str {
     "acknowledged"
 }
 
-priv fn publish(origin: str, project: str, token: str, history: bool, id: str, body: str) -> str needs { std.sys.Process } {
+priv fn publish(origin: str, project: str, token: str, history: bool, id: str, body: str, deadline: u64) -> str needs { std.sys.Process, std.sys.Clock } {
     let base = publish_origin(origin)
     if base.is_empty() || !valid_project(project) || token.is_empty() || id.is_empty() { return "pending" }
     for i in 0..token.len() {
@@ -66,9 +66,12 @@ priv fn publish(origin: str, project: str, token: str, history: bool, id: str, b
     let collection = if history { "workflow-runs" } else { "test-reports" }
     let cmd = std.sys.command("/usr/bin/curl")
     cmd.env = .Some([])
-    cmd.timeout_ns = 12000000000
+    let now = std.sys.Clock.now()
+    if now >= deadline { return "pending" }
+    let request = 10 + (body.len() + 1048575) / 1048576
+    cmd.timeout_ns = std.num.min(deadline - now, request * 1000000000)
     cmd.args = ["--disable", "--silent", "--globoff", "--noproxy", "*", "--max-redirs", "0",
-        "--connect-timeout", "3", "--max-time", "10", "--max-filesize", "65536",
+        "--connect-timeout", "3", "--max-time", "$request", "--max-filesize", "65536",
         "--user-agent", "goodflows/blood test-reports/1 workflow-runs/1",
         "--header", "Content-Type: application/json", "--header", "Accept: application/json",
         "--write-out", "%{http_code}", "--config", "-", "--url", "$base/api/v1/projects/$project/$collection"]

@@ -6,6 +6,7 @@ from pathlib import Path
 import subprocess
 from tempfile import TemporaryDirectory
 from threading import Thread
+import time
 from uuid import uuid4
 
 
@@ -24,6 +25,12 @@ class Receiver(BaseHTTPRequestHandler):
         body = json.loads(raw)
         requests.append((self.path, self.headers['Authorization'], raw))
         timing = 'report' in body
+        if self.server.slow:
+            if not timing:
+                self.connection.settimeout(3)
+                assert self.connection.recv(1) == b''
+                return
+            time.sleep(.6)
         data = dict(id=str(uuid4()), duplicate=False)
         if timing:
             data.update(report_id=body['report']['report_id'], status='complete')
@@ -37,6 +44,7 @@ class Receiver(BaseHTTPRequestHandler):
 with TemporaryDirectory() as tmp, HTTPServer(('127.0.0.1', 0), Receiver) as server:
     root = Path(tmp)
     server.offline = True
+    server.slow = False
     Thread(target=server.serve_forever, daemon=True).start()
     env = dict(PATH=f'{root}:/usr/bin:/bin', HOME=tmp, PROJECT='demo', AUTH=token,
                ENDPOINT=f'http://127.0.0.1:{server.server_port}', KEY='caller')
@@ -157,12 +165,21 @@ command='exit 1'
     snapshot.write_bytes(requests[0][2] + b' ')
     assert run(*retry, code=1)[0]['status'] == 'invalid' and len(requests) == 2
     snapshot.write_bytes(requests[0][2])
-    assert run(*retry)[0]['status'] == 'acknowledged'
+    for args in [('--budget=0',), ('--budget', '3601'), ('--budget=2', '--budget=1')]:
+        assert run(*retry, *args, code=2)[0]['code'] == 'usage'
+    assert len(requests) == 2
+    server.slow = True
+    start = time.monotonic()
+    assert run('reports', 'upload', '--budget', '1', folder, code=1)[0]['status'] == 'pending'
+    assert time.monotonic() - start < 1.5, 'run record got a fresh budget after timing upload'
+    assert requests[2:] == requests[:2]
+    server.slow = False
+    assert run(*retry, '--budget=3600')[0]['status'] == 'acknowledged'
     run(*retry)
-    assert len(requests) == 4 and requests[2:] == requests[:2]
+    assert requests[4:] == [requests[1]]
     del env['PROJECT']
     assert run('run', '--env', 'ci')[-2]['reason'] == 'project_unset'
-    assert len(requests) == 4 and [d for d in folder.parent.iterdir() if d.is_dir()] == [folder]
+    assert len(requests) == 5 and [d for d in folder.parent.iterdir() if d.is_dir()] == [folder]
     assert run('run', code=1)[0]['code'] == 'secret_unavailable'
     env['PROJECT'] = 'demo'
     env.update(GITHUB_SERVER_URL='https://example.org/path', GITHUB_RUN_ATTEMPT='9007199254740992',

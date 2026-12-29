@@ -2,6 +2,7 @@
 
 import json
 from pathlib import Path
+import re
 import subprocess
 import sys
 from tempfile import TemporaryDirectory
@@ -92,9 +93,20 @@ with TemporaryDirectory() as tmp:
     root = Path(tmp)
     actual = exercise(blood, root / 'blood')
     if len(sys.argv) > 1:
-        expected = exercise(Path(sys.argv[1]).resolve(), root / 'rust')
+        rust = Path(sys.argv[1]).resolve()
+        expected = exercise(rust, root / 'rust')
         for (args, got), (_, want) in zip(actual, expected, strict=True):
             assert got == want, args
+        paths = [()]
+        for path in paths:
+            reference = subprocess.check_output([rust, *path, '--help'], cwd=root, text=True)
+            commands = reference.partition('Commands:\n')[2].partition('\n\n')[0]
+            paths.extend((*path, name) for name in re.findall(r'^  ([a-z0-9-]+) ', commands, re.M) if name != 'help')
+            usage = next(line for line in reference.splitlines() if line.startswith('Usage:'))
+            help_text = subprocess.check_output([blood, *path, '--help'], cwd=root / 'blood', text=True)
+            assert usage in help_text.splitlines(), (path, usage)
+            assert subprocess.check_output([blood, 'help', *path], cwd=root, text=True) == help_text
+        print(f'Checked help for {len(paths)-1} command paths against Rust')
 
     outside = root / 'outside'
     outside.mkdir()
