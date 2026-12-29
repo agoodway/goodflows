@@ -7,7 +7,7 @@ capabilities: [change-skills]
 depends_on: []
 goals:
   - {id: G1, text: "A planning answer the person gives in another thread counts when an agent relays it, so planning does not stall on retyping"}
-  - {id: G2, text: "Approving a change, and every other approval, still needs a message the person types in the thread that acts on it"}
+  - {id: G2, text: "Approving a change, and every other approval, still needs a message the person types in the thread that acts on it, except that the person's own answer to a dialog that thread raised also approves or re-approves a change (D22)"}
 non_goals:
   - {id: N1, text: "Changing how a merge yes named at approval or with review answers lapses"}
   - {id: N2, text: "Any server, CLI or plugin change; the rule lives in the skills' text"}
