@@ -209,7 +209,7 @@ priv fn sprite_refused(id: str, reason: str, json: bool) needs { std.sys.Stdio }
 priv fn sprite_publish(path: str, id: str, workflow: str, plan: Project, result: SpriteStream, source: std.json.Value, json: bool) -> str needs { std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Stdio } fails { std.sys.IoError } {
     let remote = plan.remote
     if !remote.enabled || result.summary.is_null() { return "disabled" }
-    if remote.project.is_empty() { report_status(json, "", "project_unset"); return "disabled" }
+    if remote.project.is_empty() { report_status(json, "", "project_unset"); return if remote.history { "error" } else { "disabled" } }
     let delivery = if remote.history { "acknowledged" } else { "disabled" }
     let order = try sprite_report_tree(id, workflow, plan, result)
     let .Ok(indices) = move order else {
@@ -226,14 +226,16 @@ priv fn sprite_publish(path: str, id: str, workflow: str, plan: Project, result:
             if remote.history && delivery != "rejected" { delivery = "error" }
             continue
         }
-        let status = deliver(remote, dir, mut manifest) ?? "invalid"
-        report_status(json, dir, status)
+        let sent = deliver(remote, dir, mut manifest) ?? ReportResult {}
+        report_status(json, dir, sent.status)
         if remote.history {
-            let state = history_delivery("acknowledged", manifest, status)
-            delivery = history_delivery(delivery, manifest, status)
+            delivery = history_delivery(delivery, sent.delivery)
             if json {
                 let row = std.json.object()
-                row.push("type", .Str(if state == "acknowledged" { "run_uploaded" } else { "run_upload_$state" }))
+                row.push("type", .Str(if sent.delivery == "acknowledged" { "run_uploaded" } else { "run_upload_pending" }))
+                for item in manifest.items {
+                    if item.history && item.status == "rejected" { row.push("terminal", .Bool(true)) }
+                }
                 row.push("run_id", .Str(run.clone()))
                 sprite_emit(true, row.finish(), "")?
             }

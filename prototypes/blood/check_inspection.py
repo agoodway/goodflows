@@ -112,6 +112,16 @@ command='touch ran'
         run('run single --env=small --jobs=lint', 2, binary)
         assert not (root / 'ran').exists()
         run('validate', 2, binary)
+        typo = run('run split --env=small --jobs=tset', 2, binary)
+        assert (typo['workflow'], typo['environment'], typo['hint']) == ('split', 'small', "did you mean 'test'?")
+        assert 'hint' not in run('run split --jobs=unrelated', 2, binary)
+
+    config.write_text("require_passed=['TSET','lint','lint','']\n[[jobs]]\nname='test'\ncommand='true'\n"
+                      "[[jobs]]\nname='lint'\ncommand='true'\n")
+    problems = run('validate', 2)['problems']
+    assert len(problems) == 3 and "did you mean 'test'?" in problems[0]
+    if rust:
+        assert problems == run('validate', 2, rust)['problems']
 
     config.write_text("[[jobs]]\nname='bad'\ncommand=''\ntimeout_secs=0\ndepends_on=['missing']\n")
     assert len(run('validate', 2)['problems']) == 3

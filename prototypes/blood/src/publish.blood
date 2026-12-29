@@ -26,51 +26,56 @@ priv fn publish_origin(origin: str) -> str {
     base
 }
 
-priv fn publish_result(output: str, history: bool, id: str) -> str {
-    if output.len() < 3 || output.len() > 65539 { return "pending" }
+// Refused and Error affect the run summary but leave the bytes replayable.
+@derive(Copy)
+priv enum Publication { Acknowledged, Terminal, Refused, Error, Pending, Retry }
+
+priv fn publish_result(output: str, history: bool, id: str) -> Publication {
+    if output.len() < 3 { return .Error }
     let end = output.len() - 3
     let code = output[end..output.len()]
-    if code == "429" || code.starts_with("5") || (history && code == "408") { return "retry" }
+    if code == "429" || code.starts_with("5") || (history && code == "408") { return .Retry }
     if code == "400" || code == "409" || code == "415" || (!history && (code == "413" || code == "422")) {
-        return "rejected"
+        return .Terminal
     }
-    if code != "200" && code != "201" { return "pending" }
+    if code != "200" && code != "201" { return .Refused }
     // PipeChild decodes invalid UTF-8 lossily. Never accept a repaired acknowledgement.
-    if output.contains("�") { return "pending" }
-    let ack = std.json.Value.parse(output[0..end]) ?? return "pending"
-    let data = ack.get("data") ?? return "pending"
-    let _ = std.Uuid.parse(field(data, "id")) ?? return "pending"
-    let _ = (data.get("duplicate") ?? .Null).as_bool() ?? return "pending"
+    if end > 65536 || output.contains("�") { return .Error }
+    let ack = std.json.Value.parse(output[0..end]) ?? return .Error
+    let data = ack.get("data") ?? return .Error
+    let _ = std.Uuid.parse(field(data, "id")) ?? return .Error
+    let _ = (data.get("duplicate") ?? .Null).as_bool() ?? return .Error
     if history {
-        if field(data, "run_id") != id { return "pending" }
+        if field(data, "run_id") != id { return .Error }
     } else {
         let status = field(data, "status")
-        if field(data, "report_id") != id || (status != "complete" && status != "incomplete") { return "pending" }
+        if field(data, "report_id") != id || (status != "complete" && status != "incomplete") { return .Error }
     }
-    "acknowledged"
+    .Acknowledged
 }
 
-priv fn publish(origin: str, project: str, token: str, history: bool, id: str, body: str, deadline: u64, worker: str) -> str needs { std.sys.Process, std.sys.Clock, std.sys.Fs } {
+priv fn publish(origin: str, project: str, token: str, history: bool, id: str, body: str, deadline: u64, worker: str) -> Publication needs { std.sys.Process, std.sys.Clock, std.sys.Fs } {
     let base = publish_origin(origin)
-    if base.is_empty() || !valid_project(project) || token.is_empty() || id.is_empty() { return "pending" }
+    if base.is_empty() || !valid_project(project) || token.is_empty() { return .Pending }
+    if id.is_empty() { return .Error }
     for i in 0..token.len() {
         let b = token.byte(i)
-        if b < 33 || b > 126 || b == '"' || b == '\\' { return "pending" }
+        if b < 32 || b > 126 || b == '"' || b == '\\' { return .Error }
     }
     // One stdin stream carries both values. Quoted data-raw preserves the frozen
     // bytes and, unlike data-binary, never interprets a leading @ as a filename.
-    if body.contains("\0") { return "pending" }
+    if body.contains("\0") { return .Error }
     let escaped = body.replace("\\", "\\\\").replace("\"", "\\\"").replace("\r", "\\r").replace("\n", "\\n")
     let input = "header = \"Authorization: Bearer $token\"\ndata-raw = \"$escaped\"\n"
     // Stay below curl's 10 MiB line limit even after escaping.
-    if input.len() >= 10 * 1024 * 1024 { return "pending" }
+    if input.len() >= 10 * 1024 * 1024 { return .Error }
     let collection = if history { "workflow-runs" } else { "test-reports" }
     let request = 10 + (body.len() + 1048575) / 1048576
     let resume = 0u64
     for attempt in 0..3 {
         let now = std.sys.Clock.now()
         while true {
-            if !worker.is_empty() && (std.sys.Fs.exists("$worker/cancel") ?? true) { return "pending" }
+            if !worker.is_empty() && (std.sys.Fs.exists("$worker/cancel") ?? true) { return .Pending }
             if now >= resume { break }
             let pause = if worker.is_empty() { resume-now } else { std.num.min(resume-now, 50000000u64) }
             std.sys.Clock.sleep(std.time.millis((pause/1000000+1).to_i64()))
@@ -80,33 +85,37 @@ priv fn publish(origin: str, project: str, token: str, history: bool, id: str, b
         let cmd = std.sys.command("/usr/bin/curl")
         cmd.env = .Some([])
         cmd.timeout_ns = std.num.min(deadline - now, request * 1000000000)
-        cmd.args = ["--disable", "--silent", "--globoff", "--noproxy", "*", "--max-redirs", "0",
+        cmd.args = ["--disable", "--silent", "--fail", "--globoff", "--noproxy", "*", "--max-redirs", "0",
             "--connect-timeout", "3", "--max-time", "$request", "--max-filesize", "65536",
             "--user-agent", "goodflows/blood test-reports/1 workflow-runs/1",
             "--header", "Content-Type: application/json", "--header", "Accept: application/json",
             "--write-out", "%{http_code}\n%header{retry-after}", "--config", "-", "--url", "$base/api/v1/projects/$project/$collection"]
-        let child = std.sys.spawn_stdin(cmd) ?? return "pending"
+        let child = std.sys.spawn_stdin(cmd) ?? return .Error
         try { child.write_all(input)? } catch {
-            std.sys.IoError { .. } => { child.abort(); return "pending" }
+            std.sys.IoError { .. } => { child.abort(); return .Error }
         }
-        let out = child.close() ?? return "pending"
+        let out = child.close() ?? return .Error
         let wait = attempt + 1
-        if out.status is .Code(0) {
-            let reply = std.text.rsplit_once(out.stdout, "\n") ?? return "pending"
+        // --fail discards HTTP error bodies; exit 22 still carries the status and Retry-After.
+        let transport = !(out.status is .Code(0)) && !(out.status is .Code(22))
+        if !transport {
+            let reply = std.text.rsplit_once(out.stdout, "\n") ?? return .Error
             let status = publish_result(reply.before, history, id)
-            if status != "retry" { return status }
+            if !(status is .Retry) { return status }
             wait = std.num.parse_u64(reply.after.trim()) ?? wait
         } else if !out.timed_out {
             // Retry network failures, never TLS verification or local configuration errors.
-            let .Code(code) = out.status else { return "pending" }
+            let .Code(code) = out.status else { return .Error }
             match code {
                 6 | 7 | 16 | 18 | 28 | 52 | 55 | 56 | 92 => {},
-                _ => return "pending",
+                _ => return .Error,
             }
         }
         let after = std.sys.Clock.now()
-        if attempt == 2 || after >= deadline || wait > 3600 || wait * 1000000000 >= deadline - after { break }
+        if attempt == 2 || after >= deadline || wait > 3600 || wait * 1000000000 >= deadline - after {
+            return if transport { .Error } else { .Pending }
+        }
         resume = after + wait * 1000000000
     }
-    "pending"
+    .Pending
 }

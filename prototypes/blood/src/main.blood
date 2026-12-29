@@ -160,12 +160,14 @@ priv fn replay(move record: Record, json: bool, rust: bool, hints: bool = true, 
     code
 }
 
-priv fn error(json: bool, code: str, message: str, hint: str, problems: Vec<str> = []) -> u8 needs { std.sys.Stdio } fails { std.sys.IoError } {
+priv fn error(json: bool, code: str, message: str, hint: str, problems: Vec<str> = [], workflow: str = "", profile: Option<str> = .None) -> u8 needs { std.sys.Stdio } fails { std.sys.IoError } {
     let grouped = problems.len() > 1 && (code == "config_invalid" || code == "invalid_config")
     let detail = if grouped { "${problems.len()} config problems:\n  - ${std.text.join(problems, "\n  - ")}" } else { message.clone() }
     if json {
         let event = Map.new<str, std.json.Value>()
         event.insert("code", .Str(code.clone()))
+        if !workflow.is_empty() { event.insert("workflow", .Str(workflow.clone())) }
+        if profile is .Some(name) { event.insert("environment", .Str(name.clone())) }
         if !problems.is_empty() { event.insert("problems", as_value(problems)) }
         if !hint.is_empty() { event.insert("hint", .Str(hint.clone())) }
         event.insert("message", .Str(detail))
@@ -177,8 +179,8 @@ priv fn error(json: bool, code: str, message: str, hint: str, problems: Vec<str>
         for problem in problems { std.sys.Stdio.eprintln("  - ${std.text.escape_term_hazards(problem)}") }
     } else {
         std.sys.Stdio.eprintln("Error: ${std.text.escape_term_hazards(message)}")
-        if !hint.is_empty() { std.sys.Stdio.eprintln("Hint: $hint") }
     }
+    if !json && !hint.is_empty() { std.sys.Stdio.eprintln("Hint: ${std.text.escape_term_hazards(hint)}") }
     if code == "secret_unavailable" || code == "upload_failed" || code == "runtime" { 1 } else { 2 }
 }
 
@@ -354,7 +356,8 @@ priv fn run(args: Vec<str>, worker: str = "") -> u8 needs { std.tasks.Tasks, std
         }
         if arg == "--base-only" || arg == "--reject-overrides" {
             let next = if arg == "--base-only" { "base_only" } else { "reject_overrides" }
-            if !single.insert("$scope:$arg") || (mode != "layered" && mode != next) { return error(json, "usage", usage, "")? }
+            if !single.insert("$scope:$arg") { return error(json, "usage", "repeated $arg", "")? }
+            if mode != "layered" && mode != next { return error(json, "usage", "--base-only cannot be used with --reject-overrides", "")? }
             mode = move next
             continue
         }
@@ -403,6 +406,9 @@ priv fn run(args: Vec<str>, worker: str = "") -> u8 needs { std.tasks.Tasks, std
                 if i == args.len() || args[i].starts_with("--") { return error(json, "usage", "missing filter value", "")? }
                 i += 1
                 args[i-1].clone()
+            }
+            if query.action != "list" && (pair[0] == "--ticket" || pair[0] == "--thread-url") {
+                return error(json, "usage", "${pair[0]} cannot be used with history commands", "")?
             }
             try { add_filter(mut query, pair[0], value)? } catch {
                 Invalid { message, .. } => return error(json, "usage", message, "")?,
@@ -522,7 +528,7 @@ priv fn run(args: Vec<str>, worker: str = "") -> u8 needs { std.tasks.Tasks, std
         }
         if arg == "--require-reporting" && single.insert("$scope:$arg") { selection.reporting = true; continue }
         if arg == "--no-fail-fast" || arg == "--fail-fast" {
-            if !single.insert("$scope:fail-fast") { return error(json, "usage", "use only one of --fail-fast and --no-fail-fast", "")? }
+            if !single.insert("$scope:fail-fast") { return error(json, "usage", "--fail-fast cannot be used with --no-fail-fast", "")? }
             fail_fast = .Some(arg == "--fail-fast" || fail_fast == .Some(true))
             continue
         }
@@ -603,6 +609,11 @@ priv fn run(args: Vec<str>, worker: str = "") -> u8 needs { std.tasks.Tasks, std
     let plan_flags = selecting || limit != 0 || fail_fast.is_some() || history.enabled.is_some() || history.runs != 0 || history.bytes != 0 || !output.is_empty() || !links.tickets.is_empty() || !links.threads.is_empty()
     let run_only = selection.retry || !logs.base.is_empty() || (dry && action != "migrate") || detach
     let control = action == "status" || action == "wait" || action == "cancel"
+    if !planning && (!links.tickets.is_empty() || !links.threads.is_empty()) {
+        let flag = if links.tickets.is_empty() { "--thread-url" } else { "--ticket" }
+        return error(json, "usage", "$flag cannot be used with $action", "")?
+    }
+    if action != "run" && !logs.base.is_empty() { return error(json, "usage", "--log-dir cannot be used with $action", "")? }
     if !sprite.is_empty() && (detach || selection.retry || dry) { return error(json, "usage", "--sprite conflicts with --detach, --failed and --dry-run", "")? }
     if action == "sprite" && mode != "layered" { return error(json, "usage", SPRITE_USAGE, "")? }
     if (action == "reports" && retry.is_empty()) || (control && (mode != "layered" || !log_id(workflow))) || (timeout.is_some() && action != "wait") ||
@@ -708,7 +719,22 @@ priv fn run(args: Vec<str>, worker: str = "") -> u8 needs { std.tasks.Tasks, std
     if config.is_empty() {
         if std.sys.Fs.exists("goodflows.toml")? { config = "goodflows.toml" }
         else if std.sys.Fs.exists(".goodflows.toml")? { config = ".goodflows.toml" }
-        else { return error(json, "missing_config", "no config found (looked for goodflows.toml and .goodflows.toml)", "create one with `goodflows init`, or pass --config PATH")? }
+        else { config = "goodflows.toml" }
+    }
+    if !std.sys.Fs.exists(config)? && (planning || explicit.is_none()) {
+        let message = if explicit.is_some() { "cannot read $config" } else { "no config found (looked for goodflows.toml and .goodflows.toml)" }
+        let hint = "create one with `goodflows init`, or pass --config PATH"
+        let bases: Vec<str> = [config.clone()]
+        if explicit.is_none() { bases.push(".goodflows.toml") }
+        for base in bases {
+            for role in ["repo", "local"] {
+                let file = layer_file(base, role)
+                if std.sys.Fs.exists(file)? {
+                    return error(json, "missing_config", message, "found $file, but a layer only applies on top of $base beside it; create $base with `goodflows init`, or pass --config PATH")?
+                }
+            }
+        }
+        return error(json, "missing_config", message, hint)?
     }
     let full = std.sys.Fs.resolve(config) ?? return error(json, "missing_config", "cannot read $config", "")?
     let dir = std.path.parent(full) ?? "."
@@ -849,7 +875,7 @@ priv fn run(args: Vec<str>, worker: str = "") -> u8 needs { std.tasks.Tasks, std
         let layers = try {
             load_layers(full, mode, false, false, !sprite.is_empty())?
         } catch {
-            Invalid { code, message, problems } => return error(json, code, message, "", problems)?,
+            Invalid { code, message, problems, hint } => return error(json, code, message, hint, problems, workflow, profile)?,
         }
         let aggregate = all || (action == "validate" && workflow.is_empty() && layers.root.get("workflows").is_some())
         if aggregate && (!selection.jobs.is_empty() || !selection.cli.is_empty() || selection.complete || selection.diagnostic || selection.reporting) {
@@ -864,7 +890,17 @@ priv fn run(args: Vec<str>, worker: str = "") -> u8 needs { std.tasks.Tasks, std
             }
             project(layers, mode, dir, workflow, limit, fail_fast, profile, selection, history, offline)?
         } catch {
-            Invalid { code, message, problems } => return error(json, code, message, "", problems)?,
+            Invalid { code, message, problems, hint } => {
+                let advice = hint.clone()
+                if code == "config_invalid" && advice.is_empty() {
+                    let files: Vec<str> = [name.clone()]
+                    for role in ["repo", "local"] {
+                        if field(layers.states, role) == "applied" { files.push(layer_file(name, role)) }
+                    }
+                    if files.len() > 1 { advice = "merged from ${std.text.join(files, ", ")}; check the overrides in these files" }
+                }
+                return error(json, code, message, advice, problems, workflow, profile)?
+            },
         }
         if offline {
             let kind = if dry { "dry_run" } else if all { "workflows" } else if action == "validate" { "config_valid" } else { "jobs" }

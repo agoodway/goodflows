@@ -1,6 +1,6 @@
 namespace goodflows
 
-priv struct Invalid { message: str, code: str = "invalid_config", problems: Vec<str> = [] }
+priv struct Invalid { message: str, code: str = "invalid_config", problems: Vec<str> = [], hint: str = "" }
 
 priv fn valid_name(name: str) -> bool {
     if name.trim().is_empty() || name.len() > 64 { return false }
@@ -58,10 +58,10 @@ priv fn strings(row: toml.Value, key: str, mut values: Map<str, str>, command_en
     let .Table(entries) = table else { fail Invalid { message: "$key must be a table" } }
     for item in entries {
         let .Str(value) = item.value else { fail Invalid { message: "$key values must be strings" } }
-        if key == "outputs" && !valid_name(item.key) { fail Invalid { message: "output name must be nonempty, at most 64 UTF-8 bytes, and contain no control characters" } }
         let explicit_output = command_env && item.key == "GOODFLOWS_OUTPUT"
         if key != "outputs" && ((!explicit_output && !valid_env_key(item.key)) || value.contains("\0") || (key == "secrets" && item.key.starts_with("GOODFLOWS_"))) {
-            fail Invalid { message: "invalid or reserved environment key '${item.key}'" }
+            if item.key.starts_with("GOODFLOWS_") { fail Invalid { message: "reserved variable ${config_label(item.key)}" } }
+            fail Invalid { message: "invalid environment variable" }
         }
         values.insert(item.key.clone(), value.clone())
     }
@@ -135,48 +135,61 @@ priv fn project(layers: Layers, mode: str, dir: str, workflow: str, limit: u64, 
     if selection.reporting && (!remote.history || (!offline && (remote.project.is_empty() || remote.token.is_empty() || remote.origin.is_empty()))) {
         fail Invalid { code: "reporting_unavailable", message: "--require-reporting needs history, project, URL and token" }
     }
-    if root.get("jobs").is_none() && !(root.get_array("require_passed") ?? []).is_empty() { fail Invalid { message: "top-level require_passed needs top-level jobs" } }
+    let problems = Vec.new<str>()
+    if (root.get_array("jobs") ?? []).is_empty() && !(root.get_array("require_passed") ?? []).is_empty() { problems.push("top-level require_passed applies to top-level jobs, but there are none; set it in the workflow it belongs to, such as [workflows.default] require_passed") }
     let profiles = root.get_table("environments") ?? toml.Value.Table([])
-    let selected = if profile is .Some(name) { profiles.get_table(name) ?? fail Invalid { code: "unknown_environment", message: "unknown environment '$name'" } } else { toml.Value.Table([]) }
+    let selected = toml.Value.Table([])
     let defined = Map.new<str, str>()
-    let sources: Vec<toml.Value> = [root.clone()]
+    let sources: Vec<(str, toml.Value)> = [("", root.clone())]
     let workflows = Vec.new<str>()
     if root.get("jobs").is_some() { workflows.push("default") }
     if root.get("workflows") is .Some(.Table(named)) {
         for entry in named {
-            if !valid_name(entry.key) { fail Invalid { message: "invalid workflow name '${entry.key}'" } }
+            if !valid_name(entry.key) { problems.push(name_problem("workflow", entry.key)) }
             workflows.push(entry.key.clone())
-            sources.push(entry.value.clone())
+            sources.push(("workflow '${config_label(entry.key)}' ", entry.value.clone()))
         }
     }
     if workflows.is_empty() { fail Invalid { code: "config_invalid", message: "no jobs defined" } }
     let job_names = Set.new<str>()
     let partitioned = Set.new<str>()
-    for source in sources {
-        check_settings(source, remote, mut defined, false)?
+    let partition_names = Vec.new<str>()
+    for (prefix, source) in sources {
+        if (try check_settings(source, remote, mut defined, false)) is .Err(err) {
+            problems.push("${prefix}settings ${err.message}")
+        }
         for row in source.get_array("jobs") ?? [] {
             let name = row.get_str("name") ?? ""
             let _ = job_names.insert(name.clone())
-            if row.get("partitions").is_some() { let _ = partitioned.insert(move name) }
+            if row.get("partitions").is_some() && partitioned.insert(name.clone()) { partition_names.push(move name) }
         }
     }
-    let problems = Vec.new<str>()
+    workflows.sort()
+    partition_names.sort()
+    let profile_names = Vec.new<str>()
     let profile_dir: Option<str> = .None
     if profiles is .Table(entries) {
         for entry in entries {
-            if !valid_name(entry.key) { fail Invalid { message: "invalid environment name '${entry.key}'" } }
-            check_settings(entry.value, remote, mut defined, true)?
+            profile_names.push(entry.key.clone())
+            let label = config_label(entry.key)
+            if !valid_name(entry.key) { problems.push(name_problem("environment", entry.key)) }
+            if (try check_settings(entry.value, remote, mut defined, true)) is .Err(err) {
+                problems.push("environment '$label' settings ${err.message}")
+            } else if profile == .Some(entry.key.clone()) { selected = entry.value.clone() }
             if entry.value.get_table("settings") is .Some(settings) && settings.get_str("workdir") is .Some(path) {
                 match try resolve_workdir(dir, path) {
                     .Ok(resolved) => { if profile == .Some(entry.key.clone()) { profile_dir = .Some(resolved.clone()) } },
-                    .Err(err) => problems.push("environment '${entry.key}': ${err.message}"),
+                    .Err(err) => problems.push("environment '$label': ${err.message}"),
                 }
             }
             if entry.value.get("partitions") is .Some(.Table(counts)) {
                 for item in counts {
-                    if item.value is .Int(n) && (n < 1 || n > 64) { fail Invalid { message: "environment '${entry.key}': job '${item.key}': partitions count must be from 1 to 64, got $n" } }
-                    if !job_names.contains(item.key) { fail Invalid { message: "environment '${entry.key}': unknown job '${item.key}'" } }
-                    if !partitioned.contains(item.key) { fail Invalid { message: "environment '${entry.key}': job '${item.key}' is not partitioned" } }
+                    let job = config_label(item.key)
+                    if item.value is .Int(n) && (n < 1 || n > 64) { fail Invalid { code: "config_invalid", message: "environment '$label': job '$job': partitions count must be from 1 to 64, got $n" } }
+                    if !job_names.contains(item.key) {
+                        let available = if partition_names.is_empty() { "none" } else { std.text.join(partition_names, ", ") }
+                        problems.push("environment '$label': unknown job '$job' (partitioned jobs: $available)")
+                    } else if !partitioned.contains(item.key) { problems.push("environment '$label': job '$job' is not partitioned") }
                 }
             }
         }
@@ -190,34 +203,64 @@ priv fn project(layers: Layers, mode: str, dir: str, workflow: str, limit: u64, 
                 plans.insert(name.clone(), move plan)
             },
             .Err(err) => {
-                let prefix = if name == "default" && root.get("jobs").is_some() { "" } else { "workflow '$name': " }
+                let prefix = if name == "default" && root.get("jobs").is_some() { "" } else { "workflow '${config_label(name)}': " }
                 if err.problems.is_empty() { problems.push("$prefix${err.message}") }
                 else { for problem in err.problems { problems.push("$prefix$problem") } }
             },
         }
     }
     if !problems.is_empty() { fail Invalid { code: "config_invalid", message: std.text.join(problems, "\n"), problems } }
+    if profile is .Some(name) && !profile_names.contains(name) {
+        profile_names.sort()
+        fail unknown_name("environment", name, profile_names)
+    }
     if !workflow.is_empty() && !plans.contains(workflow) {
         let available = std.text.join(workflows, ", ")
         if workflow == "default" { fail Invalid { code: "no_default_workflow", message: "no default workflow (available: $available)" } }
-        fail Invalid { code: "unknown_workflow", message: "unknown workflow '$workflow' (available: $available)" }
+        fail unknown_name("workflow", workflow, workflows)
     }
     let checked = Set.new<str>()
     while checked.len() < plans.len() {
         let before = checked.len()
-        for name in plans.keys_view() {
+        for name in workflows {
             if checked.contains(name) { continue }
             let .Some(plan) = plans.get_view(name) else { continue }
             let ready = true
             for job in plan.jobs {
                 if job.target is .Some(target) {
-                    if !plans.contains(target) { fail Invalid { message: "unknown workflow '$target' called by '$name'" } }
+                    if !plans.contains(target) {
+                        let issue = unknown_name("workflow", target, workflows)
+                        let problem = "workflow '${config_label(name)}': job '${config_label(job.name)}': ${issue.message}"
+                        fail Invalid { code: "config_invalid", message: problem.clone(), problems: [problem] }
+                    }
                     if !checked.contains(target) { ready = false }
                 }
             }
             if ready { let _ = checked.insert(name.clone()) }
         }
-        if checked.len() == before { fail Invalid { message: "workflow call cycle" } }
+        if checked.len() == before {
+            // Every unresolved workflow now has an edge to another unresolved workflow.
+            let path = Vec.new<str>()
+            let seen = Map.new<str, u64>()
+            let at = for name in workflows { if !checked.contains(name) { break name.clone() } } else { "" }
+            loop {
+                if seen.lookup(at) is .Some(start) {
+                    let problem = "workflow call cycle detected: "
+                    for i in start..path.len() { problem.push("${path[i]} -> ") }
+                    problem.push("workflow '${config_label(at)}'")
+                    fail Invalid { code: "config_invalid", message: problem.clone(), problems: [problem] }
+                }
+                seen.insert(at.clone(), path.len())
+                let .Some(plan) = plans.get_view(at) else { fail Invalid { message: "missing workflow" } }
+                for job in plan.jobs {
+                    if job.target is .Some(target) && !checked.contains(target) {
+                        path.push("workflow '${config_label(at)}' job '${config_label(job.name)}'")
+                        at = target.clone()
+                        break
+                    }
+                }
+            }
+        }
     }
     let scope = "full"
     let reachable = Vec.new<str>()
@@ -272,9 +315,10 @@ priv fn check_settings(source: toml.Value, remote: Reporting, mut defined: Map<s
     if settings.get_str("history_dir") is .Some(path) && (path.trim().is_empty() || path.contains("\0")) { fail Invalid { message: "invalid history_dir" } }
     let env = Map.new<str, str>()
     let secrets = Map.new<str, str>()
-    strings(settings, "env", mut env)?
+    if (try strings(settings, "env", mut env)) is .Err(err) { fail Invalid { message: "env: ${err.message}" } }
     strings(settings, "secrets", mut secrets)?
-    if env.contains(remote.token_key) || env.contains(remote.project_key) || env.contains(remote.cache_key) { fail Invalid { message: "reserved credential variable in env" } }
+    if env.contains(remote.token_key) { fail Invalid { message: "env: must not set the reporting token_env ${remote.token_key}" } }
+    if env.contains(remote.project_key) || env.contains(remote.cache_key) { fail Invalid { message: "env: reserved credential variable" } }
     for key in secrets.keys_view() {
         if env.contains(key) || key == remote.token_key || key == remote.url_key || key == remote.project_key || key == remote.cache_key { fail Invalid { message: "conflicting secret '$key'" } }
         let reference = secrets.get(key) ?? ""
@@ -347,14 +391,15 @@ priv fn plan_workflow(root: toml.Value, workflow: str, dir: str, limit: u64, fai
         }
     }
     let rows = selected.get_array("jobs") ?? []
-    if rows.is_empty() { fail Invalid { message: "workflow '$workflow' needs jobs" } }
+    if rows.is_empty() { fail Invalid { message: "no jobs defined" } }
     let names = Map.new<str, u64>()
     let problems = Vec.new<str>()
     for i in 0..rows.len() {
         let row = rows[i]
-        let name = row.get_str("name") ?? ""
-        if !valid_name(name) { problems.push("invalid job name '$name': expected 1 to 64 UTF-8 bytes without control characters") }
-        names.insert(name.clone(), i)
+        let raw = row.get_str("name") ?? ""
+        if !valid_name(raw) { problems.push(name_problem("job", raw)) }
+        let name = config_label(raw)
+        names.insert(raw.clone(), i)
         let steps = !(row.get_array("steps") ?? []).is_empty()
         if row.get("workflow").is_some() {
             if row.get("command").is_some() || steps { problems.push("job '$name': define exactly one of a command, nonempty steps, or a workflow") }
@@ -370,7 +415,7 @@ priv fn plan_workflow(root: toml.Value, workflow: str, dir: str, limit: u64, fai
             }
         } else if row.get("command").is_some() == steps { problems.push("job '$name': define either a command or nonempty steps, never both") }
         if row.get_str("command") is .Some(cmd) && cmd.trim().is_empty() { problems.push("job '$name': empty command") }
-        if (row.get_int("timeout_secs") ?? 1) <= 0 { problems.push("job '$name': timeout_secs must be positive") }
+        if (row.get_int("timeout_secs") ?? 1) <= 0 { problems.push("job '$name' timeout_secs must be greater than zero") }
     }
     for row in rows {
         let name = row.get_str("name") ?? ""
@@ -393,7 +438,8 @@ priv fn plan_workflow(root: toml.Value, workflow: str, dir: str, limit: u64, fai
             let ids = Set.new<str>()
             for step in steps {
                 let id = step.get_str("id") ?? ""
-                if !valid_name(id) || !ids.insert(id.clone()) { fail Invalid { message: "invalid or duplicate step id in '$name'" } }
+                if !valid_name(id) { problems.push("job '${config_label(name)}': ${name_problem("step", id)}") }
+                if !ids.insert(id.clone()) { problems.push("job '${config_label(name)}': step '${config_label(id)}': duplicate step id '${config_label(id)}'") }
                 let part = unit(step, id, units[0].env, units[0].shell ?? true)?
                 units.push(move part)
             }
@@ -410,7 +456,10 @@ priv fn plan_workflow(root: toml.Value, workflow: str, dir: str, limit: u64, fai
         for part in parts {
             if part.get("env") is .Some(.Table(vars)) {
                 for pair in vars {
-                    if requested.contains(pair.key) || pair.key == remote.token_key || pair.key == remote.project_key || pair.key == remote.cache_key { fail Invalid { message: "conflicting job environment '${pair.key}'" } }
+                    if requested.contains(pair.key) {
+                        let step = if part.get_str("id") is .Some(id) { "step '${config_label(id)}': " } else { "" }
+                        problems.push("job '${config_label(name)}': ${step}env must not set ${pair.key}: the job lists it in secrets")
+                    } else if pair.key == remote.token_key || pair.key == remote.project_key || pair.key == remote.cache_key { fail Invalid { message: "conflicting job environment '${pair.key}'" } }
                 }
             }
         }
@@ -421,16 +470,21 @@ priv fn plan_workflow(root: toml.Value, workflow: str, dir: str, limit: u64, fai
         }
         let outputs = Map.new<str, str>()
         strings(row, "outputs", mut outputs)?
-        if !outputs.is_empty() && (units.len() == 1 || row.get("partitions").is_some()) { fail Invalid { message: "only unpartitioned step jobs can map outputs" } }
+        if !outputs.is_empty() && row.get("partitions").is_some() { fail Invalid { message: "job '$name': partitioned jobs publish no job outputs" } }
+        if !outputs.is_empty() && units.len() == 1 { fail Invalid { message: "only step jobs can map outputs" } }
         let timeout = (row.get_int("timeout_secs") ?? 0).to_u64()
         let partition: Option<Partition> = .None
         if row.get("partitions") is .Some(value) {
             let count = if value is .Int(n) { n } else {
                 let strategy = value.get_str("strategy") ?? "index"
                 if strategy == "timings" {
+                    if value.get("files").is_none() { fail Invalid { message: "job '$name': partitions strategy 'timings' is not supported without an explicit files list" } }
                     balanced.insert(name.clone(), value.clone())
-                } else if strategy == "index" { check_keys(value, ["count", "strategy"])? }
-                else { fail Invalid { message: "expected index or timings strategy" } }
+                } else if strategy == "index" {
+                    for key in ["files", "timings"] {
+                        if value.get(key).is_some() { fail Invalid { message: "job '$name': partitions key '$key' is not supported with index strategy" } }
+                    }
+                } else { fail Invalid { message: "job '$name': partitions strategy '$strategy' is not supported" } }
                 value.get_int("count") ?? 0
             }
             if count < 1 || count > 64 { fail Invalid { message: "job '$name': partitions count must be from 1 to 64, got $count" } }
@@ -442,7 +496,13 @@ priv fn plan_workflow(root: toml.Value, workflow: str, dir: str, limit: u64, fai
     let required = Vec.new<str>()
     for item in selected.get_array("require_passed") ?? [] {
         let .Str(name) = item else { fail Invalid { message: "expected required job name" } }
-        if name.trim().is_empty() || required.contains(name) || !names.contains(name) { fail Invalid { code: "config_invalid", message: "invalid or duplicate required job '$name' in $workflow" } }
+        if name.trim().is_empty() { problems.push("require_passed has a blank entry"); continue }
+        if required.contains(name) { problems.push("require_passed lists '${config_label(name)}' more than once"); continue }
+        if !names.contains(name) {
+            let hint = suggestion(name, names.keys())
+            let suffix = if hint.is_empty() { "" } else { "; $hint" }
+            problems.push("require_passed names unknown job '${config_label(name)}'$suffix")
+        }
         required.push(name.clone())
     }
     for i in 0..rows.len() {
@@ -452,21 +512,32 @@ priv fn plan_workflow(root: toml.Value, workflow: str, dir: str, limit: u64, fai
         for dep in deps {
             let .Str(name) = dep else { fail Invalid { message: "expected a dependency name" } }
             let .Some(index) = names.lookup(name) else { fail Invalid { message: "unknown dependency '$name'" } }
-            if jobs[index].partition.is_none() && jobs[index].target.is_none() { available.insert(name.clone(), .Null) }
+            if jobs[index].target.is_some() { available.insert(name.clone(), .Str("workflow-call")) }
+            else if jobs[index].partition.is_some() { available.insert(name.clone(), .Str("partitioned")) }
+            else { available.insert(name.clone(), .Null) }
             jobs[i].deps.push(index)
         }
-        jobs[i].caches = parse_caches(rows[i], available)?
+        let label = "job '${config_label(jobs[i].name)}'"
+        jobs[i].caches = try { parse_caches(rows[i], available)? } catch {
+            Invalid { message, .. } => fail Invalid { message: "$label: $message" },
+        }
         let prior = Map.new<str, std.json.Value>()
         let hits = Map.new<str, bool>()
         for part in jobs[i].units {
-            if part.condition is .Expression(expr) { check_expression(expr, prior, available, hits)? }
+            if part.condition is .Expression(expr) && (try check_expression(expr, prior, available, hits)) is .Err(err) {
+                problems.push("$label: condition: ${err.message}")
+            }
             if part.id.is_empty() { for cache in jobs[i].caches { hits.insert(cache.name.clone(), false) } }
             if !part.id.is_empty() { prior.insert(part.id.clone(), .Null) }
         }
         for key in jobs[i].outputs.keys_view() {
-            check_expression(jobs[i].outputs.get(key) ?? "", prior, available, hits)?
+            if !valid_name(key) { problems.push("$label: ${name_problem("output", key)}") }
+            if (try check_expression(jobs[i].outputs.get(key) ?? "", prior, available, hits)) is .Err(err) {
+                problems.push("$label: output '${config_label(key)}': ${err.message}")
+            }
         }
     }
+    if !problems.is_empty() { fail Invalid { message: "invalid jobs", problems } }
     // Check the entire graph before running even an unrelated command.
     let ready = Set.new<u64>()
     loop {

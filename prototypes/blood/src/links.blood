@@ -36,13 +36,13 @@ priv fn thread_url(input: str, origin_only: bool = false) -> str {
 // Keep repetitions until collection: the CLI limit counts occurrences, not unique values.
 priv fn link_flag(mut links: RunLinks, flag: str, value: str) fails { Invalid } {
     if flag == "--ticket" {
-        if links.tickets.len() >= 32 { fail Invalid { message: "--ticket may be given at most 32 times" } }
-        if !valid_ticket(value) { fail Invalid { message: "--ticket must be 1-64 bytes of printable ASCII without whitespace or commas" } }
+        if links.tickets.len() >= 32 { fail Invalid { message: "--ticket can be given at most 32 times" } }
+        if !valid_ticket(value) { fail Invalid { message: "invalid value for --ticket: expected 1-64 bytes of printable ASCII without whitespace or commas" } }
         links.tickets.push(value.clone())
     } else {
-        if links.threads.len() >= 32 { fail Invalid { message: "--thread-url may be given at most 32 times" } }
+        if links.threads.len() >= 32 { fail Invalid { message: "--thread-url can be given at most 32 times" } }
         let url = thread_url(value)
-        if url.is_empty() { fail Invalid { message: "--thread-url must be an https URL of at most 2048 bytes with a host, no userinfo, query or fragment, and only RFC 3986 host and path characters" } }
+        if url.is_empty() { fail Invalid { message: "invalid value for --thread-url: expected an https URL of at most 2048 bytes with a host, no userinfo, query or fragment, and only RFC 3986 host and path characters" } }
         links.threads.push(url)
     }
 }

@@ -485,11 +485,20 @@ Blood leaves the report pending without waiting. Retry a pending upload with
 `goodflows reports upload .goodflows/blood-reports/<run-id>` using the same
 config. Use `--budget 120` to allow two minutes for the timing reports and
 run record together. The default is 30 seconds, with a range of 1 to 3600.
-If time runs out, the next upload retries pending items.
-A custom `spool_dir` replaces `.goodflows` in that path. Blood verifies
-pending snapshots and skips acknowledged and rejected requests. Only retry
-trusted directories. The manifest is specific to Blood. Large requests can
-stay pending if the escaped body exceeds curl's config line limit.
+A custom `spool_dir` replaces `.goodflows` in that path. Only retry trusted
+directories. The manifest is specific to Blood.
+
+The run summary's `delivery` describes workflow history. `acknowledged` means
+the server confirmed the run ID. `pending` covers throttling, cancellation
+and exhausted retry budgets. A refusal such as HTTP 422 means `rejected`.
+A connection failure or invalid acknowledgement means `error`. With history
+off, delivery is `disabled`.
+
+The spool tracks what to retry separately. For example, after an old server
+returns 422, the run shows `rejected` but the snapshot stays `pending` so
+you can resend the same bytes after an upgrade. Blood verifies pending
+snapshots before upload and skips acknowledged items and terminal refusals
+such as HTTP 409. A rejected timing report does not undo an acknowledged run.
 
 ## Read stored runs and review policy results
 
@@ -800,6 +809,8 @@ settings or override it with `--log-runs`. Blood prunes only marked Blood
 runs. It leaves active runs alone, so overlapping runs can temporarily
 exceed the limit and a hard crash can leave a directory for manual cleanup.
 
+When saving local state, Blood creates `.goodflows/.gitignore` with `*` if
+it is missing. It leaves existing rules alone.
 Blood atomically replaces `.goodflows/blood-last/<config filename>.json`
 beside the config. `last` returns the saved summary and exit code, even
 after cancellation. Both `last` and `run --failed` read Rust's `.goodflows/last/`
@@ -920,6 +931,12 @@ the subcommand's `ci.toml` wins. Giving `--config` twice at the same level is
 an error. A subcommand's `--jobs` or `--require-passed` list replaces the
 whole outer list. Keep repeated `--ticket` or `--thread-url` values on one
 side of the subcommand.
+
+`validate`, `list` and `run` report configuration problems before executing
+jobs. Look for `problems` in JSON or a list on stderr. A misspelled job,
+workflow or environment can produce up to three suggestions. A workflow
+call cycle names the jobs that form the loop. For errors in a merged config,
+the hint lists the files that contributed overrides.
 
 Offline validation groups diagnostics for changes, claims, scenarios,
 archive summaries, verification runs and feature files. Blood checks ticket and

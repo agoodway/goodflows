@@ -39,6 +39,10 @@ class Receiver(BaseHTTPRequestHandler):
         status, delay = self.server.responses.pop(0) if self.server.responses else ((503, '120') if self.server.offline else (201, None))
         if status == 0:
             return  # Drop the connection before sending a response.
+        if status == 200:
+            data.update(duplicate=True)
+            if self.server.wrong_id:
+                data.update(run_id=str(uuid4()))
         self.send_response(status)
         if delay is not None:
             self.send_header('Retry-After', delay)
@@ -50,6 +54,7 @@ with TemporaryDirectory() as tmp, HTTPServer(('127.0.0.1', 0), Receiver) as serv
     root = Path(tmp)
     server.offline = True
     server.slow = False
+    server.wrong_id = False
     server.responses = []
     Thread(target=server.serve_forever, daemon=True).start()
     env = dict(PATH=f'{root}:/usr/bin:/bin', HOME=tmp, PROJECT='demo', AUTH=token,
@@ -113,11 +118,21 @@ command='exit 1'
 
     def run(*args, code=0):
         p = subprocess.run([binary, *args, '--json'], cwd=root, env=env, capture_output=True, text=True, timeout=8)
-        for value in [secret, token]:
+        for value in [secret, token, 'private-slug']:
             assert value not in p.stdout + p.stderr
         assert p.returncode == code, (p.stdout, p.stderr)
         return [json.loads(line) for line in p.stdout.splitlines()]
 
+    env['CI'] = b'private-slug\xff'
+    layer = root / 'goodflows.local.toml'
+    layer.write_text('invalid toml')
+    run('validate')
+    env['PROJECT'] = env['CI']
+    invalid = run('validate', code=2)[0]
+    assert invalid['code'] == 'config_invalid' and 'PROJECT' in invalid['message']
+    layer.unlink()
+    del env['CI']
+    env['PROJECT'] = 'demo'
     subprocess.run(['git', 'init', '-q', '-b', 'fix/abc-4'], cwd=root, env=env, check=True)
     thread = 'T-12345678-0000-4000-8000-000000000002'
     subprocess.run(['git', '-c', 'user.name=Test', '-c', 'user.email=test@example.org', 'commit',
@@ -176,7 +191,8 @@ command='exit 1'
     assert len(requests) == 2
     server.slow = True
     start = time.monotonic()
-    assert run('reports', 'upload', '--budget', '1', folder, code=1)[0]['status'] == 'pending'
+    timed_out = run('reports', 'upload', '--budget', '1', folder, code=1)[0]
+    assert timed_out['status'] == 'pending' and timed_out['delivery'] == 'error'
     assert time.monotonic() - start < 1.5, 'run record got a fresh budget after timing upload'
     assert requests[2:] == requests[:2]
     server.slow = False
@@ -184,10 +200,14 @@ command='exit 1'
     run(*retry)
     assert requests[4:] == [requests[1]]
     del env['PROJECT']
-    assert run('run', '--env', 'ci')[-2]['reason'] == 'project_unset'
+    unset = run('run', '--env', 'ci')
+    assert unset[-2]['reason'] == 'project_unset' and unset[-1]['delivery'] == 'error'
     assert len(requests) == 5 and [d for d in folder.parent.iterdir() if d.is_dir()] == [folder]
     assert run('run', code=1)[0]['code'] == 'secret_unavailable'
     env['PROJECT'] = 'demo'
+    del env['AUTH']
+    assert run('run', '--jobs=plain')[-1]['delivery'] == 'error' and len(requests) == 5
+    env['AUTH'] = token
     env.update(GITHUB_SERVER_URL='https://example.org/path', GITHUB_RUN_ATTEMPT='9007199254740992',
                GITHUB_REF='refs/pull/0/merge', RUNNER_NAME=token, GOODFLOWS_TICKETS=token)
     server.offline = True
@@ -203,6 +223,37 @@ command='exit 1'
     assert run('run', '--jobs=plain', '--require-reporting')[-1]['delivery'] == 'acknowledged'
     assert 'ci' not in json.loads(requests[-1][2])
 
+    # Delivery describes the last attempt, not whether the spool is replayable.
+    env['AUTH'] = 'test key'
+    for status, delivery, attempts in [(422, 'rejected', 1), (413, 'rejected', 1),
+                                       (200, 'error', 1), (0, 'error', 3), (409, 'rejected', 1)]:
+        requests.clear()
+        server.wrong_id = status == 200
+        server.responses = [(status, None)] * attempts
+        events = run('run', '--jobs=plain') if status == 422 else run('run', '--jobs=plain', '--require-reporting', code=1)
+        assert events[-1]['delivery'] == delivery and events[-1]['success']
+        directory = Path(events[-2]['run_dir'])
+        assert directory.parent == root / '.goodflows/blood-reports'
+        assert (directory / '0.json').read_bytes() == requests[0][2]
+        assert requests[0][1] == 'Bearer test key'
+        assert requests == [requests[0]] * attempts
+        if status == 409:
+            assert events[-2]['status'] == 'rejected'
+            saved = run('reports', 'upload', directory, code=1)[0]
+            assert saved['status'] == saved['delivery'] == 'rejected' and len(requests) == 1
+        else:
+            assert events[-2]['status'] == 'pending'
+            server.wrong_id = False
+            server.responses = [(200, None)]
+            saved = run('reports', 'upload', directory)[0]
+            assert saved['status'] == saved['delivery'] == 'acknowledged'
+            assert requests == [requests[0]] * (attempts + 1)
+
+    env['AUTH'] = token
+    server.responses = [(422, None), (201, None)]
+    timing_refused = run('run', '--env=ci', '--require-reporting')
+    assert timing_refused[-2]['status'] == 'rejected' and timing_refused[-1]['delivery'] == 'acknowledged'
+
     requests.clear()
     server.responses = [(429, '0'), (503, '0'), (201, None), (408, '0'), (201, None)]
     assert run('run', '--env=ci', '--require-reporting')[-1]['delivery'] == 'acknowledged'
@@ -216,7 +267,8 @@ command='exit 1'
     server.responses = [(0, None), (201, None), (401, None)]
     retry = ('reports', 'upload', exhausted[-2]['run_dir'])
     start = time.monotonic()
-    assert run(*retry, code=1)[0]['status'] == 'pending'
+    refused = run(*retry, code=1)[0]
+    assert refused['status'] == 'pending' and refused['delivery'] == 'rejected'
     assert time.monotonic() - start >= .95 and requests[4:] == [requests[0], requests[0], requests[1]]
     assert run(*retry)[0]['status'] == 'acknowledged' and requests[7:] == [requests[1]]
     requests.clear()

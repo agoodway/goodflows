@@ -44,7 +44,8 @@ priv fn select_jobs(mut plan: Plan, selection: Selection) -> str fails { Invalid
         fail Invalid { code: "usage", message: "--require-complete needs a full run with required jobs" }
     }
     let defined = Set.new<str>()
-    for job in plan.jobs { let _ = defined.insert(job.name.clone()) }
+    let names = Vec.new<str>()
+    for job in plan.jobs { if defined.insert(job.name.clone()) { names.push(job.name.clone()) } }
     for source in [selection.inherited.clone(), selection.cli.clone()] {
         for name in source {
             if !defined.contains(name) { fail Invalid { code: "unknown_required_job", message: "unknown required job '$name'" } }
@@ -54,7 +55,7 @@ priv fn select_jobs(mut plan: Plan, selection: Selection) -> str fails { Invalid
     if !selection.jobs.is_empty() {
         let wanted = Set.new<str>()
         for name in selection.jobs {
-            if !defined.contains(name) { fail Invalid { code: "unknown_job", message: "unknown job '$name'" } }
+            if !defined.contains(name) { fail unknown_name("job", name, names) }
             let _ = wanted.insert(name.clone())
         }
         loop {

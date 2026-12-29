@@ -1,9 +1,19 @@
 namespace goodflows
 
+priv fn ignore_state(dir: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let fd = try { std.sys.Fs.open(std.path.join(dir, ".gitignore"), .CreateNew)? } catch {
+        std.sys.IoError { kind: .Exists, .. } => return,
+        _ => ?
+    }
+    let written = try std.sys.Fs.write_all(fd, "*\n")
+    std.sys.Fs.close(move fd)?
+    if written is .Err(err) { fail err }
+}
+
 priv fn save_record(path: str, record: Record) needs { std.sys.Fs } fails { std.sys.IoError } {
     let dir = std.path.parent(path) ?? "."
     let parent = std.path.parent(dir) ?? "."
-    for folder in [parent, dir.clone()] {
+    for folder in [parent.clone(), dir.clone()] {
         try { std.sys.Fs.create_dir_mode(folder, 448)? } catch {
             std.sys.IoError { kind: .Exists, .. } => {
                 if !(std.sys.Fs.lstat(folder)?.kind is .Dir) { fail std.sys.IoError { kind: .NotDir, path: folder.clone() } }
@@ -11,8 +21,8 @@ priv fn save_record(path: str, record: Record) needs { std.sys.Fs } fails { std.
             _ => ?
         }
     }
-    let ignore = std.path.join(dir, ".gitignore")
-    if !std.sys.Fs.exists(ignore)? { std.sys.Fs.write_atomic(ignore, "*\n")? }
+    if (std.path.file_name(parent) ?? "") == ".goodflows" { ignore_state(parent)? }
+    ignore_state(dir)?
     let file = std.sys.AtomicFile.create(path, 384)?
     try { file.write_all("${std.json.encode(record)}\n")? } catch {
         err => { file.abort(); fail err }
@@ -150,8 +160,7 @@ priv fn execute(mut project: Project, workflow: str, path: str, json: bool, summ
     let cache = RemoteCache { origin: project.remote.origin.clone(), project: project.remote.project.clone(), token: "", scope: "", disabled: true }
     let live = Live { workflow: workflow.clone(), json, summary_only, stream, queue: std.bytes.Bytes.new(), values, masks, profile: project.profile.clone(), spool: project.remote.spool.clone(), cache, logs: logs.clone() }
     if !live.spool.is_empty() && (cache_dir(live.spool, true) ?? false) {
-        let ignore = "${live.spool}/.gitignore"
-        if !(std.sys.Fs.exists(ignore) ?? true) && (try freeze(ignore, "*\n")).is_err() { std.sys.Stdio.eprintln("Warning: could not ignore report files") }
+        if (try ignore_state(live.spool)).is_err() { std.sys.Stdio.eprintln("Warning: could not ignore report files") }
     }
     live.worker = worker.clone()
     live.run_id = if worker.is_empty() { project.sprite_id.clone() } else { std.path.file_name(worker) ?? "" }

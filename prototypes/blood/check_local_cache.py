@@ -101,6 +101,21 @@ with TemporaryDirectory() as tmp:
     home.mkdir()
     env = dict(HOME=str(home), PATH='/bin:/usr/bin', GOODFLOWS_CACHE_COMPRESSION='gzip')
     config = root / 'goodflows.toml'
+    config.write_text("""[[workflows.other.jobs]]
+name='a'
+command='true'
+[[workflows.other.jobs.caches]]
+name='deps'
+paths=['../deps']
+[[jobs]]
+name='b'
+command='touch ran'
+""")
+    for args in [['validate'], ['list'], []]:
+        p = subprocess.run([binary, *args], cwd=root, env=env, capture_output=True, text=True, timeout=5)
+        assert p.returncode == 2 and not (root / 'ran').exists(), p
+        assert "workflow 'other': job 'a': cache 'deps': path '../deps' must stay inside the workdir" in p.stderr, p
+
     template = "[[jobs]]\nname='tool'\ncommand='true'\n[[jobs.caches]]\nname='out'\npaths="
     for path in ['~', '~/', '~/.', '~//tmp', '~/../out', '~/private/.ssh/key', '~/.aws', '~/.gnupg',
                  '~/.cargo/*', '~/pkg[1]', '/absolute', 'src/../*', './.git/objects']:

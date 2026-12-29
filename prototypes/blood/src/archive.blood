@@ -13,24 +13,37 @@ priv struct CacheHeader { format: u64, key: str, partial: str, paths: Vec<str>, 
 priv fn archive_path(path: str) -> str fails { Invalid } {
     let home = path.starts_with("~/")
     let rest = if home { path[2..].clone() } else { path.clone() }
-    if rest.starts_with("/") || (!home && path.starts_with("~")) || (home && key_wildcard(rest)) {
-        fail Invalid { message: "expected a workdir pattern or literal ~/ directory: $path" }
+    let components = std.text.split(rest, "/")
+    if home {
+        if components.contains("..") { fail Invalid { message: "path '$path' must not climb out of the home directory" } }
+        if rest.starts_with("/") || rest.starts_with("\\") || rest.contains("\0") { fail Invalid { message: "path '$path' must name a directory below the home directory" } }
+        if key_wildcard(rest) { fail Invalid { message: "path '$path' must name one directory; globs are allowed only in workdir paths" } }
+    } else {
+        if path.starts_with("~") { fail Invalid { message: "path '$path' must be relative to the workdir or start with ~/" } }
+        if components.contains("..") { fail Invalid { message: "path '$path' must stay inside the workdir" } }
+        if path.is_empty() { fail Invalid { message: "path must not be empty" } }
+        if path.starts_with("/") || path.starts_with("\\") { fail Invalid { message: "path '$path' must be relative" } }
+        if path.contains("\0") { fail Invalid { message: "path contains invalid control characters" } }
     }
     let parts = Vec.new<str>()
-    for part in std.text.split(rest, "/") {
+    for part in components {
+        if home && (part == ".ssh" || part == ".aws" || part == ".gnupg") { fail Invalid { message: "path '$path' must not be or contain $part" } }
         if part == "." || part.is_empty() { continue }
         if part == "**" && !parts.is_empty() && parts[parts.len()-1] == "**" { continue }
         parts.push(part.clone())
     }
     let root = if home { "home" } else { "workdir" }
-    if parts.is_empty() { fail Invalid { message: "cache path must name a target below $root" } }
+    if parts.is_empty() {
+        if home { fail Invalid { message: "path '$path' must name a directory below the home directory, not ~/ itself" } }
+        fail Invalid { message: "path '$path' must name a path below the workdir, not the workdir itself" }
+    }
     let name = "$root/${std.text.join(parts, "/")}"
     check_cache_path(name)?
     name
 }
 
 priv fn archive_paths(paths: Vec<str>) fails { Invalid } {
-    if paths.is_empty() { fail Invalid { message: "empty cache paths" } }
+    if paths.is_empty() { fail Invalid { message: "paths must not be empty" } }
     for path in paths { let _ = archive_path(path)? }
 }
 

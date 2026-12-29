@@ -22,38 +22,54 @@ priv fn parse_caches(row: toml.Value, available: Map<str, std.json.Value>) -> Ve
     let caches = Vec.new<Cache>()
     let seen = Set.new<str>()
     for table in row.get_array("caches") ?? [] {
-        let timeout = table.get_int("timeout_secs") ?? 300
-        if timeout <= 0 { fail Invalid { message: "cache timeout_secs must be positive" } }
         let name = table.get_str("name") ?? ""
-        if !valid_name(name) || !seen.insert(name.clone()) { fail Invalid { message: "invalid or duplicate cache '$name'" } }
-        let paths = string_list(table, "paths")?
-        if paths.is_empty() { fail Invalid { message: "cache '$name' needs paths" } }
-        archive_paths(paths)?
-        let key = table.get_table("key") ?? toml.Value.Table([])
-        let files = string_list(key, "files")?
-        for i in 0..files.len() {
-            let file = files[i]
-            if file.is_empty() || file.starts_with("/") || file.starts_with("\\") || file.starts_with("~") || file.contains("\0") {
-                fail Invalid { message: "expected a workdir-relative cache key: $file" }
-            }
-            let parts = Vec.new<str>()
-            for part in std.text.split(file, "/") {
-                if part == ".." || part == ".git" || part == ".goodflows" { fail Invalid { message: "unsafe cache key: $file" } }
-                if part.is_empty() || part == "." { continue }
-                if part == "**" && !parts.is_empty() && parts[parts.len()-1] == "**" { continue }
-                parts.push(part.clone())
-            }
-            files[i] = std.text.join(parts, "/")
+        if !seen.insert(name.clone()) { fail Invalid { message: "cache '$name': duplicate cache name" } }
+        try { caches.push(parse_cache(table, name, available)?) } catch {
+            Invalid { message, .. } => fail Invalid { message: "cache '${std.text.escape_term_hazards(name)}': $message" }
         }
-        let values = string_list(key, "values")?
-        let unique = string_list(key, "unique")?
-        for expr in values { check_expression(expr, Map.new(), available, Map.new())? }
-        for expr in unique { check_expression(expr, Map.new(), available, Map.new())? }
-        let save = table.get_str("save") ?? "passed"
-        if save != "passed" && save != "always" { fail Invalid { message: "cache save must be passed or always" } }
-        caches.push(Cache { name, paths, files, values, unique, fallback: cache_flag(table, "fallback", true)?, always: save == "always", timeout: timeout.to_u64() })
     }
     caches
+}
+
+priv fn parse_cache(table: toml.Value, name: str, available: Map<str, std.json.Value>) -> Cache fails { Invalid } {
+    if !valid_name(name) { fail Invalid { message: "cache name must be nonempty, at most 64 UTF-8 bytes, and contain no control characters" } }
+    let paths = string_list(table, "paths")?
+    archive_paths(paths)?
+    let key = table.get_table("key") ?? toml.Value.Table([])
+    let files = string_list(key, "files")?
+    for i in 0..files.len() {
+        let file = files[i]
+        let components = std.text.split(file, "/")
+        if file.starts_with("~") || components.contains("..") { fail Invalid { message: "key.files '$file' must stay inside the workdir" } }
+        if file.is_empty() { fail Invalid { message: "key.files must not be empty" } }
+        if file.starts_with("/") || file.starts_with("\\") { fail Invalid { message: "key.files '$file' must be relative" } }
+        if file.contains("\0") { fail Invalid { message: "key.files contains invalid control characters" } }
+        let parts = Vec.new<str>()
+        for part in components {
+            if part == ".git" || part == ".goodflows" { fail Invalid { message: "unsafe cache key: $file" } }
+            if part.is_empty() || part == "." { continue }
+            if part == "**" && !parts.is_empty() && parts[parts.len()-1] == "**" { continue }
+            parts.push(part.clone())
+        }
+        files[i] = std.text.join(parts, "/")
+    }
+    let save = table.get_str("save") ?? "passed"
+    if save != "passed" && save != "always" { fail Invalid { message: "save '$save' is not supported (supported: passed, always)" } }
+    let timeout = table.get_int("timeout_secs") ?? 300
+    if timeout <= 0 { fail Invalid { message: "timeout_secs must be a positive integer" } }
+    let values = cache_expressions(key, "values", available)?
+    let unique = cache_expressions(key, "unique", available)?
+    Cache { name: name.clone(), paths, files, values, unique, fallback: cache_flag(table, "fallback", true)?, always: save == "always", timeout: timeout.to_u64() }
+}
+
+priv fn cache_expressions(key: toml.Value, field: str, available: Map<str, std.json.Value>) -> Vec<str> fails { Invalid } {
+    let expressions = string_list(key, field)?
+    for expr in expressions {
+        try { check_expression(expr, Map.new(), available, Map.new())? } catch {
+            Invalid { message, .. } => fail Invalid { message: "key.$field '$expr': $message" }
+        }
+    }
+    expressions
 }
 
 priv fn cache_inputs(expressions: Vec<str>, env: Map<str, str>, state: Instance) -> str fails { Invalid } {

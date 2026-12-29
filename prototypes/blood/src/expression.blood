@@ -141,7 +141,7 @@ priv fn ExprParser.atom(mut p: ExprParser, active: bool) -> std.json.Value fails
         if !valid { fail Invalid { message: "invalid number at byte $start" } }
         return number
     }
-    let root = p.name()?
+    let root = p.name() ?? fail Invalid { message: "expected scalar literal or reference at byte ${p.at}" }
     match root {
         "true" => return .Bool(true), "false" => return .Bool(false), "null" => return .Null,
         "env" | "steps" | "needs" | "caches" => (),
@@ -163,8 +163,14 @@ priv fn ExprParser.atom(mut p: ExprParser, active: bool) -> std.json.Value fails
     let key = p.component()?
     if !active && !p.validating { return .Null }
     let outputs = if root == "steps" { p.steps.get_view(id) } else { p.needs.get_view(id) }
-    let .Some(obj) = outputs else { fail Invalid { message: "missing $root outputs for '$id'" } }
-    if p.validating { return .Null }
+    let .Some(obj) = outputs else {
+        if p.validating && root == "steps" { fail Invalid { message: "output reference requires an earlier step '${config_label(id)}'" } }
+        fail Invalid { message: "missing $root outputs for '${config_label(id)}'" }
+    }
+    if p.validating {
+        if obj is .Str(kind) { fail Invalid { message: "$kind job '${config_label(id)}' publishes no outputs" } }
+        return .Null
+    }
     let .Some(value) = obj.get_view(key) else { fail Invalid { message: "missing output $root.$id.outputs.$key" } }
     if value.is_array() || value.is_object() { fail Invalid { message: "expression output must be scalar" } }
     value.to_owned()

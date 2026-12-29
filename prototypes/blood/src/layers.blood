@@ -116,7 +116,7 @@ priv fn read_layer(path: str, file: str, completion: bool = false) -> toml.Value
     } else { std.sys.Fs.read_text(path) ?? fail missing }
     try {
         let table = toml.parse(source)?
-        check_layer(table, "root", "")?
+        check_layer(table, "root", "", source)?
         move table
     } catch {
         toml.Error { line, col, msg, .. } => fail Invalid { code: "config_parse", message: "$file:$line:$col: $msg" },
@@ -130,7 +130,7 @@ priv fn read_layer(path: str, file: str, completion: bool = false) -> toml.Value
 
 // Check types before an override can hide a malformed field. Required fields,
 // exclusive choices and references belong to the merged workflow planner.
-priv fn check_layer(table: toml.Value, kind: str, prefix: str) fails { Invalid } {
+priv fn check_layer(table: toml.Value, kind: str, prefix: str, source: str = "") fails { Invalid } {
     let .Table(entries) = table else { fail Invalid { message: "expected a table at $prefix" } }
     for entry in entries {
         let key = entry.key
@@ -170,6 +170,27 @@ priv fn check_layer(table: toml.Value, kind: str, prefix: str) fails { Invalid }
         match (expected, value) {
             ("integer", .Int(n)) if kind == "cache" && n <= 0 => fail Invalid { message: "$path must be positive" },
             ("string" | "condition", .Str(_)) | ("integer" | "partitions", .Int(_)) | ("boolean", .Bool(_)) => {},
+            ("condition", _) if !(value is .Table(_)) => fail Invalid { message: "$path did not match any variant of untagged enum Condition" },
+            ("partitions", _) if !(value is .Table(_)) => fail Invalid { message: "$path: expected a partition count integer or a table" },
+            ("integer", _) if kind == "counts" => {
+                // The TOML tree has no spans. Only quote a standalone assignment in its own section.
+                let header = "[${prefix[0..prefix.len()-1]}]"
+                let section = false
+                let line = 0u64
+                for raw in std.text.split(source, "\n") {
+                    line += 1
+                    let text = raw.trim()
+                    if text.starts_with("[") { section = text == header; continue }
+                    if !section || text.len() > 256 || text.contains("#") { continue }
+                    let pair = std.text.split_once(text, "=") ?? continue
+                    if pair.before.trim() != key { continue }
+                    let parsed = toml.parse(text) ?? continue
+                    if toml.encode_json(parsed.get(key) ?? continue, false) == toml.encode_json(value, false) {
+                        fail Invalid { message: "line $line: $text: expected i64 for $path" }
+                    }
+                }
+                fail Invalid { message: "invalid type for $path: expected i64" }
+            },
             ("list", .Array(items)) => {
                 for item in items {
                     let .Str(_) = item else { fail Invalid { message: "$path must contain strings" } }
@@ -182,11 +203,11 @@ priv fn check_layer(table: toml.Value, kind: str, prefix: str) fails { Invalid }
                         let .Some(name) = items[i].get_str("name") else { fail Invalid { message: "$path entry ${i+1} has no name" } }
                         if !names.insert(name.clone()) { fail Invalid { code: "config_invalid", message: "$path entry ${i+1}: duplicate job name '$name'" } }
                     }
-                    check_layer(items[i], expected, "$path.")?
+                    check_layer(items[i], expected, "$path.", source)?
                 }
             },
             ("integer" | "boolean" | "string" | "list" | "jobs" | "steps" | "caches", _) => fail Invalid { message: "invalid type for $path: expected $expected" },
-            _ => check_layer(value, expected, "$path.")?,
+            _ => check_layer(value, expected, "$path.", source)?,
         }
     }
 }

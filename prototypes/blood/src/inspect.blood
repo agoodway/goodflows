@@ -187,7 +187,11 @@ priv fn inspect_plan(project: Project, workflow: str, root: toml.Value, kind: st
             let indent = if aggregate { "    " } else { "" }
             if aggregate { text.push("\n  $name: ${selected.len()} jobs  parallelism=${plan.limit} fail_fast=${plan.fail_fast}") }
             else { text.push("\nWorkflow: $name\nSettings: fail_fast=${plan.fail_fast} parallelism=${plan.limit}") }
-            text.push(" env=${std.json.encode(plan.env)}\n${indent}workdir: ${std.text.escape_term_hazards(plan.dir)}")
+            let keys = plan.env.keys()
+            keys.sort()
+            let env = std.json.object()
+            for key in keys { env.push(key, .Str(plan.env.get(key) ?? "")) }
+            text.push(" env=${std.json.encode(env.finish())}\n${indent}workdir: ${std.text.escape_term_hazards(plan.dir)}")
             text.push("\n${indent}History: history=${plan.history.enabled ?? false} history_runs=${plan.history.runs} history_bytes=${plan.history.bytes} log_runs=${if logs.keep > 0 { logs.keep } else { plan.log_runs }}")
             text.push("\n${indent}history_dir: ${std.text.escape_term_hazards(std.path.parent(plan.history.dir) ?? ".")}")
         }
