@@ -24,7 +24,11 @@ priv fn launch(scope: u64, index: u64, script: str, dir: str, env: Map<str, str>
 
 priv fn job_logs(dir: str, number: u64, mut result: JobResult) needs { std.sys.Fs } fails { Invalid } {
     let index = if result.partition is .Some(p) { p.index } else { 0u64 }
-    let stem = log_stem(dir, number, result.name, index)
+    let stem = log_path(dir, number, result.name, index)
+    // Preserve the exact job name when the filename could be lossy.
+    if result.name.len() >= 60 || (std.path.file_name(stem) ?? "").contains("_") {
+        freeze("$stem.job", result.name)?
+    }
     for stream in ["stdout", "stderr"] {
         let path = "$stem.$stream.log"
         let fd = std.sys.Fs.open_mode_os(std.path.OsPath.from_str(path), .CreateNew, 384) ?? fail Invalid { message: "cannot create log file" }

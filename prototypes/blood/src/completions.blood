@@ -55,7 +55,9 @@ priv fn complete_args(args: Vec<str>) -> str needs { std.sys.Fs, std.sys.FsSys, 
             names.push(info.run_id.clone())
         }
     } else {
-        let root = load_layers(config, mode, true)?.root
+        if command == "history" && kind == "pos" { names = ["list", "show", "logs", "stats"] }
+        let root: toml.Value = .Table([])
+        if (try load_layers(config, mode, true)) is .Ok(layers) { root = layers.root.clone() }
         if kind == "jobs" {
             if workflow.is_empty() { workflow = "default" }
             for row in workflow_source(root, workflow)?.get_array("jobs") ?? [] {
@@ -94,7 +96,9 @@ priv fn completion_flags(command: str) -> str {
         "run" => "$plan --failed --detach --dry-run --output --log-dir",
         "validate" => plan.clone(),
         "list" => "$plan --workflows",
-        "history" => "$layers --env --history-dir --regression-percent --min-delta-ms --fail-on-regression",
+        "history" => "$layers --env --history-dir --regression-percent --min-delta-ms --fail-on-regression --workflow --environment --outcome --branch --commit --event --graph-sha256 --ticket --thread-url --scope --limit --cursor --job",
+        "policy" => "$layers --from --to",
+        "logs" => "--log-dir --workflow --job --stream --tail --json --help -h",
         "reports" => layers.clone(),
         "timings" => "--json --help -h",
         "wait" => "$common --timeout",
@@ -104,11 +108,11 @@ priv fn completion_flags(command: str) -> str {
 }
 
 priv fn completions(shell: str) -> str fails { Invalid } {
-    let commands = "init migrate validate list run last history timings reports status wait cancel completions"
+    let commands = "init migrate validate list run last history logs policy timings reports status wait cancel completions"
     let shells = "bash zsh fish"
     let templates = "rust elixir node go generic"
     let outputs = "stream failures"
-    let values = "--workflow --parallelism --log-runs --history-runs --history-bytes --regression-percent --min-delta-ms --timeout"
+    let values = "--workflow --parallelism --log-runs --history-runs --history-bytes --regression-percent --min-delta-ms --timeout --environment --outcome --branch --commit --event --graph-sha256 --ticket --thread-url --scope --limit --cursor --job --from --to --stream --tail"
     if shell == "fish" {
         let script = "complete -c goodflows -f\ncomplete -c goodflows -n '__fish_use_subcommand' -a '$commands'\ncomplete -c goodflows -n '__fish_use_subcommand' -s h -l help\n"
         let required = std.text.split(values, " ")
@@ -123,6 +127,7 @@ priv fn completions(shell: str) -> str fails { Invalid } {
                 script.push("$rule -n '__fish_is_nth_token 3' -a '(__fish_complete_directories)'\n")
                 rule.push(" -n 'contains -- upload (commandline -opc)[3]'")
             }
+            if command == "policy" { script.push("$rule -n '__fish_is_nth_token 2' -a calibration\n") }
             if command == "timings" { script.push("$rule -F\n") }
             match command {
                 "list" | "run" | "validate" | "history" | "status" | "wait" | "cancel" => script.push("$rule -a '(command goodflows __complete pos (commandline -ct | string collect --allow-empty) (commandline -opc)[2..] 2>/dev/null)'\n"),
@@ -182,6 +187,7 @@ _goodflows() {
             --log-dir|--history-dir) kind=directory ;;
             *)
                 case $cmd:$index in
+                    policy:2) choices=calibration ;;
                     reports:2) choices=upload ;;
                     reports:3) kind=directory ;;
                     timings:*) kind=file ;;

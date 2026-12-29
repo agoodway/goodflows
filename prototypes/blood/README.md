@@ -19,6 +19,8 @@ python3 prototypes/blood/check_runner.py
 python3 prototypes/blood/check_detach.py
 python3 prototypes/blood/check_timings.py
 python3 prototypes/blood/check_history.py
+python3 prototypes/blood/check_logs.py
+python3 prototypes/blood/check_remote_history.py
 python3 prototypes/blood/check_reporting.py
 python3 prototypes/blood/check_remote_cache.py
 ```
@@ -299,7 +301,7 @@ a lost run's directory. A hard kill can leave job processes behind.
 ## Compare local runs
 
 Run the same workflow at least four times with `--history` to check for a
-slowdown. The `history` command reads local files without contacting a server
+slowdown. `history NAME` reads local files without contacting a server
 or changing `last`. Use the same config, workflow and `--env` on both commands.
 
 ```sh
@@ -360,6 +362,32 @@ config. A custom `spool_dir` replaces `.goodflows` in that path. Blood verifies
 pending snapshots and skips acknowledged and rejected requests. Only retry
 trusted directories. The manifest is specific to Blood. Large requests can
 stay pending if the escaped body exceeds curl's config line limit.
+
+## Read stored runs and review policy results
+
+Use the same `[reporting]` project, URL and key as for uploads. Reads work
+with a project read key even when history uploads are off. Use the `run_id`
+from `history list` for `show` and `logs`.
+
+```sh
+goodflows history list --workflow ci --branch main --outcome failed --limit 20
+goodflows history show "$run_id" --json
+goodflows history logs "$run_id" --job test
+goodflows history stats --workflow ci --scope full --limit 100
+goodflows policy calibration --from 2026-10-01T00:00:00Z --to 2026-11-01T00:00:00Z
+```
+
+`list` and `stats` read one page each. Repeat the same filters with
+`--cursor TOKEN` to read the next page. Blood computes median and p95
+duration across all outcomes on that page and counts failures by job.
+The server supplies each run's eligibility and computes the calibration
+report for merged change requests. Calibration shows defects by review
+lane, policy version, rule and path pattern. It defaults to the last 90 days.
+
+`history logs` shows stored commands, errors and exit codes for each matching
+partition. Public keys see redacted commands and errors. The server keeps
+no stdout or stderr. For a local workflow named `list`, `show`, `stats` or
+`logs`, use `history --workflow NAME` to avoid a remote request.
 
 ## Cache local directories
 
@@ -425,6 +453,13 @@ Blood masks secrets before writing raw bytes, independently of the live
 output queue. Each invocation has its own `log_dir`. The JSON results list
 `stdout_log` and `stderr_log`, and `last` shows the same paths. Relative
 log roots start at the caller's current directory. Ignore them in Git.
+
+Read a completed run with `goodflows logs "$run_id" --log-dir logs --workflow ci
+--job test --stream stderr --tail 50`. The run ID is the last component of
+`log_dir`. Omit `--workflow` for the default workflow. Without filters, Blood
+reads both streams for all jobs, up to 8 MiB total. `--tail` takes the last
+N lines per stream and partition. Older logs with shortened or sanitized
+filenames may require omitting `--job` because the exact name is unknown.
 
 Blood keeps ten completed runs per workflow by default. Set `log_runs` in
 settings or override it with `--log-runs`. Blood prunes only marked Blood

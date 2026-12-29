@@ -158,6 +158,9 @@ priv fn run(args: Vec<str>, worker: str = "") -> u8 needs { std.sys.Stdio, std.s
     let migrate_usage = "goodflows migrate [--dry-run] [--json]"
     let shell_usage = "goodflows completions bash|zsh|fish"
     usage.push("\n       $init_usage\n       $migrate_usage\n       $shell_usage")
+    usage.push("\n       goodflows history list|stats [--workflow NAME] [--environment NAME] [--outcome passed|failed|cancelled] [--branch NAME] [--commit SHA] [--event NAME] [--graph-sha256 HASH] [--ticket ID] [--thread-url URL] [--scope SCOPE] [--limit 1..200] [--cursor TOKEN] [--config PATH] [--json]")
+    usage.push("\n       goodflows history show RUN_ID [--config PATH] [--json]\n       goodflows history logs RUN_ID [--job NAME] [--config PATH] [--json]\n       goodflows logs RUN_ID --log-dir DIR [--workflow NAME] [--job NAME] [--stream stdout|stderr|both] [--tail N] [--json]\n       goodflows policy calibration [--from RFC3339] [--to RFC3339] [--config PATH] [--json]")
+    let query = ReadQuery { filters: Map.new() }
     let interactive = false
     let template = ""
     let force = false
@@ -219,6 +222,40 @@ priv fn run(args: Vec<str>, worker: str = "") -> u8 needs { std.sys.Stdio, std.s
             return 0
         }
         if arg == "--json" || arg == "--json=summary" { continue }
+        if action == "history" && workflow.is_empty() && (arg == "list" || arg == "show" || arg == "logs" || arg == "stats") {
+            query.action = arg.clone()
+            action = "read"
+            continue
+        }
+        if action == "history" && workflow.is_empty() && arg == "--workflow" && i < args.len() && valid_name(args[i]) {
+            workflow = args[i].clone()
+            i += 1
+            continue
+        }
+        if action.is_empty() && arg == "policy" && i < args.len() && args[i] == "calibration" {
+            i += 1
+            query.action = "calibration"
+            action = "read"
+            continue
+        }
+        if action.is_empty() && arg == "logs" { query.action = "local_logs"; action = "read"; continue }
+        if action == "read" && arg != "--config" && !arg.starts_with("--config=") && arg != "--base-only" && arg != "--reject-overrides" {
+            if !arg.starts_with("-") {
+                if !query.id.is_empty() || !log_id(arg) { return error(json, "usage", "expected a single lowercase run UUID", "")? }
+                query.id = arg.clone()
+                continue
+            }
+            let pair = std.text.splitn(arg, "=", 2)
+            let value = if pair.len() == 2 { pair[1].clone() } else {
+                if i == args.len() || args[i].starts_with("--") { return error(json, "usage", "missing filter value", "")? }
+                i += 1
+                args[i-1].clone()
+            }
+            try { add_filter(mut query, pair[0], value)? } catch {
+                Invalid { message, .. } => return error(json, "usage", message, "")?,
+            }
+            continue
+        }
         if action.is_empty() && arg == "migrate" { action = "migrate"; continue }
         if action.is_empty() && arg == "init" { action = "init"; continue }
         if action == "init" {
@@ -367,6 +404,22 @@ priv fn run(args: Vec<str>, worker: str = "") -> u8 needs { std.sys.Stdio, std.s
         (!worker.is_empty() && !detach) || (args.contains("--json=summary") && action == "run" && !detach && !dry) ||
         action.is_empty() || (action != "run" && run_only) || (action != "history" && (percent.is_some() || minimum.is_some() || gate)) ||
         (!planning && action != "history" && (profile.is_some() || !history.dir.is_empty())) || (action == "last" && mode != "layered") { return error(json, "usage", usage, "")? }
+    if action == "read" {
+        let needs_id = query.action == "show" || query.action == "logs" || query.action == "local_logs"
+        if needs_id == query.id.is_empty() { return error(json, "usage", "expected a run UUID only for show and logs", "")? }
+        if query.action == "local_logs" {
+            let base = query.filters.get("--log-dir") ?? ""
+            if !config.is_empty() || mode != "layered" || base.is_empty() { return error(json, "usage", "logs requires --log-dir and does not use a config", "")? }
+            let path = std.path.normalize(std.path.join(std.sys.cwd()?, base))
+            let result = try {
+                read_logs(path, query, json)?
+            } catch {
+                Invalid { code, message, .. } => return error(json, code, message, "")?,
+            }
+            std.sys.Stdio.write_out("$result\n")?
+            return 0
+        }
+    }
     if action == "migrate" {
         if !workflow.is_empty() || !config.is_empty() || mode != "layered" { return error(json, "usage", migrate_usage, "")? }
         let result = try { migrate(dry, json)? } catch {
@@ -393,6 +446,16 @@ priv fn run(args: Vec<str>, worker: str = "") -> u8 needs { std.sys.Stdio, std.s
     if !std.sys.Fs.exists(config)? { return error(json, "missing_config", "cannot read $config", "")? }
     let full = std.path.normalize(std.path.join(std.sys.cwd()?, config))
     let dir = std.path.parent(full) ?? "."
+    if action == "read" {
+        let result = try {
+            let remote = reporting(load_layers(full, mode)?.root, dir)?
+            history_get(remote, query, json)?
+        } catch {
+            Invalid { code, message, .. } => return error(json, code, message, "")?,
+        }
+        std.sys.Stdio.write_out("$result\n")?
+        return 0
+    }
     let name = std.path.file_name(full) ?? ""
     let saved = std.path.join(dir, ".goodflows/blood-last/$name.json")
     let group = "$dir/.goodflows/blood-runs/${cache_hash(name)}"

@@ -1,0 +1,107 @@
+namespace goodflows
+
+priv struct ReadQuery { action: str = "", id: str = "", filters: Map<str, str> }
+
+priv fn add_filter(mut q: ReadQuery, flag: str, input: str) fails { Invalid } {
+    if q.filters.contains(flag) { fail Invalid { message: "repeated $flag" } }
+    let bad = Invalid { message: "invalid value for $flag" }
+    if input.trim().is_empty() { fail bad }
+    let value = input.clone()
+    let page = q.action == "list" || q.action == "stats"
+    let local = q.action == "local_logs"
+    let ok = match flag {
+        "--job" => (local || q.action == "logs") && valid_name(input),
+        "--workflow" => (local || page) && valid_name(input),
+        "--log-dir" => local,
+        "--stream" => local && (input == "both" || input == "stdout" || input == "stderr"),
+        "--tail" => local && (std.num.parse_u64(input) ?? 0) > 0,
+        "--from" | "--to" => q.action == "calibration" && (try std.time.parse_rfc3339(input)).is_ok(),
+        "--environment" | "--event" => page && valid_name(input),
+        "--outcome" => page && (input == "passed" || input == "failed" || input == "cancelled"),
+        "--scope" => page && (input == "full" || input == "selected" || input == "retry" || input == "diagnostic" || input == "unreported"),
+        "--branch" => {
+            for c in std.text.chars(input) { if c < 32 || (c >= 127 && c <= 159) { fail bad } }
+            page && input.len() <= 256
+        },
+        "--commit" | "--graph-sha256" => {
+            for i in 0..input.len() {
+                if !std.text.is_ascii_hexdigit(input.byte(i)) || std.text.is_ascii_upper(input.byte(i)) { fail bad }
+            }
+            page && (input.len() == 64 || (flag == "--commit" && input.len() == 40))
+        },
+        "--ticket" => {
+            for i in 0..input.len() { if input.byte(i) < 33 || input.byte(i) > 126 || input.byte(i) == ',' { fail bad } }
+            page && input.len() <= 64
+        },
+        "--thread-url" => {
+            let url = std.url.parse(input) ?? fail bad
+            if url.scheme != "https" || url.host.is_empty() || !url.userinfo.is_empty() || url.query.is_some() || url.fragment.is_some() { fail bad }
+            for i in 0..url.path.len() {
+                let b = url.path.byte(i)
+                if b == '%' {
+                    if i+2 >= url.path.len() || !std.text.is_ascii_hexdigit(url.path.byte(i+1)) || !std.text.is_ascii_hexdigit(url.path.byte(i+2)) { fail bad }
+                } else if b >= 128 || (!std.text.is_ascii_alnum(b) && !"-._~!$&'()*+,;=:@/".contains(url.path[i..i+1])) { fail bad }
+            }
+            value = "${url.origin()}${if url.path.is_empty() { "/" } else { url.path.clone() }}"
+            page && input.len() <= 2048 && value.len() <= 2048
+        },
+        "--limit" => {
+            let n = std.num.parse_u64(input) ?? fail bad
+            value = "$n"
+            page && n >= 1 && n <= 200
+        },
+        "--cursor" => {
+            for i in 0..input.len() {
+                let b = input.byte(i)
+                if !std.text.is_ascii_alnum(b) && b != '-' && b != '_' { fail bad }
+            }
+            page && input.len() <= 512
+        },
+        _ => fail Invalid { message: "unexpected argument $flag" },
+    }
+    if !ok { fail bad }
+    q.filters.insert(flag.clone(), move value)
+}
+
+priv fn history_get(remote: Reporting, query: ReadQuery, json: bool) -> str needs { std.sys.Clock, std.sys.Process, std.sys.Signals, std.os.Libc } fails { Invalid } {
+    let filters = query.filters
+    if (try filters.get("--from")) is .Ok(start) && (try filters.get("--to")) is .Ok(end) {
+        let bad = Invalid { code: "usage", message: "--from must precede --to" }
+        if (std.time.parse_rfc3339(start) ?? fail bad).ns >= (std.time.parse_rfc3339(end) ?? fail bad).ns { fail bad }
+    }
+    let origin = publish_origin(remote.origin)
+    let unavailable = Invalid { code: "runtime", message: "set [reporting] with a project, origin URL and API key (HTTPS or loopback HTTP)" }
+    if !remote.enabled || origin.is_empty() || !valid_project(remote.project) || remote.token.is_empty() { fail unavailable }
+    let token = curl_quote(remote.token) ?? fail unavailable
+    let path = if query.action == "calibration" { "calibration" } else { "workflow-runs" }
+    if !query.id.is_empty() { path.push("/${query.id}") }
+    let separator = "?"
+    for key in ["workflow", "environment", "outcome", "commit", "branch", "event", "graph_sha256", "ticket", "thread_url", "scope", "limit", "cursor", "from", "to"] {
+        let value = filters.get("--${key.replace("_", "-")}") ?? continue
+        path.push("$separator$key=")
+        std.url.encode_form(mut path, value)
+        separator = "&"
+    }
+    let config = "url = \"$origin/api/v1/projects/${remote.project}/$path\"\nheader = \"Accept: application/json\"\nheader = \"Authorization: Bearer $token\"\n"
+    let failed = Invalid { code: "runtime", message: "${query.action} request failed or exceeded the 16 MiB response limit" }
+    let watcher = std.sys.Signals.open([.Int, .Term]) ?? fail failed
+    let fd = if std.sys.Signals.poll_fd(watcher) is .Some(signal) { signal.raw_fd() } else { -1i32 }
+    let budget = CacheBudget { start: std.sys.Clock.now(), seconds: 30, signal_fd: fd, worker: "" }
+    let result = try http_request(config, "", 16777216, budget)
+    let interrupted = (std.sys.Signals.try_recv(watcher) ?? .None).is_some()
+    watcher.close() ?? fail failed
+    if interrupted { fail Invalid { code: "runtime", message: "request interrupted" } }
+    let .Ok(reply) = move result else { fail failed }
+    if reply.status != "200" {
+        let reason = match reply.status {
+            "401" => "unauthorized",
+            "403" => "forbidden",
+            "404" => if query.id.is_empty() { "project not found" } else { "run not found" },
+            "422" => "request rejected",
+            _ => if reply.status.starts_with("3") { "redirect not followed" } else { "request failed" },
+        }
+        fail Invalid { code: "runtime", message: "$reason (HTTP ${reply.status})" }
+    }
+    let body = std.json.decode_value_bytes(reply.body.view_of(), 128) ?? fail Invalid { code: "runtime", message: "invalid JSON from reporting server" }
+    history_view(query.action, body, query.id, filters.get("--job") ?? "", json)?
+}

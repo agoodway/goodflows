@@ -1,6 +1,6 @@
 namespace goodflows
 
-priv fn log_stem(dir: str, number: u64, name: str, index: u64) -> str {
+priv fn log_path(dir: str, number: u64, name: str, index: u64) -> str {
     let safe = ""
     for c in std.text.chars(name) {
         if safe.len() == 60 { break }
@@ -30,7 +30,7 @@ priv fn replay_logs(dir: str, results: std.json.Value) -> std.json.Value {
             continue
         }
         let part = row.get("partition") ?? .Null
-        let stem = log_stem(dir, number, name, (part.get("index") ?? .Null).as_u64() ?? 0)
+        let stem = log_path(dir, number, name, (part.get("index") ?? .Null).as_u64() ?? 0)
         let obj = std.json.object()
         if row is .Object { keys, values } {
             for j in 0..keys.len() {
@@ -47,6 +47,115 @@ priv fn replay_logs(dir: str, results: std.json.Value) -> std.json.Value {
 priv fn log_id(id: str) -> bool {
     let uuid = std.Uuid.parse(id) ?? return false
     uuid.text() == id
+}
+
+@derive(std.Json)
+priv struct LogStream { job: str, partition: Option<u64>, stream: str, text: str }
+@derive(std.Json)
+priv struct LogReport { type: str = "local_logs", schema_version: u64 = 1, run_id: str, workflow: str, logs: Vec<LogStream> }
+
+// Search backwards in blocks, ignoring a final newline. Never scan a whole
+// multi-gigabyte file to find the last few lines, even for unterminated output.
+priv fn log_text(path: str, tail: u64, mut budget: u64) -> str needs { std.sys.Fs } fails { Invalid } {
+    let missing = Invalid { code: "missing_logs", message: "missing or unsafe log file $path" }
+    let large = Invalid { code: "logs_too_large", message: "log output exceeds 8 MiB; narrow --job, --stream or --tail" }
+    let info = cache_stat(path)? ?? fail missing
+    if !(info.kind is .File) || info.nlink != 1 { fail missing }
+    let fd = std.sys.Fs.open(path, .ReadNonBlockNoFollow) ?? fail missing
+    defer std.sys.Fs.close_quiet(move fd)
+    if (std.sys.Fs.stat_fd(fd) ?? fail missing) != info { fail missing }
+    let start = info.len
+    let lines = tail
+    while start > 0 && lines > 0 {
+        let count = std.num.min(start, 16384u64)
+        start -= count
+        let block = std.bytes.Bytes.new()
+        if (std.sys.Fs.read_at(fd, start, count, mut block) ?? fail missing) != count { fail missing }
+        let data = block.view_of()
+        let i = count
+        while i > 0 {
+            i -= 1
+            if data[i] == 10 && start + i + 1 < info.len {
+                lines -= 1
+                if lines == 0 { start += i + 1; break }
+            }
+        }
+        if info.len - start > budget { fail large }
+    }
+    if tail == 0 { start = 0 }
+    let count = info.len - start
+    if count > budget { fail large }
+    budget -= count
+    let bytes = std.bytes.Bytes.new()
+    if (std.sys.Fs.read_at(fd, start, count, mut bytes) ?? fail missing) != count { fail missing }
+    std.text.from_utf8_lossy(bytes.view_of())
+}
+
+priv fn read_logs(base: str, query: ReadQuery, json: bool) -> str needs { std.sys.Fs } fails { Invalid } {
+    let id = query.id
+    let workflow = query.filters.get("--workflow") ?? "default"
+    let job = query.filters.get("--job") ?? ""
+    let stream = query.filters.get("--stream") ?? "both"
+    let tail = std.num.parse_u64(query.filters.get("--tail") ?? "0") ?? 0
+    let dir = "$base/blood-${cache_hash(workflow)}/$id"
+    let missing = Invalid { code: "missing_logs", message: "logs missing or pruned for run $id" }
+    if !cache_dir(dir, false)? { fail missing }
+    let marker = std.sys.Fs.read_regular_bounded_nofollow("$dir/.blood-complete", 36) ?? fail missing
+    if (std.text.from_utf8_slice(marker) ?? "") != id { fail missing }
+    let leaves = Vec.new<str>()
+    for entry in std.sys.Fs.list(dir) ?? fail missing {
+        if entry.name.ends_with(".stdout.log") || entry.name.ends_with(".stderr.log") {
+            if leaves.len() >= 8192 { fail Invalid { message: "too many log files" } }
+            leaves.push(entry.name[0..entry.name.len()-11].clone())
+        }
+    }
+    leaves.sort()
+    let report = LogReport { run_id: id.clone(), workflow: workflow.clone(), logs: [] }
+    let budget = 8388608u64
+    for i in 0..leaves.len() {
+        let leaf = leaves[i]
+        if i > 0 && leaf == leaves[i-1] { continue }
+        let pair = std.text.split_once(leaf, "-") ?? continue
+        let number = std.num.parse_u64(pair.before) ?? continue
+        let parts = std.text.splitn(pair.after, ".p", 2)
+        let index = if parts.len() == 2 { std.num.parse_u64(parts[1]) ?? continue } else { 0u64 }
+        let name = parts[0].clone()
+        if number == 0 || index > 64 || !valid_name(name) { continue }
+        // Reconstruct only canonical Blood paths. Neither directory listings nor
+        // job metadata can supply a path to open.
+        let stem = log_path(dir, number, name, index)
+        if stem != "$dir/$leaf" { continue }
+        if name.contains("_") || name.len() == 60 {
+            let meta = "$stem.job"
+            if cache_stat(meta)? is .Some(info) {
+                if !(info.kind is .File) || info.nlink != 1 { fail missing }
+                let bytes = std.sys.Fs.read_regular_bounded_nofollow(meta, 64) ?? fail missing
+                name = std.text.from_utf8_slice(bytes) ?? fail missing
+                if !valid_name(name) || log_path(dir, number, name, index) != stem { fail missing }
+            } else if !job.is_empty() { continue }
+        }
+        if !job.is_empty() && name != job { continue }
+        for kind in ["stdout", "stderr"] {
+            if stream != "both" && stream != kind { continue }
+            let text = log_text("$stem.$kind.log", tail, mut budget)?
+            let partition: Option<u64> = if index == 0 { .None } else { .Some(index) }
+            report.logs.push(LogStream { job: name.clone(), partition, stream: kind.clone(), text })
+        }
+    }
+    if report.logs.is_empty() {
+        if !job.is_empty() { fail Invalid { code: "missing_logs", message: "no retained logs with an exact job name match for run $id" } }
+        fail missing
+    }
+    if json { return std.json.encode(report) }
+    let out = ""
+    for row in report.logs {
+        if !out.is_empty() { out.push("\n") }
+        out.push("[${std.text.escape_term_hazards(row.job)}")
+        if row.partition is .Some(index) { out.push(" partition $index") }
+        out.push(" ${row.stream}]")
+        for line in row.text.lines() { out.push("\n${std.text.escape_term_hazards(line)}") }
+    }
+    out
 }
 
 priv fn start_logs(base: str, workflow: str, id: str) -> str needs { std.sys.Fs } fails { Invalid } {

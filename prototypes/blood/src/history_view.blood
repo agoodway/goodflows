@@ -1,0 +1,440 @@
+namespace goodflows
+
+priv fn bad_history() -> Invalid {
+    Invalid { code: "runtime", message: "invalid history response from the server" }
+}
+
+priv fn stored_text(row: std.json.Value, key: str, required: bool = false) -> str fails { Invalid } {
+    let value = row.get(key) ?? .Null
+    if !required && value.is_null() { return "-" }
+    std.text.escape_term_hazards(value.as_str() ?? fail bad_history())
+}
+
+priv fn stored_count(row: std.json.Value, key: str) -> u64 fails { Invalid } {
+    (row.get(key) ?? .Null).as_u64() ?? fail bad_history()
+}
+
+priv fn stored_scalar(row: std.json.Value, key: str) -> str fails { Invalid } {
+    let value = row.get(key) ?? .Null
+    if value.is_null() { return "-" }
+    if value.as_str() is .Some(text) { return std.text.escape_term_hazards(text) }
+    if value.is_object() || value.is_array() { fail bad_history() }
+    std.json.encode(value)
+}
+
+priv fn stored_list(row: std.json.Value, key: str, optional: bool = false) -> std.json.Value fails { Invalid } {
+    let value = row.get(key) ?? .Null
+    if optional && value.is_null() { return as_value(Vec.new<str>()) }
+    if !value.is_array() { fail bad_history() }
+    value
+}
+
+priv fn stored_names(row: std.json.Value, key: str, separator: str = ", ") -> str fails { Invalid } {
+    let items = stored_list(row, key)?
+    let names = Vec.new<str>()
+    for i in 0..items.len() {
+        let name = (items.at(i) ?? .Null).as_str() ?? fail bad_history()
+        names.push(std.text.escape_term_hazards(name))
+    }
+    if names.is_empty() { return "-" }
+    std.text.join(names, separator)
+}
+
+priv fn stored_source(row: std.json.Value, short: bool) -> str fails { Invalid } {
+    let source = row.get("source") ?? .Null
+    if source.is_null() { return "-" }
+    let commit = stored_text(source, "commit", true)?
+    if short && commit.len() > 12 { commit = commit[0..std.text.floor_char_boundary(commit, 12)].clone() }
+    let dirty = source.get("dirty") ?? .Null
+    if !dirty.is_null() {
+        let changed = dirty.as_bool() ?? fail bad_history()
+        if changed { commit.push(if short { "*" } else { " (dirty)" }) }
+        else if !short { commit.push(" (clean)") }
+    }
+    if !short && !(source.get("branch") ?? .Null).is_null() { commit.push(" on ${stored_text(source, "branch")?}") }
+    commit
+}
+
+priv fn stored_instance(row: std.json.Value, key: str) -> str fails { Invalid } {
+    let name = stored_text(row, key, true)?
+    let part = row.get("partition") ?? .Null
+    if !part.is_null() {
+        let index = stored_count(part, "index")?
+        let count = stored_count(part, "count")?
+        if index == 0 || index > count { fail bad_history() }
+        name.push(" ($index/$count)")
+    }
+    name
+}
+
+priv fn stored_requirements(req: std.json.Value, short: bool) -> str fails { Invalid } {
+    if req.is_null() { return "-" }
+    let enforced = (req.get("enforced") ?? .Null).as_bool() ?? fail bad_history()
+    let met = (req.get("met") ?? .Null).as_bool() ?? false
+    let unmet = stored_list(req, "unmet", true)?
+    let names = Vec.new<str>()
+    for i in 0..unmet.len() {
+        let entry = unmet.at(i) ?? .Null
+        if short {
+            let name = stored_text(entry, "job", true)?
+            if !names.contains(name) { names.push(move name) }
+        } else { names.push("${stored_instance(entry, "job")?} ${stored_text(entry, "reason")?}") }
+    }
+    if short {
+        if !enforced { return "not_enforced" }
+        if met { return "met" }
+        return "unmet:${std.text.join(names, ",")}"
+    }
+    let out = "not enforced"
+    if enforced {
+        out = if met { "met" } else { "not met" }
+        out.push(if (req.get("complete") ?? .Null).as_bool() ?? false { ", complete" } else { ", incomplete" })
+    }
+    if req.get_view("required").is_some() { out.push("\n  required: ${stored_names(req, "required")?}") }
+    if !names.is_empty() { out.push("\n  unmet: ${std.text.join(names, ", ")}") }
+    let outside = stored_list(req, "out_of_scope", true)?
+    let skipped = Vec.new<str>()
+    for i in 0..outside.len() { skipped.push(stored_text(outside.at(i) ?? .Null, "job", true)?) }
+    if !skipped.is_empty() { out.push("\n  not selected: ${std.text.join(skipped, ", ")}") }
+    out
+}
+
+@derive(std.Json)
+priv struct PageStats {
+    type: str = "history_stats", schema_version: u64 = 1, scope: str = "page", runs: u64,
+    passed: u64 = 0, failed: u64 = 0, cancelled: u64 = 0,
+    median_ms: Option<f64> = .None, p95_ms: Option<u64> = .None,
+    failed_jobs: Map<str, u64>, eligibility: Map<str, u64>, next_cursor: std.json.Value,
+}
+
+priv fn stored_stats(runs: std.json.Value, cursor: std.json.Value, json: bool) -> str fails { Invalid } {
+    let stats = PageStats { runs: runs.len(), failed_jobs: Map.new<str, u64>(), eligibility: Map.new<str, u64>(), next_cursor: cursor.clone() }
+    let times = Vec.new<u64>()
+    for i in 0..runs.len() {
+        let row = runs.at_view(i) ?? fail bad_history()
+        match field(row, "outcome") {
+            "passed" => stats.passed += 1,
+            "failed" => stats.failed += 1,
+            "cancelled" => stats.cancelled += 1,
+            _ => fail bad_history(),
+        }
+        times.push(stored_count(row, "duration_ms")?)
+        let failures = stored_list(row, "failed_jobs", true)?
+        for j in 0..failures.len() {
+            let name = (failures.at(j) ?? .Null).as_str() ?? fail bad_history()
+            let count = stats.failed_jobs.get(name) ?? 0
+            stats.failed_jobs.insert(move name, count + 1)
+        }
+        let eligibility = row.get("eligibility") ?? .Null
+        if !eligibility.is_null() {
+            let state = (eligibility.get("state") ?? .Null).as_str() ?? fail bad_history()
+            let count = stats.eligibility.get(state) ?? 0
+            stats.eligibility.insert(move state, count + 1)
+        }
+    }
+    let n = times.len()
+    if n > 0 {
+        times.sort()
+        stats.median_ms = .Some((times[(n - 1) / 2].to_f64() + times[n / 2].to_f64()) / 2.0)
+        stats.p95_ms = .Some(times[(95 * n - 1) / 100])
+    }
+    if json { return std.json.encode(stats) }
+    let out = "Runs on this page: $n (${stats.passed} passed, ${stats.failed} failed, ${stats.cancelled} cancelled)"
+    if stats.median_ms is .Some(median) && stats.p95_ms is .Some(p95) { out.push("\nDuration: median ${median}ms, p95 ${p95}ms") }
+    out.push("\nFailed jobs:")
+    if stats.failed_jobs.is_empty() { out.push(" none") }
+    for name in stats.failed_jobs.keys_view() { out.push("\n  ${std.text.escape_term_hazards(name)}: ${stats.failed_jobs.get(name) ?? 0}") }
+    out.push("\nServer eligibility:")
+    if stats.eligibility.is_empty() { out.push(" not reported") }
+    for state in stats.eligibility.keys_view() { out.push("\n  ${std.text.escape_term_hazards(state)}: ${stats.eligibility.get(state) ?? 0}") }
+    out
+}
+
+priv fn stored_page(body: std.json.Value, stats: bool, json: bool) -> str fails { Invalid } {
+    let runs = stored_list(body, "data")?
+    let cursor = body.get("next_cursor") ?? .Null
+    if !cursor.is_null() && cursor.as_str().is_none() { fail bad_history() }
+    let out = if runs.len() == 0 { "No stored runs." } else { "STARTED  OUTCOME  WORKFLOW  ENV  COMMIT  BRANCH  EVENT  DURATION  SCOPE  CONFIG  REQUIRED  RUN ID" }
+    for i in 0..runs.len() {
+        let row = runs.at_view(i) ?? fail bad_history()
+        let execution = row.get("execution") ?? row.to_owned()
+        let cells: Vec<str> = [stored_text(row, "started_at", true)?, stored_text(row, "outcome", true)?,
+            stored_text(row, "workflow", true)?, stored_text(row, "environment")?, stored_source(row, true)?,
+            stored_text(row.get("source") ?? .Null, "branch")?, stored_text(row.get("ci") ?? .Null, "event")?,
+            duration(stored_count(row, "duration_ms")?), stored_text(execution, "scope")?, stored_text(execution, "config_mode")?,
+            stored_requirements(row.get("requirements") ?? .Null, true)?, stored_text(row, "run_id", true)?]
+        if !json && !stats { out.push("\n${std.text.join(cells, "  ")}") }
+    }
+    if stats { out = stored_stats(runs, cursor, json)? }
+    else if json {
+        let event = std.json.object()
+        event.push("type", .Str("history_runs"))
+        event.push("schema_version", std.json.Value.from_u64(1))
+        event.push("runs", runs)
+        event.push("next_cursor", cursor)
+        return std.json.encode(event.finish())
+    }
+    if !json && cursor.as_str() is .Some(next) { out.push("\nnext: --cursor ${std.text.escape_term_hazards(next)}") }
+    out
+}
+
+priv fn stored_header(doc: std.json.Value, id: str) -> str fails { Invalid } {
+    let out = "Run ${std.text.escape_term_hazards(id)}"
+    out.push("\n  workflow: ${stored_text(doc, "workflow", true)?}\n  environment: ${stored_text(doc, "environment")?}")
+    out.push("\n  outcome: ${stored_text(doc, "outcome", true)?}\n  started: ${stored_text(doc, "started_at", true)?}")
+    out.push("\n  duration: ${duration(stored_count(doc, "duration_ms")?)}")
+    out.push("\n  parallelism: ${stored_scalar(doc, "parallelism")?} (max in flight ${stored_scalar(doc, "max_in_flight")?})")
+    out.push("\n  graph: ${stored_text(doc, "graph_sha256")?}")
+    if !(doc.get("requested_jobs") ?? .Null).is_null() { out.push("\n  requested jobs: ${stored_names(doc, "requested_jobs")?}") }
+    if !(doc.get("parent_run_id") ?? .Null).is_null() {
+        out.push("\n  called by: ${stored_text(doc, "caller_job")?} in run ${stored_text(doc, "parent_run_id")?}")
+    }
+    let execution = doc.get("execution") ?? .Null
+    if !execution.is_null() {
+        let layers = execution.get("config_layers") ?? .Null
+        out.push("\n  scope: ${stored_text(execution, "scope")?}\n  config: ${stored_text(execution, "config_mode")?}")
+        out.push(" (base ${stored_text(layers, "base")?}, repo ${stored_text(layers, "repo")?}, local ${stored_text(layers, "local")?})")
+    }
+    let req = doc.get("requirements") ?? .Null
+    if !req.is_null() { out.push("\n  requirements: ${stored_requirements(req, false)?}") }
+    out.push("\n  source: ${stored_source(doc, false)?}")
+    let ci = doc.get("ci") ?? .Null
+    if !ci.is_null() {
+        out.push("\n  ci: ${stored_text(ci, "provider")?}")
+        for key in ["event", "run_id", "attempt", "pull_request", "runner"] {
+            if !(ci.get(key) ?? .Null).is_null() {
+                let label = if key == "run_id" { "run" } else { key.replace("_", " ") }
+                out.push(", $label ${stored_scalar(ci, key)?}")
+            }
+        }
+        if !(ci.get("url") ?? .Null).is_null() { out.push("\n  ci url: ${stored_text(ci, "url")?}") }
+    }
+    let links = doc.get("links") ?? .Null
+    if !links.is_null() && !links.is_object() { fail bad_history() }
+    if links.get_view("tickets").is_some() { out.push("\n  tickets: ${stored_names(links, "tickets")?}") }
+    if links.get_view("threads") is .Some(threads) {
+        if threads.is_null() { out.push("\n  thread: -") }
+        else { out.push("\n  thread: ${stored_names(links, "threads", "\n  thread: ")?}") }
+    }
+    let host = doc.get("host") ?? .Null
+    out.push("\n  host: ${stored_text(host, "os")?} ${stored_text(host, "arch")?}, ${stored_scalar(host, "logical_cpus")?} CPUs")
+    if (host.get("mem_total_bytes") ?? .Null).as_u64() is .Some(total) && (host.get("mem_available_bytes") ?? .Null).as_u64() is .Some(free) {
+        out.push(", ${stored_bytes(total)} memory (${stored_bytes(free)} available)")
+    }
+    out
+}
+
+priv fn stored_bytes(n: u64) -> str {
+    if n < 1048576 { return "${(n + 1023) / 1024} KiB" }
+    let unit: u64 = if n < 1073741824 { 1048576 } else { 1073741824 }
+    let suffix = if unit == 1048576 { "MiB" } else { "GiB" }
+    let tenths = n / unit * 10 + (n % unit * 10 + unit / 2) / unit
+    "${tenths / 10}.${tenths % 10} $suffix"
+}
+
+priv fn stored_resources(row: std.json.Value) -> str fails { Invalid } {
+    let commands = stored_list(row, "commands", true)?
+    let cpu: u64 = 0
+    let measured = false
+    let peak: Option<u64> = .None
+    for i in 0..commands.len() {
+        let item = commands.at_view(i) ?? fail bad_history()
+        if !item.is_object() { fail bad_history() }
+        for key in ["cpu_user_ms", "cpu_system_ms"] {
+            if !(item.get(key) ?? .Null).is_null() {
+                cpu += std.num.min(std.u64.MAX - cpu, stored_count(item, key)?)
+                measured = true
+            }
+        }
+        if !(item.get("peak_rss_bytes") ?? .Null).is_null() { peak = .Some(std.num.max(peak ?? 0, stored_count(item, "peak_rss_bytes")?)) }
+    }
+    let time = if measured { duration(cpu) } else { "-" }
+    let rss = if peak is .Some(n) { stored_bytes(n) } else { "-" }
+    "$time  $rss"
+}
+
+priv fn stored_graph_line(row: std.json.Value, key: str) -> str fails { Invalid } {
+    let out = "${stored_text(row, key, true)?}: "
+    let call = row.get("call") ?? .Null
+    if !call.is_null() { out.push("calls ${stored_text(call, "workflow", true)?}") }
+    else { out.push(stored_text(row, "command")?) }
+    let condition = row.get("condition") ?? .Null
+    if !condition.is_null() { out.push("  if ${stored_text(condition, "kind", true)?} ${stored_text(condition, "text")?}") }
+    out
+}
+
+priv fn stored_reports(run: std.json.Value) -> str fails { Invalid } {
+    let reports = stored_list(run, "test_reports")?
+    let out = "\n\nTest reports"
+    if reports.len() == 0 { return "$out\n  none" }
+    out.push("\n  JOB  PARTITION  JOB STATUS  SUITE  REPORT  STATUS")
+    for i in 0..reports.len() {
+        let row = reports.at_view(i) ?? fail bad_history()
+        let part = stored_scalar(row, "partition")?
+        if part != "-" && !(row.get("partition_count") ?? .Null).is_null() { part.push("/${stored_count(row, "partition_count")?}") }
+        out.push("\n  ${stored_text(row, "job", true)?}  $part  ${stored_text(row, "job_status")?}  ${stored_text(row, "suite_id")?}")
+        out.push("  ${stored_text(row, "report_id", true)?}  ${stored_text(row, "status")?}")
+    }
+    out
+}
+
+priv fn stored_run(run: std.json.Value, id: str, logs: bool, job: str, json: bool) -> str fails { Invalid } {
+    let doc = run.get("document") ?? .Null
+    if id.is_empty() || field(run, "run_id") != id || (doc.get_view("run_id").is_some() && field(doc, "run_id") != id) { fail bad_history() }
+    let out = stored_header(doc, id)?
+    let reports = stored_reports(run)?
+    let results = stored_list(doc, "results")?
+    let notice = "The server does not store raw stdout/stderr. Only stored job diagnostics are available."
+    if logs { out = "Run ${std.text.escape_term_hazards(id)}\n$notice" }
+    out.push("\n\nResults")
+    if results.len() == 0 { out.push("\n  none") }
+    else { out.push("\n  JOB  STATUS  DURATION  BLOCKED  QUEUED  EXIT  CPU  PEAK RSS  CALL") }
+    let commands = ""
+    let errors = ""
+    let diagnostics = Vec.new<std.json.Value>()
+    for i in 0..results.len() {
+        let row = results.at_view(i) ?? fail bad_history()
+        let name = stored_instance(row, "name")?
+        let status = stored_text(row, "status", true)?
+        let command = stored_text(row, "command")?
+        let error = stored_text(row, "error")?
+        let line = "\n  $name  $status"
+        for key in ["duration_ms", "blocked_ms", "queued_ms"] {
+            if (row.get(key) ?? .Null).is_null() { line.push("  -") }
+            else { line.push("  ${duration(stored_count(row, key)?)}") }
+        }
+        let exit = row.get("exit_code") ?? .Null
+        if !exit.is_null() && exit.as_i64().is_none() { fail bad_history() }
+        line.push("  ${stored_scalar(row, "exit_code")?}  ${stored_resources(row)?}")
+        let child = stored_text(row, "child_run_id")?
+        if !(row.get("workflow") ?? .Null).is_null() {
+            line.push("  ${stored_text(row, "workflow")?}")
+            if (row.get("child_run_id") ?? .Null).is_null() { line.push(" (not started)") }
+            else { line.push(" run $child") }
+        }
+        if logs && !job.is_empty() && field(row, "name") != job { continue }
+        out.push(line)
+        commands.push("\n  $name: $command")
+        if !(row.get("error") ?? .Null).is_null() { errors.push("\n  $name: $error") }
+        if logs {
+            let diagnostic = std.json.object()
+            let part = row.get("partition") ?? .Null
+            if part.is_null() { diagnostic.push("partition", .Null) }
+            else { diagnostic.push("partition", as_value(Partition { index: stored_count(part, "index")?, count: stored_count(part, "count")? })) }
+            for key in ["name", "status", "duration_ms", "blocked_ms", "queued_ms", "exit_code", "command", "error", "workflow", "child_run_id"] {
+                diagnostic.push(key, row.get(key) ?? .Null)
+            }
+            diagnostics.push(diagnostic.finish())
+        }
+    }
+    if !commands.is_empty() { out.push("\n\nCommands$commands") }
+    if !errors.is_empty() { out.push("\n\nErrors$errors") }
+    let event = std.json.object()
+    event.push("schema_version", std.json.Value.from_u64(1))
+    if logs {
+        if !job.is_empty() && diagnostics.is_empty() { fail Invalid { code: "runtime", message: "job not found in stored run" } }
+        event.push("type", .Str("history_logs"))
+        event.push("run_id", .Str(id.clone()))
+        event.push("notice", .Str(notice))
+        event.push("results", as_value(diagnostics))
+    } else {
+        let graph = doc.get("graph") ?? .Null
+        if !graph.is_null() {
+            let jobs = stored_list(graph, "jobs")?
+            out.push("\n\nGraph")
+            for i in 0..jobs.len() {
+                let item = jobs.at_view(i) ?? fail bad_history()
+                out.push("\n  ${stored_graph_line(item, "name")?}")
+                let steps = stored_list(item, "steps", true)?
+                for j in 0..steps.len() { out.push("\n    ${stored_graph_line(steps.at(j) ?? .Null, "id")?}") }
+            }
+        }
+        out.push(reports)
+        event.push("type", .Str("history_run"))
+        event.push("run", run)
+    }
+    if json { return std.json.encode(event.finish()) }
+    out
+}
+
+priv fn calibration_lanes(report: std.json.Value, compact: bool) -> str fails { Invalid } {
+    let lanes = report.get_view("lanes") ?? fail bad_history()
+    let out = ""
+    for lane in ["auto", "reviewed", "bypass"] {
+        let row = lanes.get_view(lane) ?? fail bad_history()
+        let merged = stored_count(row, "merged_count")?
+        let defective = stored_count(row, "defective_count")?
+        let defects = stored_count(row, "defect_count")?
+        let rate = row.get("defect_rate") ?? .Null
+        let percent = "-"
+        if !rate.is_null() {
+            let value = rate.as_f64() ?? fail bad_history()
+            if value < 0.0 || value > 1.0 { fail bad_history() }
+            percent = "${(value * 100.0 + 0.5).to_u64()}%"
+        }
+        if compact { out.push("  $lane $merged/$defective") }
+        else { out.push("\n  $lane  $merged merged  $defective defective  $defects defects  $percent") }
+    }
+    out
+}
+
+priv fn history_calibration(report: std.json.Value, json: bool) -> str fails { Invalid } {
+    let out = "Calibration ${stored_text(report, "from", true)?} to ${stored_text(report, "to", true)?}"
+    out.push(calibration_lanes(report, false)?)
+    let versions = stored_list(report, "policy_versions")?
+    out.push("\nPolicy versions:")
+    for i in 0..versions.len() {
+        let version = versions.at_view(i) ?? fail bad_history()
+        out.push("\n  v${stored_count(version, "version")?}${calibration_lanes(version, true)?}")
+    }
+    let rules = stored_list(report, "rules")?
+    out.push("\nRules:")
+    for i in 0..rules.len() {
+        let rule = rules.at_view(i) ?? fail bad_history()
+        out.push("\n  ${stored_text(rule, "rule", true)?}  fired ${stored_count(rule, "fired_count")?}, with defects ${stored_count(rule, "fired_with_defects_count")?}")
+    }
+    let gaps = stored_list(report, "gaps")?
+    let numbers = Vec.new<str>()
+    for i in 0..gaps.len() {
+        let number = (gaps.at(i) ?? .Null).as_u64() ?? fail bad_history()
+        numbers.push("$number")
+    }
+    out.push("\nGaps: ${std.text.join(numbers, ", ")}\nGlobs:")
+    let globs = stored_list(report, "globs")?
+    for i in 0..globs.len() {
+        let glob = globs.at_view(i) ?? fail bad_history()
+        out.push("\n  ${stored_text(glob, "glob", true)?}  ${stored_count(glob, "defect_count")?} defects")
+    }
+    out.push("\n  unmatched  ${stored_count(report, "unmatched_defect_count")?} defects")
+    if report.get_view("defects").is_some() {
+        let defects = stored_list(report, "defects")?
+        out.push(if defects.len() == 0 { "\nDefects: none" } else { "\nDefects:" })
+        for i in 0..defects.len() {
+            let defect = defects.at_view(i) ?? fail bad_history()
+            out.push("\n  ${stored_text(defect, "recorded_at", true)?}  #${stored_count(defect, "change_request")?}")
+            out.push("  ${stored_text(defect, "severity")?}  ${stored_text(defect, "ticket")?}  ${stored_text(defect, "lane", true)?}")
+            out.push("  v${stored_count(defect, "policy_version")?}  ${stored_names(defect, "rules", ",")?}  ${stored_names(defect, "globs", ",")?}")
+        }
+        let truncated = (report.get("defects_truncated") ?? .Bool(false)).as_bool() ?? fail bad_history()
+        if truncated { out.push("\nShowing the ${defects.len()} newest defects; more exist. Narrow the window with --from and --to.") }
+    }
+    if report.get_view("unattributed_defect_count").is_some() {
+        out.push("\nUnattributed defects recorded in the window: ${stored_count(report, "unattributed_defect_count")?}")
+    }
+    if !json { return out }
+    let event = std.json.object()
+    event.push("type", .Str("calibration"))
+    event.push("schema_version", std.json.Value.from_u64(1))
+    event.push("report", report)
+    std.json.encode(event.finish())
+}
+
+priv fn history_view(action: str, body: std.json.Value, id: str, job: str, json: bool) -> str fails { Invalid } {
+    let data = body.get_view("data") ?? fail bad_history()
+    match action {
+        "list" | "stats" => stored_page(body, action == "stats", json)?,
+        "show" | "logs" => stored_run(data, id, action == "logs", job, json)?,
+        "calibration" => history_calibration(data, json)?,
+        _ => fail bad_history(),
+    }
+}

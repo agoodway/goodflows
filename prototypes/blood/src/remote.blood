@@ -5,7 +5,7 @@ priv struct RemoteCache {
     read_only: bool = false, scope_dropped: bool = false, disabled: bool = false
 }
 
-priv struct CacheReply { status: str, body: std.bytes.Bytes }
+priv struct HttpReply { status: str, body: std.bytes.Bytes }
 
 priv fn remote_digest(s: str) -> bool {
     if s.len() != 64 { return false }
@@ -37,7 +37,7 @@ priv fn object_config(url: str) -> str fails { Invalid } {
 
 // Only stdin carries the URL and headers. No curlrc, inherited environment,
 // proxies or redirects. Poll even during a stalled transfer for cancellation.
-priv fn cache_request(config: str, upload: str, limit: u64, budget: CacheBudget) -> CacheReply needs { std.sys.Process, std.sys.Clock, std.os.Libc } fails { Invalid } {
+priv fn http_request(config: str, upload: str, limit: u64, budget: CacheBudget) -> HttpReply needs { std.sys.Process, std.sys.Clock, std.os.Libc } fails { Invalid } {
     check_budget(budget)?
     if config.len() > 1048576 { fail Invalid { message: "cache request too large" } }
     let cmd = std.sys.command("/usr/bin/curl")
@@ -75,16 +75,16 @@ priv fn cache_request(config: str, upload: str, limit: u64, budget: CacheBudget)
     let end = body.len() - 3
     let status = body.to_str_range(end, body.len()) ?? fail Invalid { message: "invalid cache status" }
     body.truncate(end)
-    CacheReply { status, body }
+    HttpReply { status, body }
 }
 
-priv fn cache_api(mut remote: RemoteCache, path: str, post: bool, body: str, budget: CacheBudget) -> CacheReply needs { std.sys.Process, std.sys.Clock, std.os.Libc } fails { Invalid } {
+priv fn cache_api(mut remote: RemoteCache, path: str, post: bool, body: str, budget: CacheBudget) -> HttpReply needs { std.sys.Process, std.sys.Clock, std.os.Libc } fails { Invalid } {
     let base = publish_origin(remote.origin)
     if base.is_empty() || !valid_project(remote.project) || remote.token.is_empty() { fail Invalid { message: "invalid cache target" } }
     let config = "url = \"${curl_quote(base)?}/api/v1/projects/${remote.project}/caches/$path\"\nheader = \"Accept: application/json\"\nheader = \"Authorization: Bearer ${curl_quote(remote.token)?}\"\n"
     if post { config.push("request = POST\n") }
     if !body.is_empty() { config.push("header = \"Content-Type: application/json\"\ndata-raw = \"${curl_quote(body)?}\"\n") }
-    let reply = try { cache_request(config, "", 1048576, budget)? } catch {
+    let reply = try { http_request(config, "", 1048576, budget)? } catch {
         Invalid { message } => {
             check_budget(budget)?
             remote.disabled = true
@@ -95,7 +95,7 @@ priv fn cache_api(mut remote: RemoteCache, path: str, post: bool, body: str, bud
     reply
 }
 
-priv fn cache_data(reply: CacheReply) -> std.json.Value fails { Invalid } {
+priv fn cache_data(reply: HttpReply) -> std.json.Value fails { Invalid } {
     let doc = std.json.Value.parse_bytes(reply.body.view_of()) ?? fail Invalid { message: "invalid cache response" }
     doc.get("data") ?? fail Invalid { message: "missing cache response data" }
 }
@@ -127,7 +127,7 @@ priv fn fetch_cache(mut remote: RemoteCache, key: str, partial: str, file: str, 
     if !remote_digest(found) || !remote_digest(group) || (!key.is_empty() && key != found) || (!partial.is_empty() && partial != group) || size == 0 || size > 67108864 || !remote_digest(digest) {
         fail Invalid { message: "invalid cache lookup response" }
     }
-    let object = cache_request(object_config(field(data, "download_url"))?, "", size, budget)?
+    let object = http_request(object_config(field(data, "download_url"))?, "", size, budget)?
     if object.status != "200" || object.body.len() != size || std.enc.hex_32(std.crypto.sha256(object.body.view_of())) != digest {
         fail Invalid { message: "cache download failed size or sha256 check" }
     }
@@ -202,7 +202,7 @@ priv fn upload_cache(mut remote: RemoteCache, name: str, entry: CacheEntry, file
     let config = upload_config(data, info.len)?
     let current = std.sys.Fs.lstat(file) ?? fail Invalid { message: "missing cache archive" }
     if current.inode != info.inode || current.len != info.len || !(current.kind is .File) { fail Invalid { message: "cache archive changed before upload" } }
-    let put = cache_request(config, file, 1048576, budget)?
+    let put = http_request(config, file, 1048576, budget)?
     if !put.status.starts_with("2") { fail Invalid { message: "cache upload failed (HTTP ${put.status})" } }
     let commit = cache_api(mut remote, "uploads/$id/commit", true, "", budget)?
     if commit.status != "200" { fail Invalid { message: "cache commit failed (HTTP ${commit.status})" } }
