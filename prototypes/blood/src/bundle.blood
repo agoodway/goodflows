@@ -1741,6 +1741,280 @@ priv fn schema_formats() -> str { r#"[
   }
 ]"# }
 priv fn schema_rules() -> str { "{\n  \"qa-scenarios/2:intent\": {\n    \"template\": \"---\\nformat: qa-scenarios/2\\nsource: intent\\nchange: \\\"[goodflows change id]\\\"\\nspecs: uncommitted\\nreview: null\\nscenarios:\\n  - id: 1\\n    name: \\\"[Short name of the behavior]\\\"\\n    priority: must\\n    covers:\\n      - capability: \\\"[capability]\\\"\\n        requirement: \\\"[Requirement name exactly as in the spec delta]\\\"\\n        implied: true\\n  - id: 2\\n    name: \\\"[Short name of another behavior]\\\"\\n    priority: should\\n    covers:\\n      - capability: \\\"[capability]\\\"\\n        requirement: \\\"[Requirement name exactly as in the spec delta]\\\"\\n        scenario: \\\"[Spec scenario name exactly as in the spec delta]\\\"\\n---\\n\\n# QA: [goodflows change id]\\n\\n[One line on what to run these against: the server, the data, the accounts.]\\n\\n## Scenarios\\n\\n### 1. [Short name of the behavior] (Must)\\n\\n1. [One action, with the exact command, label or input]\\n   - Expect: [What the person sees: an exit code, a value, a stored state]\\n\\n### 2. [Short name of another behavior] (Should)\\n\\n1. [One action]\\n   - Expect: [What the person sees]\\n\",\n    \"fields\": [\n      \"Write exactly these keys; the server refuses any other key. Key order is not checked.\",\n      \"Quote every string with double quotes and escape a double quote in one as \\\\\\\". Numbers, true, false, null and the lowercase values named here stay bare. YAML anchors, aliases, tags and non-integer numbers are refused.\",\n      \"format: qa-scenarios/2.\",\n      \"source: intent. The diff set has other keys: goodflows schema show qa-scenarios/2 --source diff.\",\n      \"change: the goodflows change id, the directory name under goodflows/changes/, 1 to 255 characters.\",\n      \"specs: uncommitted until the change's specs are committed, then that commit's SHA, 7 to 64 lowercase hex characters.\",\n      \"review: optional; null, or a string of 1 to 2,048 characters naming the change under review: a goodflows change request number or a merge or pull request URL. Never a branch or a commit.\",\n      \"scenarios: 1 to 200 entries, one per scenario in the body, in the same order. Each has id, name and priority, and optional covers, and no other key.\",\n      \"id: a positive integer, or a string matching [A-Za-z0-9][A-Za-z0-9._-]{0,63}. Ids are unique as strings, so 1 and \\\"1\\\" collide.\",\n      \"name: the scenario's heading without its id and priority, 1 to 200 characters.\",\n      \"priority: must, should or could.\",\n      \"covers: 1 to 100 entries, each with capability and requirement, copied exactly from the spec delta (1 to 200 characters), plus exactly one of scenario: <spec scenario name> or implied: true. implied: true is the usual case.\",\n      \"coverage: optional, up to 1,000 rows of capability, requirement, scenario, status (covered or no_check), scenarios (ids of this set) and optional reason (up to 1,000 characters, or null). A covered row names at least one scenario, a no_check row none, and no two rows share capability, requirement and scenario. Leave it out unless the change needs it; covers does its job.\",\n      \"Never add run results: a top-level run key, or result, failed_step, evidence or reason on a scenario. The server refuses a set that holds them.\"\n    ],\n    \"body\": [\n      \"The file starts with a line holding only ---, and the YAML front matter ends at the next such line. Nothing comes before it.\",\n      \"The body has a \\\"## Scenarios\\\" heading. Under it, before the next level 1 or 2 heading, each scenario has exactly one heading: \\\"### <id>. <name> (<Priority>)\\\", or \\\"#### <id>. <name> (<Priority>)\\\" under a group heading, such as \\\"### Free plan\\\", that has no \\\"<id>. \\\".\",\n      \"Headings inside ``` or ~~~ fences do not count.\",\n      \"A scenario's section runs from its heading to the next heading at its level or higher. Its SHA-256 is uploaded with the set, so the server can tell which scenarios changed between versions.\",\n      \"Each step is one action. Each result is an \\\"- Expect:\\\" line under the step that produces it, naming something a person can check: an exit code, a value, a stored state, what is or is not sent. \\\"It works\\\" is not a result.\",\n      \"Steps say what a person does and sees in terms of behavior, not exact output text. Every requirement the change adds or modifies is covered by at least one must scenario.\"\n    ],\n    \"handling\": [\n      \"Upload it with goodflows cr scenarios upload <file>. The file is sent byte for byte, never reformatted, and approval is tied to the SHA-256 of its bytes, so any edit needs a new approval.\",\n      \"Never write run results into the set. They go in a run folder's run.md: goodflows schema show verify-run-notes/1.\",\n      \"Write it at goodflows/changes/<id>/qa-scenarios.md. goodflows change validate checks its covers against the change, and the set is approved before code with goodflows cr scenarios approve.\"\n    ]\n  },\n  \"qa-scenarios/2:diff\": {\n    \"template\": \"---\\nformat: qa-scenarios/2\\nsource: diff\\nbranch: \\\"[branch]\\\"\\nbase: \\\"[base branch]\\\"\\nrevision: \\\"[short SHA of the commit the set covers]\\\"\\nreview: null\\nscenarios:\\n  - id: 1\\n    name: \\\"[Short name of the behavior]\\\"\\n    priority: must\\n  - id: 2\\n    name: \\\"Regression: [Flow that did not change but calls changed code]\\\"\\n    priority: should\\nregressions:\\n  - \\\"[Flow that did not change but calls changed code]: scenario 2\\\"\\n---\\n\\n# QA: [branch]\\n\\n## What changed\\n\\n[Two or three sentences in product terms.]\\n\\n## Setup\\n\\n- Run: [how to reach the branch]\\n- Accounts: [each account or role, and what it is for]\\n\\n## Checklist\\n\\n- [ ] 1. [Short name of the behavior] (Must)\\n- [ ] 2. Regression: [Flow that did not change but calls changed code] (Should)\\n\\n## Scenarios\\n\\n### 1. [Short name of the behavior] (Must)\\n\\nWhy: [One sentence: what a user hits if this is wrong.]\\n\\n1. [One action per step, with the exact label: Click **Save**.]\\n   - Expect: [What the tester sees after this step: exact text, a value, a count or a state.]\\n\\n### 2. Regression: [Flow that did not change but calls changed code] (Should)\\n\\nWhy: [The changed behavior this flow depends on.]\\n\\n1. [One action]\\n   - Expect: [What the tester sees]\\n\\n## Regression checks\\n\\n- [Flow that did not change but calls changed code]: scenario 2\\n\",\n    \"fields\": [\n      \"Write exactly these keys; the server refuses any other key. Key order is not checked.\",\n      \"Quote every string with double quotes and escape a double quote in one as \\\\\\\". Numbers, true, false, null and the lowercase values named here stay bare. YAML anchors, aliases, tags and non-integer numbers are refused.\",\n      \"format: qa-scenarios/2.\",\n      \"source: diff. The intent set has other keys: goodflows schema show qa-scenarios/2 --source intent.\",\n      \"branch and base: the branch and the branch it merges into, 1 to 255 characters each.\",\n      \"revision: the short SHA of the commit the set covers, 7 to 64 lowercase hex characters and nothing else. A revision ending +dirty is refused.\",\n      \"review: optional; null, or a string of 1 to 2,048 characters naming the change under review: a goodflows change request number or a merge or pull request URL. Never a branch or a commit.\",\n      \"scenarios: 1 to 200 entries, one per scenario in the body, in the same order. Each has id, name and priority, and no other key.\",\n      \"id: a positive integer, or a string matching [A-Za-z0-9][A-Za-z0-9._-]{0,63}. Ids are unique as strings, so 1 and \\\"1\\\" collide.\",\n      \"name: the scenario's heading without its id and priority, 1 to 200 characters.\",\n      \"priority: must, should or could.\",\n      \"regressions: optional, up to 200 strings of 1 to 1,000 characters, one per line under ## Regression checks, each naming a flow that calls changed code and the scenario that checks it, such as \\\"Invoice export: scenario 5\\\". Use [] for none.\",\n      \"Never add run results: a top-level run key, or result, failed_step, evidence or reason on a scenario. The server refuses a set that holds them.\"\n    ],\n    \"body\": [\n      \"The file starts with a line holding only ---, and the YAML front matter ends at the next such line. Nothing comes before it.\",\n      \"The body has a \\\"## Scenarios\\\" heading. Under it, before the next level 1 or 2 heading, each scenario has exactly one heading: \\\"### <id>. <name> (<Priority>)\\\", or \\\"#### <id>. <name> (<Priority>)\\\" under a group heading, such as \\\"### Free plan\\\", that has no \\\"<id>. \\\".\",\n      \"Headings inside ``` or ~~~ fences do not count.\",\n      \"A scenario's section runs from its heading to the next heading at its level or higher. Its SHA-256 is uploaded with the set, so the server can tell which scenarios changed between versions.\",\n      \"Each step is one action. Each result is an \\\"- Expect:\\\" line under the step that produces it, naming something a person can check: an exit code, a value, a stored state, what is or is not sent. \\\"It works\\\" is not a result.\",\n      \"Other sections, such as What changed, Setup, Checklist, Regression checks and Not covered by these scenarios, are for the tester; goodflows does not read them. Each Regression checks line matches an entry of regressions.\"\n    ],\n    \"handling\": [\n      \"Upload it with goodflows cr scenarios upload <file>. The file is sent byte for byte, never reformatted, and approval is tied to the SHA-256 of its bytes, so any edit needs a new approval.\",\n      \"Never write run results into the set. They go in a run folder's run.md: goodflows schema show verify-run-notes/1.\",\n      \"Write it at qa-scenarios.md next to the branch's claims file; goodflows cr path --json prints the path as scenarios_path, and goodflows cr scenarios upload uploads it without arguments.\",\n      \"A diff set names one commit. After every commit, write the set again for the new commit and upload it.\"\n    ]\n  },\n  \"verify-run-notes/1:\": {\n    \"template\": \"---\\nformat: \\\"verify-run-notes/1\\\"\\nset:\\n  path: \\\"[path of the scenario set file from the repository root]\\\"\\n  sha256: \\\"[SHA-256 of scenarios.md in this run folder]\\\"\\ncommit: \\\"[full commit SHA the app was built from]\\\"\\nbranch: \\\"[branch, or null without the quotes]\\\"\\ndirty: false\\nchanged_files: []\\nstarted_at: \\\"[RFC 3339 UTC time the run started]\\\"\\nfinished_at: \\\"[RFC 3339 UTC time the run finished]\\\"\\nresults:\\n  - id: 1\\n    result: passed\\n    failed_step: null\\n    reason: null\\n    evidence: [\\\"01-scenario-1.png\\\"]\\n  - id: 2\\n    result: failed\\n    failed_step: \\\"3\\\"\\n    reason: \\\"[what failed: the Expect line and what was seen instead]\\\"\\n    evidence: [\\\"02-scenario-2-step-3.png\\\"]\\nfeatures:\\n  - id: \\\"[feature id from the verify skill's feature map]\\\"\\n    entry_point: \\\"[entry point driven]\\\"\\n    result: passed\\ndrift: []\\n---\\n\\n# Verify run [run id]\\n\\n[One line: the scenario set driven, where it came from, and the commit the app was built from.]\\n\\n- 1. [Short name of the behavior] (Must): passed. Evidence: 01-scenario-1.png\\n- 2. [Short name of another behavior] (Should): failed at step 3, [what failed]. Evidence: 02-scenario-2-step-3.png\\n\",\n    \"fields\": [\n      \"Quote every string with double quotes and escape a double quote in one as \\\\\\\". Numbers, true, false, null and the lowercase values named here stay bare. YAML anchors, aliases, tags and non-integer numbers are refused.\",\n      \"format: \\\"verify-run-notes/1\\\".\",\n      \"set: optional; path, the scenario set file from the repository root, and sha256, the lowercase SHA-256 of the run folder's scenarios.md. A sha256 that differs from scenarios.md is refused. Leave set out when the run drove no set from a file.\",\n      \"commit: required; the full commit SHA the app was built from, 40 or 64 lowercase hex characters.\",\n      \"branch: the branch, at most 256 bytes without control characters, or null.\",\n      \"dirty: required; true when git status --porcelain printed anything, else false.\",\n      \"changed_files: when dirty, the files git status listed, as relative paths of 1 to 4096 bytes, at most 10000; otherwise [].\",\n      \"started_at and finished_at: required; RFC 3339 times such as 2026-11-19T14:30:00Z.\",\n      \"results: required; exactly one entry per scenario id in scenarios.md, at most 200. Each has id, result (passed, failed, not_run), failed_step, reason and evidence.\",\n      \"failed_step: the step number as a quoted string, such as \\\"3\\\", or null. A bare number does not parse as a step. reason: what failed or why the scenario did not run, or null for a passed one. Each at most 4096 bytes.\",\n      \"evidence: the files that prove the result, relative to the run folder or as .verify/<app>/<run-id>/<file> of this folder. Each file holds 1 byte to 50 MiB; a run names at most 200 files.\",\n      \"features: optional, at most 500; each feature driven, with id (1 to 64 bytes), entry_point (a string of at most 1024 bytes, or null) and result (passed, failed, not_run).\",\n      \"drift: optional, at most 100; each feature map problem the run found, as a string of at most 1024 bytes.\",\n      \"run_id: optional; a lowercase canonical UUID. Without it, the id is derived from the run folder's name and commit, so uploading the same folder again is a duplicate.\",\n      \"merge_result, links and workflow_run_id: optional; sent to the server as written.\"\n    ],\n    \"body\": [\n      \"The run folder is .verify/<app>/<run-id>/ at the repository root, where <run-id> sorts by time, such as 20261119T143000Z-<short SHA>.\",\n      \"scenarios.md is the qa-scenarios/2 set the run drove, copied byte for byte (cp), not retyped.\",\n      \"run.md is the front matter above, then a free Markdown index: each scenario with its id, name, priority, result, failed step or reason, and evidence files. The front matter and the index say the same things.\",\n      \"The evidence files sit in the run folder.\"\n    ],\n    \"handling\": [\n      \"Never edit scenarios.md to clear an error; it must stay the set the run drove. Never write results into the scenario set itself.\",\n      \"Upload the folder with goodflows cr runs upload <run folder>. The server accepts only a run whose set is stored on a change request; a run with no set stays local.\",\n      \"A run from a dirty tree is accepted, but it tested code no commit holds.\",\n      \"Never stage or commit anything under .verify/; keep .verify/ in .gitignore.\"\n    ]\n  },\n  \"change-claims/2:\": {\n    \"template\": \"---\\nformat: change-claims/2\\ncr: null\\nhead: \\\"[full commit SHA of HEAD]\\\"\\ndoor: two_way\\ndoor_reason: \\\"[why a revert is or is not enough]\\\"\\nreach: \\\"[who or what is hit if this is wrong]\\\"\\nsafe_because:\\n  - fact: \\\"[a fact that makes the change safe]\\\"\\n    location: \\\"[path:line]\\\"\\n    proof: ran\\n    evidence:\\n      - \\\".verify/[app]/[run id]/run.md#[scenario id]\\\"\\nleft_open: []\\nquestions:\\n  - id: \\\"1\\\"\\n    text: \\\"[the question the reviewer must answer]\\\"\\n    options:\\n      - \\\"[an option]\\\"\\n      - \\\"[another option]\\\"\\n    recommendation: \\\"[an option]\\\"\\ndecisions:\\n  - id: \\\"1\\\"\\n    path: \\\"[path from the repository root]\\\"\\n    hunk: |-\\n      @@ -10,3 +10,4 @@ [the hunk exactly as git diff prints it]\\n       [context line]\\n      -[removed line]\\n      +[added line]\\n    note: \\\"[why this hunk changed, or what the reviewer should check]\\\"\\n---\\n\\n# [type: what changed]\\n\\n## What changed\\n\\n[What a person or the system does differently after merge.]\\n\\n## How it works\\n\\n[One short paragraph, and the smallest picture that makes the change clear.]\\n\\n## Evidence\\n\\n[What was run, and what it showed.]\\n\\n## What could break\\n\\nDoor: [one-way or two-way, and why]\\n\\nReach: [who or what is hit if this is wrong]\\n\\nSafe because: [each fact, path:line, and how far it was proven]\\n\\nLeft open: [each remaining risk, or None found.]\\n\\n## How to check\\n\\n[The smallest steps a reviewer can run.]\\n\\n## Questions for the reviewer\\n\\n[Each question with its options and your recommendation, or None.]\\n\\n## Decisions to judge\\n\\n[Each decision hunk as a diff block with its note, or None.]\\n\",\n    \"fields\": [\n      \"Write exactly these 10 keys: format, cr, head, door, door_reason, reach, safe_because, left_open, questions, decisions. The server refuses a missing or unknown key.\",\n      \"Quote every string with double quotes and escape a double quote in one as \\\\\\\". Numbers, true, false, null and the lowercase values named here stay bare. YAML anchors, aliases, tags and non-integer numbers are refused. The one exception is hunk, a |- block scalar, so diff lines keep their text.\",\n      \"format: change-claims/2.\",\n      \"cr: null until goodflows cr open creates the change request and writes its number here; then that positive integer. Keep a top-level cr: line.\",\n      \"head: the full SHA git rev-parse HEAD prints. Claims describe one head; the server refuses claims for any head but the change request's current one.\",\n      \"door: one_way (merge cannot be walked back: a destructive migration, sent mail or money, a published API, deleted data) or two_way. door_reason and reach: nonblank strings.\",\n      \"safe_because: 1 to 100 facts, each with fact and location (nonblank; location is a real path:line), proof (stated, pointed, walked, ran, from weakest to strongest), and optional evidence and covers.\",\n      \"evidence: up to 20 relative references of 1 to 1,024 bytes, such as a verify run's file, run.md#<scenario id>, or a test as path:line. A fact with proof: ran names at least one.\",\n      \"covers: optional; exactly capability, requirement and scenario, copied from the goodflows change's spec delta, nonempty.\",\n      \"left_open: up to 100 risks, each with risk, location and affected, nonblank; or [].\",\n      \"questions: up to 50, or []; each with id, a quoted string unique among questions (a bare 1 is refused), text, options (two or more nonblank strings) and recommendation, one of the options copied exactly.\",\n      \"decisions: up to 3 hunks a reviewer should judge, or []; each with id (a quoted string, unique), path (a path in the head's diff), hunk (from its @@ line, copied from git diff with no line edited) and note.\"\n    ],\n    \"body\": [\n      \"The file starts with a line holding only ---, and the YAML front matter ends at the next such line. Nothing comes before it.\",\n      \"The body's first \\\"# \\\" heading is the title goodflows cr open uses, a conventional commit subject such as \\\"feat: add login\\\". Without it, cr open needs --title.\",\n      \"The server does not parse the rest of the body. It says the same things as the front matter for a reviewer, under the headings in the template; write \\\"None.\\\" under a heading with nothing in it.\"\n    ],\n    \"handling\": [\n      \"Write it at the path goodflows cr path prints, .goodflows/change-requests/<branch>/cr.md. Keep it untracked (.goodflows/ in .git/info/exclude) and never commit it, since committing makes head stale.\",\n      \"Commit first: the claims describe a clean working tree at head. After every new commit, set head again and recheck every claim.\",\n      \"While cr is null, goodflows cr open --claims <file> creates the change request and fills in cr. Once cr holds a number, goodflows cr claims <file> updates it.\",\n      \"goodflows cr validate fails on format, cr, head and the question and decision ids, and warns about missing or unknown keys, door, proof, ran facts without evidence and recommendations outside their options. Fix every warning too. The server checks the rest on upload, such as head and decision paths against the change request, so a file that validates can still be refused.\"\n    ]\n  },\n  \"feature-file/1:\": {\n    \"template\": \"---\\nid: \\\"[feature id: lowercase letters, digits, - and _]\\\"\\ntitle: \\\"[Feature name]\\\"\\npaths:\\n  - \\\"[glob of the code the feature covers, such as lib/login/**]\\\"\\n---\\n\\n# [Feature name]\\n\\n[What the feature lets a user do, in one or two sentences.]\\n\\n## Sub-features\\n\\n- [sub-feature id]: [what it does]\\n\\n## How to get to it (user POV)\\n\\n- [Each entry point a user takes: a button, a URL, a command]\\n\\n## Driving it with [harness]\\n\\nPreconditions:\\n\\n- [State the app must be in first]\\n\\n- **[Step name].** [What the user does.] Run `[harness command]`. [The observable result that proves it.]\\n\\n## Gotchas\\n\\n- [What trips a driver up, and why]\\n\",\n    \"fields\": [\n      \"The front matter is optional and has no format key; feature-file/1 is only this schema's name. Do not add one.\",\n      \"id: optional, default the file name without .md. The server requires [a-z0-9][a-z0-9_-]{0,63}, and no two files with paths may share an id.\",\n      \"title: optional string, default the body's first \\\"# \\\" heading, else the id. The server requires 1 to 200 characters.\",\n      \"paths: the globs of the code the feature covers, as a list of strings; the server accepts 1 to 100 globs of 1 to 512 bytes. Each glob is relative, holds no control characters and none of [ ] { } \\\\, and uses ** only as a whole path segment, such as lib/**/*.ex. A file without paths is skipped by goodflows features sync.\"\n    ],\n    \"body\": [\n      \"Feature files live in <skills>/verify-<app>/features/, where <skills> is .agents/skills, .claude/skills or .cursor/skills. README.md there is the index, not a feature file; every other .md file is one.\",\n      \"Each file answers, from the user's point of view, what the feature is, how to reach it, how to drive it with the verify skill's harness, and what observable end state proves it works, under the four H2s in the template.\",\n      \"Use stable handles (ARIA roles and names, data attributes, prompt strings, route paths) over coordinates and tab order.\"\n    ],\n    \"handling\": [\n      \"goodflows features sync uploads the files with paths as the project's feature index, which maps changed files to features; at least one file needs paths.\",\n      \"With several verify-*/features directories, pass --dir to goodflows features validate and sync once for each directory the index needs: each sync replaces the whole index, and no two files across the directories may share an id.\",\n      \"When a journey cannot pass because the seed data lacks a precondition, record the reason under Gotchas; never weaken the journey.\"\n    ]\n  },\n  \"review-policy/1:\": {\n    \"template\": \"format = \\\"review-policy/1\\\"\\n\\n[scenarios]\\nrequire_approved_intent = false\\nshould_failures = \\\"needs_review\\\"\\nspec_gaps = \\\"ignore\\\"\\napprover = \\\"any\\\"\\ndiff_only = \\\"needs_review\\\"\\n\\n[evidence]\\nrequired_workflows = []\\nignore_paths = [\\\"docs/**\\\", \\\"**/*.md\\\"]\\n\\n[claims]\\none_way_door = \\\"needs_review\\\"\\nmin_proof_level = \\\"ran\\\"\\nopen_items = \\\"needs_review\\\"\\n\\n[size]\\nmax_changed_files = 40\\nmax_changed_lines = 1500\\n\\n[coverage]\\nunmapped_areas = \\\"ignore\\\"\\nundriven_features = \\\"ignore\\\"\\nignore_paths = [\\\"**/*.md\\\", \\\"**/*.txt\\\", \\\"**/*.toml\\\", \\\"**/*.yaml\\\", \\\"**/*.yml\\\", \\\"**/*.ini\\\", \\\"**/*.cfg\\\", \\\"**/*.conf\\\", \\\"goodflows/changes/**\\\"]\\n\\n[merge]\\nlease_ttl = \\\"10m\\\"\\nregrade_merge_result = true\\n\\n[review]\\ncarry = \\\"identical_diff\\\"\\n\\n# One entry per sensitive path; version 0 has none.\\n# [[paths]]\\n# glob = \\\"migrations/**\\\"\\n# outcome = \\\"needs_review\\\"\\n\",\n    \"fields\": [\n      \"The document is TOML with format and only the sections scenarios, evidence, claims, paths, size, coverage, merge and review, each holding only the keys below. Any other section or key is refused. Every section and key other than format may be left out and then takes the value in the template, which is version 0, the policy of a project that never wrote one. policy set fills in format when it is missing.\",\n      \"scenarios.require_approved_intent: true or false. True holds a change request pending until it has an approved intent scenario set (which needs a linked goodflows change) or a diff scenario set.\",\n      \"scenarios.should_failures: needs_review or ignore, for a failed Should scenario in any uploaded set. scenarios.spec_gaps: needs_review or ignore, for spec scenarios the intent set does not cover.\",\n      \"scenarios.approver: any, other_member or admin, who may approve an intent set. scenarios.diff_only: needs_review, weakening or ignore, for a change request graded only by a diff set; it applies only under require_approved_intent.\",\n      \"evidence.required_workflows: up to 32 distinct workflow names; for each, the newest clean run on the head must have passed. A missing or cancelled run keeps the change request pending, and a failed one blocks it. Name only workflows whose runs are uploaded for every head.\",\n      \"evidence.required_jobs: optional; a table with one entry per required workflow it covers, the workflow's name as the key and a list of its job names, such as backend = [\\\"lint\\\", \\\"test\\\"]. A covered workflow counts only a full, enforced run whose required jobs (its require_passed plus --require-passed) include every listed name. A run without requirements, from an older goodflows, does not count, and neither does a selected, retry or diagnostic run; a partial pass never clears a full failure. A required workflow without an entry keeps the required_workflows rule. Set the same names in the workflow's require_passed so local runs fail the same way.\",\n      \"evidence.ignore_paths: up to 100 globs of files that can change without changing what a verify run tested. A run on an earlier commit still counts when every later commit changes only these files, and these files are left out of the feature mapping. They still count toward size and still match paths. Never list a file the build embeds, ships or tests.\",\n      \"claims.one_way_door and claims.open_items: needs_review, blocked or ignore. claims.min_proof_level: stated, pointed, walked or ran, the weakest proof a claim's fact may have.\",\n      \"paths: up to 100 [[paths]] entries of only glob and outcome (needs_review, blocked or ignore), with distinct globs. A changed file matching a glob adds that outcome.\",\n      \"size.max_changed_files and size.max_changed_lines: positive integers; a head over either needs review. Lines are additions plus deletions.\",\n      \"coverage.unmapped_areas and coverage.undriven_features: needs_review, blocked or ignore. Anything but ignore needs a feature index from goodflows features sync; without one every change request stays pending.\",\n      \"coverage.ignore_paths: up to 100 globs, under the same rules as evidence.ignore_paths, of files left out of the feature mapping only. They never change which runs count, which paths match, or what size counts.\",\n      \"merge.lease_ttl: <n>s, <n>m or <n>h, from 1m to 1h. merge.regrade_merge_result: true or false, whether a merge whose lease base moved must grade the merge result first.\",\n      \"review.carry: identical_diff or unchanged_items, how review answers carry to a new head; it defaults to identical_diff. identical_diff carries answers only to a head with an identical diff, or one whose later commits touch only goodflows docs and evidence.ignore_paths files. unchanged_items also carries an answer to a new head where its item did not change. Any other value is refused on policy.review.carry with must be identical_diff or unchanged_items.\",\n      \"A glob is 1 to 1,024 bytes, relative, without control characters, and matches the whole repository-relative path. ** stands alone as a path segment and matches any number of them, * matches within one segment, and ? one character other than /. [ ] { } and \\\\ are refused.\"\n    ],\n    \"body\": [\n      \"Comments start with # and are not stored; put the reason for a version in policy set --note.\",\n      \"Write only the settings the project changes from version 0, plus any it decided to keep on purpose, so the stored version records the decision.\"\n    ],\n    \"handling\": [\n      \"goodflows policy get prints the current version as TOML, ready to edit; --effective prints every setting with the defaults filled in, and active_settings names the settings this server applies.\",\n      \"Writing needs an sk_ key of an account owner or admin. Run goodflows policy set <file> --previous-version <the version you read> --note <why>; a 409 means another write landed first, so read it again and redo the change.\",\n      \"policy set writes nothing when the file equals the current version. goodflows policy calibration shows which rules fired on merged change requests and which had defects, to tune a policy later.\"\n    ]\n  },\n  \"goodflows-change-summary/1:\": {\n    \"template\": \"---\\nformat: goodflows-change-summary/1\\nid: \\\"[change id]\\\"\\ntitle: \\\"[the change's title on the server]\\\"\\nproject: \\\"[reporting project]\\\"\\nversion: 1\\narchived_at: \\\"[RFC 3339 UTC time the archived version was pushed]\\\"\\ncapabilities: [\\\"[capability]\\\"]\\n---\\n\\nRead the archived change with goodflows change show [change id] --version 1.\\n\",\n    \"fields\": [\n      \"Write exactly these keys: format, id, title, project, version, archived_at, capabilities, and optionally links. Any other key is an error. Key order is not checked.\",\n      \"Quote every string with double quotes and escape a double quote in one as \\\\\\\". Numbers, true, false, null and the lowercase values named here stay bare. YAML anchors, aliases, tags and non-integer numbers are refused.\",\n      \"format: goodflows-change-summary/1.\",\n      \"id: the change id, 1 to 64 characters of a-z, 0-9 and -, starting with a letter or digit.\",\n      \"title: the change's title on the server, 1 to 200 characters.\",\n      \"project: the [reporting] project the server holds the change in, 1 to 64 bytes matching [a-z0-9][a-z0-9_-]*.\",\n      \"version: the archived version the server stored, a whole number of at least 1, written bare.\",\n      \"archived_at: when the archived version was pushed, an RFC 3339 UTC time ending in Z, such as 2026-11-19T14:30:00Z.\",\n      \"capabilities: the capabilities the change's spec deltas touched, each a name such as change-requests or area/name (a-z, 0-9 and -); [] for none.\",\n      \"links: optional; copied from the change's change.md, under the rules goodflows change validate applies there: tickets, threads or both, each a nonempty list.\"\n    ],\n    \"body\": [\n      \"The file starts with a line holding only ---, and the YAML front matter ends at the next such line. Nothing comes before it.\",\n      \"The body is one line naming goodflows change show <id> --version <version>, with the same version as the front matter. Do not copy the change's text into it.\"\n    ],\n    \"handling\": [\n      \"goodflows change archive writes it at goodflows/changes/archive/<date>-<id>.md, <date> being the UTC date of archived_at, and deletes the change's directory; commit the summary.\",\n      \"goodflows cr validate reports an error for a summary under goodflows/changes/archive/ whose name is not <the date of archived_at>-<id>.md.\",\n      \"The server holds the archived change; read it with goodflows change show <id> --version <version>. Never edit a summary to change what was archived.\"\n    ]\n  }\n}" }
+priv fn mcp_instructions() -> str { r#"Runs this project's goodflows checks. Use `run` to check your work and fix what it reports until `passed` is true (`execution_passed` alone is not enough: a nonzero exit, such as an unacknowledged delivery, is not a pass, and a partial run never clears a full one's failure); `last` shows the previous run again. For a run that may take more than a minute or two, call `run` with detach=true, then call `wait` with its run_id and a short timeout until it returns the run's result instead of "still running"; `status` shows progress and `cancel` stops it."# }
+priv fn mcp_tools() -> str { r#"[
+  {
+    "name": "cancel",
+    "description": "Cancel a detached goodflows run: its running and waiting jobs are cancelled. Returns its status once it stopped; was_running is false when it had already stopped.",
+    "inputSchema": {
+      "$schema": "https://json-schema.org/draft/2020-12/schema",
+      "properties": {
+        "config": {
+          "description": "Config file the run used (default: the server's --config, else goodflows.toml or .goodflows.toml in its working directory)",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "run_id": {
+          "description": "The run id a detached `run` returned",
+          "type": "string"
+        }
+      },
+      "required": [
+        "run_id"
+      ],
+      "type": "object"
+    }
+  },
+  {
+    "name": "last",
+    "description": "Show the last local goodflows run's results again without running anything: whether it passed, its summary counts and its failures with bounded output tails.",
+    "inputSchema": {
+      "$schema": "https://json-schema.org/draft/2020-12/schema",
+      "properties": {
+        "config": {
+          "description": "Config file (default: the server's --config, else goodflows.toml or .goodflows.toml in its working directory)",
+          "type": [
+            "string",
+            "null"
+          ]
+        }
+      },
+      "type": "object"
+    }
+  },
+  {
+    "name": "list",
+    "description": "List a workflow's jobs, their dependencies and the settings a run would use, or with workflows=true the available workflows and the default one.",
+    "inputSchema": {
+      "$schema": "https://json-schema.org/draft/2020-12/schema",
+      "properties": {
+        "config": {
+          "description": "Config file (default: the server's --config, else goodflows.toml or .goodflows.toml in its working directory)",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "env": {
+          "description": "Apply this environment profile (--env)",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "workflow": {
+          "description": "Workflow whose jobs to list (default: the workflow named `default`, or the config's top-level jobs)",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "workflows": {
+          "default": false,
+          "description": "List the workflows instead of one workflow's jobs (--workflows)",
+          "type": "boolean"
+        }
+      },
+      "type": "object"
+    }
+  },
+  {
+    "name": "run",
+    "description": "Run the project's goodflows checks and wait for them. Returns whether they passed (only with exit code 0), the exit code, whether the execution itself passed, the run record delivery, any unmet required jobs and partial scope, the run summary counts and, for each job that did not pass (including jobs of called workflows), its command, error and bounded stdout and stderr tails. Never returns full job output.",
+    "inputSchema": {
+      "$schema": "https://json-schema.org/draft/2020-12/schema",
+      "properties": {
+        "base_only": {
+          "default": false,
+          "description": "Ignore the config's .repo.toml and .local.toml layers (--base-only)",
+          "type": "boolean"
+        },
+        "config": {
+          "description": "Config file (default: the server's --config, else goodflows.toml or .goodflows.toml in its working directory)",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "detach": {
+          "default": false,
+          "description": "Start the run in the background and return its run id at once; follow it with `wait`, `status` and `cancel` (--detach)",
+          "type": "boolean"
+        },
+        "env": {
+          "description": "Apply this environment profile (--env)",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "fail_fast": {
+          "description": "true for --fail-fast, false for --no-fail-fast (default: the config's setting)",
+          "type": [
+            "boolean",
+            "null"
+          ]
+        },
+        "failed": {
+          "default": false,
+          "description": "Rerun only the jobs the last run named as failed, in its workflow and environment (--failed)",
+          "type": "boolean"
+        },
+        "jobs": {
+          "default": [],
+          "description": "Run only these jobs and the jobs they depend on (--jobs)",
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        },
+        "no_require_passed": {
+          "default": false,
+          "description": "Diagnostics: report required jobs without enforcing them (--no-require-passed; conflicts with require_passed and require_complete)",
+          "type": "boolean"
+        },
+        "parallelism": {
+          "description": "Maximum concurrent jobs; 0 uses the logical CPU count (--parallelism)",
+          "format": "uint64",
+          "minimum": 0,
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "reject_overrides": {
+          "default": false,
+          "description": "Fail before running if a .repo.toml or .local.toml layer would apply (--reject-overrides)",
+          "type": "boolean"
+        },
+        "require_complete": {
+          "default": false,
+          "description": "Fail unless this is a full, enforced run with required jobs, and never pass an incomplete one (--require-complete)",
+          "type": "boolean"
+        },
+        "require_passed": {
+          "default": [],
+          "description": "Also require these jobs to pass, on top of the workflow's require_passed (--require-passed; root workflow only)",
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        },
+        "require_reporting": {
+          "default": false,
+          "description": "Fail unless the server acknowledges every run record (--require-reporting)",
+          "type": "boolean"
+        },
+        "workflow": {
+          "description": "Workflow to run (default: the workflow named `default`, or the config's top-level jobs)",
+          "type": [
+            "string",
+            "null"
+          ]
+        }
+      },
+      "type": "object"
+    }
+  },
+  {
+    "name": "status",
+    "description": "Show a detached goodflows run's progress: its state (running, finished or lost), exit code once finished, and which jobs are running, passed, failed, timed out, skipped or cancelled.",
+    "inputSchema": {
+      "$schema": "https://json-schema.org/draft/2020-12/schema",
+      "properties": {
+        "config": {
+          "description": "Config file the run used (default: the server's --config, else goodflows.toml or .goodflows.toml in its working directory)",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "run_id": {
+          "description": "The run id a detached `run` returned",
+          "type": "string"
+        }
+      },
+      "required": [
+        "run_id"
+      ],
+      "type": "object"
+    }
+  },
+  {
+    "name": "validate",
+    "description": "Validate the goodflows config and a job selection without running commands. Returns the config_valid report, or the problems found.",
+    "inputSchema": {
+      "$schema": "https://json-schema.org/draft/2020-12/schema",
+      "properties": {
+        "config": {
+          "description": "Config file (default: the server's --config, else goodflows.toml or .goodflows.toml in its working directory)",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "env": {
+          "description": "Apply this environment profile (--env)",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "jobs": {
+          "default": [],
+          "description": "Check the selection these jobs make with their dependencies (--jobs; needs a workflow when the config has named workflows)",
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        },
+        "workflow": {
+          "description": "Workflow to check (default: every workflow)",
+          "type": [
+            "string",
+            "null"
+          ]
+        }
+      },
+      "type": "object"
+    }
+  },
+  {
+    "name": "wait",
+    "description": "Wait for a detached goodflows run for up to `timeout` seconds (default 60). Once it finished, returns the same result `run` gives. While it is still going, returns \"still running\" with its progress, which is not an error: call `wait` again.",
+    "inputSchema": {
+      "$schema": "https://json-schema.org/draft/2020-12/schema",
+      "properties": {
+        "config": {
+          "description": "Config file the run used (default: the server's --config, else goodflows.toml or .goodflows.toml in its working directory)",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "run_id": {
+          "description": "The run id a detached `run` returned",
+          "type": "string"
+        },
+        "timeout": {
+          "description": "Seconds to wait before returning \"still running\" (default 60)",
+          "format": "uint64",
+          "minimum": 0,
+          "type": [
+            "integer",
+            "null"
+          ]
+        }
+      },
+      "required": [
+        "run_id"
+      ],
+      "type": "object"
+    }
+  }
+]"# }
 priv fn skill_files() -> Vec<SkillFile> {
     [
         SkillFile { path: "create-ci-skill/SKILL.md", body: r#"---

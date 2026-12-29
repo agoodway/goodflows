@@ -100,6 +100,7 @@ priv fn completion_flags(command: str) -> str {
         "policy" => "$layers --from --to --version --effective --previous-version --note --limit --cursor",
         "config" => "$layers --sources",
         "agents" => "--help -h",
+        "mcp" => "--config -c --base-only --reject-overrides --help -h",
         "schema" => "--source --json --help -h",
         "skills" => "--harness --json --help -h",
         "events" => "$layers --after --limit --wait --follow --number -n",
@@ -116,7 +117,7 @@ priv fn completion_flags(command: str) -> str {
 }
 
 priv fn completions(shell: str) -> str fails { Invalid } {
-    let commands = "init migrate validate list run last history logs config events policy features change cr timings reports status wait cancel schema agents skills completions"
+    let commands = "init migrate validate list run last history logs config events policy features change cr timings reports status wait cancel schema agents skills mcp completions"
     let formats = std.json.Value.parse(schema_formats()) ?? fail Invalid { message: "invalid bundled schema" }
     let ids = Vec.new<str>()
     for i in 0..formats.len() { ids.push(field(formats.at(i) ?? .Null, "format")) }

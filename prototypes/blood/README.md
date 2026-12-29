@@ -28,6 +28,7 @@ python3 prototypes/blood/check_cr_actions.py
 python3 prototypes/blood/check_resolution.py
 # Build the Rust reference first with cargo build.
 python3 prototypes/blood/check_bundle.py target/debug/goodflows
+python3 prototypes/blood/check_mcp.py target/debug/goodflows
 python3 prototypes/blood/check_uploads.py target/debug/goodflows
 python3 prototypes/blood/check_change_store.py target/debug/goodflows
 python3 prototypes/blood/check_change_read.py
@@ -50,8 +51,8 @@ see a restore from the local store instead of a hit in the working tree.
 `goodflows schema show review-policy` accepts the name alone or a version
 such as `review-policy/1`. For `qa-scenarios/2`, add `--source intent` or
 `--source diff`. Both commands accept `--json`. `goodflows agents` prints
-the bundled Rust reference guide as text. It also describes commands Blood
-does not implement yet, including `mcp` and `sprite`.
+the bundled Rust reference guide as text. It also describes `sprite`, which
+Blood does not implement yet.
 
 `goodflows skills install` writes eight skills into the current project.
 It detects the harness from the environment and defaults to `.agents/skills`.
@@ -68,10 +69,47 @@ skill directories and guidance files. Amp plugin directories may link within
 the project. A plugin write failure leaves the installed skills in place.
 
 The checked-in `src/bundle.blood` lets Blood build and run without Rust.
-After changing the reference schemas, version, guide, skills or plugin, run
+After changing the reference schemas, version, guide, skills, plugin or MCP tools, run
 `cargo build` and `python3 prototypes/blood/refresh_bundle.py target/debug/goodflows`
-from the repository root. Rebuild Blood and run `check_bundle.py` against Rust
-to compare the output and installed files in temporary projects.
+from the repository root. Rebuild Blood and run `check_bundle.py` and
+`check_mcp.py` against Rust to compare installed files and tool catalogs.
+
+## Connect an agent over MCP
+
+Start the server in a trusted project. For clients that use `mcpServers`,
+replace the example path with the absolute path to the Blood binary:
+
+```json
+{
+  "mcpServers": {
+    "goodflows": {
+      "command": "/path/to/prototypes/blood/goodflows",
+      "args": ["mcp", "--base-only"]
+    }
+  }
+}
+```
+
+The server reads and writes newline-delimited JSON-RPC over stdio. Use MCP
+`2025-06-18` or `2025-11-25`. Blood's MCP library negotiates older client
+versions differently from Rust. Each tool runs the same Blood binary with
+stdin closed to project commands. The server accepts up to 32 concurrent calls.
+
+`--base-only` ignores repo and local overrides. Use `--reject-overrides` to
+fail if either exists, or omit both flags to apply layers. The server enforces
+its choice on `list`, `validate` and `run`. A call can replace the server's
+`--config` path, so these flags do not restrict which files an agent can run.
+
+Use `list` and `validate` to inspect the project without running jobs. `run`
+returns the verdict and bounded failure excerpts, including failures in called
+workflows. A failed check is a result with `passed: false`. A command that
+could not run, such as a bad job selection, returns a tool error. `last`
+replays the previous result.
+
+For long checks, call `run` with `{"detach":true}`. Pass its `run_id` to
+`status`, `wait` or `cancel`. `wait` defaults to 60 seconds and returns
+progress if the run is still active. Closing the connection cancels foreground
+commands. Detached runs continue until they finish or a client cancels them.
 
 ## Start a project
 
@@ -680,9 +718,9 @@ no Blood record. With neither record it reports `no_last_run` and exits 2.
 
 ## Compare with Rust
 
-Blood implements 19 of the 21 top-level commands in Rust's `--help`,
+Blood implements 20 of the 21 top-level commands in Rust's `--help`,
 excluding generated help. This counts command names, not full compatibility.
-The remaining commands are `mcp` and `sprite status|logs|collect|cancel|destroy`.
+The remaining command is `sprite status|logs|collect|cancel|destroy`.
 
 For existing commands, the next gaps are `run --ticket` and `--thread-url`
 for history links, `run --sprite`, and command-specific help.

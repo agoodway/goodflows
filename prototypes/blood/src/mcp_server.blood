@@ -1,0 +1,187 @@
+namespace goodflows
+
+@derive(std.Json)
+priv struct McpParams {
+    config: Option<str> = .None, workflow: Option<str> = .None, env: Option<str> = .None,
+    jobs: Vec<str> = [], failed: bool = false, parallelism: Option<u64> = .None,
+    fail_fast: Option<bool> = .None, detach: bool = false, require_passed: Vec<str> = [],
+    no_require_passed: bool = false, require_complete: bool = false, require_reporting: bool = false,
+    base_only: bool = false, reject_overrides: bool = false, workflows: bool = false,
+    run_id: Option<str> = .None, timeout: Option<u64> = .None,
+}
+
+priv struct McpJob {
+    id: mcp.CallId, tool: str, detached: bool, child: std.sys.IoChild,
+    lines: mcp.LineFramer, execution: McpExecution = McpExecution {},
+    stderr: std.bytes.Bytes, stopping: bool = false,
+}
+
+priv fn mcp_start(call: mcp.Tool.Call, config: str, mode: str) -> McpJob needs { std.sys.Process } fails { Invalid } {
+    let p = call.decode<McpParams>() ?? fail Invalid { message: "Invalid arguments for ${call.name}; check the tool's input schema." }
+    let tool = call.name
+    let args: Vec<str> = [tool.clone(), if tool == "run" { "--json=summary" } else { "--json" }]
+    if p.config is .Some(file) { args.push("--config=$file") }
+    else if !config.is_empty() { args.push("--config=$config") }
+    if tool == "run" || tool == "validate" || tool == "list" {
+        if mode == "base_only" || (tool == "run" && p.base_only) { args.push("--base-only") }
+        if mode == "reject_overrides" || (tool == "run" && p.reject_overrides) { args.push("--reject-overrides") }
+        if p.env is .Some(name) { args.push("--env=$name") }
+        if tool != "list" && !p.jobs.is_empty() { args.push("--jobs=${std.text.join(p.jobs, ",")}") }
+        if tool == "list" && p.workflows { args.push("--workflows") }
+        if tool == "run" {
+            if p.failed { args.push("--failed") }
+            if p.detach { args.push("--detach") }
+            if p.parallelism is .Some(n) { args.push("--parallelism=$n") }
+            if p.fail_fast is .Some(fast) { args.push(if fast { "--fail-fast" } else { "--no-fail-fast" }) }
+            for name in p.require_passed { args.push("--require-passed=$name") }
+            if p.no_require_passed { args.push("--no-require-passed") }
+            if p.require_complete { args.push("--require-complete") }
+            if p.require_reporting { args.push("--require-reporting") }
+        }
+        if p.workflow is .Some(name) { args.push("--"); args.push(name.clone()) }
+    } else if tool == "wait" || tool == "status" || tool == "cancel" {
+        let id = p.run_id ?? fail Invalid { message: "run_id is required" }
+        if tool == "wait" { args.push("--timeout=${p.timeout ?? 60}") }
+        args.push("--")
+        args.push(id.clone())
+    } else if tool != "last" { fail Invalid { message: "unknown tool" } }
+    for arg in args { if arg.contains("\0") { fail Invalid { message: "NUL in tool argument" } } }
+    let bad = Invalid { message: "cannot start GoodFlows" }
+    let lines = mcp.LineFramer.new(1048575) ?? fail bad
+    let cmd = std.sys.command(std.sys.Process.self_path() ?? fail bad)
+    cmd.args = move args
+    let child = std.sys.spawn_io(cmd, std.sys.SpawnOptions {
+        stdin: .Null, stdout: .Capture, stderr: .Capture, own_group: true, reset_sigpipe: true,
+    }) ?? fail bad
+    McpJob { id: call.id, tool: tool.clone(), detached: tool == "run" && p.detach, child, lines, stderr: std.bytes.Bytes.new() }
+}
+
+priv fn mcp_stop(mut job: McpJob) needs { std.sys.Process } {
+    if job.stopping { return }
+    job.stopping = (try std.sys.Process.kill(job.child.pid().to_u64(), 15)).is_ok()
+}
+
+// Drain both pipes while the child runs. A caller that stops reading job output
+// must still be able to send a cancellation or ask about another run.
+priv fn mcp_drain(mut job: McpJob, done: bool) {
+    let chunk = std.bytes.Bytes.new()
+    let line = std.bytes.Bytes.new()
+    let too_long = "GoodFlows JSON event exceeded the 1 MiB limit."
+    let rounds = 0u64
+    while done || rounds < 8 {
+        rounds += 1
+        chunk.clear()
+        let a = job.child.read_stdout_within(mut chunk, 0) ?? 0
+        let b = job.child.read_stderr_within(mut job.stderr, 0) ?? 0
+        if job.stderr.len() > MCP_ERROR_LIMIT { job.stderr.consume(job.stderr.len()-MCP_ERROR_LIMIT) }
+        if a == 0 && b == 0 { break }
+        let pos = 0u64
+        while pos < chunk.len() {
+            match job.lines.feed(chunk.view_range(pos, chunk.len()), mut line) {
+                .Line(n) => { pos += n; mcp_consume(mut job.execution, std.text.from_utf8_lossy(line.view_of())) },
+                .TooLong(n) => { pos += n; mcp_failure(mut job.execution, too_long) },
+                .NeedMore => break,
+            }
+        }
+    }
+    if done {
+        match job.lines.finish_into(mut line) {
+            .Line => mcp_consume(mut job.execution, std.text.from_utf8_lossy(line.view_of())),
+            .TooLong => mcp_failure(mut job.execution, too_long),
+            .Empty => {},
+        }
+    }
+}
+
+priv fn mcp_dispatch(mut session: mcp.Session, mut jobs: Vec<McpJob>, line: std.bytes.Bytes, config: str, mode: str) needs { std.sys.Process } {
+    let .Some(event) = session.feed(line.view_of()) else { return }
+    match move event {
+        .CallTool(call) => {
+            if jobs.len() >= 32 {
+                let _ = session.reply_tool(call.id, mcp.Tool.Result.error("Too many active commands."))
+                return
+            }
+            match try mcp_start(call, config, mode) {
+                .Ok(job) => jobs.push(move job),
+                .Err(e) => { let _ = session.reply_tool(call.id, mcp.Tool.Result.error(e.message.clone())) },
+            }
+        },
+        .Cancelled { call: .Some(id), .. } => {
+            for i in 0..jobs.len() { if jobs[i].id == id { mcp_stop(mut jobs[i]); break } }
+        },
+        _ => {},
+    }
+}
+
+priv fn mcp_serve(config: str, mode: str) -> u8 needs { std.sys.Stdio, std.sys.Process, std.sys.Signals, std.sys.Clock, std.os.Libc } fails { mcp.Error, std.sys.IoError } {
+    let catalog = std.json.Value.parse(mcp_tools()) ?? return 1
+    let tools = Vec.new<mcp.Tool>()
+    for i in 0..catalog.len() {
+        let row = catalog.at(i) ?? return 1
+        let schema = mcp.Schema.parse(std.json.encode(row.get("inputSchema") ?? return 1))?
+        tools.push(mcp.Tool.new(field(row, "name"), field(row, "description"), move schema))
+    }
+    let options = mcp.Session.Config.new("goodflows", bundle_version())
+    options.instructions = .Some(mcp_instructions())
+    options.max_in_flight = 32
+    let session = mcp.Session.new(move options, mcp.Catalog.new(tools: move tools)?)?
+    let frames = mcp.LineFramer.new(session.max_message_bytes())?
+    let input = std.bytes.Bytes.new()
+    let output = std.bytes.Bytes.new()
+    let line = std.bytes.Bytes.new()
+    let watcher = std.sys.Signals.open([.Int, .Term])?
+    let jobs = Vec.new<McpJob>()
+    let exit: Option<u8> = .None
+    loop {
+        if (std.sys.Signals.try_recv(watcher) ?? .None) is .Some(signal) { exit = .Some(if signal is .Int { 130 } else { 143 }) }
+        if exit.is_none() && output.len() < 1048576 && std.os.term_poll(0, 1, if jobs.is_empty() && output.is_empty() { 100 } else { 0 }) > 0 {
+            input.clear()
+            let n = std.sys.Stdio.read_in_max(mut input, 65536) ?? 0
+            let pos = 0u64
+            while pos < n {
+                match frames.feed(input.view_range(pos, n), mut line) {
+                    .Line(count) => { pos += count; mcp_dispatch(mut session, mut jobs, line, config, mode) },
+                    .TooLong(count) => { pos += count; session.reject_oversized() },
+                    .NeedMore => break,
+                }
+            }
+            if n == 0 {
+                if frames.finish_into(mut line) is .Line { mcp_dispatch(mut session, mut jobs, line, config, mode) }
+                exit = .Some(0)
+            }
+        }
+        let active = Vec.new<McpJob>()
+        for job in move jobs {
+            if exit.is_some() { mcp_stop(mut job) }
+            let status = job.child.try_wait() ?? Option.Some(std.sys.Exit.Unknown)
+            mcp_drain(mut job, status.is_some())
+            let .Some(done) = status else { active.push(move job); continue }
+            if (try job.child.wait()).is_err() { mcp_failure(mut job.execution, "Cannot reap GoodFlows command.") }
+            let code: Option<i32> = .None
+            let stderr = std.text.from_utf8_lossy(job.stderr.view_of())
+            match done {
+                .Code(n) => code = .Some(n.to_i32()),
+                .Signal(n) => stderr.push("\nGoodFlows terminated by signal $n."),
+                .Unknown => mcp_failure(mut job.execution, "Cannot read GoodFlows exit status."),
+            }
+            let _ = session.reply_tool(job.id, mcp_result(job.execution, job.tool, job.detached, code, stderr))
+        }
+        jobs = move active
+        for reply in session.take_outbound() {
+            output.push_bytes(reply.bytes.view_of())
+            output.push_str("\n")
+        }
+        while !output.is_empty() && std.os.term_poll(1, 4, 0) > 0 {
+            let n = std.num.min(output.len(), 4096)
+            if (try std.sys.Stdio.write_out_no_sigpipe(output.view_range(0, n))).is_err() { exit = .Some(1); break }
+            output.consume(n)
+        }
+        if exit.is_some() && jobs.is_empty() {
+            for job in move jobs { job.child.abort() }
+            break
+        }
+        if !jobs.is_empty() || !output.is_empty() { std.sys.Clock.sleep(std.time.millis(5)) }
+    }
+    watcher.close()?
+    exit ?? 0
+}

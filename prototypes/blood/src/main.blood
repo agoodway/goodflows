@@ -161,6 +161,8 @@ priv fn run(args: Vec<str>, worker: str = "") -> u8 needs { std.sys.Stdio, std.s
     let schema_usage = "goodflows schema list [--json]\n       goodflows schema show FORMAT [--source intent|diff] [--json]"
     let skills_usage = "goodflows skills install [--harness ${harness_names().replace(" ", "|")}] [--json]\n       goodflows skills update [--json]"
     usage.push("\n       $schema_usage\n       goodflows agents\n       $skills_usage")
+    let mcp_usage = "goodflows mcp [--config PATH] [--base-only|--reject-overrides]"
+    usage.push("\n       $mcp_usage")
     usage.push("\n       goodflows history list|stats [--workflow NAME] [--environment NAME] [--outcome passed|failed|cancelled] [--branch NAME] [--commit SHA] [--event NAME] [--graph-sha256 HASH] [--ticket ID] [--thread-url URL] [--scope SCOPE] [--limit 1..200] [--cursor TOKEN] [--config PATH] [--json]")
     usage.push("\n       goodflows history show RUN_ID [--config PATH] [--json]\n       goodflows history logs RUN_ID [--job NAME] [--config PATH] [--json]\n       goodflows logs RUN_ID --log-dir DIR [--workflow NAME] [--job NAME] [--stream stdout|stderr|both] [--tail N] [--json]\n       goodflows policy calibration [--from RFC3339] [--to RFC3339] [--config PATH] [--json]")
     let query = ReadQuery { filters: Map.new() }
@@ -231,6 +233,11 @@ priv fn run(args: Vec<str>, worker: str = "") -> u8 needs { std.sys.Stdio, std.s
             for j in i-1..args.len() { cr_args.push(args[j].clone()) }
             break
         }
+        if arg == "--" && (action == "run" || action == "validate" || action == "list" || action == "status" || action == "wait" || action == "cancel") {
+            if !workflow.is_empty() || i+1 != args.len() || args[i].is_empty() { return error(json, "usage", "expected a single name after --", "")? }
+            workflow = args[i].clone()
+            break
+        }
         if arg == "--help" || arg == "-h" {
             if action == "init" { std.sys.Stdio.write_out("Usage: $init_usage\nDetect the current project and write goodflows.toml. Use --interactive to preview the config before saving or --force to skip the normal overwrite prompt.\n")? }
             else if action == "migrate" { std.sys.Stdio.write_out("Usage: $migrate_usage\nCopy .goodflows.toml and its overrides to visible names without replacing files.\n")? }
@@ -238,10 +245,12 @@ priv fn run(args: Vec<str>, worker: str = "") -> u8 needs { std.sys.Stdio, std.s
             else if action == "schema" { std.sys.Stdio.write_out("Usage: $schema_usage\nUse a format name or name/version. Scenario sets require --source.\n")? }
             else if action == "skills" { std.sys.Stdio.write_out("Usage: $skills_usage\nInstall into this project or update all existing GoodFlows installations and remove retired skills.\n")? }
             else if action == "agents" { std.sys.Stdio.write_out("Usage: goodflows agents\nPrint the bundled guide to running checks and reading failures.\n")? }
+            else if action == "mcp" { std.sys.Stdio.write_out("Usage: $mcp_usage\nServe run, last, validate, list, status, wait and cancel over MCP on stdin and stdout.\n")? }
             else { std.sys.Stdio.write_out("$usage\n")? }
             return 0
         }
         if arg == "--json" || arg == "--json=summary" || arg == "--json=all" { continue }
+        if action.is_empty() && arg == "mcp" { action = "mcp"; continue }
         if action.is_empty() && (arg == "schema" || arg == "agents" || arg == "skills") { action = arg.clone(); continue }
         if action == "schema" || action == "agents" || action == "skills" { cr_args.push(arg.clone()); continue }
         if action.is_empty() && (arg == "cr" || arg == "change" || arg == "features" || arg == "policy" || arg == "config" || arg == "events") {
@@ -440,6 +449,13 @@ priv fn run(args: Vec<str>, worker: str = "") -> u8 needs { std.sys.Stdio, std.s
         (!worker.is_empty() && !detach) ||
         action.is_empty() || (action != "run" && run_only) || (action != "history" && (percent.is_some() || minimum.is_some() || gate)) ||
         (!planning && action != "history" && (profile.is_some() || !history.dir.is_empty())) || (action == "last" && mode != "layered") { return error(json, "usage", usage, "")? }
+    if action == "mcp" {
+        if json || !workflow.is_empty() { return error(json, "usage", mcp_usage, "")? }
+        return try { mcp_serve(config, mode)? } catch {
+            mcp.Error { message, .. } => error(false, "runtime", message, "")?,
+            _ => ?
+        }
+    }
     if action == "schema" || action == "agents" || action == "skills" {
         if !config.is_empty() || mode != "layered" { return error(json, "usage", "$action does not use a config", "")? }
         if action == "agents" {
