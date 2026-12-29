@@ -1,0 +1,164 @@
+namespace goodflows
+
+priv fn usable_sync(top: str, branch: str, record: std.json.Value, local: ChangeTree) -> bool needs { std.sys.Process } {
+    if branch.is_empty() || record.is_null() { return false }
+    if field(record, "branch") == branch { return true }
+    let commit = field(record, "commit")
+    let written = cr_count(record, "written_at") ?? return false
+    let texts = record.get("texts") ?? return false
+    if !cr_sha(commit) || !texts.is_object() { return false }
+    let reference = "refs/heads/$branch"
+    let _ = cr_git(top, ["check-ref-format", reference.clone()]) ?? return false
+    let log = cr_git(top, ["log", "-g", "--date=unix", "--format=%H%x09%gD%x09%gs", "--end-of-options", reference, "--"]) ?? return false
+    let creation = ""
+    for line in log.lines() { creation = line.clone() }
+    let parts = std.text.split(creation, "\t")
+    if parts.len() < 3 || !parts[2].starts_with("branch: Created from") || !cr_sha(parts[0]) { return false }
+    let selector = (std.text.rsplit_once(parts[1], "@{") ?? return false).after
+    if !selector.ends_with("}") || (std.num.parse_u64(selector[0..selector.len()-1]) ?? 0) <= written { return false }
+    let from = parts[0].clone()
+    let _ = cr_git(top, ["merge-base", "--is-ancestor", commit, from.clone()]) ?? return false
+    let _ = cr_git(top, ["merge-base", "--is-ancestor", from.clone(), "HEAD"]) ?? return false
+
+    let files = record.get("files") ?? return false
+    if tree_matches(local, files) { return true }
+    let dir = "goodflows/changes/${field(record, "id")}"
+    let old = Map.new<str,str>()
+    let listing = cr_git(top, ["ls-tree", "-r", "-z", "--end-of-options", from, "--", "$dir/"]) ?? return false
+    for entry in std.text.split(listing, "\0") {
+        if entry.is_empty() { continue }
+        let pair = std.text.split_once(entry, "\t") ?? return false
+        let meta = std.text.split(pair.before, " ")
+        if meta.len() == 3 && meta[1] == "blob" { old.insert(pair.after.clone(), meta[2].clone()) }
+    }
+    let .Object { keys, .. } = files else { return false }
+    for i in 0..keys.len() {
+        if !local.hashes.contains(keys[i]) && !old.contains("$dir/${keys[i]}") { return false }
+    }
+    let args: Vec<str> = ["hash-object", "--"]
+    let paths = Vec.new<str>()
+    for path in local.hashes.keys_view() {
+        if field(files, path) == (local.hashes.get(path) ?? "") || !old.contains("$dir/$path") { continue }
+        args.push("$dir/$path")
+        paths.push(path.clone())
+    }
+    if paths.is_empty() { return true }
+    let hashes = std.text.split((cr_git(top, args) ?? return false).trim(), "\n")
+    if hashes.len() != paths.len() { return false }
+    for i in 0..paths.len() {
+        let path = paths[i]
+        let oid = old.get("$dir/$path") ?? return false
+        if oid == hashes[i] { return false }
+        let ours = local.texts.get(path) ?? continue
+        let base = cr_git(top, ["cat-file", "blob", oid]) ?? return false
+        if !sync_contains(sync_lines(base), sync_lines(ours), sync_lines(field(texts, path))) { return false }
+    }
+    true
+}
+
+priv fn sync_lines(text: str) -> Vec<str> {
+    let lines: Vec<str> = ["\0start"]
+    let normalized = text.replace("\r\n", "\n")
+    let start = 0u64
+    for i in 0..normalized.len() {
+        if normalized.byte(i) == '\n' { lines.push(normalized[start..i+1].clone()); start = i+1 }
+    }
+    if start < normalized.len() { lines.push(normalized[start..].clone()) }
+    lines.push("\0end")
+    lines
+}
+
+// Myers trace, storing only reachable diagonals. Slot j at depth d represents k = 2j - d.
+priv fn sync_matches(base: Vec<str>, side: Vec<str>) -> Vec<u64> {
+    let matches = Vec.new<u64>()
+    for i in 0..base.len() { matches.push(std.u64.MAX) }
+    let start = 0u64
+    while start < base.len() && start < side.len() && base[start] == side[start] { matches[start] = start; start += 1 }
+    let n = base.len()
+    let m = side.len()
+    while n > start && m > start && base[n-1] == side[m-1] { n -= 1; m -= 1; matches[n] = m }
+    if n == start || m == start || n > m+2000 || m > n+2000 { return matches }
+    let trace: Vec<u64> = [start]
+    for d in 1..std.num.min(n+m-2*start, 2000u64)+1 {
+        let prev = d*(d-1)/2
+        for j in 0..d+1 {
+            let down = j == 0 || (j < d && trace[prev+j-1] < trace[prev+j])
+            let x = if down { trace[prev+j] } else { trace[prev+j-1]+1 }
+            let y = x+d-2*j
+            while x < n && y < m && base[x] == side[y] { x += 1; y += 1 }
+            trace.push(x)
+            if x < n || y < m { continue }
+            let depth = d
+            while depth > 0 {
+                let offset = depth*(depth-1)/2
+                let slot = (x+depth-y)/2
+                let insertion = slot == 0 || (slot < depth && trace[offset+slot-1] < trace[offset+slot])
+                let parent = if insertion { slot } else { slot-1 }
+                let px = trace[offset+parent]
+                let py = px+depth-1-2*parent
+                while x > px && y > py { x -= 1; y -= 1; matches[x] = y }
+                x = px; y = py; depth -= 1
+            }
+            return matches
+        }
+    }
+    matches
+}
+
+priv fn sync_count(lines: Vec<str>, block: Vec<str>) -> u64 {
+    if block.len() > lines.len() { return 0 }
+    let count = 0u64
+    for i in 0..lines.len()-block.len()+1 {
+        let j = 0u64
+        while j < block.len() && lines[i+j] == block[j] { j += 1 }
+        if j == block.len() { count += 1 }
+    }
+    count
+}
+
+priv fn sync_contains(base: Vec<str>, ours: Vec<str>, synced: Vec<str>) -> bool {
+    let a = sync_matches(base, ours)
+    let b = sync_matches(base, synced)
+    // A clean three-way merge must leave our copy untouched.
+    let prev = 0u64
+    let clean = true
+    for i in 1..base.len() {
+        if a[i] == std.u64.MAX || b[i] == std.u64.MAX { continue }
+        let width = b[i]-b[prev]
+        let sameBase = width == i-prev
+        let sameLocal = width == a[i]-a[prev]
+        for j in 1..width {
+            let line = synced[b[prev]+j]
+            if (sameBase && base[prev+j] == line) || (sameLocal && ours[a[prev]+j] == line) { continue }
+            clean = false; break
+        }
+        if !clean || (!sameBase && !sameLocal) { clean = false; break }
+        prev = i
+    }
+    if clean { return true }
+    // Adjacent local edits can obscure a match. Require fresh context and fewer copies of the old block.
+    prev = 0
+    for i in 1..base.len() {
+        if b[i] == std.u64.MAX { continue }
+        let lo = b[prev]+1
+        let hi = b[i]
+        let old = prev
+        prev = i
+        if i == old+1 && lo == hi { continue }
+        let left = if lo > 3 { lo-3 } else { 0u64 }
+        let right = std.num.min(hi+3, synced.len())
+        let before = synced.slice(left, if lo == hi { right } else { hi })
+        if sync_count(base, before) != 0 || sync_count(ours, before) == 0 {
+            let after = synced.slice(lo, right)
+            if lo == hi || sync_count(base, after) != 0 || sync_count(ours, after) == 0 { return false }
+        }
+        if lo != hi {
+            let added = synced.slice(lo, hi)
+            let copies = sync_count(ours, added)
+            if copies <= sync_count(base, added) && copies < sync_count(synced, added) { return false }
+        }
+        let removed = base.slice(old, i+1)
+        if sync_count(ours, removed) >= sync_count(base, removed) { return false }
+    }
+    true
+}

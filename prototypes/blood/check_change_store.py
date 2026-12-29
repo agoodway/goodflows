@@ -119,6 +119,53 @@ def exercise(binary, root):
     unsafe[0][1]['data']['files'].append(dict(path='../escape', text='no'))
     cli('pull', 'sample', '--force', plan=unsafe, ok=False)
     assert not (change.parent / 'escape').exists() and doc.read_text() == original
+
+    def git(*args, when=None):
+        settings = env.copy()
+        if when is not None:
+            settings['GIT_COMMITTER_DATE'] = f'@{when} +0000'
+        subprocess.run(['git', '-c', 'user.name=Test', '-c', 'user.email=test@example.org', *args],
+                       cwd=root, env=settings, check=True)
+
+    saved = record.read_bytes()
+    written = json.loads(saved)['written_at']
+    row = dict(change_id='sample', version=5, title='Example', state='backlog', valid=True)
+
+    def status(expected):
+        result = cli('status', 'sample', plan=[(200, dict(data=[row], next_cursor=None))])
+        assert result['changes'][0]['sync'] == expected, (expected, result)
+        assert record.read_bytes() == saved
+
+    doc.write_text(remote)
+    artifact.write_bytes(b'old image')
+    git('add', 'goodflows/changes/sample')
+    git('commit', '-qm', 'older copy')
+    doc.write_text(original)
+    artifact.write_bytes(blob)
+    git('switch', '-qc', 'same-second', when=written)
+    status('untracked')
+    git('switch', '-q', '--detach')
+    status('untracked')
+    git('switch', '-qc', 'later', when=written + 1)
+    status('synced')
+    artifact.write_bytes(b'old image')
+    status('untracked')
+    artifact.write_bytes(blob)
+    git('reset', '--soft', 'HEAD^')
+    status('untracked')
+    git('reset', '--soft', 'main')
+    status('synced')
+    doc.write_text(remote)
+    status('untracked')
+    doc.write_text(remote + 'local edit\n')
+    status('untracked')
+    doc.write_text(original.replace('size: small', 'size: small\nlocal: extra'))
+    status('ahead')
+    doc.write_text(original + 'local edit\n')
+    status('ahead')
+    cli('push', 'sample', plan=[(201, dict(data=dict(version=6)))])
+    assert json.loads(requests[0][3])['base_version'] == 5
+    assert json.loads(record.read_text())['branch'] == 'later'
     print(binary, 'change transfers passed')
 
 

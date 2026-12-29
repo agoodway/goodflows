@@ -2,8 +2,7 @@ namespace goodflows
 
 priv fn change_base(remote: Reporting, top: str, id: str, local: ChangeTree, rows: std.json.Value) -> std.json.Value needs { std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Signals, std.os.Libc } fails { Invalid } {
     let record = change_record(top, id)?
-    let branch = cr_branch(top)
-    if !record.is_null() && !branch.is_empty() && field(record, "branch") == branch {
+    if usable_sync(top, cr_branch(top), record, local) {
         let version = cr_count(record, "version")?
         if rows.is_null() || version == 0 { return record }
         for i in 0..rows.len() { if cr_count(rows.at(i) ?? fail cr_bad(), "version")? == version { return record } }

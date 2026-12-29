@@ -57,43 +57,46 @@ priv fn run_time(fields: std.json.Value, key: str) -> std.json.Value fails { Inv
     .Str(t)
 }
 
-priv fn run_list(fields: std.json.Value, key: str, limit: u64) -> std.json.Value fails { Invalid } {
+priv fn run_list(fields: std.json.Value, key: str, limit: u64, mut errors: Vec<str>) -> std.json.Value {
     let rows = fields.get(key) ?? .Null
-    if rows is .Null && key != "results" { return .List(std.buf.new<std.json.Value>()) }
-    if !rows.is_array() { fail Invalid { message: "run.md: $key must be a list" } }
-    if rows.len() > limit { fail Invalid { message: "run.md: $key holds ${rows.len()} entries; a run may hold at most $limit" } }
+    if !rows.is_array() {
+        if !rows.is_null() { errors.push("run.md: $key must be a list") }
+        return .List(std.buf.new<std.json.Value>())
+    }
+    if rows.len() > limit { errors.push("run.md: $key holds ${rows.len()} entries; a run may hold at most $limit") }
     rows
 }
 
-priv fn run_text(row: std.json.Value, key: str, limit: u64) -> std.json.Value fails { Invalid } {
+priv fn run_text(row: std.json.Value, key: str) -> std.json.Value {
     let text = field(row, key)
-    if text.len() > limit { fail Invalid { message: "run.md: $key must be at most $limit bytes" } }
     if text.is_empty() { .Null } else { .Str(text) }
 }
 
-priv fn run_outcome(row: std.json.Value, label: str) -> std.json.Value fails { Invalid } {
+priv fn run_outcome(row: std.json.Value, label: str, mut errors: Vec<str>) -> std.json.Value {
     let result = field(row, "result")
     if result != "passed" && result != "failed" && result != "not_run" {
-        fail Invalid { message: "run.md: $label: result must be passed, failed or not_run" }
+        errors.push("run.md: $label: result must be passed, failed or not_run")
     }
     .Str(result)
 }
 
-priv fn run_features(fields: std.json.Value) -> std.json.Value fails { Invalid } {
-    let rows = run_list(fields, "features", 500)?
+priv fn run_features(fields: std.json.Value, mut errors: Vec<str>) -> std.json.Value {
+    let rows = run_list(fields, "features", 500, mut errors)
     let features = std.buf.new<std.json.Value>()
     for i in 0..rows.len() {
         let row = rows.at(i) ?? .Null
-        let id = (row.get("id") ?? .Null).as_str() ?? fail Invalid { message: "run.md: features[$i] needs a string id" }
+        if !row.is_object() { errors.push("run.md: features[$i] must be a mapping with id, entry_point and result"); continue }
+        let .Str(id) = row.get("id") ?? .Null else { errors.push("run.md: features[$i] needs a string id"); continue }
         if id.trim().is_empty() || id.len() > 64 || run_control(id) {
-            fail Invalid { message: "run.md: features[$i]: id must be 1 to 64 bytes, not blank, without control characters" }
+            errors.push("run.md: features[$i]: id must be 1 to 64 bytes, not blank, without control characters")
         }
         let entry = row.get("entry_point") ?? .Null
         if !(entry is .Null) && (entry.as_str().is_none() || entry.len() > 1024) {
-            fail Invalid { message: "run.md: features[$i] ($id): entry_point must be a string of at most 1024 bytes" }
+            let expected = if entry.as_str().is_none() { "a string" } else { "at most 1024 bytes" }
+            errors.push("run.md: features[$i] ($id): entry_point must be $expected")
         }
         let feature = std.json.object()
-        feature.push("result", run_outcome(row, "features[$i] ($id)")?)
+        feature.push("result", run_outcome(row, "features[$i] ($id)", mut errors))
         feature.push("id", .Str(id))
         feature.push("entry_point", entry)
         features.push(feature.finish())
@@ -175,85 +178,116 @@ priv fn RunArtifacts.add(mut files: RunArtifacts, folder: str, path: str) -> str
     id
 }
 
-priv fn run_results(folder: str, fields: std.json.Value, ids: Vec<str>, mut files: RunArtifacts) -> std.json.Value needs { std.sys.Fs } fails { Invalid } {
-    let listed = run_list(fields, "results", 200)?
+priv fn run_results(folder: str, fields: std.json.Value, ids: Vec<str>, mut files: RunArtifacts, mut errors: Vec<str>) -> std.json.Value needs { std.sys.Fs } {
+    let listed = fields.get("results") ?? .Null
+    if listed.is_null() { errors.push("run.md: the front matter needs results"); return .Null }
+    if !listed.is_array() { errors.push("run.md: results must be a list"); return .Null }
     let results = std.buf.new<std.json.Value>()
     let seen = Set.new<str>()
     let extra = Vec.new<str>()
     for i in 0..listed.len() {
         let row = listed.at(i) ?? .Null
-        let id = scenario_id(row) ?? fail Invalid { message: "run.md: results[$i] needs a scenario id" }
-        if !seen.insert(id.clone()) { fail Invalid { message: "run.md: scenario $id has more than one result" } }
+        let .Ok(id) = try scenario_id(row) else { errors.push("run.md: results[$i] needs a scenario id"); continue }
+        if !seen.insert(id.clone()) { errors.push("run.md: scenario $id has more than one result"); continue }
         if !ids.contains(id) { extra.push(id.clone()) }
         let result = std.json.object()
         result.push("id", .Str(id.clone()))
-        result.push("result", run_outcome(row, "scenario $id")?)
-        result.push("failed_step", run_text(row, "failed_step", 4096)?)
-        result.push("reason", run_text(row, "reason", 4096)?)
+        result.push("result", run_outcome(row, "scenario $id", mut errors))
         let evidence = std.buf.new<std.json.Value>()
         if (row.get("evidence") ?? .Null) is .List(paths) {
             for j in 0..paths.len() {
-                let path = paths.get(j).as_str() ?? fail Invalid { message: "run.md: scenario $id: evidence must list file paths" }
-                evidence.push(.Str(files.add(folder, path)?))
+                let .Str(path) = paths.get(j) else { errors.push("run.md: scenario $id: evidence must list file paths"); continue }
+                try { evidence.push(.Str(files.add(folder, path)?)) } catch { Invalid { message, .. } => errors.push(message.clone()), }
             }
         }
         result.push("evidence", .List(evidence))
+        for key in ["failed_step", "reason"] {
+            let value = run_text(row, key)
+            if value.len() > 4096 { errors.push("run.md: scenario $id: $key must be at most 4096 bytes") }
+            result.push(key, value)
+        }
         results.push(result.finish())
     }
+    if results.len() > 200 { errors.push("run.md: results holds ${results.len()} entries; a run may hold at most 200") }
     let missing = Vec.new<str>()
     for id in ids { if !seen.contains(id) { missing.push(id.clone()) } }
-    if !missing.is_empty() || !extra.is_empty() {
+    if !ids.is_empty() && (!missing.is_empty() || !extra.is_empty()) {
+        extra.sort()
         if missing.is_empty() { missing.push("none") }
         if extra.is_empty() { extra.push("none") }
-        fail Invalid { message: "run.md: results must hold exactly the scenarios of scenarios.md (missing: ${std.text.join(missing, ", ")}; not in the set: ${std.text.join(extra, ", ")})" }
+        errors.push("run.md: results must hold exactly the scenarios of scenarios.md (missing: ${std.text.join(missing, ", ")}; not in the set: ${std.text.join(extra, ", ")})")
     }
     .List(results)
 }
 
 priv fn verify_document(folder: str) -> std.json.Value needs { std.sys.Fs } fails { Invalid } {
+    let errors = Vec.new<str>()
+    let doc = check_run_notes(folder, mut errors)?
+    if !errors.is_empty() { fail Invalid { message: errors[0].clone() } }
+    doc
+}
+
+priv fn check_run_notes(folder: str, mut errors: Vec<str>) -> std.json.Value needs { std.sys.Fs } fails { Invalid } {
     let root = std.sys.Fs.resolve(folder) ?? fail Invalid { message: "cannot resolve run folder $folder" }
-    let set = scenario_set(read_markdown("$root/scenarios.md")?)?
-    let fields = front_fields(read_markdown("$root/run.md")?)?
-    if field(fields, "format") != "verify-run-notes/1" { fail Invalid { message: "run.md: the front matter needs format: \"verify-run-notes/1\"" } }
+    let set = ScenarioSet { source: "", ids: [], dirty: false, digest: "" }
+    if !marker("$root/scenarios.md") { errors.push("$folder has no scenarios.md, the copy of the scenario set the run graded") }
+    else {
+        try { set = scenario_set(read_markdown("$root/scenarios.md")?)? } catch { Invalid { message, .. } => errors.push("$folder/scenarios.md: $message"), }
+    }
+    let notes = read_markdown("$root/run.md")?
+    if (try front_range(notes)).is_err() { fail Invalid { message: "$folder/run.md must start with YAML front matter between --- lines" } }
+    let fields = front_fields(notes)?
+    let first = errors.len()
+    if field(fields, "format") != "verify-run-notes/1" { errors.push("run.md: the front matter needs format: \"verify-run-notes/1\"") }
     let stated = (fields.get("set") ?? .Null).get("sha256") ?? .Null
-    if stated is .Str(sha) && sha != set.digest {
-        fail Invalid { message: "run.md: set.sha256 is $sha, but scenarios.md has SHA-256 ${set.digest}; the run folder's copy of the set changed" }
+    if stated is .Str(sha) && !set.digest.is_empty() && sha != set.digest {
+        errors.push("run.md: set.sha256 is $sha, but scenarios.md has SHA-256 ${set.digest}; the run folder's copy of the set changed")
     }
     let commit = field(fields, "commit")
-    if !cr_sha(commit) { fail Invalid { message: "run.md: commit must be the full commit SHA in lowercase hex" } }
-    let branch = run_text(fields, "branch", 256)?
-    if branch is .Str(name) && run_control(name) { fail Invalid { message: "run.md: branch must not contain control characters" } }
-    let dirty = (fields.get("dirty") ?? .Null).as_bool() ?? fail Invalid { message: "run.md: dirty must be true or false" }
-    let changed = run_list(fields, "changed_files", 10000)?
+    if (fields.get("commit") ?? .Null).is_null() { errors.push("run.md: the front matter needs commit") }
+    else if !cr_sha(commit) { errors.push("run.md: commit must be the full commit SHA in lowercase hex") }
+    let branch = run_text(fields, "branch")
+    if branch is .Str(name) && (name.len() > 256 || run_control(name)) { errors.push("run.md: branch must be at most 256 bytes without control characters") }
+    let dirty = fields.get("dirty") ?? .Null
+    if dirty.is_null() { errors.push("run.md: the front matter needs dirty") }
+    else if dirty.as_bool().is_none() { errors.push("run.md: dirty must be true or false") }
+    let files = RunArtifacts { by_path: Map.new<str, str>(), used: Set.new<str>(), rows: std.buf.new<std.json.Value>() }
+    let results = run_results(root, fields, set.ids, mut files, mut errors)
+    let doc = std.json.object()
+    doc.push("format", .Str("verify-run/1"))
+    try { doc.push("run_id", .Str(run_uuid(fields.get("run_id") ?? .Null, std.path.file_name(root) ?? folder, commit)?)) }
+    catch { Invalid { message, .. } => errors.push(message.clone()), }
+    for key in ["started_at", "finished_at"] {
+        if (fields.get(key) ?? .Null).is_null() { errors.push("run.md: the front matter needs $key"); continue }
+        try { doc.push(key.clone(), run_time(fields, key)?) } catch { Invalid { message, .. } => errors.push(message.clone()), }
+    }
+    let changed = run_list(fields, "changed_files", 10000, mut errors)
     for i in 0..changed.len() {
         let path = (changed.at(i) ?? .Null).as_str() ?? ""
         if path.is_empty() || path.len() > 4096 || path.starts_with("/") || run_control(path) {
-            fail Invalid { message: "run.md: changed_files[$i] must be a relative path of 1 to 4096 bytes without control characters" }
+            errors.push("run.md: changed_files[$i] must be a relative path of 1 to 4096 bytes without control characters")
         }
     }
-    let drift = run_list(fields, "drift", 100)?
+    let features = run_features(fields, mut errors)
+    let drift = run_list(fields, "drift", 100, mut errors)
     for i in 0..drift.len() {
         let item = drift.at(i) ?? .Null
-        if item.as_str().is_none() || item.len() > 1024 { fail Invalid { message: "run.md: drift[$i] must be a string of at most 1024 bytes" } }
+        if item.as_str().is_none() || item.len() > 1024 { errors.push("run.md: drift[$i] must be a string of at most 1024 bytes") }
     }
-    let doc = std.json.object()
-    doc.push("format", .Str("verify-run/1"))
-    doc.push("run_id", .Str(run_uuid(fields.get("run_id") ?? .Null, std.path.file_name(root) ?? folder, commit)?))
-    doc.push("started_at", run_time(fields, "started_at")?)
-    doc.push("finished_at", run_time(fields, "finished_at")?)
+    for i in first..errors.len() { errors[i] = "$folder/${errors[i]}" }
+    if !errors.is_empty() { return .Null }
     let source = std.json.object()
     source.push("commit", .Str(commit))
     source.push("branch", branch)
-    source.push("dirty", .Bool(dirty))
+    source.push("dirty", dirty)
     source.push("changed_files", changed)
     doc.push("source", source.finish())
     let scenarios = std.json.object()
     scenarios.push("digest", .Str(set.digest))
     scenarios.push("source", .Str(set.source))
     doc.push("scenario_set", scenarios.finish())
-    let files = RunArtifacts { by_path: Map.new<str, str>(), used: Set.new<str>(), rows: std.buf.new<std.json.Value>() }
-    doc.push("results", run_results(root, fields, set.ids, mut files)?)
-    doc.push("features", run_features(fields)?)
+    doc.push("results", results)
+    doc.push("features", features)
     doc.push("drift", drift)
     doc.push("artifacts", .List(files.rows))
     for key in ["merge_result", "links", "workflow_run_id"] {

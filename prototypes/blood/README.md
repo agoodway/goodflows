@@ -472,7 +472,11 @@ the server. Local runs send null Git metadata. Sprite runs use the snapshot's
 commit, branch and dirty flag when Git can resolve `HEAD`. Remote parent graph hashes use the
 child workflow name instead of the recursive digest used for local comparisons.
 
-Uploads never change job exit codes. Retry a pending upload with
+Blood makes up to three attempts per report for transient network errors,
+HTTP 429 and 5xx, and HTTP 408 for workflow runs only. It waits one second
+before the second attempt and two before the third, unless the server sends
+`Retry-After` in seconds. If the delay would use up the remaining budget,
+Blood leaves the report pending without waiting. Retry a pending upload with
 `goodflows reports upload .goodflows/blood-reports/<run-id>` using the same
 config. Use `--budget 120` to allow two minutes for the timing reports and
 run record together. The default is 30 seconds, with a range of 1 to 3600.
@@ -514,7 +518,8 @@ no stdout or stderr. For a local workflow named `list`, `show`, `stats` or
 missing, it also writes starter files under `goodflows/changes/ID/`. Fill in
 the goals, spec deltas and QA scenarios before validating. To work offline,
 start with an existing directory and run `change validate --local ID`.
-This reports the first blocking error per change. Without `--local`, validation
+This groups errors and warnings by change and counts each failed change once.
+Without `--local`, validation
 can fetch the default branch and publish a spec snapshot. `change specs push`
 publishes that snapshot explicitly.
 
@@ -528,9 +533,13 @@ goodflows change moves add-login
 
 `change push ID` stores a version, including files under `artifacts/`.
 `change pull ID` uses the latest version unless you pass `--version N`.
-Both share Rust's `.goodflows/changes/ID.json` sync record on the same branch.
-On other branches Blood looks for matching content among the newest 20
-versions. It does not infer a base from the Git reflog.
+Both share Rust's `.goodflows/changes/ID.json` sync record. A new branch can
+inherit the record when its Git reflog shows it started after the sync, at
+the recorded commit or a descendant. The starting commit must still be in
+the branch's history, and local edits must preserve the synced changes.
+`change status` checks this without rewriting the record. A detached HEAD
+never inherits it. Without a usable record, push and pull look for matching
+content among the newest 20 versions.
 
 When both sides edited a file, Blood uses `git merge-file` for text and keeps
 the local copy of conflicting binaries. A rejected push can merge server edits
@@ -880,9 +889,10 @@ paths, including groups and subcommands, against Rust 0.20.0. Try
 `goodflows help cr scenarios upload` or `goodflows cr scenarios upload --help`.
 Matching usage lines do not guarantee identical behavior.
 
-Blood does not inherit change sync records across branches from Git's
-reflog. Offline validation can
-stop after the first error. Blood also has commands Rust lacks, including
+Offline validation groups diagnostics for changes, claims, scenarios,
+archive summaries, verification runs and feature files. YAML anchors,
+malformed YAML, link checks and file errors
+can produce different results from Rust. Blood also has commands Rust lacks, including
 `migrate`, `completions`, `timings` and `logs`, plus `run --dry-run`.
 
 Use `demo.toml` rather than this repo's CI config. The reporting and remote
@@ -899,6 +909,4 @@ in both directions.
 Compare `--json` with Rust by parsing each line as a JSON object. The order
 of keys can differ. Sprite runs lack the local runner's retry hints. Blood
 lists partitions separately in text reports and omits some log and timing
-details. Its report uploader leaves transient failures pending for a manual
-retry rather than using Rust's automatic backoff. Use Rust for production
-and enforcement decisions.
+details. Use Rust for production and enforcement decisions.

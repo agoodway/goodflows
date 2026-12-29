@@ -30,6 +30,7 @@ priv fn publish_result(output: str, history: bool, id: str) -> str {
     if output.len() < 3 || output.len() > 65539 { return "pending" }
     let end = output.len() - 3
     let code = output[end..output.len()]
+    if code == "429" || code.starts_with("5") || (history && code == "408") { return "retry" }
     if code == "400" || code == "409" || code == "415" || (!history && (code == "413" || code == "422")) {
         return "rejected"
     }
@@ -49,7 +50,7 @@ priv fn publish_result(output: str, history: bool, id: str) -> str {
     "acknowledged"
 }
 
-priv fn publish(origin: str, project: str, token: str, history: bool, id: str, body: str, deadline: u64) -> str needs { std.sys.Process, std.sys.Clock } {
+priv fn publish(origin: str, project: str, token: str, history: bool, id: str, body: str, deadline: u64, worker: str) -> str needs { std.sys.Process, std.sys.Clock, std.sys.Fs } {
     let base = publish_origin(origin)
     if base.is_empty() || !valid_project(project) || token.is_empty() || id.is_empty() { return "pending" }
     for i in 0..token.len() {
@@ -64,22 +65,48 @@ priv fn publish(origin: str, project: str, token: str, history: bool, id: str, b
     // Stay below curl's 10 MiB line limit even after escaping.
     if input.len() >= 10 * 1024 * 1024 { return "pending" }
     let collection = if history { "workflow-runs" } else { "test-reports" }
-    let cmd = std.sys.command("/usr/bin/curl")
-    cmd.env = .Some([])
-    let now = std.sys.Clock.now()
-    if now >= deadline { return "pending" }
     let request = 10 + (body.len() + 1048575) / 1048576
-    cmd.timeout_ns = std.num.min(deadline - now, request * 1000000000)
-    cmd.args = ["--disable", "--silent", "--globoff", "--noproxy", "*", "--max-redirs", "0",
-        "--connect-timeout", "3", "--max-time", "$request", "--max-filesize", "65536",
-        "--user-agent", "goodflows/blood test-reports/1 workflow-runs/1",
-        "--header", "Content-Type: application/json", "--header", "Accept: application/json",
-        "--write-out", "%{http_code}", "--config", "-", "--url", "$base/api/v1/projects/$project/$collection"]
-    let child = std.sys.spawn_stdin(cmd) ?? return "pending"
-    try { child.write_all(input)? } catch {
-        std.sys.IoError { .. } => { child.abort(); return "pending" }
+    let resume = 0u64
+    for attempt in 0..3 {
+        let now = std.sys.Clock.now()
+        while true {
+            if !worker.is_empty() && (std.sys.Fs.exists("$worker/cancel") ?? true) { return "pending" }
+            if now >= resume { break }
+            let pause = if worker.is_empty() { resume-now } else { std.num.min(resume-now, 50000000u64) }
+            std.sys.Clock.sleep(std.time.millis((pause/1000000+1).to_i64()))
+            now = std.sys.Clock.now()
+        }
+        if now >= deadline { break }
+        let cmd = std.sys.command("/usr/bin/curl")
+        cmd.env = .Some([])
+        cmd.timeout_ns = std.num.min(deadline - now, request * 1000000000)
+        cmd.args = ["--disable", "--silent", "--globoff", "--noproxy", "*", "--max-redirs", "0",
+            "--connect-timeout", "3", "--max-time", "$request", "--max-filesize", "65536",
+            "--user-agent", "goodflows/blood test-reports/1 workflow-runs/1",
+            "--header", "Content-Type: application/json", "--header", "Accept: application/json",
+            "--write-out", "%{http_code}\n%header{retry-after}", "--config", "-", "--url", "$base/api/v1/projects/$project/$collection"]
+        let child = std.sys.spawn_stdin(cmd) ?? return "pending"
+        try { child.write_all(input)? } catch {
+            std.sys.IoError { .. } => { child.abort(); return "pending" }
+        }
+        let out = child.close() ?? return "pending"
+        let wait = attempt + 1
+        if out.status is .Code(0) {
+            let reply = std.text.rsplit_once(out.stdout, "\n") ?? return "pending"
+            let status = publish_result(reply.before, history, id)
+            if status != "retry" { return status }
+            wait = std.num.parse_u64(reply.after.trim()) ?? wait
+        } else if !out.timed_out {
+            // Retry network failures, never TLS verification or local configuration errors.
+            let .Code(code) = out.status else { return "pending" }
+            match code {
+                6 | 7 | 16 | 18 | 28 | 52 | 55 | 56 | 92 => {},
+                _ => return "pending",
+            }
+        }
+        let after = std.sys.Clock.now()
+        if attempt == 2 || after >= deadline || wait > 3600 || wait * 1000000000 >= deadline - after { break }
+        resume = after + wait * 1000000000
     }
-    let out = child.close() ?? return "pending"
-    if !(out.status is .Code(0)) { return "pending" }
-    publish_result(out.stdout, history, id)
+    "pending"
 }

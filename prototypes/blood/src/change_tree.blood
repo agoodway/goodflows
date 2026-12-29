@@ -156,7 +156,8 @@ priv fn tree_matches(tree: ChangeTree, hashes: std.json.Value) -> bool {
 priv fn change_synced(top: str, id: str) -> u64 needs { std.sys.Fs, std.sys.Process } fails { Invalid } {
     let record = change_record(top, id)?
     if record.is_null() { return 0 }
-    if cr_branch(top).is_empty() || field(record, "branch") != cr_branch(top) || !tree_matches(tree_read(top, id)?, record.get("files") ?? .Null) {
+    let local = tree_read(top, id)?
+    if !tree_matches(local, record.get("files") ?? .Null) || !usable_sync(top, cr_branch(top), record, local) {
         fail Invalid { message: "change $id is not in sync on this branch; pull or push it first" }
     }
     cr_count(record, "version")?

@@ -36,7 +36,12 @@ class Receiver(BaseHTTPRequestHandler):
             data.update(report_id=body['report']['report_id'], status='complete')
         else:
             data.update(run_id=body['run_id'])
-        self.send_response(503 if self.server.offline else 201)
+        status, delay = self.server.responses.pop(0) if self.server.responses else ((503, '120') if self.server.offline else (201, None))
+        if status == 0:
+            return  # Drop the connection before sending a response.
+        self.send_response(status)
+        if delay is not None:
+            self.send_header('Retry-After', delay)
         self.end_headers()
         self.wfile.write(json.dumps({'data': data}).encode())
 
@@ -45,6 +50,7 @@ with TemporaryDirectory() as tmp, HTTPServer(('127.0.0.1', 0), Receiver) as serv
     root = Path(tmp)
     server.offline = True
     server.slow = False
+    server.responses = []
     Thread(target=server.serve_forever, daemon=True).start()
     env = dict(PATH=f'{root}:/usr/bin:/bin', HOME=tmp, PROJECT='demo', AUTH=token,
                ENDPOINT=f'http://127.0.0.1:{server.server_port}', KEY='caller')
@@ -196,6 +202,34 @@ command='exit 1'
     server.offline = False
     assert run('run', '--jobs=plain', '--require-reporting')[-1]['delivery'] == 'acknowledged'
     assert 'ci' not in json.loads(requests[-1][2])
+
+    requests.clear()
+    server.responses = [(429, '0'), (503, '0'), (201, None), (408, '0'), (201, None)]
+    assert run('run', '--env=ci', '--require-reporting')[-1]['delivery'] == 'acknowledged'
+    assert len(requests) == 5 and requests[0] == requests[1] == requests[2] and requests[3] == requests[4]
+    assert requests[0][0].endswith('/test-reports') and requests[3][0].endswith('/workflow-runs')
+    requests.clear()
+    server.responses = [(408, '0'), (503, '0'), (503, '0'), (503, '0')]
+    exhausted = run('run', '--env=ci', '--require-reporting', code=1)
+    assert exhausted[-1]['delivery'] == 'pending' and len(requests) == 4
+    assert requests[0] != requests[1] == requests[2] == requests[3]
+    server.responses = [(0, None), (201, None), (401, None)]
+    retry = ('reports', 'upload', exhausted[-2]['run_dir'])
+    start = time.monotonic()
+    assert run(*retry, code=1)[0]['status'] == 'pending'
+    assert time.monotonic() - start >= .95 and requests[4:] == [requests[0], requests[0], requests[1]]
+    assert run(*retry)[0]['status'] == 'acknowledged' and requests[7:] == [requests[1]]
+    requests.clear()
+    server.responses = [(503, '20')]
+    uid = run('run', '--jobs=plain', '--detach')[0]['run_id']
+    deadline = time.monotonic() + 4
+    while not requests:
+        assert time.monotonic() < deadline
+        time.sleep(.02)
+    # The job already passed. Cancelling the upload must preserve that result.
+    stopped = run('cancel', uid)[0]
+    assert stopped['state'] == 'finished' and stopped['passed'] == ['plain'], stopped
+    assert run('wait', uid)[0]['delivery'] == 'pending' and len(requests) == 1
     server.shutdown()
 
 print('Blood secret and reporting checks passed')

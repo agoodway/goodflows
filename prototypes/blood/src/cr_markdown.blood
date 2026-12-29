@@ -68,18 +68,25 @@ priv fn front_fields(text: str) -> std.json.Value fails { Invalid } {
 
 priv fn validate_claims(text: str) -> std.json.Value fails { Invalid } {
     let fields = front_fields(text)?
+    let errors = Vec.new<str>()
+    claims_problems(fields, mut errors)
+    if !errors.is_empty() { fail Invalid { message: errors[0].clone() } }
+    if field(fields, "head").is_empty() { fail Invalid { message: "expected a nonempty claims head" } }
+    fields
+}
+
+priv fn claims_problems(fields: std.json.Value, mut errors: Vec<str>) {
     let number = fields.get("cr") ?? .Null
-    if field(fields, "format") != "change-claims/2" || (!number.is_null() && (number.as_u64() ?? 0) == 0) || field(fields, "head").is_empty() {
-        fail Invalid { message: "expected change-claims/2 with a head and a positive cr number or null" }
-    }
+    if field(fields, "format") != "change-claims/2" { errors.push("format must be change-claims/2") }
+    if !number.is_null() && (number.as_u64() ?? 0) == 0 { errors.push("cr must be a change request number or null") }
+    if (fields.get("head") ?? .Null).as_str().is_none() { errors.push("head must be the commit the claims describe") }
     for key in ["questions", "decisions"] {
         let rows = fields.get(key) ?? continue
         if !rows.is_array() { continue }
         for i in 0..rows.len() {
-            if field(rows.at(i) ?? .Null, "id").trim().is_empty() { fail Invalid { message: "$key[$i].id must be a nonblank string" } }
+            if field(rows.at(i) ?? .Null, "id").trim().is_empty() { errors.push("$key[$i].id must be a quoted string, such as id: \"1\"") }
         }
     }
-    fields
 }
 
 priv struct ScenarioSet { source: str, ids: Vec<str>, dirty: bool, digest: str }
@@ -95,29 +102,51 @@ priv fn scenario_id(row: std.json.Value) -> str fails { Invalid } {
 
 priv fn scenario_set(text: str) -> ScenarioSet fails { Invalid } {
     let fields = front_fields(text)?
+    let errors = Vec.new<str>()
+    let ids = scenario_ids(fields, mut errors)
+    if !errors.is_empty() { fail Invalid { message: errors[0].clone() } }
+    ScenarioSet { source: field(fields, "source"), ids, dirty: field(fields, "revision").ends_with("+dirty"), digest: std.enc.hex_32(std.crypto.sha256(text)) }
+}
+
+priv fn scenario_ids(fields: std.json.Value, mut errors: Vec<str>) -> Vec<str> {
     let source = field(fields, "source")
     let rows = fields.get("scenarios") ?? .Null
-    if field(fields, "format") != "qa-scenarios/2" || (source != "intent" && source != "diff") || !rows.is_array() || rows.len() == 0 {
-        fail Invalid { message: "expected qa-scenarios/2 with source intent or diff and at least one scenario" }
-    }
+    if field(fields, "format") != "qa-scenarios/2" { errors.push("format must be qa-scenarios/2") }
+    if source != "intent" && source != "diff" { errors.push("source must be intent or diff") }
     let ids = Vec.new<str>()
+    if !rows.is_array() || rows.len() == 0 {
+        errors.push("scenarios must list at least one scenario")
+        return ids
+    }
     let seen = Map.new<str, bool>()
     for i in 0..rows.len() {
-        let id = scenario_id(rows.at(i) ?? .Null)?
-        if seen.contains(id) { fail Invalid { message: "duplicate scenario id $id" } }
+        let id = scenario_id(rows.at(i) ?? .Null) ?? ""
+        if id.is_empty() {
+            errors.push("scenarios[$i]: every scenario needs an id, a positive integer or a nonempty string")
+            continue
+        }
+        if seen.contains(id) { errors.push("scenario id $id appears twice"); continue }
         seen.insert(id.clone(), true)
         ids.push(move id)
     }
-    ScenarioSet { source, ids, dirty: field(fields, "revision").ends_with("+dirty"), digest: std.enc.hex_32(std.crypto.sha256(text)) }
+    ids
+}
+
+priv fn scenario_sections(text: str, ids: Vec<str>) -> std.json.Value fails { Invalid } {
+    let errors = Vec.new<str>()
+    let sections = collect_sections(text, ids, mut errors)?
+    if !errors.is_empty() { fail Invalid { message: errors[0].clone() } }
+    sections
 }
 
 // Keep offsets into the original bytes: both CRLF and the final newline count.
-priv fn scenario_sections(text: str, ids: Vec<str>) -> std.json.Value fails { Invalid } {
+priv fn collect_sections(text: str, ids: Vec<str>, mut errors: Vec<str>) -> std.json.Value fails { Invalid } {
     let (_, _, start) = front_range(text)?
     let pos = start
     let fence = ""
     let active = false
     let found = Map.new<str, str>()
+    let twice = Map.new<str, bool>()
     let open = Map.new<u64, str>()
     let offsets = Map.new<u64, u64>()
     while pos <= text.len() {
@@ -150,13 +179,18 @@ priv fn scenario_sections(text: str, ids: Vec<str>) -> std.json.Value fails { In
         let pair = std.text.split_once(title, ". ") ?? continue
         let id = pair.before
         if !ids.contains(id) { continue }
-        if found.contains(id) || (open.get(3) ?? "") == id { fail Invalid { message: "duplicate heading for scenario $id" } }
+        if found.contains(id) || (open.get(3) ?? "") == id {
+            if !twice.contains(id) { errors.push("scenario $id has more than one heading"); twice.insert(id.clone(), true) }
+            continue
+        }
         open.insert(level, id.clone())
         offsets.insert(level, offset)
     }
+    if !active { fail Invalid { message: "the body has no \"## Scenarios\" heading" } }
     let sections = Vec.new<std.json.Value>()
     for id in ids {
-        let hash = found.get(id) ?? fail Invalid { message: "missing ### $id. <name> heading under ## Scenarios" }
+        let hash = found.get(id) ?? ""
+        if hash.is_empty() { errors.push("scenario $id has no \"### $id. <name>\" heading under ## Scenarios"); continue }
         let row = std.json.object()
         row.push("id", .Str(id.clone()))
         row.push("sha256", .Str(hash))

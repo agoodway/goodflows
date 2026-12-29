@@ -4,6 +4,7 @@ from http.server import BaseHTTPRequestHandler, HTTPServer
 import json
 from pathlib import Path
 import subprocess
+import sys
 from tempfile import TemporaryDirectory
 from threading import Thread
 import tomllib
@@ -11,6 +12,7 @@ from urllib.parse import parse_qs, urlsplit
 
 
 here = Path(__file__).resolve().parent
+binary = Path(sys.argv[1]).resolve() if len(sys.argv) > 1 else here / 'goodflows'
 backup = here.parents[1] / '.amp/in/orb-backup'
 backup.mkdir(parents=True, exist_ok=True)
 requests = []
@@ -49,7 +51,7 @@ with TemporaryDirectory(dir=backup) as tmp, HTTPServer(('127.0.0.1', 0), Receive
     def cli(*args, plan=(), code=0, human=False):
         requests.clear()
         replies.extend(plan)
-        proc = subprocess.run([here / 'goodflows', *args, *([] if human else ['--json'])],
+        proc = subprocess.run([binary, *args, *([] if human else ['--json'])],
                               env=env, cwd=root, timeout=10, capture_output=True, text=True)
         assert proc.returncode == code, (args, proc, requests)
         assert not replies and len(requests) == len(plan), (args, requests, replies)
@@ -77,11 +79,36 @@ with TemporaryDirectory(dir=backup) as tmp, HTTPServer(('127.0.0.1', 0), Receive
     assert 'pass --dir' in cli('features', 'validate', human=True, code=1)
     (app / 'a.md').write_text('---\nid: login\npaths: [app/**]\n---\n')
     (app / 'b.md').write_text('---\nid: [bad]\ntitle: 7\npaths: wrong\n---\n')
+    (app / 'c.md').write_text('---\npaths: [src/**, false]\ntitle: {}\nid: login\n---\n')
+    (app / 'd.md').write_text('---\n- not a mapping\n---\n')
+    (app / 'e.md').write_text('---\nid: false\npaths: [1.5]\n---\n')
     broken = cli('features', 'validate', *dirs, '--dir', 'missing', code=1)
-    assert len(broken['errors']) == 2 and 'feature id login' in broken['errors'][1]
-    assert len(broken['files'][-1]['errors']) == 3 and broken['files'][-1]['id'] is None
-    assert 'feature id login' in cli('features', 'sync', *dirs, code=1, human=True)
-    (app / 'b.md').unlink()
+    duplicate = f'feature id login is used by {web}/login.md and {app}/a.md; give each file its own id'
+    assert not broken['ok'] and broken['features'] == ['login', 'login'] and broken['skipped'] == ['notes']
+    assert broken['errors'][0].startswith('could not read missing: ') and broken['errors'][1:] == [duplicate]
+    diagnostics = {
+        'b': ['id must be a nonempty string', 'title must be a string', 'paths must be a list of globs'],
+        'c': ['title must be a string', 'paths must be a list of globs'],
+        'd': ['the front matter is not a YAML mapping'],
+        'e': ['unsupported front matter: only integer numbers are supported'],
+    }
+    failures = [dict(file=f'{app}/{name}.md', id=None, ok=False, warnings=[],
+                     errors=[f'{app}/{name}.md: {error}' for error in errors])
+                for name, errors in diagnostics.items()]
+    assert broken['files'][3:] == failures, broken
+    text = cli('features', 'validate', *dirs, human=True, code=1)
+    expected = []
+    for row in failures:
+        expected.append(f"failed {row['file']}")
+        expected.extend(f'  error: {e}' for e in row['errors'])
+    expected.extend([f'error: {duplicate}', '7 checked: 3 ok, 4 failed; the files together have errors'])
+    assert text.splitlines()[-len(expected):] == expected, text
+    refused = cli('features', 'sync', *dirs, code=1, human=True)
+    assert duplicate in refused and all(e in refused for row in failures for e in row['errors'])
+    for name in diagnostics:
+        (app / f'{name}.md').unlink()
+    (app / 'a.md').write_text('---\npaths: [app/**]\nmetadata: {weight: 1.5}\n---\n')
+    assert 'only integer numbers are supported' in cli('features', 'sync', *dirs, code=1, human=True)
     (app / 'a.md').write_text('# No paths\n')
     assert 'nothing to sync' in cli('features', 'validate', '--dir', str(app), code=1)['errors'][0]
     (app / 'dangling.md').symlink_to('missing')

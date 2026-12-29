@@ -280,7 +280,7 @@ priv fn stored_status(remote: Reporting, wanted: str, json: bool) -> std.json.Va
         let tree = tree_read(top, id)?
         let archived = cache_stat("$dir/$id")?.is_none() && stored_archived(top, id, false)?
         let record = change_record(top, id)?
-        let tracked = !archived && !branch.is_empty() && field(record, "branch") == branch
+        let tracked = !archived && usable_sync(top, branch, record, tree)
         let local = if tracked { cr_count(record, "version")? } else { 0u64 }
         let edited = tracked && (!tree_matches(tree, record.get("files") ?? .Null) || (local == 0 && !tree.hashes.is_empty()))
         let row = by_id.get(id) ?? .Null

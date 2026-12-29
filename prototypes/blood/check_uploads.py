@@ -11,7 +11,7 @@ from threading import Thread
 
 
 here = Path(__file__).resolve().parent
-blood = here / 'goodflows'
+blood = Path(sys.argv[2]).resolve() if len(sys.argv) > 2 else here / 'goodflows'
 rust = Path(sys.argv[1]).resolve() if len(sys.argv) > 1 else here.parents[1] / 'target/debug/goodflows'
 backup = here.parents[1] / '.amp/in/orb-backup'
 backup.mkdir(parents=True, exist_ok=True)
@@ -91,6 +91,7 @@ with TemporaryDirectory(dir=backup) as tmp, HTTPServer(('127.0.0.1', 0), Receive
     root = Path(tmp)
     env = dict(HOME=tmp, TMPDIR=tmp, PATH='/usr/bin:/bin', AUTH=token, PROJECT='demo',
                ENDPOINT=f'http://127.0.0.1:{server.server_port}', GIT_CEILING_DIRECTORIES=str(backup))
+    subprocess.run(['git', 'init', '-q'], cwd=root, env=env, check=True)
     Thread(target=server.serve_forever, daemon=True).start()
     folder = root / run
     shot = folder / 'shots/01.png'
@@ -145,7 +146,9 @@ features: [{{id: sign-in, entry_point: /login, result: passed}}]
         assert (proc.returncode == 0) == ok and proc.returncode >= 0, (args, proc, calls)
         assert token not in proc.stdout + proc.stderr and 'sig=private' not in proc.stdout + proc.stderr
         assert not list(root.glob('goodflows-upload-*'))
-        return (json.loads(proc.stdout) if ok else None, calls.copy())
+        if args[0] == 'validate':
+            assert proc.returncode == (0 if ok else 1) and not calls, (proc, calls)
+        return (json.loads(proc.stdout) if ok or args[0] == 'validate' else None, calls.copy())
 
     def compare(*args):
         expected = cli(rust, *args, '-n', '7')
@@ -156,6 +159,73 @@ features: [{{id: sign-in, entry_point: /login, result: passed}}]
     mode = 'normal'
     for binary in (rust, blood):
         assert cli(binary, 'validate', 'qa.md', run)[0]['ok']
+    validation_files = {
+        'cr.md': '''---
+format: change-claims/1
+cr: -1
+questions: [{id: 1}, {id: " "}]
+decisions: [{}]
+---
+''',
+        'qa-scenarios.md': '''---
+source: other
+scenarios: [{id: 0}, {id: 1}, {id: "1"}, {}]
+---
+''',
+        'headings.md': text.replace(two, one + one),
+        'no-section.md': text.replace('## Scenarios', '## Other'),
+        'no-number.md': '---\nformat: change-claims/2\nhead: abc\n---\n',
+        'summary.md': '''---
+format: goodflows-change-summary/1
+id: Bad
+project: Bad
+version: 0
+archived_at: yesterday
+capabilities: [Bad]
+extra: true
+---
+''',
+        'warnings.md': '''---
+format: change-claims/2
+cr: null
+head: abc
+door: other
+safe_because: [{proof: ran}, {proof: none}]
+questions: [{id: "1", options: [a, b], recommendation: c}]
+extra: true
+---
+''',
+    }
+    for name, contents in validation_files.items():
+        (root / name).write_bytes(contents.encode())
+    broken = root / 'broken'
+    broken.mkdir()
+    (broken / 'scenarios.md').write_bytes(text.encode())
+    (broken / 'run.md').write_text('''---
+format: verify-run-notes/1
+commit: short
+dirty: wrong
+results: [{id: 1, result: wrong}, {id: 1}, {id: 3, result: passed}, {}]
+started_at: yesterday
+changed_files: [/absolute]
+features: [false, {id: login, entry_point: 4, result: wrong}]
+drift: [true]
+---
+''')
+    paths = [*validation_files, 'qa.md', 'broken', 'broken/run.md']
+    expected = cli(rust, 'validate', *paths, ok=False)[0]
+    assert [len(row['errors']) for row in expected['files']] == [6, 5, 2, 1, 1, 8, 0, 0, 13, 13]
+    actual = cli(blood, 'validate', *paths, ok=False)[0]
+    assert actual == expected, (actual, expected)
+    assert cli(blood, 'validate', 'warnings.md') == cli(rust, 'validate', 'warnings.md')
+    for binary in (rust, blood):
+        proc = subprocess.run([binary, 'cr', 'validate', *paths], cwd=root, env=env,
+                              capture_output=True, text=True, timeout=15)
+        assert proc.returncode == 1 and not calls, proc
+        if binary == rust:
+            report = proc.stdout
+        else:
+            assert proc.stdout == report, (proc.stdout, report)
     (root / 'goodflows.toml').write_text('''[reporting]
 project_env='PROJECT'
 token_env='AUTH'
@@ -179,13 +249,19 @@ command='false'
     assert len(calls) == 1 and 'approval' not in calls[0][2]
     mode = 'bad'
     cli(blood, 'scenarios', 'upload', 'qa.md', '-n', '7', ok=False)
-    for invalid in [diff.replace('a1b2c3d', 'a1b2c3d+dirty'), diff.replace('id: "2"', 'id: "1"'),
+    dirty = diff.replace('a1b2c3d', 'a1b2c3d+dirty')
+    file.write_bytes(dirty.encode())
+    assert cli(blood, 'validate', 'qa.md') == cli(rust, 'validate', 'qa.md')
+    for invalid in [dirty, validation_files['headings.md'], validation_files['qa-scenarios.md'],
+                    diff.replace('id: "2"', 'id: "1"'),
                     diff.replace(two, ''), diff.replace('source: diff', 'source: diff\nsource: intent'),
                     diff.replace('id: 1', 'id: &alias 1'), diff + '\n' + two]:
         file.write_bytes(invalid.encode())
         cli(blood, 'scenarios', 'upload', 'qa.md', '-n', '7', ok=False)
         assert not calls
     mode = 'normal'
+    cli(blood, 'runs', 'upload', 'broken', '-n', '7', ok=False)
+    assert not calls
     event = compare('runs', 'upload', run)
     assert event['results'] == dict(passed=1, failed=0, not_run=1)
     assert calls[1] == ('PUT', '/object?sig=private', image, None, 'image/png', 'signed')

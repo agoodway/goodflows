@@ -116,7 +116,7 @@ priv fn local_order(root: str, id: str, fields: std.json.Value, archived: Vec<st
     }
 }
 
-priv fn local_base(top: str, cap: str, order: Vec<str>) -> str needs { std.sys.Fs } fails { Invalid } {
+priv fn local_base(top: str, cap: str, order: Vec<str>, diagnostic: bool = false) -> str needs { std.sys.Fs } fails { Invalid } {
     local_cap(cap)?
     let dir = "$top/goodflows/specs/$cap"
     let text = "# $cap Specification\n\n## Requirements\n"
@@ -124,7 +124,13 @@ priv fn local_base(top: str, cap: str, order: Vec<str>) -> str needs { std.sys.F
     for dep in order {
         let folder = "$top/goodflows/changes/$dep/specs/$cap"
         if cache_dir(folder, false)? && cache_stat("$folder/spec.md")?.is_some() {
-            text = local_merge(text, local_delta(read_markdown("$folder/spec.md")?)?, false)?
+            if diagnostic {
+                // The dependency reports its own errors. Use only deltas that apply.
+                let ignored = Vec.new<std.json.Value>()
+                let delta = read_markdown("$folder/spec.md") ?? continue
+                let ops = local_parse_delta(delta, "specs/$cap/spec.md", mut ignored) ?? continue
+                text = local_merge(text, ops, false) ?? continue
+            } else { text = local_merge(text, local_delta(read_markdown("$folder/spec.md")?)?, false)? }
         }
     }
     text

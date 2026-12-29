@@ -167,7 +167,7 @@ priv fn collect_run(remote: Reporting, summary: Summary, plan: Plan, masks: Vec<
     manifest
 }
 
-priv fn deliver(remote: Reporting, dir: str, mut manifest: Manifest, seconds: u64 = 30) -> str needs { std.sys.Fs, std.sys.Clock, std.sys.Process } fails { Invalid } {
+priv fn deliver(remote: Reporting, dir: str, mut manifest: Manifest, seconds: u64 = 30, worker: str = "") -> str needs { std.sys.Fs, std.sys.Clock, std.sys.Process } fails { Invalid } {
     if remote.project.is_empty() || remote.project != manifest.project || manifest.items.is_empty() || manifest.run_id != (std.path.file_name(dir) ?? "") { fail Invalid { message: "report manifest mismatch" } }
     let outcome = "acknowledged"
     let deadline = std.sys.Clock.now() + seconds * 1000000000
@@ -182,7 +182,7 @@ priv fn deliver(remote: Reporting, dir: str, mut manifest: Manifest, seconds: u6
         let id = if item.history { manifest.run_id.clone() } else { field(doc.get("report") ?? .Null, "report_id") }
         if cache_hash(body) != item.digest || field(doc, run_key) != manifest.run_id || field(doc, "workflow") != manifest.workflow || field(doc, "environment") != (manifest.environment ?? "") || id != item.id { fail Invalid { message: "invalid snapshot identity" } }
         if std.sys.Clock.now() >= deadline { return "pending" }
-        let status = publish(remote.origin, remote.project, remote.token, item.history, id, body, deadline)
+        let status = publish(remote.origin, remote.project, remote.token, item.history, id, body, deadline, worker)
         if status != "acknowledged" { outcome = status.clone() }
         if status != "pending" {
             manifest.items[i].status = status
@@ -216,7 +216,7 @@ priv fn history_delivery(previous: str, manifest: Manifest, status: str) -> str 
     "acknowledged"
 }
 
-priv fn report_runs(project: Project, record: Record, masks: Vec<str>, json: bool) -> str needs { std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Stdio, std.os.Libc } {
+priv fn report_runs(project: Project, record: Record, masks: Vec<str>, json: bool, worker: str) -> str needs { std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Stdio, std.os.Libc } {
     let remote = project.remote
     if remote.project.is_empty() { report_status(json, "", "project_unset"); return "disabled" }
     let delivery = if remote.history { "acknowledged" } else { "disabled" }
@@ -230,7 +230,7 @@ priv fn report_runs(project: Project, record: Record, masks: Vec<str>, json: boo
             if remote.history && delivery != "rejected" { delivery = "error" }
             continue
         }
-        let status = if manifest.items.is_empty() { "invalid" } else if summary.interrupted || !project.sprite_id.is_empty() { "pending" } else { deliver(remote, dir, mut manifest) ?? "invalid" }
+        let status = if manifest.items.is_empty() { "invalid" } else if summary.interrupted || !project.sprite_id.is_empty() { "pending" } else { deliver(remote, dir, mut manifest, 30, worker) ?? "invalid" }
         if remote.history {
             delivery = history_delivery(delivery, manifest, status)
         } else if manifest.items.is_empty() { continue }

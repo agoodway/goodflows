@@ -4,13 +4,16 @@ from datetime import datetime, timezone
 from hashlib import sha256
 import json
 from pathlib import Path
+from shutil import rmtree
 import subprocess
+import sys
 from tempfile import TemporaryDirectory
 
 
 here = Path(__file__).resolve().parent
-binary = here / 'goodflows'
+binary = Path(sys.argv[1]).resolve() if len(sys.argv) > 1 else here / 'goodflows'
 root = next(p for p in here.parents if (p / 'Cargo.toml').exists())
+rust = root / 'target/debug/goodflows'
 backup = root / '.amp/in/orb-backup'
 backup.mkdir(parents=True, exist_ok=True)
 
@@ -24,6 +27,19 @@ def run(*args, ok=True):
                             text=True, capture_output=True, timeout=15)
     assert result.returncode in ((0,) if ok else (1, 2)), result
     return json.loads(result.stdout)
+
+
+def compare_validation(*ids):
+    for flags in [[], ['--json']]:
+        args = ['change', 'validate', '--local', *ids, *flags]
+        expected, actual = [subprocess.run([exe, *args], cwd=repo, text=True,
+                                           capture_output=True, timeout=15)
+                            for exe in (rust, binary)]
+        assert expected.returncode == actual.returncode == 1, (expected, actual)
+        if flags:
+            assert json.loads(expected.stdout) == json.loads(actual.stdout), (expected, actual)
+        else:
+            assert expected.stdout == actual.stdout, (expected.stdout, actual.stdout)
 
 
 def archive(ok=False):
@@ -132,17 +148,35 @@ scenarios:
 2. Sign out in another tab after signing in.
    - Expect: Both sessions end.
 ''')
-    subprocess.run([root / 'target/debug/goodflows', 'cr', 'validate', qa], cwd=repo, check=True)
+    subprocess.run([rust, 'cr', 'validate', qa], cwd=repo, check=True)
     validation = run('validate', '--local')
     assert validation['ok'] and validation['files'][0]['warnings_total'] == 1, validation
     assert validation['schema_version'] == 2
+    broken = changes / 'broken'
+    broken.mkdir()
+    compare_validation('missing', 'broken', 'add-login')
+    (broken / 'change.md').write_text(metadata.replace('size: small', 'status: draft\nextra: x')
+                                    .replace('two_way', 'bad').replace('[auth]', '[missing, missing]')
+                                    .replace('depends_on: []', 'depends_on: [absent, other, broken]')
+                                    + 'TODO and TBD\nTODO\n')
+    (broken / 'verification.md').write_text('---\nformat: wrong\nbase: invalid\nfiles: {a: bad}\n---\n')
+    (broken / 'qa-scenarios.md').write_text(qa.read_text().replace('must', 'should'))
+    for cap in ['auth', 'other']:
+        file = broken / f'specs/{cap}/spec.md'
+        file.parent.mkdir(parents=True)
+        file.write_text('## Unknown\n### Outside\n## MODIFIED Requirements\n### Requirement: Missing\n'
+                        'Refs: bad, unknown\n### Requirement: Another\nTBD\n'
+                        + ''.join(f'#### Scenario: {n}\n' for n in range(4))
+                        + '## RENAMED Requirements\n- TO: `### Requirement: Lost`\n- FROM: bad\n')
+    compare_validation()
+    rmtree(broken)
     artifact = change / 'artifacts/screenshot.png'
     artifact.parent.mkdir()
     artifact.write_bytes(b'TODO\x00')
     qa.write_text(qa.read_text() + f'\n`artifacts/screenshot.png#sha256={sha256(artifact.read_bytes()).hexdigest()}`\n')
     assert run('validate', '--local')['ok']
     artifact.write_bytes(b'changed')
-    assert not run('validate', '--local', ok=False)['ok']
+    compare_validation()
     artifact.write_bytes(b'TODO\x00')
     for file, before, after in [(doc, 'size: small', 'status: approved'),
                                 (doc, 'depends_on: []', 'depends_on: [unknown]'),
@@ -154,7 +188,7 @@ scenarios:
                                 (qa, 'Day 31', 'Day 32'), (doc, 'Mobile', 'TODO')]:
         saved = file.read_text()
         file.write_text(saved.replace(before, after))
-        assert run('validate', '--local', 'add-login', ok=False)['files'][0]['errors']
+        compare_validation('add-login')
         file.write_text(saved)
     archive()
     event = run('verified', 'add-login', '--base', 'main')
@@ -185,9 +219,12 @@ scenarios:
     dep_delta = dep / 'specs/auth/spec.md'
     dep_delta.parent.mkdir(parents=True)
     dep_delta.write_text('## ADDED Requirements\n### Requirement: Expiry\nRefs: G1\nShort expiry.\n')
-    assert not run('validate', '--local', 'add-login', ok=False)['ok']
+    compare_validation('add-login')
     previous = delta.read_text()
     delta.write_text(previous.replace('ADDED', 'MODIFIED'))
+    doc.write_text(metadata)
+    compare_validation('add-login')
+    doc.write_text(metadata.replace('depends_on: []', 'depends_on: [required]'))
     assert run('validate', '--local', 'add-login')['ok']
     delta.write_text(previous)
     archive()

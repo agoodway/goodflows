@@ -89,29 +89,33 @@ priv fn local_problem(path: str, message: str) -> std.json.Value {
     obj.finish()
 }
 
-priv fn local_validate(top: str, ids: Vec<str>, json: bool) -> (str,u8) needs { std.sys.Fs, std.sys.Process } {
+priv fn local_messages(file: str, level: str, problems: Vec<std.json.Value>, mut out: str) {
+    for problem in problems {
+        let path = field(problem, "path")
+        let at = if path.is_empty() { "" } else { "$file/$path: " }
+        out.push("  $level: ${std.text.escape_term_hazards(at)}${std.text.escape_term_hazards(field(problem, "message"))}\n")
+    }
+}
+
+priv fn local_validate(top: str, ids: Vec<str>, json: bool) -> (str,u8) needs { std.sys.Fs } {
     let files = Vec.new<std.json.Value>()
     let failed = 0u64
     let out = ""
     for id in ids {
         let file = "goodflows/changes/$id"
-        let report = local_report { before: Map.new<str,str>() }
         let errors = Vec.new<std.json.Value>()
         let warnings = Vec.new<std.json.Value>()
         try {
-            let _ = local_check(top, id, true, false, false, mut report)?
-            out.push("ok     $file (change)\n")
+            local_diagnostics(top, id, mut errors, mut warnings)?
         } catch {
-            Invalid { message, .. } => {
-                failed += 1
-                errors.push(local_problem(report.path, message))
-                let at = if report.path.is_empty() { "" } else { "$file/${report.path}: " }
-                out.push("failed $file (change)\n  error: $at${std.text.escape_term_hazards(message)}\n")
-            }
+            Invalid { message, .. } => errors.push(local_problem("", message)),
         }
-        for warning in report.warnings {
-            warnings.push(local_problem("change.md", warning))
-            out.push("  warning: $file/change.md: $warning\n")
+        if !errors.is_empty() { failed += 1 }
+        if !json {
+            let status = if errors.is_empty() { "ok    " } else { "failed" }
+            out.push("$status $file (change)\n")
+            local_messages(file, "error", errors, mut out)
+            local_messages(file, "warning", warnings, mut out)
         }
         let row = std.json.object()
         row.push("file", .Str(file.clone()))

@@ -160,7 +160,7 @@ priv fn execute(mut project: Project, workflow: str, path: str, json: bool, summ
             }
         }
     }
-    let delivery = if project.remote.enabled { report_runs(project, record, live.masks, json) } else { "disabled" }
+    let delivery = if project.remote.enabled { report_runs(project, record, live.masks, json, worker) } else { "disabled" }
     let root = record.summaries.len() - 1
     if project.require_reporting && delivery != "acknowledged" && record.exit_code is .Some(0) {
         record.exit_code = .Some(1)
