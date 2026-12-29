@@ -21,14 +21,92 @@ priv fn result_title(row: std.json.Value) -> str {
     label(field(row, "name"), partition)
 }
 
-priv fn report(s: Summary, results: std.json.Value, comma: str) -> str {
+priv struct ReportRow { name: str, width: u64, tag: str, elapsed: str, note: str }
+
+// Results are contiguous by configured job. A partitioned job takes its worst
+// status and the longest elapsed time among the instances that started.
+priv fn report_rows(results: std.json.Value) -> str {
+    let rows = Vec.new<ReportRow>()
+    let totals = Map.new<str,u64>()
+    let name_width = 0u64
+    let tag_width = 0u64
+    let time_width = 0u64
+    let i = 0u64
+    while i < results.len() {
+        let first = results.at(i) ?? .Null
+        let name = field(first, "name")
+        let start = i
+        let counts = Map.new<str,u64>()
+        let reasons = Vec.new<str>()
+        let longest = Option.None<u64>
+        let partitioned = false
+        while i < results.len() {
+            let row = results.at(i) ?? .Null
+            if field(row, "name") != name { break }
+            let status = field(row, "status")
+            counts.insert(status.clone(), (counts.get(status) ?? 0)+1)
+            partitioned = partitioned || (row.get("partition") ?? .Null).is_object()
+            if (row.get("started") ?? .Null).as_bool() == .Some(true) && (row.get("duration_ms") ?? .Null).as_u64() is .Some(ms) {
+                longest = .Some(std.num.max(longest ?? 0, ms))
+            }
+            let reason = field(row, "error")
+            if !reason.is_empty() && !reasons.contains(reason) { reasons.push(reason) }
+            i += 1
+        }
+        let status = ""
+        let breakdown = Vec.new<str>()
+        for key in ["failed", "timed_out", "cancelled", "passed", "skipped"] {
+            let n = counts.get(key) ?? continue
+            if status.is_empty() { status = key.clone() }
+            if partitioned && key != "passed" { breakdown.push("$n/${i-start} ${key.replace("_", " ")}") }
+        }
+        totals.insert(status.clone(), (totals.get(status) ?? 0)+1)
+        let tag = match status {
+            "passed" => "PASS", "skipped" => "SKIP", "timed_out" => "TIMEOUT",
+            "cancelled" => "CANCEL", "failed" => "FAIL", _ => "?",
+        }
+        let note = ""
+        if (first.get("workflow") ?? .Null).as_str() is .Some(target) {
+            note.push("  workflow ${diagnostic_text(target)}")
+            if (first.get("child_run_id") ?? .Null).as_str() is .Some(child) { note.push(" [${short_id(child)}]") }
+        }
+        if !breakdown.is_empty() { note.push("  ${std.text.join(breakdown, ", ")}") }
+        if status == "skipped" && !reasons.is_empty() { note.push("  ${diagnostic_text(std.text.join(reasons, "; "))}") }
+        let elapsed = if longest is .Some(ms) { duration(ms) } else { "" }
+        let width = 0u64
+        for _ in std.text.chars(name) { width += 1 }
+        name_width = std.num.max(name_width, width)
+        tag_width = std.num.max(tag_width, tag.len())
+        time_width = std.num.max(time_width, elapsed.len())
+        rows.push(ReportRow { name: diagnostic_text(name), width, tag, elapsed, note })
+    }
+    let out = ""
+    for row in rows {
+        let line = "  ${row.tag}${std.text.repeat(" ", tag_width-row.tag.len()+2)}${row.name}"
+        line.push(std.text.repeat(" ", name_width-row.width))
+        if time_width > 0 { line.push("${std.text.repeat(" ", time_width-row.elapsed.len()+2)}${row.elapsed}") }
+        line.push(row.note)
+        out.push("${line.trim_end()}\n")
+    }
+    let counts = Vec.new<str>()
+    for key in ["passed", "failed", "timed_out", "skipped", "cancelled"] {
+        if totals.get_view(key) is .Some(n) { counts.push("$n ${key.replace("_", " ")}") }
+    }
+    if counts.is_empty() { return "no jobs\n" }
+    out.push("${std.text.join(counts, ", ")}\n")
+    out
+}
+
+priv fn report_lines(mut out: str, text: str) {
+    for line in text.lines() { out.push("    ${diagnostic_text(line)}\n") }
+}
+
+priv fn report(s: Summary, results: std.json.Value, comma: str, enforcement: Option<std.json.Value>) -> str {
     let outcome = (s.event.get("outcome") ?? std.json.Value.Null).as_str() ?? ""
-    let width: u64 = 0
     let failed = outcome == "failed"
     let cancelled = s.interrupted || outcome == "cancelled"
     for i in 0..results.len() {
         let row = results.at(i) ?? std.json.Value.Null
-        width = std.num.max(width, result_title(row).len())
         let status = field(row, "status")
         failed = failed || status == "failed" || status == "timed_out"
         cancelled = cancelled || status == "cancelled"
@@ -37,9 +115,9 @@ priv fn report(s: Summary, results: std.json.Value, comma: str) -> str {
     let out = "\n${std.text.escape_term_hazards(s.workflow)}"
     if s.invocation is .Some(call) { out.push(" [${short_id(call.id)}]") }
     out.push("  $label")
-    if (s.event.get("exit_code") ?? std.json.Value.Null).as_u64() is .Some(code) {
-        if label == "PASSED" && code != 0 { out.push("  EXIT $code") }
-    }
+    let code = (s.event.get("exit_code") ?? .Null).as_u64() ?? 0
+    let differing = outcome == "passed" && !s.interrupted && code > 0 && code < 128
+    if differing { out.push("  EXIT $code") }
     if (s.event.get("duration_ms") ?? std.json.Value.Null).as_u64() is .Some(ms) { out.push("  in ${duration(ms)}") }
     out.push("\n")
     if s.invocation is .Some(call) {
@@ -47,89 +125,115 @@ priv fn report(s: Summary, results: std.json.Value, comma: str) -> str {
             out.push("called by ${std.text.escape_term_hazards(pair[1])} in run ${std.text.escape_term_hazards(pair[0])}\n")
         }
     }
+    out.push(report_rows(results))
     let details = ""
     for i in 0..results.len() {
         let row = results.at(i) ?? std.json.Value.Null
-        let title = result_title(row)
         let status = field(row, "status")
-        let tag = match status {
-            "passed" => "PASS", "skipped" => "SKIP", "timed_out" => "TIMEOUT",
-            "cancelled" => "CANCEL", "failed" => "FAIL", _ => "?",
-        }
-        out.push("  $tag  $title")
-        if (row.get("duration_ms") ?? std.json.Value.Null).as_u64() is .Some(ms) {
-            out.push(std.text.repeat(" ", width - title.len() + 2))
-            out.push(duration(ms))
-        }
+        if status != "failed" && status != "timed_out" { continue }
+        let title = result_title(row)
         let workflow = std.text.escape_term_hazards(field(row, "workflow"))
         let child = field(row, "child_run_id")
-        if !workflow.is_empty() { out.push("  workflow $workflow") }
-        if !child.is_empty() { out.push(" [${short_id(child)}]") }
-        out.push("\n")
-        if status != "failed" && status != "timed_out" { continue }
-        if details.is_empty() { details.push("\nFailures\n") }
-        details.push("--- $title  ${std.text.upper(status)}")
-        if (row.get("exit_code") ?? std.json.Value.Null).as_i64() is .Some(code) { details.push("  exit $code") }
+        if details.is_empty() { details.push("\nFailures\n") } else { details.push("\n") }
+        details.push("--- $title  ${if status == "failed" { "FAILED" } else { "TIMED OUT" }}")
+        if (row.get("exit_code") ?? std.json.Value.Null).as_i64() is .Some(exit) { details.push("  exit $exit") }
         details.push("\n")
+        let steps = row.get("steps") ?? .Null
+        for j in 0..steps.len() {
+            let step = steps.at(j) ?? .Null
+            let state = field(step, "status")
+            if state == "failed" || state == "timed_out" { details.push("  step: ${diagnostic_text(field(step, "id"))}\n"); break }
+        }
         if !workflow.is_empty() { details.push("  workflow: $workflow\n") }
         if !child.is_empty() { details.push("  child run: ${std.text.escape_term_hazards(child)}\n") }
         for key in ["command", "error"] {
-            let value = field(row, key)
-            if !value.is_empty() { details.push("  $key: ${std.text.escape_term_hazards(value)}\n") }
+            if (row.get(key) ?? .Null).as_str() is .Some(value) { details.push("  $key: ${diagnostic_text(value)}\n") }
+        }
+        let long = for key in ["stdout_truncated", "stderr_truncated", "output_truncated"] {
+            if (row.get(key) ?? .Null).as_bool() == .Some(true) { break true }
+        } else { false }
+        let combined = long && (row.get("output_head") ?? .Null).as_str().is_some()
+        if combined {
+            let head = field(row, "output_head")
+            let tail = field(row, "output_tail")
+            details.push("  stdout and stderr:\n")
+            if (row.get("output_truncated") ?? .Null).as_bool() == .Some(true) {
+                report_lines(mut details, head)
+                let omitted = if (row.get("output_omitted_bytes") ?? .Null).as_u64() is .Some(n) { "$n bytes" } else { "output" }
+                details.push("    … $omitted omitted …\n")
+                report_lines(mut details, if tail.starts_with("\n") { tail[1..].clone() } else { tail.clone() })
+            } else { report_lines(mut details, "$head$tail") }
         }
         for stream in ["stdout", "stderr"] {
             let path = field(row, "${stream}_log")
-            if !path.is_empty() { details.push("  $stream log: ${std.text.escape_term_hazards(path)}\n") }
+            if !path.is_empty() { details.push("  $stream log: ${diagnostic_text(path)}\n") }
+        }
+        if combined { continue }
+        for stream in ["stdout", "stderr"] {
             let tail = field(row, "${stream}_tail")
             if tail.is_empty() { continue }
-            details.push("  $stream:\n")
-            for line in tail.lines() { details.push("    ${std.text.escape_term_hazards(line)}\n") }
+            let omitted = if (row.get("${stream}_truncated") ?? .Null).as_bool() == .Some(true) { " (earlier output omitted)" } else { "" }
+            details.push("  $stream$omitted:\n")
+            report_lines(mut details, tail)
         }
     }
-    let totals = Vec.new<str>()
-    for key in ["passed", "failed", "timed_out", "cancelled", "skipped"] {
-        let n = (s.event.get(key) ?? std.json.Value.Null).as_u64() ?? 0
-        if n > 0 { totals.push("$n $key") }
-    }
-    if !totals.is_empty() { out.push(std.text.join(totals, ", ")); out.push("\n") }
-    if (s.event.get("log_dir") ?? .Null).as_str() is .Some(dir) { out.push("Logs: ${std.text.escape_term_hazards(dir)}\n") }
-    if (s.event.get("history_file") ?? .Null).as_str() is .Some(path) { out.push("History: ${std.text.escape_term_hazards(path)}\n") }
-    out.push(details)
     if s.event.get_view("requirements") is .Some(req) {
         if (req.get("enforced") ?? .Null).as_bool() == .Some(false) {
             let required = req.get("required") ?? .Null
             let names = Vec.new<str>()
             for i in 0..required.len() { names.push((required.at(i) ?? .Null).as_str() ?? "") }
             out.push("requirements not enforced (--no-require-passed): ${std.text.escape_term_hazards(std.text.join(names, ", "))}\n")
-        }
-        let unmet = req.get("unmet") ?? .Null
-        let reasons = Vec.new<str>()
-        for i in 0..unmet.len() {
-            let row = unmet.at(i) ?? .Null
-            let name = std.text.escape_term_hazards(field(row, "job"))
-            let part = row.get("partition") ?? .Null
-            if (part.get("index") ?? .Null).as_u64() is .Some(index) && (part.get("count") ?? .Null).as_u64() is .Some(count) { name.push(" $index/$count") }
-            let reason = std.text.escape_term_hazards(field(row, "reason"))
-            reasons.push("$name ($reason)")
-        }
-        if !reasons.is_empty() { out.push("Required not met: ${std.text.join(reasons, ", ")}\n") }
-        let scope = field(s.event.get("execution") ?? .Null, "scope")
-        if scope == "retry" || scope == "selected" {
-            out.push("scope: $scope")
-            let excluded = req.get("out_of_scope") ?? .Null
-            if excluded.len() > 0 {
-                let names = Vec.new<str>()
-                for i in 0..excluded.len() { names.push(field(excluded.at(i) ?? .Null, "job")) }
-                let noun = if names.len() == 1 { "job" } else { "jobs" }
-                out.push("  partial: ${names.len()} required $noun not selected (${std.text.escape_term_hazards(std.text.join(names, ", "))})")
+        } else {
+            let unmet = req.get("unmet") ?? .Null
+            let reasons = Vec.new<str>()
+            for i in 0..unmet.len() {
+                let row = unmet.at(i) ?? .Null
+                let name = std.text.escape_term_hazards(field(row, "job"))
+                let part = row.get("partition") ?? .Null
+                if (part.get("index") ?? .Null).as_u64() is .Some(index) && (part.get("count") ?? .Null).as_u64() is .Some(count) { name.push(" $index/$count") }
+                let reason = std.text.escape_term_hazards(field(row, "reason"))
+                reasons.push("$name ($reason)")
             }
-            out.push("\n")
+            if !reasons.is_empty() { out.push("Required not met: ${std.text.join(reasons, ", ")}\n") }
+            let scope = field(s.event.get("execution") ?? .Null, "scope")
+            if scope == "retry" || scope == "selected" {
+                out.push("scope: $scope")
+                let excluded = req.get("out_of_scope") ?? .Null
+                if excluded.len() > 0 {
+                    let names = Vec.new<str>()
+                    for i in 0..excluded.len() { names.push(field(excluded.at(i) ?? .Null, "job")) }
+                    let noun = if names.len() == 1 { "job" } else { "jobs" }
+                    out.push("  partial: ${names.len()} required $noun not selected (${std.text.escape_term_hazards(std.text.join(names, ", "))})")
+                }
+                out.push("\n")
+            }
         }
     }
+    let delivery = (s.event.get("delivery") ?? .Null).as_str() ?? "disabled"
+    if delivery != "disabled" { out.push("delivery: ${diagnostic_text(delivery)}\n") }
+    if differing {
+        let flags = enforcement ?? .Null
+        let complete = ((s.event.get("requirements") ?? .Null).get("complete") ?? .Null).as_bool()
+        let reasons = Vec.new<str>()
+        if delivery != "acknowledged" && ((flags.get("require_reporting") ?? .Null).as_bool() ?? (delivery != "disabled")) {
+            reasons.push("--require-reporting: the server did not acknowledge every run record (delivery: ${diagnostic_text(delivery)})")
+        }
+        if complete != .Some(true) && ((flags.get("require_complete") ?? .Null).as_bool() ?? (complete == .Some(false))) {
+            reasons.push("--require-complete: the execution is incomplete")
+        }
+        if reasons.is_empty() { reasons.push("the run did not succeed") }
+        out.push("exit $code: the jobs passed, but ${std.text.join(reasons, "; ")}\n")
+    }
+    out.push(details)
+    let logs = (s.event.get("log_dir") ?? .Null).as_str()
+    let history = (s.event.get("history_file") ?? .Null).as_str()
+    if logs.is_some() || history.is_some() || s.event.contains("rerun_command") { out.push("\n") }
+    if logs is .Some(dir) { out.push("Logs: ${diagnostic_text(dir)}\n") }
+    if history is .Some(path) { out.push("History: ${diagnostic_text(path)}\n") }
     if (s.event.get("rerun_command") ?? .Null).as_str() is .Some(cmd) {
-        if comma.is_empty() { out.push("\nRerun failed: ${std.text.escape_term_hazards(cmd)}\n") }
+        if comma.is_empty() { out.push("Rerun failed: ${std.text.escape_term_hazards(cmd)}\n") }
         else {
-            out.push("\nSelective rerun unavailable: job ${std.text.escape_term_hazards(quote(comma))} contains a comma, which --jobs cannot select.\n")
+            out.push("Selective rerun unavailable: job ${std.text.escape_term_hazards(quote(comma))} contains a comma, which --jobs cannot select.\n")
             out.push("Rerun workflow: ${std.text.escape_term_hazards(cmd)}\n")
         }
         if (s.event.get("rerun_workflow_command") ?? .Null).as_str() is .Some(full) { out.push("Rerun workflow: ${std.text.escape_term_hazards(full)}\n") }

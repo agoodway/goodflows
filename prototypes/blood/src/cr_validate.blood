@@ -89,9 +89,7 @@ priv fn summary_problems(fields: std.json.Value, text: str, path: str, mut error
         }
         if !valid { errors.push("capabilities must list capability names such as change-requests or area/name (a-z, 0-9 and -)") }
     }
-    if (try fields.get("links")) is .Ok(links) {
-        try { local_links(links)? } catch { Invalid { message, .. } => errors.push(message.clone()) }
-    }
+    try { local_links(fields)? } catch { Invalid { message, .. } => errors.push(message.clone()) }
     let (_, _, start) = front_range(text)?
     if text[start..].trim().is_empty() { errors.push("the body is empty; write the line naming goodflows change show <id> --version <version>") }
     let parent = std.sys.Fs.resolve(std.path.parent(path) ?? ".") ?? ""

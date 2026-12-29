@@ -72,6 +72,14 @@ priv fn activate(mut scopes: Vec<Scope>, plan: Plan, workflow: str, caller: Opti
         begin.insert("parallelism", std.json.Value.from_u64(plan.limit))
         begin.insert("fail_fast", .Bool(plan.fail_fast))
         live.queue.push_str("${std.json.encode(begin)}\n")
+    } else {
+        if live.profile is .Some(profile) { live.queue.push_str("Environment: ${diagnostic_text(profile)}\n") }
+        live.queue.push_str("goodflows  parallelism=${plan.limit}  fail_fast=${plan.fail_fast}  jobs=${plan.jobs.len()}\nworkflow: ${diagnostic_text(workflow)}")
+        if live.invocation is .Some(call) {
+            live.queue.push_str(" [${short_id(call.id)}]")
+            if call.parent is .Some(pair) { live.queue.push_str("  called by ${diagnostic_text(pair[1])} in run ${short_id(pair[0])}") }
+        }
+        live.queue.push_str("\nworkdir: ${diagnostic_text(plan.dir)}\n")
     }
 }
 

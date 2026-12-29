@@ -152,6 +152,39 @@ scenarios:
     validation = run('validate', '--local')
     assert validation['ok'] and validation['files'][0]['warnings_total'] == 1, validation
     assert validation['schema_version'] == 2
+    links = json.loads((root / 'tests/fixtures/workflow-runs/links.json').read_text())
+    for value in [json.dumps(links['record']['links']),
+                  '{tickets: [GOO-1, "291", "0", "+7", "' + 'G' * 64 + '"], threads: ["https://[::1]:8443/a,b"]}']:
+        doc.write_text(metadata.replace('size:', f'links: {value}\nsize:'))
+        assert run('validate', '--local')['ok']
+    for value in [json.dumps(case['links']) for case in links['invalid']] + [
+            '', '[GOO-1]', '{tickets: null}', '{tickets: []}', '{threads: 7}',
+            '{tickets: [GOO-1, 291], threads: [7]}', '{tickets: [0x1F]}', '{tickets: [True]}',
+            '{tickets: [~]}', '{tickets: [-01]}', '{tickets: ["+00"]}', '{tickets: [1.5]}',
+            '{tickets: ["' + 'G' * 65 + '"]}', '{threads: ["https://h.example/' + 'a' * 2048 + '"]}',
+            '{threads: ["https://u:s3cret@h.example/x"]}', '{threads: ["https://h/x?t=s3cret"]}',
+            '{threads: ["https://h/s3cret", "https://h/s3cret"]}', '{s3cret: [1]}',
+            '{threads: ["https://AmpCode.com:443/threads/T-x"]}']:
+        doc.write_text(metadata.replace('size:', f'links: {value}\nsize:'))
+        compare_validation('add-login')
+    for value, problem in [
+            ('{s3cret: [1], s3cret: [2]}', 'links repeats a key'),
+            ('{threads: [{s3cret: 1, s3cret: 2}]}', 'links.threads[0] repeats a key'),
+            ('{tickets: [GOO-1, -99999999999999999999999]}', 'links.tickets[1] holds a number too large'),
+            ('{tickets: [{99999999999999999999999: k}]}', 'links.tickets[0] holds a number too large'),
+            ('{tickets: [[99999999999999999999999]]}', 'links.tickets[0] cannot be read')]:
+        doc.write_text(metadata.replace('size:', f'links: {value}\nsize:'))
+        report = json.dumps(run('validate', '--local', 'add-login', ok=False))
+        assert problem in report and 's3cret' not in report and '99999' not in report, report
+    doc.write_text(metadata)
+    summary = repo / 'summary.md'
+    summary.write_text('---\nformat: goodflows-change-summary/1\nid: add-login\ntitle: Add login\n'
+                       'project: acme\nversion: 3\narchived_at: 2026-11-19T14:30:00Z\ncapabilities: [auth]\n'
+                       'links: {threads: ["https://AmpCode.com:443/threads/T-x"]}\n---\nRead it.\n')
+    expected, actual = [subprocess.run([exe, 'cr', 'validate', summary, '--json'], cwd=repo,
+                                      text=True, capture_output=True, timeout=15) for exe in (rust, binary)]
+    assert expected.returncode == actual.returncode == 1 and json.loads(expected.stdout) == json.loads(actual.stdout), (expected, actual)
+    summary.unlink()
     broken = changes / 'broken'
     broken.mkdir()
     compare_validation('missing', 'broken', 'add-login')
@@ -196,6 +229,9 @@ scenarios:
     assert event['files'] == {'gone': None, code.name: sha256(code.read_bytes()).hexdigest()}
     assert event['deltas'] == {'auth': sha256(delta.read_bytes()).hexdigest()}
     saved = stamp.read_text()
+    doc.write_text(metadata.replace('size:', 'links: {tickets: ["-01"]}\nsize:'))
+    archive()
+    doc.write_text(metadata)
     stamp.write_text(saved.replace('open: []', 'open: [unresolved]') + 'Preserve me.\n')
     assert run('verified', 'add-login', '--base=main')['open'] == ['unresolved']
     assert stamp.read_text().endswith('Preserve me.\n')

@@ -47,6 +47,68 @@ command='printf "abc\377end"'
     first = run()
     suite = run('suite')
     directory = Path(first['log_dir'])
+    config.write_text(r'''
+[settings]
+fail_fast=false
+[settings.secrets]
+TOKEN='op://test/demo/token'
+[[jobs]]
+name='steps'
+secrets=['TOKEN']
+condition={shell='printf before >&2'}
+[[jobs.steps]]
+id='first'
+command='printf fake-test-; sleep 0.05; printf secret'
+[[jobs.steps]]
+id='last'
+command='printf after >&2; exit 1'
+[[jobs]]
+name='gap'
+secrets=['TOKEN']
+command='printf "%04095dét%s%0100000dé%04095d" 0 "$TOKEN" 0 0; exit 1'
+[[jobs]]
+name='contiguous'
+command='printf "%04095dé-end" 0; exit 1'
+[[jobs]]
+name='lossy'
+command='head -c 4106 /dev/zero | tr "\000" "\377"; exit 1'
+[[jobs]]
+name='timeout'
+timeout_secs=1
+command='printf waiting; sleep 5'
+[[jobs]]
+name='skip'
+condition={shell='printf hidden; exit 1'}
+command='true'
+''')
+    events = list(map(json.loads, cli('run', code=1).splitlines()))
+    summary = next(row for row in events if row['type'] == 'summary')
+    jobs = {r['name']: r for r in summary['results']}
+    fields = {'stdout_tail', 'stderr_tail', 'stdout_truncated', 'stderr_truncated',
+              'output_head', 'output_tail', 'output_truncated', 'output_omitted_bytes'}
+    for row in [*first['results'], jobs['skip'], *jobs['steps']['steps']]:
+        assert fields.isdisjoint(row)
+    for event in events:
+        if event['type'] == 'job_finished':
+            result = event['result']
+            job = jobs[result['name']]
+            assert {k: result[k] for k in fields & result.keys()} == {k: job[k] for k in fields & job.keys()}
+    steps = jobs['steps']
+    assert steps['stdout_tail'] == '[redacted]' and steps['stderr_tail'] == 'beforeafter'
+    assert steps['output_head'] == 'before[redacted]after' and steps['output_tail'] == ''
+    assert steps['output_omitted_bytes'] == 0 and steps['output_truncated'] is False
+    assert steps['stdout_truncated'] is False and steps['stderr_truncated'] is False
+    gap = jobs['gap']
+    assert gap['output_head'] == gap['output_tail'] == gap['stdout_tail'] == '0' * 4095
+    assert gap['stdout_truncated'] and gap['output_truncated'] and not gap['stderr_truncated']
+    assert gap['stderr_tail'] == '' and gap['output_omitted_bytes'] == 100013
+    whole = jobs['contiguous']
+    assert whole['output_head'] == '0' * 4095 and whole['output_tail'] == 'é-end'
+    assert whole['stdout_truncated'] and not whole['output_truncated']
+    lossy = jobs['lossy']
+    assert lossy['output_head'] == lossy['output_tail'] == lossy['stdout_tail'] == '�' * 1365
+    assert lossy['output_omitted_bytes'] == 3 * (4106 - 2 * 1365)
+    assert jobs['timeout']['status'] == 'timed_out' and jobs['timeout']['output_head'] == 'waiting'
     config.unlink()  # No dependency on current configuration, last run, or secret provider.
     op.unlink()
 

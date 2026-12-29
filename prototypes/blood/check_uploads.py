@@ -218,6 +218,22 @@ drift: [true]
     actual = cli(blood, 'validate', *paths, ok=False)[0]
     assert actual == expected, (actual, expected)
     assert cli(blood, 'validate', 'warnings.md') == cli(rust, 'validate', 'warnings.md')
+    scenarios = root / 'qa-scenarios.md'
+    for metadata in ['&a [one, two]\ncopy: *a', '1.5', '!custom value',
+                     '{1: a, "1": b}', 'bad: mapping']:
+        scenarios.write_bytes(text.replace('regressions: []', f'meta: {metadata}').encode())
+        expected = cli(rust, 'validate', scenarios.name, ok=False)
+        actual = cli(blood, 'validate', scenarios.name, ok=False)
+        assert actual == expected, (actual, expected)
+    for metadata in ['[unfinished', '*missing', '{x: 1, x: 2}',
+                     '{threads: [{"sig=private": 1, "sig=private": 2}]}']:
+        scenarios.write_bytes(text.replace('regressions: []', f'links: {metadata}').encode())
+        for binary in (rust, blood):
+            result = cli(binary, 'validate', scenarios.name, ok=False)[0]
+            assert any('YAML' in e for e in result['files'][0]['errors']), result
+    scenarios.write_bytes(text.replace('regressions: []', 'note: |\n  *text & more\nextra: "&quoted"').encode())
+    assert cli(blood, 'validate', scenarios.name) == cli(rust, 'validate', scenarios.name)
+    scenarios.write_text(validation_files[scenarios.name])
     for binary in (rust, blood):
         proc = subprocess.run([binary, 'cr', 'validate', *paths], cwd=root, env=env,
                               capture_output=True, text=True, timeout=15)

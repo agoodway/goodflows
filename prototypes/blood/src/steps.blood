@@ -42,8 +42,14 @@ priv struct JobResult {
     duration_ms: u64 = 0,
     exit_code: Option<u8> = .None,
     error: Option<str> = .None,
-    stdout_tail: str = "",
-    stderr_tail: str = "",
+    @std.Json(omit_empty) stdout_tail: Option<str> = .None,
+    @std.Json(omit_empty) stderr_tail: Option<str> = .None,
+    @std.Json(omit_empty) stdout_truncated: Option<bool> = .None,
+    @std.Json(omit_empty) stderr_truncated: Option<bool> = .None,
+    @std.Json(omit_empty) output_head: Option<str> = .None,
+    @std.Json(omit_empty) output_tail: Option<str> = .None,
+    @std.Json(omit_empty) output_truncated: Option<bool> = .None,
+    @std.Json(omit_empty) output_omitted_bytes: Option<u64> = .None,
 }
 
 // Unit zero is the job condition and (for a single-command job) its command.
@@ -63,6 +69,7 @@ priv struct Instance {
     needs_outputs: Map<str, std.json.Value>,
     stdout: Channel,
     stderr: Channel,
+    capture: Capture = Capture {},
     done: bool = false,
 }
 
@@ -99,10 +106,22 @@ pub fn Instance.finish(mut state: Instance, job: Job, mut live: Live) needs { st
         state.result.steps.push(move step)
     }
     if state.start != 0 { state.result.duration_ms = (std.sys.Clock.now() - state.start) / 1000000 }
-    if state.result.status != "passed" && state.result.status != "skipped" {
-        state.result.stdout_tail = std.text.from_utf8_lossy(state.stdout.bytes.view_of())
-        state.result.stderr_tail = std.text.from_utf8_lossy(state.stderr.bytes.view_of())
+    if job.target.is_none() && (state.result.status == "failed" || state.result.status == "timed_out") {
+        let (stdout, out_cut) = Tail.snapshot(state.stdout.tail)
+        let (stderr, err_cut) = Tail.snapshot(state.stderr.tail)
+        let (head, tail, omitted) = Capture.excerpt(state.capture)
+        state.result.stdout_tail = .Some(stdout)
+        state.result.stderr_tail = .Some(stderr)
+        state.result.stdout_truncated = .Some(out_cut)
+        state.result.stderr_truncated = .Some(err_cut)
+        state.result.output_head = .Some(head)
+        state.result.output_tail = .Some(tail)
+        state.result.output_truncated = .Some(omitted > 0)
+        state.result.output_omitted_bytes = .Some(omitted)
     }
+    state.stdout = Channel { bytes: std.bytes.Bytes.new() }
+    state.stderr = Channel { bytes: std.bytes.Bytes.new() }
+    state.capture = Capture {}
     state.done = true
     Live.event(mut live, "job_finished", job, "", as_value(state.result))
 }
@@ -130,7 +149,6 @@ priv fn next_script(mut state: Instance, job: Job, mut live: Live, env: Map<str,
         }
         state.result.outputs = mask_outputs(mapped.finish(), live.masks)?
         state.result.status = "passed"
-        state.result.exit_code = .Some(0)
         return .None
     }
     let part = job.units[state.position]

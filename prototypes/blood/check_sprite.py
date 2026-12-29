@@ -5,6 +5,7 @@ import hashlib
 import json
 import os
 from pathlib import Path
+import shlex
 import shutil
 import signal
 import socketserver
@@ -209,8 +210,12 @@ command = 'exit 17'
         layer.unlink()
         assert any(e.get('phase') == 'resume' for e in again)
         assert sum(e['type'] == 'run_started' for e in again) == 1 and again[-1]['success']
-        failed = run('run', 'broken', '--sprite', identity, code=1)
+        failed = run('run', 'broken', '--sprite', identity, '-c', 'goodflows.toml', '--require-passed=fail',
+                     '--require-complete', '--base-only', code=1)
         assert failed[-1]['type'] == 'summary' and not failed[-1]['success']
+        prefix = ['goodflows', 'run', 'broken', '--config=goodflows.toml', f'--sprite={identity}']
+        assert shlex.split(failed[-1]['rerun_command']) == prefix + ['--jobs=fail', '--require-passed=fail', '--base-only']
+        assert shlex.split(failed[-1]['rerun_workflow_command']) == prefix + ['--require-passed=fail', '--require-complete', '--base-only']
         assert any(e['type'] == 'sprite_collected' and e['complete'] for e in failed)
         cached = text + '''
 [reporting]

@@ -42,15 +42,22 @@ priv fn job_logs(dir: str, number: u64, mut result: JobResult) needs { std.sys.F
 
 priv fn drain(mut task: Running, mut state: Instance, job: Job, mut live: Live, eof: bool) -> bool needs { std.sys.Fs, std.os.Libc } {
     let busy = false
-    for _ in 0..8 {
+    let step = job.units[state.position].id
+    // The normal fairness budget can leave bytes in a full pipe after exit.
+    // Allow 1 MiB at 4 KiB per read, still bounded if a detached writer survives.
+    let reads: u64 = if eof { 256 } else { 8 }
+    for _ in 0..reads {
         let a = task.child.read_stdout_within(mut state.stdout.bytes, 0) ?? 0
+        if a > 0 { Channel.publish(mut state.stdout, mut state.capture, mut live, job, step, "stdout", false, state.result.stdout_log) }
         let b = task.child.read_stderr_within(mut state.stderr.bytes, 0) ?? 0
+        if b > 0 { Channel.publish(mut state.stderr, mut state.capture, mut live, job, step, "stderr", false, state.result.stderr_log) }
         if a == 0 && b == 0 { break }
         busy = true
     }
-    let step = job.units[state.position].id
-    Channel.publish(mut state.stdout, mut live, job, step, "stdout", eof, state.result.stdout_log)
-    Channel.publish(mut state.stderr, mut live, job, step, "stderr", eof, state.result.stderr_log)
+    if eof {
+        Channel.publish(mut state.stdout, mut state.capture, mut live, job, step, "stdout", true, state.result.stdout_log)
+        Channel.publish(mut state.stderr, mut state.capture, mut live, job, step, "stderr", true, state.result.stderr_log)
+    }
     busy
 }
 
@@ -58,11 +65,11 @@ priv fn poll_job(mut task: Running, mut state: Instance, job: Job, mut live: Liv
     let elapsed = std.sys.Clock.now() - state.start
     let timeout = job.timeout > 0 && elapsed / 1000000000 >= job.timeout
     let done = command_done(mut task) || cancelled || timeout
-    let busy = drain(mut task, mut state, job, mut live, done)
-    if !done { return busy }
+    if !done { return drain(mut task, mut state, job, mut live, false) }
     let kind = if state.checking { "condition" } else { "command" }
     let cost = CommandCost { kind, wall_ms: (std.sys.Clock.now() - state.launched) / 1000000 }
     let status = reap_command(mut task, mut cost)
+    let _ = drain(mut task, mut state, job, mut live, true)
     if task.peak > 0 { cost.peak_rss_bytes = .Some(task.peak) }
     if state.position > 0 { cost.step = .Some(job.units[state.position].id.clone()) }
     state.result.commands.push(move cost)

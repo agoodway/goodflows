@@ -109,12 +109,34 @@ with TemporaryDirectory(dir=backup) as tmp, HTTPServer(('127.0.0.1', 0), Receive
         (app / f'{name}.md').unlink()
     (app / 'a.md').write_text('---\npaths: [app/**]\nmetadata: {weight: 1.5}\n---\n')
     assert 'only integer numbers are supported' in cli('features', 'sync', *dirs, code=1, human=True)
+    for metadata, problem in [
+        ('[unfinished', 'not valid YAML'),
+        ('*missing', 'unknown anchor'),
+        ('{x: 1, "x": 2}', 'duplicate'),
+        ('{true: 1, "true": 2}', 'duplicate key'),
+        ('&loop [*loop]', 'expansion limit'),
+        ('&item x\nagain: [' + '*item,' * 10001 + ']', 'expansion limit'),
+        ('!custom value', 'YAML tags are not supported'),
+        ('{threads: [{"sig=private": 1, "sig=private": 2}]}', 'duplicate'),
+    ]:
+        (app / 'a.md').write_text(f'---\npaths: [app/**]\nlinks: {metadata}\n---\n')
+        refused = cli('features', 'sync', *dirs, code=1, human=True)
+        assert problem in refused and 'sig=private' not in refused, refused
+    (app / 'a.md').write_text('---\nid: 007\npaths: [app/**]\n---\n')
+    assert cli('features', 'validate', *dirs)['features'] == ['login', '007']
     (app / 'a.md').write_text('# No paths\n')
     assert 'nothing to sync' in cli('features', 'validate', '--dir', str(app), code=1)['errors'][0]
     (app / 'dangling.md').symlink_to('missing')
     assert 'fix or remove the file' in cli('features', 'sync', *dirs, code=1, human=True)
     (app / 'dangling.md').unlink()
-    (app / 'a.md').write_text('---\nid: app\ntitle: "  App  "\npaths: [app/**]\n---\n# Ignored\n')
+    (app / 'a.md').write_text('''---
+metadata: {1: &name app, false: &label "  App  ", globs: &paths [app/**]}
+id: *name
+title: *label
+paths: *paths
+---
+# Ignored
+''')
     plan = [(201, dict(data=dict(version=4)))]
     event = cli('features', 'sync', *dirs, plan=plan)
     assert event == dict(type='feature_index', schema_version=1, version=4, features=['login', 'app'],

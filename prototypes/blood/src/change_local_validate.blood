@@ -9,38 +9,54 @@ priv fn local_identifier(s: str) -> bool {
     true
 }
 
-// Support simple normalized HTTPS links. Never echo a rejected ticket or URL.
-priv fn local_links(links: std.json.Value) fails { Invalid } {
-    let bad = Invalid { message: "links must contain only tickets or threads" }
-    local_keys(links, "", "tickets threads") ?? fail bad
-    if links.len() == 0 { fail bad }
-    for key in ["tickets", "threads"] {
-        if (try links.get(key)).is_err() { continue }
-        let list = local_strings(links, key)?
-        if list.is_empty() || list.len() > 32 { fail bad }
+// YAML ticket hints precede the run contract's first violation. The only
+// input safe to print is the normalized form of a valid thread URL.
+priv fn local_links(fields: std.json.Value) fails { Invalid } {
+    let .Some(links) = fields.get_view("links") else { return }
+    if links.is_null() { fail Invalid { message: "links has no value; list tickets or threads under it, or delete the line" } }
+    if !(links is .Object { .. }) || links.len() == 0 { fail Invalid { message: "links must be a mapping with tickets, threads or both" } }
+    if links.get_view("tickets") is .Some(tickets) && tickets.is_array() {
+        for i in 0..tickets.len() {
+            let ticket = tickets.at(i) ?? .Null
+            let at = "links.tickets[$i]"
+            if ticket.is_number() { fail Invalid { message: "$at is a number in YAML, but tickets are strings; quote it, such as \"291\". A ticket of only digits with a leading zero, such as 007, is refused quoted or not" } }
+            if ticket.is_bool() { fail Invalid { message: "$at is true or false in YAML, but tickets are strings; quote it, such as \"True\"" } }
+            if ticket.is_null() { fail Invalid { message: "$at is null in YAML, but tickets are strings; quote it, such as \"~\", or delete the entry if it is empty" } }
+            let text = ticket.as_str() ?? continue
+            let start = if text.starts_with("+") || text.starts_with("-") { 1u64 } else { 0u64 }
+            let digits = text[start..]
+            if digits.len() > 1 && digits.starts_with("0") && ci_digits(digits) {
+                fail Invalid { message: "$at is only digits with a leading zero, which goodflows_web reads as a number, and quoting does not help; write the ticket with its prefix, such as GOO-007, or leave it out" }
+            }
+        }
+    }
+    local_keys(links, "", "tickets threads") ?? fail Invalid { message: "links may hold only the keys tickets and threads; delete any other key" }
+    for key in ["threads", "tickets"] {
+        let .Some(list) = links.get_view(key) else { continue }
+        if list.is_null() { fail Invalid { message: "links.$key has no value; list at least one entry, or delete the line" } }
+    }
+    for key in ["threads", "tickets"] {
+        let .Some(list) = links.get_view(key) else { continue }
+        if !list.is_array() { fail Invalid { message: "links.$key must be a list" } }
+        if list.len() == 0 { fail Invalid { message: "links.$key is empty; list at least one entry, or delete the line" } }
+        if list.len() > 32 { fail Invalid { message: "links.$key lists more than 32 entries; keep at most 32 and delete the rest" } }
         let seen = Vec.new<str>()
         for i in 0..list.len() {
-            let s = list[i]
-            let problem = Invalid { message: "invalid, duplicate or unsupported links.$key[$i]" }
-            let digits = true
-            for j in 0..s.len() {
-                let b = s.byte(j)
-                if b < 33 || b > 126 || b == ',' { fail problem }
-                if !std.text.is_ascii_digit(b) { digits = false }
-            }
+            let s = (list.at(i) ?? .Null).as_str() ?? ""
+            let at = "links.$key[$i]"
             if key == "tickets" {
-                if s.len() > 64 || (digits && s.len() > 1 && s.starts_with("0")) { fail problem }
+                if !valid_ticket(s) { fail Invalid { message: "$at must be 1 to 64 bytes of printable ASCII with no spaces or commas, such as GOO-291" } }
+                let lower = std.text.ascii_lower_str(s)
+                if seen.contains(lower) { fail Invalid { message: "$at repeats an earlier ticket, ignoring case; delete it" } }
+                seen.push(lower)
             } else {
-                if !s.starts_with("https://") || s.len() > 2048 { fail problem }
-                let pair = std.text.split_once(s[8..], "/") ?? fail problem
-                let host = pair.before
-                if host.is_empty() || std.text.ascii_lower_str(host) != host || std.text.is_ascii_digit(host.byte(host.len()-1)) { fail problem }
-                for label in std.text.split(host, ".") { if !cr_change_id(label) { fail problem } }
-                for part in std.text.split(pair.after, "/") { if !part.is_empty() && !local_identifier(part) { fail problem } }
+                if s.len() > 2048 { fail Invalid { message: "$at is longer than 2048 bytes; link a shorter URL or leave it out" } }
+                let url = thread_url(s)
+                if url.is_empty() { fail Invalid { message: "$at must be an https URL with a host and no user name, password, query or fragment" } }
+                if url != s { fail Invalid { message: "$at is not in normalized form; write it as $url" } }
+                if seen.contains(url) { fail Invalid { message: "$at repeats an earlier thread URL; delete it" } }
+                seen.push(url)
             }
-            let unique = if key == "tickets" { std.text.ascii_lower_str(s) } else { s.clone() }
-            if seen.contains(unique) { fail problem }
-            seen.push(unique)
         }
     }
 }
@@ -51,7 +67,7 @@ priv fn local_meta(fields: std.json.Value, id: str, caps: Vec<str>, mut warnings
     if field(fields, "id") != id { fail Invalid { message: "id must be $id, the change's directory name" } }
     if !std.text.split("small project", " ").contains(field(fields, "size")) { fail Invalid { message: "size must be small or project" } }
     if !std.text.split("one_way two_way", " ").contains(field(fields, "door")) { fail Invalid { message: "door must be one_way or two_way" } }
-    if (try fields.get("links")) is .Ok(links) { local_links(links)? }
+    local_links(fields)?
     let declared = local_strings(fields, "capabilities")?
     declared.sort()
     if declared != caps { fail Invalid { message: "capabilities must match the spec deltas exactly" } }

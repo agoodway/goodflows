@@ -35,19 +35,6 @@ priv fn feature_dirs(args: Vec<str>) -> Vec<str> needs { std.sys.Fs, std.sys.Pro
     dirs
 }
 
-// Unsupported YAML fails the whole file before checking individual fields.
-priv fn check_feature_yaml(doc: yaml.Doc, node: yaml.NodeId, file: str) fails { Invalid } {
-    if doc.tag(node).is_some() { fail Invalid { message: "$file: unsupported front matter: YAML tags are not supported" } }
-    if doc.kind(node) is .Scalar && doc.as_u64(node).is_none() && doc.as_i64(node).is_none() && doc.as_f64(node).is_some() {
-        fail Invalid { message: "$file: unsupported front matter: only integer numbers are supported" }
-    }
-    let next = doc.first_child(node)
-    while next is .Some(child) {
-        check_feature_yaml(doc, child, file)?
-        next = doc.next_child(node, child)
-    }
-}
-
 priv fn read_feature(file: str, stem: str, mut errors: Vec<str>) -> std.json.Value needs { std.sys.Fs } fails { Invalid } {
     let bytes = std.sys.Fs.read_regular_bounded(file, 16777216) ?? fail Invalid { message: "could not read $file: expected a readable regular file up to 16 MiB; fix or remove the file" }
     let text = std.text.from_utf8_slice(bytes) ?? fail Invalid { message: "$file is not UTF-8" }
@@ -56,16 +43,9 @@ priv fn read_feature(file: str, stem: str, mut errors: Vec<str>) -> std.json.Val
     if (try front_range(text)) is .Ok(range) {
         let (begin, end, body) = range
         start = body
-        let doc = try {
-            yaml.parse_with(text[begin..end], yaml.Options { allow_duplicate_keys: false, max_depth: 64, max_nodes: 100000 })?
-        } catch {
-            yaml.Error { msg, line, col, .. } => fail Invalid { message: "$file: the front matter is not valid YAML: $msg at line $line column $col" }
+        try { fields = yaml_mapping(text[begin..end], true)? } catch {
+            Invalid { message, .. } => fail Invalid { message: "$file: $message" }
         }
-        let not_map = Invalid { message: "$file: the front matter is not a YAML mapping" }
-        let root = doc.root_id() ?? fail not_map
-        if !(doc.kind(root) is .Map) { fail not_map }
-        check_feature_yaml(doc, root, file)?
-        try { fields = yaml_value(doc, root)? } catch { Invalid { message, .. } => fail Invalid { message: "$file: unsupported front matter: $message" } }
     }
     let raw_id = fields.get("id") ?? .Null
     let id = if raw_id.is_null() { stem.clone() } else { raw_id.as_str() ?? "" }

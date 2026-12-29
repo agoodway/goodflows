@@ -748,13 +748,16 @@ requires explicit directories and rejects links.
 
 `--output stream` labels live stdout and stderr by job, partition and step.
 Terminals stream by default unless Blood detects a coding agent. Agent runs
-and redirected text default to `--output failures`.
+and redirected text default to `--output failures`. Both modes print the run
+settings and each job's status, elapsed time, exit code and error when available.
+The report groups partitions by job and shows the longest partition time.
 `--json` and `--json=all` emit one event per line and end with a summary in
 config order. `--json=summary` omits job and step events, including output,
 but keeps run starts, cache events, errors and summaries.
 If a slow reader backs up the queue to 1 MiB, Blood drops live output chunks
-and sets `output_dropped` in the summary. Failed jobs retain the last 8 KiB
-of each stream. Avoid printing secrets or putting them in output values.
+and sets `output_dropped` in the summary. Failed and timed-out commands retain
+up to 4 KiB per stream plus the first and last 4 KiB of combined output.
+Avoid printing secrets or putting them in output values.
 
 `run --log-dir logs --log-runs 5` saves separate stdout and stderr files
 for each started command job and partition. Steps append to the same files.
@@ -890,9 +893,10 @@ paths, including groups and subcommands, against Rust 0.20.0. Try
 Matching usage lines do not guarantee identical behavior.
 
 Offline validation groups diagnostics for changes, claims, scenarios,
-archive summaries, verification runs and feature files. YAML anchors,
-malformed YAML, link checks and file errors
-can produce different results from Rust. Blood also has commands Rust lacks, including
+archive summaries, verification runs and feature files. Blood checks ticket and
+thread links and limits alias expansion in feature files. Change requests reject
+YAML anchors and aliases. Malformed YAML, duplicate keys and file errors can
+produce different diagnostics from Rust. Blood also has commands Rust lacks, including
 `migrate`, `completions`, `timings` and `logs`, plus `run --dry-run`.
 
 Use `demo.toml` rather than this repo's CI config. The reporting and remote
@@ -907,6 +911,7 @@ to compare the generated job plans, to
 in both directions.
 
 Compare `--json` with Rust by parsing each line as a JSON object. The order
-of keys can differ. Sprite runs lack the local runner's retry hints. Blood
-lists partitions separately in text reports and omits some log and timing
-details. Use Rust for production and enforcement decisions.
+of keys can differ. `check_output.py` compares live text and replays Rust
+records in both text and JSON. Blood prints nested summaries after cache saves,
+so they can appear later than in Rust. Sprite rerun commands keep the selected
+Sprite and enforcement options. Use Rust for production and enforcement decisions.

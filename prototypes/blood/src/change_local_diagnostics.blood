@@ -5,12 +5,65 @@ priv struct local_metadata {
     caps: Vec<str> = [], deps: Vec<str> = [], ids: Map<str,str>, size: str = "",
 }
 
+// Only after strict parsing failed, recover a safe path. Never use this
+// duplicate-tolerant tree as metadata or interpolate an arbitrary YAML key.
+priv fn local_link_yaml_error(text: str, fallback: str) -> str {
+    let (start, end, _) = front_range(text) ?? return fallback.clone()
+    let doc = yaml.parse_with(text[start..end], yaml.Options { allow_duplicate_keys: true, max_depth: 64, max_nodes: 100000 }) ?? return fallback.clone()
+    let root = doc.root_id() ?? return fallback.clone()
+    let links = doc.get(root, "links") ?? return fallback.clone()
+    let problem = local_link_node_error(doc, links, "links", 0)
+    if problem.is_empty() { return fallback.clone() }
+    "the front matter is not valid YAML: $problem"
+}
+
+priv fn local_link_node_error(doc: yaml.Doc, node: yaml.NodeId, path: str, depth: u64) -> str {
+    let next = doc.first_child(node)
+    if doc.kind(node) is .Map {
+        let keys = Set.new<str>()
+        while next is .Some(key) {
+            let name = doc.as_str(key) ?? break
+            if keys.contains(name) { return "$path repeats a key; delete the duplicate" }
+            let _ = keys.insert(name.clone())
+            let problem = local_link_node_error(doc, key, path, depth)
+            if !problem.is_empty() { return problem }
+            let value = doc.next_child(node, key) ?? break
+            let error = if depth == 0 && (name == "tickets" || name == "threads") {
+                local_link_node_error(doc, value, "links.$name", depth+1)
+            } else { local_link_node_error(doc, value, path, depth+1) }
+            if !error.is_empty() { return error }
+            next = doc.next_child(node, value)
+        }
+    } else if doc.kind(node) is .Seq {
+        let i = 0u64
+        while next is .Some(child) {
+            let error = if depth == 1 && path != "links" {
+                local_link_node_error(doc, child, "$path[$i]", depth+1)
+            } else { local_link_node_error(doc, child, path, depth+1) }
+            if !error.is_empty() { return error }
+            next = doc.next_child(node, child)
+            i += 1
+        }
+    } else if doc.as_f64(node).is_some() && doc.as_i64(node).is_none() && doc.as_u64(node).is_none() {
+        let raw = doc.as_str(node) ?? return ""
+        let start = if raw.starts_with("+") || raw.starts_with("-") { 1u64 } else { 0u64 }
+        if !ci_digits(raw[start..]) || raw[start..].starts_with("0") { return "" }
+        if depth == 2 && path.starts_with("links.tickets[") {
+            return "$path holds a number too large to read; a ticket is a quoted string, such as \"291\""
+        }
+        return "$path cannot be read; fix the YAML there"
+    }
+    ""
+}
+
 priv fn local_fields(text: str, path: str, mut errors: Vec<std.json.Value>) -> std.json.Value {
     try { return front_fields(text)? } catch {
         Invalid { message, .. } => {
             if (try front_range(text)).is_err() {
                 let prefix = if path == "qa-scenarios.md" { "a scenario set " } else { "" }
                 errors.push(local_problem(path, "${prefix}must start with YAML front matter between --- lines"))
+            } else if path == "change.md" {
+                errors.push(local_problem(path, local_link_yaml_error(text, message)))
             } else { errors.push(local_problem(path, message)) }
         }
     }
@@ -46,9 +99,7 @@ priv fn local_metadata_errors(fields: std.json.Value, id: str, mut errors: Vec<s
     let path = "change.md"
     let meta = local_metadata { ids: Map.new<str,str>(), size: field(fields, "size") }
     if fields.is_null() { return meta }
-    if (try fields.get("links")) is .Ok(links) {
-        try { local_links(links)? } catch { Invalid { message, .. } => errors.push(local_problem(path, message)), }
-    }
+    try { local_links(fields)? } catch { Invalid { message, .. } => errors.push(local_problem(path, message)), }
     local_field_errors(fields, path, "", mut errors, "format id size door capabilities depends_on goals non_goals anti_goals decisions left_to_builder", "links status")
     let advice = "drop status and set format: goodflows-change/2"
     if (try fields.get("format")).is_ok() && field(fields, "format") != "goodflows-change/2" { errors.push(local_problem(path, "format must be goodflows-change/2; $advice")) }

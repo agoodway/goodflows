@@ -58,12 +58,13 @@ priv fn retry_jobs(summary: Summary, results: std.json.Value) -> Vec<str> {
     if failed { jobs } else { [] }
 }
 
-priv fn rerun(summary: Summary, config: Option<str>, enforcement: Option<std.json.Value>, jobs: Vec<str>) -> str {
+priv fn rerun(summary: Summary, config: Option<str>, enforcement: Option<std.json.Value>, jobs: Vec<str>, sprite: Option<str>) -> str {
     let selective = !jobs.is_empty()
     let cmd = "goodflows run"
     if !summary.workflow.starts_with("-") { cmd.push(" ${quote(summary.workflow)}") }
     if config is .Some(path) { cmd.push(" --config=${quote(path)}") }
     if summary.environment is .Some(env) { cmd.push(" --env=${quote(env)}") }
+    if sprite is .Some(identity) { cmd.push(" --sprite=${quote(identity)}") }
     if selective {
         let names = std.text.join(jobs, ",")
         cmd.push(" --jobs=${quote(names)}")
@@ -97,7 +98,7 @@ priv fn rerun(summary: Summary, config: Option<str>, enforcement: Option<std.jso
     cmd
 }
 
-priv fn replay(move record: Record, json: bool, rust: bool, local: bool = true) -> u8 needs { std.sys.Stdio } fails { std.sys.IoError, std.Malformed } {
+priv fn replay(move record: Record, json: bool, rust: bool, hints: bool = true, sprite: Option<str> = .None) -> u8 needs { std.sys.Stdio } fails { std.sys.IoError, std.Malformed } {
     let count = record.summaries.len()
     if count == 0 { fail std.Malformed { at: 0 } }
     let root = record.summaries[count - 1]
@@ -119,16 +120,16 @@ priv fn replay(move record: Record, json: bool, rust: bool, local: bool = true) 
             results = replay_logs(dir, results)
             s.event.insert("results", results.clone())
         }
-        let jobs = if local && index == count { retry_jobs(s, results) } else { [] }
+        let jobs = if hints && index == count { retry_jobs(s, results) } else { [] }
         let comma = for name in jobs { if name.contains(",") { break name.clone() } } else { "" }
         if !jobs.is_empty() {
             let flags = record.enforcement ?? .Null
             if comma.is_empty() {
-                s.event.insert("rerun_command", .Str(rerun(s, record.config, record.enforcement, jobs)))
+                s.event.insert("rerun_command", .Str(rerun(s, record.config, record.enforcement, jobs, sprite)))
                 if (flags.get("require_complete") ?? .Null).as_bool() == .Some(true) {
-                    s.event.insert("rerun_workflow_command", .Str(rerun(s, record.config, record.enforcement, [])))
+                    s.event.insert("rerun_workflow_command", .Str(rerun(s, record.config, record.enforcement, [], sprite)))
                 }
-            } else { s.event.insert("rerun_command", .Str(rerun(s, record.config, record.enforcement, []))) }
+            } else { s.event.insert("rerun_command", .Str(rerun(s, record.config, record.enforcement, [], sprite))) }
         }
         if json {
             s.event.insert("schema_version", std.json.Value.from_u64(1))
@@ -143,7 +144,7 @@ priv fn replay(move record: Record, json: bool, rust: bool, local: bool = true) 
             }
             std.sys.Stdio.write_out("${std.json.encode(s.event)}\n")?
         } else {
-            std.sys.Stdio.write_out(report(s, results, comma))?
+            std.sys.Stdio.write_out(report(s, results, comma, record.enforcement))?
         }
     }
     code
@@ -787,7 +788,7 @@ priv fn run(args: Vec<str>, worker: str = "") -> u8 needs { std.tasks.Tasks, std
             let uuid = std.Uuid.v4() ?? return error(json, "runtime", "cannot generate Sprite run id", "")?
             let id = uuid.text()
             try {
-                return sprite_run(full, layers.root, plan, workflow, sprite, id, selection, parallelism, fail_fast, logs, history, json, summary_only)?
+                return sprite_run(full, layers.root, plan, workflow, sprite, id, selection, parallelism, fail_fast, logs, history, json, summary_only, explicit)?
             } catch {
                 Invalid { code, message, .. } => return sprite_error(json, Invalid { code, message }, sprite, id)?,
                 _ => ?

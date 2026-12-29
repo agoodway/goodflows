@@ -56,8 +56,8 @@ pub fn Live.flush(mut live: Live) needs { std.os.Libc, std.sys.Stdio } {
 }
 
 pub fn Live.event(mut live: Live, kind: str, job: Job, step: str, result: std.json.Value = .Null, stream: str = "", data: str = "") {
-    if !live.json && !live.stream { return }
     if kind == "job_started" || kind == "job_finished" { live.progress_changed = true }
+    if !live.json && !live.stream && kind != "job_finished" { return }
     if live.summary_only { return }
     if kind == "job_output" && live.queue.len() >= 1048576 { live.dropped = true; return }
     if live.json {
@@ -77,12 +77,18 @@ pub fn Live.event(mut live: Live, kind: str, job: Job, step: str, result: std.js
         let name = label(job.name, job.partition)
         if live.invocation is .Some(call) { name = "${std.text.escape_term_hazards(live.workflow)} [${short_id(call.id)}] $name" }
         if !step.is_empty() { name.push("/${std.text.escape_term_hazards(step)}") }
+        let indent = if kind.starts_with("step_") { "  " } else { "" }
         if kind == "job_output" {
             for line in data.lines() { live.queue.push_str("[$name $stream] ${std.text.escape_term_hazards(line)}\n") }
-        } else if kind.ends_with("_started") { live.queue.push_str("→ $name\n") }
+        } else if kind.ends_with("_started") { live.queue.push_str("$indent→ $name\n") }
         else {
-            let status = field(result, "status")
-            live.queue.push_str("$name ${std.text.upper(status)}\n")
+            let status = std.text.upper(field(result, "status"))
+            if kind == "job_finished" && status == "TIMED_OUT" { status = "TIMED OUT" }
+            let ms = (result.get("duration_ms") ?? .Null).as_u64() ?? 0
+            live.queue.push_str("$indent$name $status  ${ms}ms")
+            if kind == "job_finished" && (result.get("exit_code") ?? .Null).as_i64() is .Some(code) { live.queue.push_str(" exit=$code") }
+            live.queue.push_str("\n")
+            if (result.get("error") ?? .Null).as_str() is .Some(error) { live.queue.push_str("$indent  ${diagnostic_text(error)}\n") }
         }
     }
 }
@@ -91,10 +97,98 @@ priv fn as_value<T: std.Json>(x: T) -> std.json.Value {
     std.json.Value.parse(std.json.encode(x)) ?? std.json.Value.Null
 }
 
+priv const CAPTURE_LIMIT: u64 = 4096
+
+priv struct Tail {
+    bytes: std.bytes.Bytes = std.bytes.Bytes.new(),
+    truncated: bool = false,
+}
+
+pub fn Tail.append(mut tail: Tail, data: [u8]) {
+    let size = tail.bytes.len() + data.len()
+    if size > CAPTURE_LIMIT {
+        tail.truncated = true
+        if data.len() >= CAPTURE_LIMIT {
+            tail.bytes.clear()
+            tail.bytes.push_bytes(data[data.len() - CAPTURE_LIMIT..])
+            return
+        }
+        tail.bytes.consume(size - CAPTURE_LIMIT)
+    }
+    tail.bytes.push_bytes(data)
+}
+
+priv fn suffix_start(text: str) -> u64 {
+    if text.len() <= CAPTURE_LIMIT { return 0 }
+    let start = text.len() - CAPTURE_LIMIT
+    while !text.is_char_boundary(start) { start += 1 }
+    start
+}
+
+pub fn Tail.snapshot(tail: Tail) -> (str, bool) {
+    let data = tail.bytes.view_of()
+    let start = 0u64
+    if tail.truncated {
+        while start < 3 && start < data.len() && data[start] >= 128 && data[start] < 192 { start += 1 }
+    }
+    let text = std.text.from_utf8_lossy(data[start..])
+    let cut = suffix_start(text)
+    (text[cut..].clone(), tail.truncated || cut > 0)
+}
+
+priv struct Capture {
+    head: std.bytes.Bytes = std.bytes.Bytes.new(),
+    rest: Tail = Tail {},
+    total: u64 = 0,
+}
+
+pub fn Capture.append(mut capture: Capture, data: [u8]) {
+    capture.total += data.len()
+    let n = std.num.min(CAPTURE_LIMIT - capture.head.len(), data.len())
+    capture.head.push_bytes(data[0..n])
+    Tail.append(mut capture.rest, data[n..])
+}
+
+// Keep an incomplete scalar for the next event, or omit it at a gap in the excerpt.
+priv fn complete_prefix(data: [u8]) -> u64 {
+    let end = data.len()
+    if end == 0 { return 0 }
+    let i = end - 1
+    while i > 0 && end - i < 4 && data[i] >= 128 && data[i] < 192 { i -= 1 }
+    let lead = data[i]
+    if lead < 194 || lead > 244 { return end }
+    let size: u64 = if lead >= 240 { 4 } else if lead >= 224 { 3 } else { 2 }
+    if end - i >= size { return end }
+    if end - i > 1 {
+        let second = data[i+1]
+        if (lead == 224 && second < 160) || (lead == 237 && second >= 160) || (lead == 240 && second < 144) || (lead == 244 && second >= 144) { return end }
+    }
+    i
+}
+
+pub fn Capture.excerpt(capture: Capture) -> (str, str, u64) {
+    if !capture.rest.truncated {
+        // Decode contiguous bytes together, then bound both fields after lossy expansion.
+        let bytes = capture.head.clone()
+        bytes.push_bytes(capture.rest.bytes.view_of())
+        let text = std.text.from_utf8_lossy(bytes.view_of())
+        let end = std.text.floor_char_boundary(text, std.num.min(CAPTURE_LIMIT, text.len()))
+        let start = std.num.max(end, suffix_start(text))
+        return (text[0..end].clone(), text[start..].clone(), start - end)
+    }
+    let data = capture.head.view_of()
+    let end = complete_prefix(data)
+    if end < data.len() && (try std.bytes.validate_utf8(data[0..end])).is_err() { end = data.len() }
+    let head = std.text.from_utf8_lossy(data[0..end])
+    let cut = std.text.floor_char_boundary(head, std.num.min(CAPTURE_LIMIT, head.len()))
+    let (tail, _) = Tail.snapshot(capture.rest)
+    (head[0..cut].clone(), tail, capture.total - data.len() - capture.rest.bytes.len())
+}
+
 priv struct Channel {
-    // Masked tail up to sent, then only raw bytes still awaiting a decision.
     bytes: std.bytes.Bytes,
-    sent: u64 = 0,
+    pending: std.bytes.Bytes = std.bytes.Bytes.new(),
+    tail: Tail = Tail {},
     log_failed: bool = false,
 }
 
@@ -106,40 +200,19 @@ priv fn append_log(path: str, data: [u8]) -> bool needs { std.sys.Fs, std.os.Lib
     written.is_ok() && closed.is_ok()
 }
 
-pub fn Channel.publish(mut channel: Channel, mut live: Live, job: Job, step: str, stream: str, eof: bool, log: Option<str>) needs { std.sys.Fs, std.os.Libc } {
-    let end = channel.bytes.len()
-    if !eof && end > channel.sent {
-        // Hold an incomplete UTF-8 scalar for the next pipe read.
-        let data = channel.bytes.view_of()
-        let i = end - 1
-        loop {
-            if i == channel.sent || end - i >= 4 || data[i] < 128 || data[i] >= 192 { break }
-            i = i - 1
-        }
-        let size: u64 = if data[i] >= 240 { 4 } else if data[i] >= 224 { 3 } else if data[i] >= 192 { 2 } else { 1 }
-        if end - i < size { end = i }
+pub fn Channel.publish(mut channel: Channel, mut capture: Capture, mut live: Live, job: Job, step: str, stream: str, eof: bool, log: Option<str>) needs { std.sys.Fs, std.os.Libc } {
+    let (masked, consumed) = scan_masks(channel.bytes.view_of(), live.masks, eof)
+    if consumed > 0 {
+        channel.bytes.consume(consumed)
+        Tail.append(mut channel.tail, masked.view_of())
+        Capture.append(mut capture, masked.view_of())
+        if log is .Some(path) && !channel.log_failed { channel.log_failed = !append_log(path, masked.view_of()) }
+        channel.pending.push_bytes(masked.view_of())
     }
-    if end == channel.sent { return }
-    let (masked, consumed) = scan_masks(channel.bytes.view_range(channel.sent, end), live.masks, eof)
-    if consumed == 0 { return }
-    if log is .Some(path) && !channel.log_failed { channel.log_failed = !append_log(path, masked.view_of()) }
-    let text = std.text.from_utf8_lossy(masked.view_of())
-    live.event("job_output", job, step, .Null, stream, text)
-    if live.masks.is_empty() { channel.sent = end }
-    else {
-        let pending = channel.bytes.view_range(channel.sent + consumed, channel.bytes.len())
-        let next = std.bytes.Bytes.new()
-        next.push_bytes(channel.bytes.view_range(0, channel.sent))
-        next.push_str(text)
-        next.push_bytes(pending)
-        channel.sent += text.len()
-        channel.bytes = move next
-    }
-    if channel.sent > 8192 {
-        let cut = channel.sent - 8192
-        let data = channel.bytes.view_of()
-        while cut < channel.sent && data[cut] >= 128 && data[cut] < 192 { cut += 1 }
-        channel.bytes.consume(cut)
-        channel.sent = channel.sent - cut
+    let end = if eof { channel.pending.len() } else { complete_prefix(channel.pending.view_of()) }
+    if end > 0 {
+        let text = std.text.from_utf8_lossy(channel.pending.view_range(0, end))
+        live.event("job_output", job, step, .Null, stream, text)
+        channel.pending.consume(end)
     }
 }
