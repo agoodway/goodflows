@@ -4,6 +4,11 @@ priv fn sprite_transport_error(message: str) -> Invalid {
     Invalid { code: "sprite_transport", message: message.clone() }
 }
 
+priv fn sprite_diagnostic(host: SpriteHost, errors: [u8]) -> str {
+    if errors.len() > 2048 { return "" }
+    std.text.escape_term_hazards(mask_text(std.text.from_utf8_lossy(errors), host.masks).trim())
+}
+
 priv fn sprite_exec_args(host: SpriteHost, args: Vec<str>, stdin: bool) -> Vec<str> {
     let argv: Vec<str> = ["exec", "-o", host.org.clone(), "-s", host.name.clone(), "--no-port-forward", if stdin { "--stdin" } else { "--no-stdin" }, "--"]
     for arg in args { argv.push(arg.clone()) }
@@ -21,11 +26,11 @@ exec "$HOME/.goodflows/runners/$d/goodflows" __sprite-agent "$@""#
 
 // Keep the private frame in a pipe. The shell only concatenates stdin with a
 // local archive and redirects large exports; variable arguments stay in argv.
-priv fn sprite_wire(args: Vec<str>, input: [u8], file: str, output: str, signal_fd: i32 = -1) -> str needs { std.sys.Process, std.os.Libc } fails { Invalid } {
+priv fn sprite_wire(args: Vec<str>, input: [u8], file: str, output: str, signal_fd: i32 = -1, timeout: u64 = 120) -> str needs { std.sys.Process, std.os.Libc } fails { Invalid } {
     let bad = sprite_transport_error("Sprite CLI call failed or timed out")
     let cmd = std.sys.command("/usr/bin/timeout")
-    let seconds = if !file.is_empty() || args.contains("logs") { "900" } else { "120" }
-    cmd.args = ["-k", "5", seconds, "/bin/sh", "-c", r#"src=$1; dst=$2; shift 2
+    let seconds = if !file.is_empty() || args.contains("logs") { 900u64 } else { timeout }
+    cmd.args = ["-k", "5", "$seconds", "/bin/sh", "-c", r#"src=$1; dst=$2; shift 2
 if [ -n "$dst" ]; then umask 077; ulimit -f 1179648 || exit 1; exec >"$dst"; fi
 if [ -n "$src" ]; then /bin/cat - "$src" | sprite "$@"; else exec sprite "$@"; fi"#, "goodflows-sprite", file.clone(), output.clone()]
     for arg in args { std.sys.arg(mut cmd, arg) }
@@ -49,6 +54,7 @@ if [ -n "$src" ]; then /bin/cat - "$src" | sprite "$@"; else exec sprite "$@"; f
         _ => { child.abort(); fail bad },
     }
     let status = child.close_exit() ?? fail bad
+    if status is .Code(124) { fail sprite_transport_error("Sprite CLI call did not finish within ${seconds}s") }
     if status is .Code(127) && args.len() > 0 && (args[0] == "org" || args[0] == "list") { fail host_refused("Sprite CLI (`sprite`) is not installed or not on PATH") }
     if status is .Code(97) { fail Invalid { code: "sprite_refused", message: "no GoodFlows runner is installed on this Sprite" } }
     if status is .Code(98) && !output.is_empty() { fail sprite_transport_error("Sprite results exceed the collection limits") }
@@ -65,7 +71,7 @@ priv fn sprite_exec(host: SpriteHost, args: Vec<str>, input: str = "", file: str
 }
 
 priv fn sprite_agent(host: SpriteHost, args: Vec<str>, signal_fd: i32 = -1, output: str = "") -> str needs { std.sys.Process, std.os.Libc } fails { Invalid } {
-    sprite_wire(sprite_agent_args(host, args, false), "", "", output, signal_fd)?
+    sprite_wire(sprite_agent_args(host, args, false), "", "", output, signal_fd, host.call_timeout)?
 }
 
 priv fn sprite_base(host: SpriteHost, id: str, output: str) -> str needs { std.sys.Fs, std.sys.FsSys } fails { Invalid } {

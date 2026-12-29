@@ -157,7 +157,8 @@ command = 'echo visible-output; echo "$FORWARD" >&2'
         assert any(e.get('phase') == 'interrupted' and 'wake hold' in e['terminal']['reason'] for e in denied)
         assert run(*status)[0]['prepared'] is None
         Tasks.unavailable = False
-        config.write_text(text + "[reporting]\nproject = 'demo'\nhistory = true\n")
+        probe = text.replace('echo from-sprite', 'printf %s "$FORWARD" | sha256sum > forwarded.sha256 && echo from-sprite')
+        config.write_text(probe + "[reporting]\nproject = 'demo'\nhistory = true\n")
         (root / 'fail-once-ops').write_text('hello')
         events = run('run', 'ci', '--sprite', identity, '--log-dir', 'out')
         assert not any(e['type'] == 'sprite_runner_fallback' for e in events)
@@ -190,6 +191,8 @@ command = 'echo visible-output; echo "$FORWARD" >&2'
         shutil.rmtree(project / 'copy')
         assert run('sprite', 'cancel', identity, '--run', uid)[0]['status'] == 'already_terminal'
         owner = next(root.glob('s/*/.goodflows/owner.json'))
+        digest = owner.parent / 'runs' / uid / 'source' / 'forwarded.sha256'
+        assert digest.read_text().split()[0] == hashlib.sha256(env['FORWARD'].encode()).hexdigest()
         original = owner.read_text()
         scope = {k: current['owner'][k] for k in ('organization', 'prefix', 'identity')}
         header = json.loads((owner.parent / 'runs' / uid / 'header.json').read_text())

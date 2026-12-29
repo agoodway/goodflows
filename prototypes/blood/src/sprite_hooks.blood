@@ -1,0 +1,11 @@
+namespace goodflows
+
+// The contract suite replaces this file in a private build. Normal binaries
+// never consult the test environment or an alternate release server.
+priv fn sprite_seconds(_name: str, fallback: u64) -> u64 { fallback }
+priv fn sprite_fault(_name: str) -> bool { false }
+priv fn sprite_pause(_name: str, _path: str = "") {}
+
+priv fn sprite_release_source() -> (str, str) {
+    ("https://github.com/agoodway/goodflows/releases/download", "location\nproto = \"=https\"\nproto-redir = \"=https\"\nmax-redirs = 5")
+}

@@ -50,9 +50,9 @@ see a restore from the local store instead of a hit in the working tree.
 
 ## Rust compatibility audit
 
-The Linux release build passed 784 of the 785 unchanged Rust integration
-tests run against Blood. The audit covers all 23 suites. Another 36 Sprite
-tests remain unverified on Blood.
+Blood passed 820 of 821 unchanged Rust integration tests on Linux. The
+release build passed all 716 tests outside Sprite. The Sprite suite uses
+a private build so the fixture can pause workers and inject failures.
 
 | Suites | Passed |
 | --- | ---: |
@@ -69,11 +69,19 @@ tests remain unverified on Blood.
 | Remote cache | 48/48 |
 | Reporting | 108/108 |
 | Stored changes | 78/78 |
-| Sprite, selected release cases | 68/69 |
+| Sprite, private test build | 104/105 |
 
 `remote_run_snapshots_prepares_executes_and_collects` expects a forwarded
-secret in the output. Blood prints `[redacted]`. The other 36 cases rely on
-Rust debug controls for fault injection, release URLs or shorter timeouts.
+value in plaintext in `job_output`. Blood prints `[redacted]`. The release
+check in `check_sprite.py` compares a digest from the job with the original
+value's digest and checks that the output and collected files omit the value.
+
+Run `prototypes/blood/sprite-test/run.sh` from the repository root with
+Blood, Rust and `jq` installed. It builds a temporary copy with shorter
+fixture timeouts and loopback-only runner downloads, then compiles
+`tests/sprite.rs` against it. The script exits nonzero for the mismatch
+above. The normal CLI ignores the Sprite fixture controls and downloads
+published runners over HTTPS.
 
 ## Read formats and install project skills offline
 

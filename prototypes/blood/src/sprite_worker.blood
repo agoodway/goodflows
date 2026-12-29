@@ -35,7 +35,7 @@ priv fn agent_release(id: str) needs { std.sys.Env, std.sys.Fs, std.sys.Clock, s
     let home = std.sys.Env.var("HOME") ?? return
     let run = "$home/.goodflows/runs/$id"
     let cleared = "null"
-    if (try agent_record(run)) is .Ok(record) {
+    if !sprite_fault("release-diagnostics") && (try agent_record(run)) is .Ok(record) {
         if (try agent_active("$home/.goodflows/callers/${record.scope_digest}")) is .Ok(active) { cleared = std.json.encode((active.as_str() ?? "") != id) }
     }
     let _ = append_log("$run/hold.jsonl", "{\"op\":\"release\",\"ok\":$ok,\"active_cleared\":$cleared,\"at_ms\":${agent_now()}}\n")
@@ -114,7 +114,7 @@ priv fn worker_cleanup() needs { std.sys.Process, std.sys.Fs, std.sys.Clock } {
 }
 
 // Serialize the final cancellation check and launch with the cancel acknowledgement.
-priv fn worker_spawn(run: str, cmd: std.sys.Command, hook: str) -> Option<std.sys.IoChild> needs { std.sys.Fs, std.sys.Process } fails { Invalid, std.sys.IoError } {
+priv fn worker_spawn(run: str, cmd: std.sys.Command, hook: str) -> Option<std.sys.IoChild> needs { std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Clock } fails { Invalid, std.sys.IoError } {
     let guard = agent_lock("$run/record.lock")?
     defer std.sys.Fs.close_quiet(move guard)
     if std.sys.Fs.exists("$run/cancel")? { return .None }
@@ -126,6 +126,8 @@ priv fn worker_spawn(run: str, cmd: std.sys.Command, hook: str) -> Option<std.sy
         own_group: true, reset_sigpipe: true,
     })?
     errdefer child.abort()
+    sprite_pause(if workflow { "spawned-workflow" } else { "spawned-hook" })
+    if sprite_fault("worker-error") { fail Invalid { message: "injected worker error" } }
     let record = agent_record(run)?
     let info = std.json.object()
     let pid = child.pid()
@@ -155,7 +157,10 @@ priv fn worker_supervise(mut hold: SpriteHold, cmd: std.sys.Command, hook: str, 
     defer worker_cleanup()
     let child = worker_spawn(run, cmd, hook)? ?? return (true, 143)
     defer child.abort()
-    if workflow { child.write_all(input)?; child.close_stdin() }
+    // setpriv can exit before the private frame reaches stdin. Reap it and
+    // inspect its diagnostic before treating a broken pipe as worker loss.
+    let sent = !workflow || (try child.write_all(input)).is_ok()
+    if workflow { child.close_stdin() }
     let stopping = 0u64
     loop {
         let exit = child.try_wait()?
@@ -172,6 +177,13 @@ priv fn worker_supervise(mut hold: SpriteHold, cmd: std.sys.Command, hook: str, 
         }
         if exit is .Some(status) {
             let code: u8 = match status { .Code(n) => n, .Signal(n) => 128+n, .Unknown => 1 }
+            if workflow && stopping == 0 && code != 0 && std.sys.Fs.stat("$run/workflow.jsonl")?.len == 0 {
+                let diagnostic = std.sys.Fs.read_regular_bounded_nofollow("$run/workflow.stderr", 65536) ?? std.bytes.Bytes.new()
+                if std.bytes.starts_with(diagnostic.view_of(), "setpriv:") {
+                    fail Invalid { code: "sprite_launch", message: "Sprite workflow launch failed before any job started: capabilities could not be dropped" }
+                }
+            }
+            if !sent { fail Invalid { message: "could not deliver the Sprite workflow environment" } }
             return (stopping != 0, if stopping != 0 && code == 0 { 143 } else { code })
         }
         worker_renew(mut hold)?
@@ -193,6 +205,7 @@ priv fn agent_execute(root: str, run: str, header: std.json.Value, private: str,
     let hold = SpriteHold { id: id.clone(), run: run.clone(), degraded: "$root/control/hold-degraded", last_ok: 0, next: 0 }
     freeze("$run/hold.jsonl", "")?
     worker_renew(mut hold)?
+    sprite_pause("hold-created")
     let _ = cache_dir("$root/state", true)?
     let _ = cache_dir("$run/hooks", true)?
     let _ = cache_dir("$run/results", true)?
@@ -252,6 +265,7 @@ priv fn agent_execute(root: str, run: str, header: std.json.Value, private: str,
     agent_phase(run, "running")?
     let runner = std.sys.command("/usr/bin/setpriv")
     runner.args = ["--no-new-privs", "--inh-caps=-all", "--ambient-caps=-all"]
+    if sprite_fault("caps") { runner.args.push("--bounding-set=-invalid") }
     let proc = std.sys.Fs.read_text("/proc/self/status") ?? fail Invalid { message: "cannot inspect worker capabilities" }
     if !proc.contains("CapEff:\t0000000000000000\n") { runner.args.push("--bounding-set=-all") }
     runner.args.push(std.sys.Process.self_path()?)

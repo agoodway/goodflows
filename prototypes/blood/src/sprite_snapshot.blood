@@ -114,7 +114,7 @@ priv fn snapshot_sensitive(data: [u8], secrets: Vec<str>) -> bool {
 @derive(std.Json)
 priv struct SpriteExclusion { path: str, reason: str }
 
-priv fn snapshot_files(root: str, local: str, secrets: Vec<str>, mut stage: std.bytes.Bytes, mut excluded: Vec<SpriteExclusion>) -> Map<str, SnapshotFile> needs { std.sys.Process, std.sys.Fs, std.sys.Env } fails { Invalid } {
+priv fn snapshot_files(root: str, local: str, secrets: Vec<str>, mut stage: std.bytes.Bytes, mut excluded: Vec<SpriteExclusion>) -> Map<str, SnapshotFile> needs { std.sys.Process, std.sys.Fs, std.sys.Env, std.sys.Clock } fails { Invalid } {
     let index = snapshot_git(root, ["ls-files", "-z", "--stage"])?
     for entry in std.text.split(index, "\0") {
         if entry.starts_with("160000 ") {
@@ -129,7 +129,9 @@ priv fn snapshot_files(root: str, local: str, secrets: Vec<str>, mut stage: std.
     let files = Map.new<str, SnapshotFile>()
     let links = Vec.new<str>()
     let seen = Set.new<str>()
-    for path in std.text.split(listed, "\0") {
+    let paths = std.text.split(listed, "\0")
+    paths.sort()
+    for path in paths {
         if path.is_empty() || !seen.insert(path.clone()) { continue }
         if seen.len() > 100000 { fail Invalid { message: "Sprite snapshot exceeds 100000 files" } }
         let raw = source_decode(path)?
@@ -156,8 +158,9 @@ priv fn snapshot_files(root: str, local: str, secrets: Vec<str>, mut stage: std.
         }
         if before.kind is .Symlink { links.push(path.clone()); continue }
         if !(before.kind is .File) { fail Invalid { message: "Sprite snapshot contains a special file or nested repository" } }
+        sprite_pause("snapshot-copy", path)
         let data = source_read(source, SNAPSHOT_LIMIT-stage.len())?
-        if data.len() != before.len || (std.sys.Fs.stat_os(source) ?? fail bad) != before { fail Invalid { message: "file changed while copying Sprite snapshot" } }
+        if data.len() != before.len || (std.sys.Fs.stat_os(source) ?? fail bad) != before { fail Invalid { message: "${diagnostic_text(path)} changed while it was being copied; rerun when the working tree is quiet" } }
         if snapshot_sensitive(data.view_of(), secrets) {
             excluded.push(SpriteExclusion { path: path.clone(), reason: "contains a controller or forwarded credential value" })
             continue
@@ -308,7 +311,7 @@ priv fn snapshot_config(file: SnapshotFile, stage: std.bytes.Bytes) -> toml.Valu
     toml.parse(text) ?? fail bad
 }
 
-priv fn sprite_snapshot(full: str, document: toml.Value, secrets: Vec<str>, dir: str, base_only: bool, links: std.json.Value, mut excluded: Vec<SpriteExclusion>) -> (std.json.Value, str) needs { std.sys.Fs, std.sys.FsSys, std.sys.Process, std.sys.Env, std.os.Libc } fails { Invalid } {
+priv fn sprite_snapshot(full: str, document: toml.Value, secrets: Vec<str>, dir: str, plan: Project, mut excluded: Vec<SpriteExclusion>) -> (std.json.Value, str, toml.Value) needs { std.sys.Fs, std.sys.FsSys, std.sys.Process, std.sys.Env, std.sys.Clock, std.os.Libc } fails { Invalid } {
     let bad = Invalid { message: "invalid Sprite snapshot config or staging path" }
     if !full.starts_with("/") || !dir.starts_with("/") || cache_stat("$dir/source.tar")?.is_some() { fail bad }
     let base = std.sys.Fs.resolve(std.path.parent(full) ?? fail bad) ?? fail bad
@@ -321,15 +324,24 @@ priv fn sprite_snapshot(full: str, document: toml.Value, secrets: Vec<str>, dir:
     let repo_path = snapshot_relative(root, "$base/${layer_file(name, "repo")}")?
     let repo = repo_path.replace("%", "%25")
     let stage = std.bytes.Bytes.new()
+    sprite_pause("snapshot-start")
     let files = snapshot_files(root, local, secrets, mut stage, mut excluded)?
     if !files.contains(config) { fail Invalid { message: "${std.text.escape_term_hazards(config)} is not part of the snapshot" } }
-    if !base_only && !files.contains(repo) && cache_stat("$root/$repo_path")?.is_some() { fail Invalid { message: "${std.text.escape_term_hazards(repo)} is not part of the snapshot" } }
-    let base_config = snapshot_config(files.get(config) ?? fail bad, stage)?
-    let expected = toml.encode_json(document, false)
-    if !base_only && (try files.get(repo)) is .Ok(file) {
-        base_config = merge_layer(base_config, snapshot_config(file, stage)?, "root")
+    let shipped = plan.mode != "base_only" && files.contains(repo)
+    if plan.mode != "base_only" && !shipped && cache_stat("$root/$repo_path")?.is_some() { fail Invalid { message: "${std.text.escape_term_hazards(repo)} is not part of the snapshot" } }
+    if shipped && plan.mode == "reject_overrides" { fail Invalid { code: "overrides_rejected", message: "--reject-overrides: the repo layer would apply in the Sprite snapshot" } }
+    if shipped != (field(plan.layers, "repo") == "applied") || field(plan.layers, "local") == "applied" {
+        fail Invalid { message: "config layers changed while preparing the Sprite snapshot; retry the run" }
     }
-    if toml.encode_json(base_config, false) != expected { fail Invalid { message: "config changed before the Sprite snapshot; retry the run" } }
+    let base_config = snapshot_config(files.get(config) ?? fail bad, stage)?
+    if shipped {
+        base_config = merge_layer(base_config, snapshot_config(files.get(repo) ?? fail bad, stage)?, "root")
+    }
+    let expected = document.get_table("reporting") ?? toml.Value.Table([])
+    let staged = base_config.get_table("reporting") ?? toml.Value.Table([])
+    if expected.get_str("project") != staged.get_str("project") || expected.get_str("project_env") != staged.get_str("project_env") || plan.remote.enabled != base_config.get("reporting").is_some() {
+        fail Invalid { message: "reporting project changed while preparing the Sprite snapshot; retry the run" }
+    }
     let paths = files.keys()
     paths.sort()
     let dirs = Set.new<str>()
@@ -360,7 +372,7 @@ priv fn sprite_snapshot(full: str, document: toml.Value, secrets: Vec<str>, dir:
     let out = std.json.object()
     out.push("config_path", .Str(config.clone()))
     out.push("workdirs", workdirs)
-    out.push("provenance", snapshot_provenance(root, files, stage, links))
+    out.push("provenance", snapshot_provenance(root, files, stage, plan.remote.links))
     let manifest = std.json.Value.List(rows)
     out.push("manifest_sha256", .Str(std.enc.hex_32(std.crypto.sha256(std.json.encode(manifest)))))
     out.push("manifest", manifest)
@@ -369,5 +381,5 @@ priv fn sprite_snapshot(full: str, document: toml.Value, secrets: Vec<str>, dir:
     out.push("archive_sha256", .Str(std.enc.hex_32(std.crypto.sha256(gzip))))
     out.push("archive_bytes", std.json.Value.from_u64(gzip.len()))
     std.sys.Fs.write_atomic("$dir/source.tar", gzip) ?? fail Invalid { message: "cannot write Sprite archive" }
-    (out.finish(), root)
+    (out.finish(), root, base_config)
 }

@@ -78,9 +78,12 @@ priv fn sprite_line(mut state: SpriteStream, mut seen: u64, line: str, id: str, 
     if !message.is_empty() { std.sys.Stdio.write_out("${std.text.escape_term_hazards(message)}\n")? }
 }
 
-priv fn sprite_follow(host: SpriteHost, id: str, watcher: std.sys.SignalWatcher, json: bool, brief: bool, stream: bool) -> SpriteStream needs { std.sys.Process, std.sys.Clock, std.sys.Signals, std.sys.Stdio, std.os.Libc } fails { Invalid, std.sys.IoError } {
+priv fn sprite_follow(host: SpriteHost, id: str, watcher: std.sys.SignalWatcher, json: bool, brief: bool, stream: bool) -> SpriteStream needs { std.sys.Env, std.sys.Process, std.sys.Clock, std.sys.Signals, std.sys.Stdio, std.os.Libc } fails { Invalid, std.sys.IoError } {
     let state = SpriteStream {}
-    let budget = 300000000000u64
+    let seconds = sprite_seconds("FOLLOW_BUDGET", 300)
+    let idle = sprite_seconds("FOLLOW_IDLE", 120)
+    let budget = seconds*1000000000
+    let diagnostic = "no diagnostic"
     let deadline = std.sys.Clock.now()+budget
     let pause = 1000u64
     loop {
@@ -89,9 +92,10 @@ priv fn sprite_follow(host: SpriteHost, id: str, watcher: std.sys.SignalWatcher,
         if before > 0 { args.push("--skip"); args.push("$before") }
         let cmd = std.sys.command("sprite")
         cmd.args = sprite_agent_args(host, args, false)
-        cmd.stderr = .Null
-        let child = std.sys.spawn_stdin(cmd) ?? fail sprite_transport_error("cannot follow Sprite run")
-        child.close_stdin()
+        let child = std.sys.spawn_io(cmd, std.sys.SpawnOptions {
+            stdin: .Null, stdout: .Capture, stderr: .Capture, own_group: true, reset_sigpipe: true,
+        }) ?? fail sprite_transport_error("cannot follow Sprite run")
+        let errors = std.bytes.Bytes.new()
         let data = std.bytes.Bytes.new()
         let seen = 0u64
         let connected = std.sys.Clock.now()
@@ -103,8 +107,10 @@ priv fn sprite_follow(host: SpriteHost, id: str, watcher: std.sys.SignalWatcher,
                     sprite_cancel(host, id, json, brief)?
                 }
                 let now = std.sys.Clock.now()
-                if now-last >= 120000000000 || (now >= deadline && last == connected) { break }
-                let n = try { child.read_within(mut data, 100000000)? } catch {
+                if now-last >= idle*1000000000 { break }
+                let _ = child.read_stderr_within(mut errors, 0) ?? 0
+                if errors.len() > 65536 { break }
+                let n = try { child.read_stdout_within(mut data, 100000000)? } catch {
                     std.sys.IoError { kind: .TimedOut, .. } => continue,
                     std.sys.IoError { .. } => break,
                 }
@@ -123,15 +129,18 @@ priv fn sprite_follow(host: SpriteHost, id: str, watcher: std.sys.SignalWatcher,
                 if data.len() > 67108864 { fail sprite_transport_error("Sprite event exceeded 64 MiB") }
             }
         } catch { err => { child.abort(); fail err } }
+        let _ = child.read_stderr_within(mut errors, 0) ?? 0
         child.abort()
+        let reason = sprite_diagnostic(host, errors.view_of())
+        if !reason.is_empty() { diagnostic = move reason }
         if !state.record.is_null() {
             if field(state.record, "scope_digest") != host_scope_digest(host) { fail sprite_transport_error("Sprite record belongs to a different scope") }
             return state
         }
         let now = std.sys.Clock.now()
-        if state.printed > before || (last != connected && now-connected >= 30000000000) { deadline = now+budget; pause = 1000 }
-        if now >= deadline { fail sprite_transport_error("lost connection before the run finished") }
-        std.sys.Clock.sleep(std.time.millis(pause.to_i64()))
+        if state.printed > before || (last != connected && now-connected >= std.num.min(budget, 30000000000u64)) { deadline = now+budget; pause = 1000 }
+        if now >= deadline { fail sprite_transport_error("lost connection before the run finished; reconnecting for ${seconds}s brought no new output ($diagnostic); the run continues remotely") }
+        std.sys.Clock.sleep(std.time.millis(std.num.min(pause, (deadline-now)/1000000).to_i64()))
         pause = std.num.min(pause*2, 15000u64)
     }
 }
@@ -158,6 +167,7 @@ priv fn sprite_finish(result: SpriteStream, json: bool, delivery: str, enforceme
         return code
     }
     let reason = field(terminal, "reason")
+    if phase == "preparation_failed" && reason.starts_with("Sprite workflow launch failed") { fail Invalid { message: reason } }
     if phase == "preparation_failed" { fail Invalid { message: "Sprite preparation failed: $reason" } }
     fail sprite_transport_error("Sprite run $phase: $reason")
 }

@@ -50,7 +50,7 @@ priv fn supervisor_ensure(root: str) -> std.json.Value needs { std.sys.Unix, std
 
 // A Sprite belongs to one scope. The service reaps its one worker before
 // accepting more work. Status, follow and cancellation use the durable record.
-priv fn supervisor_request(socket: std.os.Fd, info: std.json.Value) needs { std.sys.Net, std.os.Libc, std.sys.Clock, std.sys.Process } fails { Invalid, std.sys.IoError } {
+priv fn supervisor_request(socket: std.os.Fd, info: std.json.Value) needs { std.sys.Net, std.os.Libc, std.sys.Clock, std.sys.Process, std.sys.Fs, std.sys.Env } fails { Invalid, std.sys.IoError } {
     let request = supervisor_line(socket)?
     if field(request, "op") == "ping" {
         std.sys.Net.send(socket, "${std.json.encode(info)}\n")?
@@ -66,6 +66,7 @@ priv fn supervisor_request(socket: std.os.Fd, info: std.json.Value) needs { std.
     cmd.args = ["__sprite-agent", "worker", id, generation]
     let child = std.sys.spawn_io(cmd, std.sys.SpawnOptions { stdin: .Pipe, stdout: .Capture, stderr: .Inherit, own_group: false, detached: true, reset_sigpipe: true })?
     try {
+        if sprite_fault("worker-handshake") { fail bad }
         child.write_all(input.view_of())?
         let line = std.bytes.Bytes.new()
         while line.len() < 11 {
@@ -81,7 +82,7 @@ priv fn supervisor_request(socket: std.os.Fd, info: std.json.Value) needs { std.
     if sent is .Err(err) { fail err }
 }
 
-priv fn supervisor_serve(root: str) -> u8 needs { std.sys.Fs, std.sys.Process, std.sys.Random, std.sys.Net, std.sys.Unix, std.sys.Clock, std.sys.Stdio, std.os.Libc } fails { Invalid, std.sys.IoError } {
+priv fn supervisor_serve(root: str) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Random, std.sys.Net, std.sys.Unix, std.sys.Clock, std.sys.Stdio, std.os.Libc } fails { Invalid, std.sys.IoError } {
     let guard = agent_lock("$root/control/service.lock", false)?
     defer std.sys.Fs.close_quiet(move guard)
     let path = "$root/control/supervisor.sock"
@@ -115,27 +116,37 @@ priv fn agent_worker(root: str, id: str, generation: str) -> u8 needs { std.sys.
     let digest = field(header, "scope_digest")
     if !cr_sha(digest) || digest != field(agent_read("$root/owner.json")?, "scope_digest") { fail bad }
     let caller = "$root/callers/$digest"
-    let lock = agent_lock("$caller/lock", false)?
+    let lock = local_lock("$caller/lock", .SharedNonBlocking) ?? fail bad
     defer std.sys.Fs.close_quiet(move lock)
     let private = agent_private(header)?
+    let registration = agent_lock("$run/record.lock")?
+    defer std.sys.Fs.close_quiet(move registration)
     let active = agent_read("$caller/active.json")?
     let record = agent_record(run)?
     if record.phase != "verifying" || !record.worker.is_null() || record.generation != generation || field(active, "run_id") != id || field(active, "generation") != generation { fail bad }
     record.worker = agent_identity(generation)?
     record.submitter = .Null
     freeze("$run/record.json", std.json.encode(record))?
+    std.sys.Fs.lock(registration, .Unlock)?
     std.sys.Stdio.write_out("registered\n")?
     if (agent_exact(3)?.to_str() ?? "") != "GO\n" { fail bad }
+    sprite_pause("registered")
     defer agent_release(id)
     let reason = ""
     let (phase, code) = try { agent_execute(root, run, header, private, generation)? } catch {
+        Invalid { code: "sprite_launch", message, .. } => { reason = message.clone(); ("preparation_failed", 1u8) },
         Invalid { message, .. } => { reason = message.clone(); ("interrupted", 1u8) },
         std.sys.IoError { .. } => { reason = "Sprite worker I/O failed; inspect the run logs"; ("interrupted", 1u8) },
     }
-    if phase == "preparation_failed" { reason = "Sprite hook exited $code" }
+    if phase == "preparation_failed" && reason.is_empty() { reason = "Sprite hook exited $code" }
+    if phase == "cancelled" && (std.sys.Fs.read_text("$run/cancel") ?? "") == "wake hold renewal failed" { reason = "wake hold renewal failed" }
+    sprite_pause("finalizing")
     agent_finish(run, phase, code, reason)?
+    sprite_pause("terminal-written")
     std.sys.Fs.remove("$caller/active.json")?
+    sprite_pause("pointer-cleared")
     worker_clear("$root/control/hold-degraded", id)
     std.sys.Fs.lock(lock, .Unlock)?
+    sprite_pause("unlocked")
     code
 }

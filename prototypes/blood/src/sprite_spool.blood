@@ -8,7 +8,7 @@ priv fn sprite_rust_manifest(doc: std.json.Value, project: Project, event: std.j
     let bad = Invalid { message: "Rust Sprite report manifest does not match this invocation" }
     let manifest = spool_manifest(doc, project.remote, mut inputs)?
     let workflow = field(event, "workflow")
-    if manifest.run_id != field(event, "run_id") || manifest.workflow != workflow || manifest.environment != project.profile || (!project.remote.history && doc.get_view("run_record").is_some()) { fail bad }
+    if manifest.run_id != field(event, "run_id") || manifest.workflow != workflow || manifest.environment != project.profile { fail bad }
     sprite_provenance(doc.get_view("source") ?? fail bad, expected)?
     let plan = project.plans.get_view(workflow) ?? fail bad
     let rows = event.get_view("results") ?? fail bad

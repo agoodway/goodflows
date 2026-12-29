@@ -99,12 +99,12 @@ priv fn sprite_abort_destroy(host: SpriteHost, token: str) needs { std.sys.Proce
     } else { std.sys.Stdio.eprintln("The destruction claim was removed; nothing was deleted.") }
 }
 
-priv fn sprite_destroy(host: SpriteHost, json: bool, watcher: std.sys.SignalWatcher, signal_fd: i32) -> u8 needs { std.sys.Process, std.sys.Clock, std.sys.Signals, std.sys.Stdio, std.os.Libc } fails { Invalid, std.sys.IoError } {
-    let reply = try { sprite_reply(host, ["prepare-destroy", host.scope.clone()], signal_fd)? } catch {
+priv fn sprite_destroy(host: SpriteHost, json: bool, watcher: std.sys.SignalWatcher, signal_fd: i32) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock, std.sys.Signals, std.sys.Stdio, std.os.Libc } fails { Invalid, std.sys.IoError } {
+    // Finish the ownership check even on interruption: only its reply gives us the token to abort.
+    let reply = try { sprite_reply(host, ["prepare-destroy", host.scope.clone()])? } catch {
         Invalid { code, message, .. } => {
-            if code == "interrupted" { fail Invalid { code, message: "Interrupted during ownership check; nothing was deleted. A lost claim can block runs until another destroy after 15 minutes" } }
             if code == "sprite_refused" { fail Invalid { code, message } }
-            fail Invalid { code: "sprite_transport", message: "ownership check of ${host.name} did not complete ($message); nothing was deleted. A lost claim can block runs until another destroy after 15 minutes" }
+            fail Invalid { code: "sprite_transport", message: "ownership check of ${host.name} did not complete ($message); nothing was deleted. A lost claim can block runs until another `goodflows sprite destroy` after 15 minutes (which also deletes the Sprite if it can)" }
         }
     }
     let status = field(reply, "status")
@@ -112,9 +112,15 @@ priv fn sprite_destroy(host: SpriteHost, json: bool, watcher: std.sys.SignalWatc
     if status == "caller_busy" { fail Invalid { code: "sprite_refused", message: "refusing to destroy ${host.name}: run ${std.text.escape_term_hazards(field(reply, "active_run_id"))} is active or unresolved; cancel or reconcile it first" } }
     let token = field(reply, "token")
     if status != "ready" || !log_id(token) { fail Invalid { code: "sprite_transport", message: "invalid destruction claim for ${host.name}; nothing was deleted" } }
+    sprite_pause("destroy-prepared")
     let started = std.sys.Clock.now()
     // Do not execute even a cleanup command on an unverified replacement.
-    let current = sprite_lookup(host)?
+    let current = try { sprite_lookup(host)? } catch {
+        Invalid { code, message, .. } => {
+            if code == "sprite_transport" { sprite_abort_destroy(host, token) }
+            fail Invalid { code: "sprite_refused", message: "refusing to destroy ${host.name}: the resource could not be re-checked ($message)" }
+        }
+    }
     if current.is_empty() || current != field(reply, "sprite_id") || current != host.id {
         fail Invalid { code: "sprite_refused", message: "refusing to destroy ${host.name}: the resource changed during the ownership check or has no stable resource id" }
     }
@@ -125,7 +131,7 @@ priv fn sprite_destroy(host: SpriteHost, json: bool, watcher: std.sys.SignalWatc
         }
     }
     if field(claim, "status") != "ok" || (claim.get("held") ?? .Null).as_bool() != .Some(true) {
-        fail Invalid { code: "sprite_refused", message: "refusing to destroy ${host.name}: this destroy's claim is no longer held; nothing was deleted" }
+        fail Invalid { code: "sprite_refused", message: "refusing to destroy ${host.name}: this destroy's claim was removed as stale; nothing was deleted, run `goodflows sprite destroy` again" }
     }
     if (std.sys.Signals.try_recv(watcher) ?? Option.Some(std.sys.Signal.Term)) is .Some(sig) {
         sprite_abort_destroy(host, token)
@@ -138,17 +144,21 @@ priv fn sprite_destroy(host: SpriteHost, json: bool, watcher: std.sys.SignalWatc
     }
     // Issue once. An ambiguous failure can hide an accepted asynchronous delete.
     let rejected = false
+    let accepted = false
     let cmd = std.sys.command("sprite")
     cmd.args = ["destroy", "-o", host.org.clone(), "--force", host.name.clone()]
     cmd.timeout_ns = 120000000000
-    if (try std.sys.run_bytes(cmd, 65536)) is .Ok(out) && out.status is .Code(exit) && exit != 0 && !out.truncated && !out.timed_out {
-        rejected = sprite_delete_rejected(std.text.from_utf8_lossy(out.stderr.view_of()))
+    if (try std.sys.run_bytes(cmd, 65536)) is .Ok(out) && out.status is .Code(exit) && !out.timed_out {
+        accepted = exit == 0
+        if !accepted && !out.truncated { rejected = sprite_delete_rejected(std.text.from_utf8_lossy(out.stderr.view_of())) }
     }
+    sprite_pause("destroy-issued")
+    let budget = sprite_seconds("DESTROY_POLL", 60) * 1000
     let poll = std.sys.Clock.now()
     let listings = 0u64
     while std.sys.Clock.now() - started < 600000000000 {
         let elapsed_ms = (std.sys.Clock.now() - poll) / 1000000
-        let wait = if listings == 0 || elapsed_ms >= 60000 { 0u64 } else { std.num.min(2000u64, 60000 - elapsed_ms) }
+        let wait = if listings == 0 || elapsed_ms >= budget { 0u64 } else { std.num.min(2000u64, budget - elapsed_ms) }
         if (std.sys.Signals.wait(watcher, .Some(wait * 1000000)) ?? Option.Some(std.sys.Signal.Term)) is .Some(sig) {
             std.sys.Stdio.eprintln("Interrupted after the delete call; deletion may be in progress. The claim stays until reconciled. Check `goodflows sprite status`")
             return if sig is .Int { 130 } else { 143 }
@@ -173,12 +183,15 @@ priv fn sprite_destroy(host: SpriteHost, json: bool, watcher: std.sys.SignalWatc
         } else if after is .Err(err) && err.code != "sprite_transport" {
             fail Invalid { code: "sprite_transport", message: "deletion of ${host.name} was not confirmed: ${err.message}" }
         }
-        if elapsed >= 60000 {
+        if elapsed >= budget {
+            let waited = elapsed / 1000
             if rejected && same {
                 sprite_abort_destroy(host, token)
-                fail Invalid { code: "sprite_transport", message: "deletion of ${host.name} was refused by the platform and it is still listed after 60s" }
+                fail Invalid { code: "sprite_transport", message: "deletion of ${host.name} was refused by the platform and it is still listed after ${waited}s; nothing was deleted" }
             }
-            break
+            let decision = if accepted { "accepted" } else { "not confirmed" }
+            let listed = if same { "is still listed" } else { "could not be listed" }
+            fail Invalid { code: "sprite_transport", message: "deletion of ${host.name} was $decision but the Sprite $listed after ${waited}s; destruction may still be in progress, so new runs stay refused. Check `goodflows sprite status` and run `goodflows sprite destroy` again" }
         }
     }
     fail Invalid { code: "sprite_transport", message: "destruction of ${host.name} may still be in progress, so new runs stay refused. Check `goodflows sprite status` and run `goodflows sprite destroy` again" }

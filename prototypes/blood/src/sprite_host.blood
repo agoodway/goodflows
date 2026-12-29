@@ -2,7 +2,8 @@ namespace goodflows
 
 priv struct SpriteHost {
     org: str, prefix: str, identity: str, name: str, digest: str, scope: str,
-    id: str = "", runner: str = "current",
+    id: str = "", runner: str = "current", owner_wait: u64 = 0, call_timeout: u64 = 120,
+    masks: Vec<str> = [],
 }
 
 priv fn host_refused(message: str) -> Invalid { Invalid { code: "sprite_refused", message: message.clone() } }
@@ -66,12 +67,14 @@ priv fn sprite_host(prefix: str, identity: str, preflight: bool = false) -> Spri
     scope.push("prefix", .Str(prefix.clone()))
     scope.push("identity", .Str(identity.clone()))
     let host = SpriteHost { org, prefix: prefix.clone(), identity: identity.clone(), name, digest, scope: std.enc.hex_str(std.json.encode(scope.finish())) }
+    if preflight { host.owner_wait = sprite_seconds("OWNER_WAIT", 60) }
+    host.call_timeout = sprite_seconds("CALL_TIMEOUT", 120)
     host.id = sprite_lookup(host)?
     if !host.id.is_empty() { host_verify(host)? }
     host
 }
 
-priv fn sprite_lookup(host: SpriteHost) -> str needs { std.sys.Process, std.os.Libc } fails { Invalid } {
+priv fn sprite_lookup(host: SpriteHost, creating: bool = false) -> str needs { std.sys.Process, std.os.Libc } fails { Invalid } {
     let raw = sprite_cli(["list", "-o", host.org.clone(), "--prefix", host.name.clone(), "--json"])?
     let bad = sprite_transport_error("`sprite list --json` returned unexpected output")
     let listing = std.json.decode<std.json.Value>(raw) ?? fail bad
@@ -88,9 +91,10 @@ priv fn sprite_lookup(host: SpriteHost) -> str needs { std.sys.Process, std.os.L
         let name = field(entry, "name")
         if name.is_empty() { fail bad }
         if name != host.name { continue }
-        if !id.is_empty() { fail host_refused("multiple Sprites named ${host.name}; refusing to guess which one is owned") }
+        if !id.is_empty() { fail sprite_transport_error("multiple Sprites named ${host.name}; refusing to guess which one is owned") }
         id = field(entry, "id")
-        if id.is_empty() { fail host_refused("Sprite ${host.name}: the platform did not list its resource id") }
+        if creating && id.is_empty() { fail host_refused("Sprite ${host.name}: the platform did not list its resource id; ownership was not recorded") }
+        if id.is_empty() { fail host_refused("Sprite ${host.name} has no stable resource id") }
     }
     id
 }
@@ -101,12 +105,14 @@ priv fn host_scope_digest(host: SpriteHost) -> str {
 
 priv fn host_verify(host: SpriteHost) needs { std.sys.Process, std.os.Libc } fails { Invalid } {
     let read = r#"f="$HOME/.goodflows/owner.json"
-for delay in 0.05 0.1 0.2 0.4 0.8; do
+remaining=$1
+while [ "$remaining" -gt 0 ]; do
   if [ -e "$f" ] || [ -L "$f" ]; then break; fi
-  sleep "$delay"
+  sleep 1
+  remaining=$((remaining - 1))
 done
 if [ -f "$f" ] && [ ! -L "$f" ]; then cat "$f"; fi"#
-    let raw = sprite_exec(host, ["sh", "-c", read])?
+    let raw = sprite_exec(host, ["sh", "-c", read, "read-owner", "${host.owner_wait}"])?
     if raw.is_empty() { fail host_refused("Sprite ${host.name} exists without GoodFlows ownership; refusing to adopt, modify or destroy it") }
     let bad = host_refused("malformed ownership record for Sprite ${host.name}")
     let owner = std.json.decode<std.json.Value>(raw) ?? fail bad
@@ -121,7 +127,7 @@ priv fn host_create(mut host: SpriteHost) needs { std.sys.Process, std.sys.Clock
     let created = try sprite_cli(["create", "-o", host.org.clone(), "--skip-console", host.name.clone()])
     for attempt in 0..10 {
         if attempt > 0 { std.sys.Clock.sleep(std.time.millis(1000)) }
-        host.id = sprite_lookup(host)?
+        host.id = sprite_lookup(host, true)?
         if !host.id.is_empty() { break }
         if created is .Err(err) { fail err.clone() }
     }
@@ -155,7 +161,7 @@ sync "$d""#
     host_verify(host)?
 }
 
-priv fn sprite_install(mut host: SpriteHost, arch: str, runner: SpriteRunner) -> bool needs { std.sys.Process, std.os.Libc } fails { Invalid } {
+priv fn sprite_install(mut host: SpriteHost, arch: str, runner: SpriteRunner) -> str needs { std.sys.Process, std.os.Libc } fails { Invalid } {
     let digest = runner.digest
     let id = "${bundle_version()}-${digest[0..16]}"
     let check = r#"set -eu
@@ -184,12 +190,24 @@ ln -T "$t" "$d/goodflows" 2>/dev/null || { test ! -L "$d/goodflows" && test "$(s
     } else if existing.trim() == "conflict" { fail host_refused("the installed runner has different content; refusing to replace it") }
     else if existing.trim() != "present" { fail sprite_transport_error("could not inspect the installed runner") }
     host.runner = id
-    let reply = sprite_agent(host, ["hello"]) ?? (sprite_agent(host, ["hello"]) ?? return false)
-    let hello = std.json.decode<std.json.Value>(reply) ?? fail sprite_transport_error("invalid Sprite runner hello")
-    if field(hello, "version") != bundle_version() || ((hello.get("protocol") ?? .Null).as_u64() ?? 0) != 2 || field(hello, "arch") != arch {
-        fail host_refused("the installed runner does not match this goodflows (version ${bundle_version()}, protocol 2, architecture $arch)")
+    let cmd = std.sys.command("sprite")
+    cmd.args = sprite_agent_args(host, ["hello"], false)
+    cmd.timeout_ns = host.call_timeout * 1000000000
+    for attempt in 0..2 {
+        let reply = std.sys.run_bytes(cmd, 65536) ?? fail sprite_transport_error("cannot check the Sprite runner")
+        if !(reply.status is .Code(0)) {
+            if attempt == 0 { continue }
+            let reason = sprite_diagnostic(host, reply.stderr.view_of())
+            return if reason.is_empty() { "the installed Sprite runner did not answer its version check" } else { reason }
+        }
+        let hello = std.json.decode<std.json.Value>(reply.stdout.to_str() ?? "") ?? .Null
+        let protocol = (hello.get("protocol") ?? .Null).as_u64() ?? 0
+        let mismatch = "the installed runner does not match this goodflows (version ${bundle_version()}, protocol 2, architecture $arch)"
+        if protocol != 2 { fail host_refused("$mismatch; the Sprite runner speaks Sprite protocol $protocol, but this goodflows requires Sprite protocol 2. Upgrade the controller and runner together") }
+        if field(hello, "version") != bundle_version() || field(hello, "arch") != arch { fail host_refused(mismatch) }
+        return ""
     }
-    true
+    fail sprite_transport_error("cannot check the Sprite runner")
 }
 
 priv fn sprite_prepare(mut host: SpriteHost, root: str, stage: str, json: bool, brief: bool, signal_fd: i32) needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock, std.sys.Stdio, std.os.Libc } fails { Invalid, std.sys.IoError } {
@@ -204,27 +222,33 @@ priv fn sprite_prepare(mut host: SpriteHost, root: str, stage: str, json: bool, 
     let arch = match machine.trim() {
         "x86_64" | "amd64" => "x86_64",
         "aarch64" | "arm64" => "aarch64",
-        _ => fail host_refused("unsupported Sprite architecture"),
+        _ => fail host_refused("unsupported Sprite architecture ${std.text.escape_term_hazards(mask_text(machine.trim(), host.masks))}"),
     }
     let native = match std.os.host_arch() { .Some(.X86_64) => "x86_64", .Some(.Aarch64) => "aarch64", _ => "" }
     if local.is_none() && std.os.target() is .Linux && native == arch {
         local = .Some(runner_file(std.sys.Process.self_path() ?? fail host_refused("cannot locate this executable"))?)
     }
-    let failed = sprite_transport_error("the installed Sprite runner did not answer its version check")
-    if !(local is .Some(candidate) && sprite_install(mut host, arch, candidate)?) {
-        if override.is_some() { fail failed }
+    let reason = if local is .Some(candidate) { sprite_install(mut host, arch, candidate)? } else { "" }
+    if local.is_none() || !reason.is_empty() {
+        if override.is_some() { fail sprite_transport_error(reason) }
         if local.is_some() { let _ = sprite_exec(host, ["true"])? }
-        let release = release_runner(root, arch, stage, signal_fd)?
+        let release = try { release_runner(root, arch, stage, signal_fd)? } catch {
+            Invalid { code, message, .. } => {
+                if local.is_some() { fail Invalid { code, message: "this goodflows executable does not run on the Sprite ($reason): $message" } }
+                fail Invalid { code, message }
+            },
+        }
         if local.is_some() && !brief {
             let event = std.json.object()
             event.push("type", .Str("sprite_runner_fallback"))
-            event.push("reason", .Str(failed.message.clone()))
+            event.push("reason", .Str(reason.clone()))
             event.push("release_version", .Str(bundle_version()))
             event.push("release_runner", .Str("${bundle_version()}-${release.digest[0..16]}"))
             event.push("cached", .Bool(release.cached))
             sprite_emit(json, event.finish(), "Local runner did not respond. Using the published Linux $arch runner v${bundle_version()} (cached: ${release.cached}).")?
         }
-        if !sprite_install(mut host, arch, release)? { fail failed }
+        let diagnostic = sprite_install(mut host, arch, release)?
+        if !diagnostic.is_empty() { fail sprite_transport_error(diagnostic) }
     }
     let not_ready = sprite_transport_error("the GoodFlows supervisor is not ready")
     let ready = std.json.decode<std.json.Value>(sprite_agent(host, ["ensure-supervisor", host.scope.clone()])?) ?? fail not_ready

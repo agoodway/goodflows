@@ -43,7 +43,7 @@ priv fn sprite_error(json: bool, err: Invalid, identity: str, id: str) -> u8 nee
     let message = err.message
     if code != "sprite_transport" {
         let _ = error(json, code, message, "")?
-        return if code == "usage" { 2 } else { 1 }
+        return if code == "usage" || code == "overrides_rejected" { 2 } else { 1 }
     }
     let recover = "goodflows sprite status ${quote(identity)}"
     let event = std.json.object()
@@ -54,6 +54,11 @@ priv fn sprite_error(json: bool, err: Invalid, identity: str, id: str) -> u8 nee
     event.push("recover", .Str(recover.clone()))
     sprite_emit(json, event.finish(), "Sprite operation unresolved $id: $message\nRecover with: $recover")?
     3
+}
+
+priv fn sprite_unsubmitted(json: bool, interrupt: bool) -> u8 needs { std.sys.Stdio } fails { std.sys.IoError } {
+    let _ = error(json, "runtime", "interrupted before submission; nothing was submitted", "")?
+    if interrupt { 130 } else { 143 }
 }
 
 priv fn sprite_prefix(root: toml.Value) -> str fails { Invalid } {
@@ -141,11 +146,11 @@ priv fn sprite_run(full: str, root: toml.Value, plan: Project, workflow: str, id
     defer { let _ = try std.sys.Fs.remove_tree(dir) }
     check_link_secrets(plan.remote.links, sensitive)?
     let excluded = Vec.new<SpriteExclusion>()
-    let (snapshot, git_root) = sprite_snapshot(full, root, sensitive, dir, plan.mode == "base_only", plan.remote.links, mut excluded)?
-    let config = root.clone()
+    let (snapshot, git_root, config) = sprite_snapshot(full, root, sensitive, dir, plan, mut excluded)?
+    sprite_pause("snapshot-taken")
     if !plan.remote.project_key.is_empty() && !plan.remote.project.is_empty() {
         let override = toml.parse("[reporting]\nproject = ${config_string(plan.remote.project)}") ?? fail Invalid { message: "invalid project" }
-        config = merge_layer(root, override, "root")
+        config = merge_layer(config, override, "root")
     }
     let sections = Vec.new<str>()
     config_sections(config, "", false, mut sections)
@@ -163,6 +168,7 @@ priv fn sprite_run(full: str, root: toml.Value, plan: Project, workflow: str, id
         sprite_emit(json, info.finish(), "Snapshot: $files files")?
     }
     let host = sprite_host(prefix, identity, true)?
+    host.masks = move sensitive
     let base = sprite_base(host, id, "")?
     let receipt = Map.new<str, std.json.Value>()
     receipt.insert("schema", as_value(1u64))
@@ -184,7 +190,7 @@ priv fn sprite_run(full: str, root: toml.Value, plan: Project, workflow: str, id
     let signal_fd = if std.sys.Signals.poll_fd(watcher) is .Some(fd) { fd.raw_fd() } else { -1i32 }
     try { sprite_prepare(mut host, git_root, dir, json, brief, signal_fd)? } catch {
         Invalid { code, message, .. } => {
-            if std.sys.Signals.try_recv(watcher)? is .Some(sig) { return if sig is .Int { 130 } else { 143 } }
+            if std.sys.Signals.try_recv(watcher)? is .Some(sig) { return sprite_unsubmitted(json, sig is .Int)? }
             fail Invalid { code, message }
         },
         _ => ?
@@ -210,20 +216,21 @@ priv fn sprite_run(full: str, root: toml.Value, plan: Project, workflow: str, id
     header.push("upload_timeout_secs", as_value(600u64))
     let body = std.bytes.Bytes.new()
     sprite_frame(mut body, std.json.encode(header.finish()))
-    if std.sys.Signals.try_recv(watcher)? is .Some(sig) { return if sig is .Int { 130 } else { 143 } }
+    if std.sys.Signals.try_recv(watcher)? is .Some(sig) { return sprite_unsubmitted(json, sig is .Int)? }
     let admission = agent_lock("$base/cache-admission.lock")?
     defer std.sys.Fs.close_quiet(move admission)
     if plan.remote.shared {
         let branch = field(snapshot.get("provenance") ?? .Null, "branch")
         let scope = cache_scope(plan.remote, .Some(branch))
         let write = plan.plans.get_view(workflow) is .Some(selected) && selected.write
-        let key = sprite_mint(plan.remote, scope, write, base, json)
+        let key = sprite_mint(plan.remote, scope, write, base, json, mut host.masks)
         if !key.is_empty() { forwarded.insert("GOODFLOWS_SPRITE_CACHE", move key) }
     }
     sprite_frame(mut body, std.json.encode(forwarded))
+    sprite_pause("before-submit")
     if std.sys.Signals.try_recv(watcher)? is .Some(sig) {
         sprite_revoke(plan.remote, base, json)
-        return if sig is .Int { 130 } else { 143 }
+        return sprite_unsubmitted(json, sig is .Int)?
     }
     let transfer = std.sys.Clock.now()
     let reply = sprite_wire(sprite_agent_args(host, ["submit", host.scope.clone()], true), body.view_of(), "$dir/source.tar", "")?

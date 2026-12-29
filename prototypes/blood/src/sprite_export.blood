@@ -39,8 +39,8 @@ priv fn export_terminal(record: AgentRecord) -> bool fails { Invalid } {
 
 // A worker can die before registering a child. Check generation arguments as
 // well as the recorded process groups and session, without signalling anyone.
-priv fn export_live(record: AgentRecord) -> bool needs { std.sys.Fs } {
-    let boot = (std.sys.Fs.read_text("/proc/sys/kernel/random/boot_id") ?? return true).trim()
+priv fn export_live(record: AgentRecord) -> bool needs { std.sys.Fs, std.sys.Env } {
+    let boot = if sprite_fault("boot-id-unreadable") { "" } else { (std.sys.Fs.read_text("/proc/sys/kernel/random/boot_id") ?? return true).trim() }
     if boot.is_empty() || boot == "unknown" { return true }
     let prior = field(record.worker, "boot_id")
     let reboot = !prior.is_empty() && prior != "unknown" && prior != boot
@@ -105,7 +105,7 @@ priv fn export_lines(path: str, mut offset: u64, mut skip: u64, phases: bool) ->
     false
 }
 
-priv fn agent_logs(run: str, wait: bool, skip: u64) needs { std.sys.Fs, std.sys.Stdio, std.sys.Clock } fails { Invalid, std.sys.IoError } {
+priv fn agent_logs(run: str, wait: bool, skip: u64) needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Clock } fails { Invalid, std.sys.IoError } {
     let id = export_run(run)?
     let dir = export_directory(run)?
     defer std.sys.Fs.close_quiet(move dir)

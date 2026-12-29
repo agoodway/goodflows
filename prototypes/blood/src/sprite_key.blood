@@ -43,7 +43,7 @@ priv fn sprite_key_unavailable(reason: str, json: bool) -> str needs { std.sys.S
     ""
 }
 
-priv fn sprite_mint(remote: Reporting, scope: str, write: bool, base: str, json: bool) -> str needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.os.Libc, std.sys.Stdio } {
+priv fn sprite_mint(remote: Reporting, scope: str, write: bool, base: str, json: bool, mut masks: Vec<str>) -> str needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.os.Libc, std.sys.Stdio } {
     if !remote.shared { return "" }
     let reason = sprite_key_reason(remote)
     if !reason.is_empty() { return sprite_key_unavailable(reason, json) }
@@ -74,7 +74,8 @@ priv fn sprite_mint(remote: Reporting, scope: str, write: bool, base: str, json:
     }
     let forwarded = std.json.object()
     forwarded.push("url", .Str(remote.origin.clone()))
-    forwarded.push("token", .Str(token.clone()))
+    masks.push(token.clone())
+    forwarded.push("token", .Str(move token))
     forwarded.push("scope", if scope.is_empty() { .Null } else { .Str(scope.clone()) })
     std.json.encode(forwarded.finish())
 }

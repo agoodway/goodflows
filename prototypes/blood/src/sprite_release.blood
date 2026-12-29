@@ -26,13 +26,12 @@ priv fn runner_cache(root: str, relative: str) -> bool needs { std.sys.Fs, std.s
     true
 }
 
-priv fn runner_fetch(asset: str, limit: u64, budget: CacheBudget) -> std.bytes.Bytes needs { std.sys.Process, std.sys.Clock, std.os.Libc } fails { Invalid } {
-    let url = "https://github.com/agoodway/goodflows/releases/download/v${bundle_version()}/$asset"
+priv fn runner_fetch(arch: str, asset: str, limit: u64, budget: CacheBudget) -> std.bytes.Bytes needs { std.sys.Env, std.sys.Process, std.sys.Clock, std.os.Libc } fails { Invalid } {
+    let (base, policy) = sprite_release_source()
     let bad = host_refused("cannot download $asset from GitHub; set GOODFLOWS_SPRITE_RUNNER to a matching Linux executable")
-    // Only this credential-free request follows GitHub's release redirects.
-    let config = "url = \"$url\"\nlocation\nproto = \"=https\"\nproto-redir = \"=https\"\nmax-redirs = 5\nconnect-timeout = 30\n"
+    let config = "url = \"$base/v${bundle_version()}/$asset\"\n$policy\nconnect-timeout = 30\n"
     let reply = http_request(config, "", limit, budget, false, 300) ?? fail bad
-    if reply.status != "200" { fail bad }
+    if reply.status != "200" { fail host_refused("no published Linux $arch runner for goodflows v${bundle_version()} ($asset returned HTTP ${reply.status})") }
     reply.body
 }
 
@@ -48,16 +47,16 @@ priv fn release_runner(root: str, arch: str, stage: str, signal_fd: i32) -> Spri
     }
     let asset = "goodflows-$name-unknown-linux-gnu.tar.gz"
     let budget = CacheBudget { start: std.sys.Clock.now(), seconds: 300, signal_fd }
-    let gzip = runner_fetch(asset, 67108864, budget)?
-    let checksum = runner_fetch("$asset.sha256", 4096, budget)?.to_str() ?? ""
-    if checksum.trim() != "${std.enc.hex_32(std.crypto.sha256(gzip.view_of()))}  $asset" { fail host_refused("$asset does not match its published checksum") }
+    let gzip = runner_fetch(arch, asset, 67108864, budget)?
+    let checksum = std.text.split_whitespace(runner_fetch(arch, "$asset.sha256", 4096, budget)?.to_str() ?? "")
+    if checksum.is_empty() || checksum[0] != std.enc.hex_32(std.crypto.sha256(gzip.view_of())) { fail host_refused("$asset does not match its published checksum") }
     let bad = host_refused("invalid Linux runner archive $asset")
     let decoded = std.compress.gzip.decompress(gzip.view_of(), 268435456) ?? fail bad
     let tar = std.bytes.Bytes.from_vec(move decoded)
     let at = 0u64
     while at < tar.len() && tar.byte(at) != 0 {
         let entry = tar_next(tar, mut at)?
-        if entry.name != "goodflows" || entry.directory || entry.start == entry.end { continue }
+        if (std.path.file_name(entry.name) ?? "") != "goodflows" || entry.directory || entry.start == entry.end { continue }
         let data = tar.view_range(entry.start, entry.end)
         let digest = std.enc.hex_32(std.crypto.sha256(data))
         let path = "$stage/runner"
@@ -66,5 +65,5 @@ priv fn release_runner(root: str, arch: str, stage: str, signal_fd: i32) -> Spri
         } else { std.sys.Fs.write_atomic(path, data) ?? fail host_refused("cannot stage the verified Linux runner") }
         return SpriteRunner { path, digest }
     }
-    fail bad
+    fail host_refused("release archive $asset has no goodflows executable")
 }
