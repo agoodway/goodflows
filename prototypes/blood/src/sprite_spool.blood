@@ -91,34 +91,6 @@ priv fn spool_manifest(doc: std.json.Value, remote: Reporting, mut inputs: Vec<S
     manifest
 }
 
-// Rust hashes a call's complete target graph, even when the call was skipped.
-priv fn sprite_rust_hash(project: Project, workflow: str, mut hashes: Map<str, str>) -> str fails { Invalid } {
-    if hashes.get_view(workflow) is .Some(hash) { return hash.to_owned() }
-    let bad = Invalid { message: "invalid Sprite workflow graph" }
-    let plan = project.plans.get_view(workflow) ?? fail bad
-    let graph = history_graph(plan, [], false)?
-    let .List(jobs) = graph.get_view("jobs") ?? fail bad else { fail bad }
-    let rows = Vec.new<std.json.Value>()
-    for j in 0..jobs.len() {
-        let .Object { keys, values } = jobs[j] else { fail bad }
-        let row = std.json.object()
-        for i in 0..keys.len() {
-            if keys[i] != "workflow" { row.push(keys[i], values[i].clone()); continue }
-            let target = values[i].as_str() ?? fail bad
-            let call = std.json.object()
-            call.push("workflow", values[i].clone())
-            call.push("graph_sha256", .Str(sprite_rust_hash(project, target, mut hashes)?))
-            row.push("call", call.finish())
-        }
-        rows.push(row.finish())
-    }
-    let result = std.json.object()
-    result.push("jobs", as_value(rows))
-    let hash = std.enc.hex_32(std.crypto.sha256(std.json.encode(result.finish())))
-    hashes.insert(workflow.clone(), hash.clone())
-    hash
-}
-
 // Rust serializes summary maps in sorted order but record structs in field order.
 priv fn sprite_same(a: std.json.Value, b: std.json.Value) -> bool {
     if a is .Object { keys, values } {

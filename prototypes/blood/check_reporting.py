@@ -206,7 +206,8 @@ command='exit 1'
     unset = run('run', '--env', 'ci')
     assert unset[-2]['reason'] == 'project_unset' and unset[-1]['delivery'] == 'error'
     assert len(requests) == 5 and [d for d in folder.parent.iterdir() if d.is_dir()] == [folder]
-    assert run('run', code=1)[0]['code'] == 'secret_unavailable'
+    missing = run('run', code=1)[0]
+    assert missing['code'] == 'secret_unavailable' and missing['secret'] == 'KEY'
     env['PROJECT'] = 'demo'
     del env['AUTH']
     assert run('run', '--jobs=plain')[-1]['delivery'] == 'error' and len(requests) == 5
@@ -235,6 +236,9 @@ command='exit 1'
         server.responses = [(status, None)] * attempts
         events = run('run', '--jobs=plain') if status == 422 else run('run', '--jobs=plain', '--require-reporting', code=1)
         assert events[-1]['delivery'] == delivery and events[-1]['success']
+        notice, = [e for e in events if e['type'] == 'run_upload_pending']
+        assert notice['run_id'] == events[-1]['run_id'] and notice['http_status'] == (status or None)
+        assert notice.get('terminal', False) == (status == 409)
         directory = Path(events[-2]['run_dir'])
         assert directory.parent == root / '.goodflows/reports'
         assert (directory / 'run-record.json').read_bytes() == requests[0][2]

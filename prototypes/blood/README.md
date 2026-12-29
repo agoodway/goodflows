@@ -19,7 +19,6 @@ python3 prototypes/blood/check_config_show.py
 python3 prototypes/blood/check_runner.py
 python3 prototypes/blood/check_detach.py
 python3 prototypes/blood/check_timings.py
-python3 prototypes/blood/check_history.py
 python3 prototypes/blood/check_logs.py
 python3 prototypes/blood/check_remote_history.py
 python3 prototypes/blood/check_cr.py
@@ -27,6 +26,7 @@ python3 prototypes/blood/check_cr_sync.py
 python3 prototypes/blood/check_cr_actions.py
 python3 prototypes/blood/check_resolution.py
 # Build the Rust reference first with cargo build.
+python3 prototypes/blood/check_history.py target/debug/goodflows
 python3 prototypes/blood/check_bundle.py target/debug/goodflows
 python3 prototypes/blood/check_mcp.py target/debug/goodflows
 python3 prototypes/blood/check_sprite.py target/debug/goodflows
@@ -47,6 +47,26 @@ The [repo layer](demo.repo.toml) adds `ci` to the [base file](demo.toml).
 Run `ci` twice. The second run skips `install`, checks the cached file and
 calls `default` again. Remove `prototypes/blood/demo-deps` between runs to
 see a restore from the local store instead of a hit in the working tree.
+
+## Rust compatibility audit
+
+The Linux release build passed 384 of 416 tests across 18 unchanged Rust
+integration suites. The ten newly compared suites went from 165 to 198
+passes out of 230. The previous eight still passed all 186 tests.
+
+| Suite | Passed | Remaining differences |
+| --- | ---: | --- |
+| Local caches | 15/32 | Sharing across checkouts, archive and stamp layout, timeouts, cleanup and diagnostics |
+| Detached runs | 4/8 | Worker state paths, retention, text output and flag errors |
+| Initialization | 14/18 | Generated TOML, Elixir defaults, help and symlinks |
+| Secrets | 19/22 | Provider diagnostics, interruption and Rust's test-only timeout override |
+| Output | 32/34 | Non-UTF-8 log paths and extra `.job` files that preserve exact job names |
+| History and config inspection | 37/39 | Non-UTF-8 history and config paths |
+| Schema, agents and process handling | 77/77 | None in these suites |
+
+This count excludes the Rust suites for change requests, remote caching,
+reporting, Sprites and stored changes. Blood has separate checks for those
+commands. Passing those checks doesn't establish Rust compatibility.
 
 ## Read formats and install project skills offline
 
@@ -376,8 +396,11 @@ command = 'test -n "$DATABASE_URL"'
 
 Blood runs `op read --no-newline` once per distinct reference in reachable jobs,
 including conditional jobs. Reads run serially before scheduling. A failed read
-stops the run with exit 1. Only requesting commands and steps get the resolved
-value. Conditions and cache keys still see the ordinary environment.
+stops the run with exit 1. The error names the secret but omits the provider's
+stderr because it can contain a value. Only requesting commands and steps get
+the resolved value. Conditions and cache keys still see the ordinary environment.
+On Linux, Blood disables core dumps and blocks unprivileged jobs from reading
+the runner's environment through `/proc` when it holds run credentials.
 
 Blood masks exact values of at least four bytes in live output, failure tails
 and published outputs. It warns about shorter values. Keep secrets out of
@@ -459,9 +482,15 @@ from the current directory and enables recording on `run`. `history_runs`
 and `history_bytes` default to 1,000 runs and 10 MiB per workflow across
 profiles. Override them with `--history-runs` and `--history-bytes`. Blood
 keeps the current record and prunes older records from either CLI by filename.
-It reads `blood-<uuid>.json` files without pruning them. Blood includes runtime
-details in its graph fingerprint, so Rust and Blood runs can have separate
-regression baselines. A write failure warns without changing the run outcome.
+It reads `blood-<uuid>.json` files without pruning them. A write failure warns
+without changing the run outcome.
+
+Blood hashes the selected jobs and the full graph of each called workflow,
+even when a condition skips the call. Local history and uploads use the same
+`graph_sha256` as Rust. Regression checks also compare the steps that ran.
+For calls and timing-based partitions, Blood keeps a separate `.json.shape`
+digest beside the record so changes in child steps or file assignments reset
+the baseline without changing the graph hash. Rust ignores these extra files.
 
 To link a run to its work, use `goodflows run ci --history --ticket GF-42
 --thread-url https://example.org/threads/42`. Both flags repeat. Blood takes
@@ -489,9 +518,14 @@ omits this CI metadata. Sprite workers see only the GitHub variables you
 forward through `sprite.pass_env`. History excludes output objects, logs
 and the job environment. Blood checks
 timing fields and IDs but leaves detailed record types and event pairing to
-the server. Local runs send null Git metadata. Sprite runs use the snapshot's
-commit, branch and dirty flag when Git can resolve `HEAD`. Remote parent graph hashes use the
-child workflow name instead of the recursive digest used for local comparisons.
+the server. Blood captures the Git commit and tracked changes before jobs
+start. Uploads also include the branch when available. Local history omits
+the branch. Sprite runs use the controller's snapshot metadata.
+
+Each local history upload emits `run_uploaded`, `run_upload_pending` or
+`run_upload_skipped`. A pending event with `terminal: true` means the server
+rejected the record and `reports upload` won't retry it. `execute_ms` covers
+the jobs. The root summary's `duration_ms` also includes reporting time.
 
 Blood makes up to three attempts per report for transient network errors,
 HTTP 429 and 5xx, and HTTP 408 for workflow runs only. It waits one second

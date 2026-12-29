@@ -96,7 +96,16 @@ command='false'
     assert (stats['runs'], stats['median_ms'], stats['p95_ms'], stats['failed_jobs']) == (2, 60.5, 101, {'test': 1})
     assert stats['next_cursor'] == page['next_cursor'] and stats['scope'] == 'page'
     row['workflow'] = '\x1b[31mred'
-    assert 'red' in cli('history', 'list', human=True)
+    lines = cli('history', 'list', human=True).splitlines()
+    assert 'SCOPE' not in lines[0] and r'\u{1b}[31mred' in lines[1]
+    page['data'][1]['execution'] = dict(scope='selected', config_mode='base')
+    lines = cli('history', 'list', human=True).splitlines()
+    assert lines[0].split()[-5:] == ['SCOPE', 'CONFIG', 'REQUIRED', 'RUN', 'ID']
+    assert lines[1].split()[-4:] == ['-', '-', '-', uid]
+    assert lines[2].split()[-4:-1] == ['selected', 'base', '-']
+    server.body = dict(data=run)
+    doc['links'] = dict(tickets=['GF-42\x07'])
+    assert r'tickets: GF-42\u{7}' in cli('history', 'show', uid, human=True)
     server.body = dict(data=[], next_cursor=None)
     assert cli('history', 'stats')['median_ms'] is None
     server.body = dict(data=report)
@@ -104,6 +113,11 @@ command='false'
     assert requests[-1][:2] == ('/api/v1/projects/demo/calibration', {'from': [start], 'to': [end]})
     assert '25%' in cli('policy', 'calibration', human=True)
     count = len(requests)
+    project = env.pop('PROJECT')
+    for args in [('list',), ('show', uid)]:
+        error = cli('history', *args, ok=False)
+        assert f'history {args[0]} requires a project: set PROJECT (reporting project_env)' in error['message']
+    env['PROJECT'] = project
     for args in [('history', 'list', '--limit', '201'), ('history', 'show', '../bad'),
                  ('history', 'stats', '--scope', 'bad'), ('policy', 'calibration', '--from', end, '--to', start)]:
         assert cli(*args, ok=False)['code'] == 'usage'

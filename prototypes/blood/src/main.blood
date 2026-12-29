@@ -162,12 +162,13 @@ priv fn replay(move record: Record, json: bool, rust: bool, hints: bool = true, 
     code
 }
 
-priv fn error(json: bool, code: str, message: str, hint: str, problems: Vec<str> = [], workflow: str = "", profile: Option<str> = .None) -> u8 needs { std.sys.Stdio } fails { std.sys.IoError } {
+priv fn error(json: bool, code: str, message: str, hint: str, problems: Vec<str> = [], workflow: str = "", profile: Option<str> = .None, secret: str = "") -> u8 needs { std.sys.Stdio } fails { std.sys.IoError } {
     let grouped = problems.len() > 1 && (code == "config_invalid" || code == "invalid_config")
     let detail = if grouped { "${problems.len()} config problems:\n  - ${std.text.join(problems, "\n  - ")}" } else { message.clone() }
     if json {
         let event = Map.new<str, std.json.Value>()
         event.insert("code", .Str(code.clone()))
+        if !secret.is_empty() { event.insert("secret", .Str(secret.clone())) }
         if !workflow.is_empty() { event.insert("workflow", .Str(workflow.clone())) }
         if profile is .Some(name) { event.insert("environment", .Str(name.clone())) }
         if !problems.is_empty() { event.insert("problems", as_value(problems)) }
@@ -186,7 +187,7 @@ priv fn error(json: bool, code: str, message: str, hint: str, problems: Vec<str>
     if code == "secret_unavailable" || code == "upload_failed" || code == "runtime" { 1 } else { 2 }
 }
 
-priv fn run(args: Vec<str>, worker: str = "") -> u8 needs { std.tasks.Tasks, std.sys.Stdio, std.sys.Fs, std.sys.FsSys, std.sys.Process, std.sys.Clock, std.sys.Signals, std.sys.Env, std.sys.Random, std.os.Libc } fails { std.sys.IoError } {
+priv fn run(args: Vec<str>, worker: str = "") -> u8 needs { PrivateProcess, std.tasks.Tasks, std.sys.Stdio, std.sys.Fs, std.sys.FsSys, std.sys.Process, std.sys.Clock, std.sys.Signals, std.sys.Env, std.sys.Random, std.os.Libc } fails { std.sys.IoError } {
     let usage = "Usage: goodflows last [--json] [--config PATH]\n       goodflows run [WORKFLOW] [--jobs A,B|--failed] [--require-passed A,B|--no-require-passed] [--require-complete] [--require-reporting] [--env NAME] [--parallelism N] [--no-fail-fast] [--output stream|failures] [--log-dir DIR] [--log-runs N] [--json] [--config PATH] [--base-only|--reject-overrides]\n       goodflows reports upload RUN_DIR [--budget SECONDS] [--config PATH] [--json]\n       goodflows timings REPORT.jsonl... [--json]"
     usage.push("\n       run options: [--ticket ID] [--thread-url HTTPS_URL] [--history|--no-history] [--history-dir DIR] [--history-runs N] [--history-bytes N]\n       goodflows history [WORKFLOW] [--config PATH] [--env NAME] [--history-dir DIR] [--regression-percent N] [--min-delta-ms N] [--fail-on-regression] [--json]")
     usage.push("\n       goodflows run [WORKFLOW] --detach [run options]\n       goodflows status|wait|cancel RUN_ID [--config PATH] [--json] (wait accepts --timeout SECONDS)")
@@ -614,6 +615,11 @@ priv fn run(args: Vec<str>, worker: str = "") -> u8 needs { std.tasks.Tasks, std
     let plan_flags = selecting || limit != 0 || fail_fast.is_some() || history.enabled.is_some() || history.runs != 0 || history.bytes != 0 || !output.is_empty() || !links.tickets.is_empty() || !links.threads.is_empty()
     let run_only = selection.retry || run_logs || (dry && action != "migrate") || detach
     let control = action == "status" || action == "wait" || action == "cancel"
+    if action == "reports" {
+        for (flag, present) in [("--history", history.enabled == .Some(true)), ("--no-history", history.enabled == .Some(false)), ("--history-dir", !history.dir.is_empty()), ("--history-runs", history.runs != 0), ("--history-bytes", history.bytes != 0), ("--log-runs", logs.keep != 0)] {
+            if present { return error(json, "usage", "$flag cannot be used with reports upload", "")? }
+        }
+    }
     if !planning && (!links.tickets.is_empty() || !links.threads.is_empty()) {
         let flag = if links.tickets.is_empty() { "--thread-url" } else { "--ticket" }
         return error(json, "usage", "$flag cannot be used with $action", "")?
@@ -923,10 +929,16 @@ priv fn run(args: Vec<str>, worker: str = "") -> u8 needs { std.tasks.Tasks, std
             std.sys.Stdio.write_out("$result\n")?
             return 0
         }
+        let sensitive = !plan.refs.is_empty() || !plan.remote.token.is_empty() || (plan.remote.shared && std.sys.Env.var(plan.remote.cache_key).is_some())
+        if sensitive && !protect_process() { return error(json, "runtime", "Cannot protect run credentials", "")? }
         if !detach || !worker.is_empty() {
-            let recording = for name in plan.plans.keys_view() {
+            let local_history = for name in plan.plans.keys_view() {
                 if plan.plans.get_view(name) is .Some(p) && p.history.enabled == .Some(true) { break true }
-            } else { plan.remote.history && !plan.remote.project.is_empty() }
+            } else { false }
+            if sprite.is_empty() && (local_history || plan.remote.enabled) && plan.plans.get_view(workflow) is .Some(selected) {
+                plan.remote.source = checkout_source(selected.dir)
+            }
+            let recording = local_history || (plan.remote.history && !plan.remote.project.is_empty() && !plan.remote.token.is_empty() && !plan.remote.origin.is_empty())
             if recording && plan.plans.get_view(workflow) is .Some(selected) {
                 let settings = layers.root.get_table("settings") ?? toml.Value.Table([])
                 let prefixes = string_list(settings, "ticket_prefixes") ?? []
@@ -968,22 +980,22 @@ priv fn run(args: Vec<str>, worker: str = "") -> u8 needs { std.tasks.Tasks, std
     2
 }
 
-extern service SpriteProcess {
+extern service PrivateProcess {
     fn prctl(option: i32, a: u64, b: u64, c: u64, d: u64) -> i32 = "prctl"
 }
 
+priv fn protect_process() -> bool needs { PrivateProcess } {
+    if !(std.os.target() is .Linux) { return true }
+    // PR_SET_DUMPABLE blocks core dumps and same-user reads of /proc/<pid>/environ.
+    PrivateProcess.prctl(4, 0, 0, 0, 0) == 0
+}
+
 pub fn main() -> u8 fails { std.sys.IoError } {
-    provide { std.sys.Host, std.sys.FsSys, std.os.Libc, std.tasks.PoolTasks } {
+    provide { PrivateProcess, std.sys.Host, std.sys.FsSys, std.os.Libc, std.tasks.PoolTasks } {
         let args = std.os.args()
         if args.len() > 1 && args[0] == "__sprite-agent" {
-            // PR_SET_DUMPABLE: keep the private frame out of core dumps and
-            // prevent same-user jobs from reading the agent's process memory.
             let private: Vec<str> = ["submit", "serve", "worker", "exec-workflow"]
-            if std.os.target() is .Linux && private.contains(args[1]) {
-                provide { SpriteProcess } {
-                    if SpriteProcess.prctl(4, 0, 0, 0, 0) != 0 { std.sys.Stdio.eprintln("Cannot protect Sprite credentials"); return 1 }
-                }
-            }
+            if private.contains(args[1]) && !protect_process() { std.sys.Stdio.eprintln("Cannot protect Sprite credentials"); return 1 }
             try { return sprite_dispatch(args)? } catch {
                 Invalid { message, .. } => { std.sys.Stdio.eprintln(std.text.escape_term_hazards(message)); return 1 },
                 _ => ?

@@ -4,10 +4,26 @@ priv fn bad_history() -> Invalid {
     Invalid { code: "runtime", message: "invalid history response from the server" }
 }
 
+priv fn history_visible(text: str) -> str {
+    let out = ""
+    for c in std.text.chars(text) {
+        match c {
+            10 => out.push("\\n"), 13 => out.push("\\r"),
+            _ if (c < 32 && c != 9) || (c >= 127 && c <= 159) => {
+                out.push("\\u{")
+                std.text.push_hex_u64(mut out, c.to_u64(), if c < 16 { 1 } else { 2 })
+                out.push("}")
+            },
+            _ => std.text.push_char(mut out, c),
+        }
+    }
+    out
+}
+
 priv fn stored_text(row: std.json.Value, key: str, required: bool = false) -> str fails { Invalid } {
     let value = row.get(key) ?? .Null
     if !required && value.is_null() { return "-" }
-    std.text.escape_term_hazards(value.as_str() ?? fail bad_history())
+    history_visible(value.as_str() ?? fail bad_history())
 }
 
 priv fn stored_count(row: std.json.Value, key: str) -> u64 fails { Invalid } {
@@ -17,7 +33,7 @@ priv fn stored_count(row: std.json.Value, key: str) -> u64 fails { Invalid } {
 priv fn stored_scalar(row: std.json.Value, key: str) -> str fails { Invalid } {
     let value = row.get(key) ?? .Null
     if value.is_null() { return "-" }
-    if value.as_str() is .Some(text) { return std.text.escape_term_hazards(text) }
+    if value.as_str() is .Some(text) { return history_visible(text) }
     if value.is_object() || value.is_array() { fail bad_history() }
     std.json.encode(value)
 }
@@ -34,7 +50,7 @@ priv fn stored_names(row: std.json.Value, key: str, separator: str = ", ") -> st
     let names = Vec.new<str>()
     for i in 0..items.len() {
         let name = (items.at(i) ?? .Null).as_str() ?? fail bad_history()
-        names.push(std.text.escape_term_hazards(name))
+        names.push(history_visible(name))
     }
     if names.is_empty() { return "-" }
     std.text.join(names, separator)
@@ -154,15 +170,29 @@ priv fn stored_page(body: std.json.Value, stats: bool, json: bool) -> str fails 
     let runs = stored_list(body, "data")?
     let cursor = body.get("next_cursor") ?? .Null
     if !cursor.is_null() && cursor.as_str().is_none() { fail bad_history() }
-    let out = if runs.len() == 0 { "No stored runs." } else { "STARTED  OUTCOME  WORKFLOW  ENV  COMMIT  BRANCH  EVENT  DURATION  SCOPE  CONFIG  REQUIRED  RUN ID" }
+    let enforcement = for i in 0..runs.len() {
+        let row = runs.at_view(i) ?? fail bad_history()
+        if row.get_view("execution") is .Some(execution) && execution.is_object() { break true }
+    } else { false }
+    let out = "No stored runs."
+    if runs.len() > 0 {
+        out = "STARTED  OUTCOME  WORKFLOW  ENV  COMMIT  BRANCH  EVENT  DURATION"
+        if enforcement { out.push("  SCOPE  CONFIG  REQUIRED") }
+        out.push("  RUN ID")
+    }
     for i in 0..runs.len() {
         let row = runs.at_view(i) ?? fail bad_history()
-        let execution = row.get("execution") ?? row.to_owned()
         let cells: Vec<str> = [stored_text(row, "started_at", true)?, stored_text(row, "outcome", true)?,
             stored_text(row, "workflow", true)?, stored_text(row, "environment")?, stored_source(row, true)?,
             stored_text(row.get("source") ?? .Null, "branch")?, stored_text(row.get("ci") ?? .Null, "event")?,
-            duration(stored_count(row, "duration_ms")?), stored_text(execution, "scope")?, stored_text(execution, "config_mode")?,
-            stored_requirements(row.get("requirements") ?? .Null, true)?, stored_text(row, "run_id", true)?]
+            duration(stored_count(row, "duration_ms")?)]
+        if enforcement {
+            let execution = row.get("execution") ?? .Null
+            cells.push(stored_text(execution, "scope")?)
+            cells.push(stored_text(execution, "config_mode")?)
+            cells.push(stored_requirements(row.get("requirements") ?? .Null, true)?)
+        }
+        cells.push(stored_text(row, "run_id", true)?)
         if !json && !stats { out.push("\n${std.text.join(cells, "  ")}") }
     }
     if stats { out = stored_stats(runs, cursor, json)? }
@@ -174,7 +204,7 @@ priv fn stored_page(body: std.json.Value, stats: bool, json: bool) -> str fails 
         event.push("next_cursor", cursor)
         return std.json.encode(event.finish())
     }
-    if !json && cursor.as_str() is .Some(next) { out.push("\nnext: --cursor ${std.text.escape_term_hazards(next)}") }
+    if !json && cursor.as_str() is .Some(next) { out.push("\nnext: --cursor ${history_visible(next)}") }
     out
 }
 

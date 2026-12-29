@@ -34,6 +34,17 @@ priv fn history_context(run: std.json.Value) -> str fails { Invalid } {
     let scope = field(run.get("execution") ?? .Null, "scope")
     let keys: Vec<str> = [scope, field(run, "graph_sha256"), field(host, "os"), field(host, "arch")]
     if keys.contains("") { fail Invalid { message: "incomplete history context" } }
+    keys.push(field(run, "runtime_shape"))
+    if run.get_view("results") is .Some(rows) {
+        for i in 0..rows.len() {
+            let row = rows.at_view(i) ?? continue
+            let commands = row.get_view("commands") ?? continue
+            for j in 0..commands.len() {
+                let cost = commands.at_view(j) ?? continue
+                keys.push("$i:${field(cost, "kind")}:${field(cost, "step")}")
+            }
+        }
+    }
     let cpus = history_number(host, "logical_cpus")?
     let parallel = history_number(run, "parallelism")?
     "${std.json.encode(keys)}:$cpus:$parallel"

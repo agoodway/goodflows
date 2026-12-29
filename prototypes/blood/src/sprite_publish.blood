@@ -87,7 +87,7 @@ priv fn check_timing_snapshot(doc: std.json.Value, item: Snapshot, run: str) fai
     }
 }
 
-priv fn sprite_history_snapshot(doc: std.json.Value, event: std.json.Value, project: Project, rust: bool) fails { Invalid } {
+priv fn sprite_history_snapshot(doc: std.json.Value, event: std.json.Value, project: Project) fails { Invalid } {
     let bad = Invalid { message: "Sprite history does not match this invocation" }
     let workflow = field(event, "workflow")
     let plan = project.plans.get_view(workflow) ?? fail bad
@@ -96,7 +96,7 @@ priv fn sprite_history_snapshot(doc: std.json.Value, event: std.json.Value, proj
     if !sprite_same(doc.get("links") ?? .Null, project.remote.links) { fail bad }
     if doc.get_view("ci") is .Some(ci) { validate_ci(ci)? }
     if doc.get_view("requested_jobs") is .Some(requested) {
-        if !rust || project.scope != "selected" || event.get_view("parent_run_id").is_some() { fail bad }
+        if project.scope == "full" || event.get_view("parent_run_id").is_some() { fail bad }
         let .List(names) = requested else { fail bad }
         if names.len() == 0 || names.len() > 1024 { fail bad }
         for i in 0..names.len() {
@@ -105,14 +105,13 @@ priv fn sprite_history_snapshot(doc: std.json.Value, event: std.json.Value, proj
             if !found { fail bad }
         }
     }
-    let hashes = Map.new<str, str>()
-    let hash = if rust { sprite_rust_hash(project, workflow, mut hashes)? } else { std.enc.hex_32(std.crypto.sha256(std.json.encode(history_graph(plan, [], false)?))) }
-    if rust && field(event, "graph_sha256") != hash { fail bad }
+    let hash = project.remote.hashes.get(workflow) ?? fail bad
+    if field(event, "graph_sha256") != hash { fail bad }
     if (doc.get("schema_version") ?? .Null).as_u64() != .Some(1) || field(doc, "graph_sha256") != hash { fail bad }
     let start = field(event, "started_at")
     if start.len() < 20 || !start.ends_with("Z") || std.text.floor_char_boundary(start, 19) != 19 || field(doc, "started_at") != "${start[0..19]}Z" { fail bad }
     for key in ["run_id", "parent_run_id", "caller_job", "outcome", "duration_ms", "parallelism", "max_in_flight", "execution", "requirements"] {
-        let summary_key = if rust && key == "duration_ms" { "execute_ms" } else { key.clone() }
+        let summary_key = if key == "duration_ms" { "execute_ms" } else { key.clone() }
         if !sprite_same(doc.get(key) ?? .Null, event.get(summary_key) ?? .Null) { fail bad }
     }
     let rows = doc.get_view("results") ?? fail bad
@@ -183,7 +182,7 @@ priv fn sprite_report_copy(path: str, plan: Project, event: std.json.Value, expe
         let doc = std.json.Value.parse(body) ?? fail bad
         sprite_provenance(doc.get("source") ?? .Null, expected)?
         if field(doc, "workflow") != manifest.workflow || std.json.encode(doc.get("environment") ?? .Null) != std.json.encode(plan.profile) { fail bad }
-        if item.history { sprite_history_snapshot(doc, event, plan, rust)?; history = true }
+        if item.history { sprite_history_snapshot(doc, event, plan)?; history = true }
         else {
             if rust {
                 if field(doc, "job") != inputs[i].job { fail bad }

@@ -186,8 +186,11 @@ priv fn next_script(mut state: Instance, job: Job, mut live: Live, env: Map<str,
 priv fn read_outputs(path: str, masks: Vec<str>) -> std.json.Value needs { std.sys.Fs } fails { Invalid } {
     let bytes = std.sys.Fs.read_regular_bounded_nofollow(path, 65536) ?? fail Invalid { message: "cannot read job outputs (64 KiB limit)" }
     if bytes.is_empty() { return std.json.object().finish() }
-    let obj = std.json.Value.parse_bytes(bytes) ?? std.json.Value.Null
-    let .Object { keys, values } = obj else { fail Invalid { message: "expected a JSON object in GOODFLOWS_OUTPUT" } }
+    let obj = std.json.Value.parse_bytes(bytes) ?? fail Invalid { message: "expected a JSON object in GOODFLOWS_OUTPUT" }
+    let .Object { keys, values } = obj else {
+        let lines = std.text.split(std.text.from_utf8_lossy(bytes.view_of()).trim_end(), "\n")
+        fail Invalid { message: "expected a JSON object at line ${lines.len()} column ${lines[lines.len()-1].len()}" }
+    }
     for i in 0..keys.len() {
         if !valid_name(keys[i]) { fail Invalid { message: "output name must be nonempty, at most 64 UTF-8 bytes, and contain no control characters" } }
         if values[i].is_object() || values[i].is_array() || values[i].is_null() {

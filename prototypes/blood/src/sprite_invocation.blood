@@ -36,7 +36,7 @@ priv fn agent_secrets(project: Project, mut masks: Vec<str>, mut public_ci: Vec<
     }
     let forwarded = std.json.Value.parse(raw) ?? fail bad
     let values = Map.new<str, str>()
-    for reference in project.refs {
+    for (_, reference) in project.refs {
         let value = (forwarded.get(reference) ?? .Null).as_str() ?? fail bad
         if value.contains("\0") || value.len() > 65536 { fail bad }
         values.insert(reference.clone(), move value)

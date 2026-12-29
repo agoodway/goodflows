@@ -121,13 +121,27 @@ condition='test -f extra'
 command='echo extra'
 '''
     config.write_text(calls)
+    if rust:
+        def graphs(cli):
+            result = subprocess.run([cli, 'run', '--jobs=call', '--json'], cwd=root,
+                                    capture_output=True, text=True, timeout=5, check=True)
+            return {e['workflow']: e['graph_sha256'] for e in map(json.loads, result.stdout.splitlines())
+                    if e['type'] == 'summary'}
+
+        expected = graphs(rust)
+        assert set(expected) == {'default', 'suite'} and graphs(binary) == expected
+        config.write_text(calls.replace("name='call'", "name='call'\ncondition='false'"))
+        skipped = graphs(rust)
+        assert set(skipped) == {'default'} and graphs(binary) == skipped
+        config.write_text(calls)
     for _ in range(2):
-        run('run', '--history-dir=calls')
+        parent = run('run', '--history-dir=calls')
     assert run('history', '--history-dir=calls')['baseline_runs'] == 1
     child = run('history', 'suite', '--history-dir=calls')
     assert sorted(j['partition']['index'] for j in child['jobs']) == [1, 2]
     (root / 'extra').touch()
-    run('run', '--history-dir=calls')
+    changed = run('run', '--history-dir=calls')
+    assert changed['graph_sha256'] == parent['graph_sha256']
     assert run('history', '--history-dir=calls')['baseline_runs'] == 0
     config.write_text(calls.replace('echo extra', 'echo changed'))
     run('run', '--history-dir=calls')

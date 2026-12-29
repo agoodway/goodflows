@@ -63,7 +63,7 @@ priv fn publish_result(output: str, history: bool, id: str, mut marker: str) -> 
     .Acknowledged
 }
 
-priv fn publish(origin: str, project: str, token: str, history: bool, id: str, body: str, deadline: u64, worker: str, mut marker: str) -> Publication needs { std.sys.Process, std.sys.Clock, std.sys.Fs } {
+priv fn publish(origin: str, project: str, token: str, history: bool, id: str, body: str, deadline: u64, worker: str, mut marker: str, mut http: u64) -> Publication needs { std.sys.Process, std.sys.Clock, std.sys.Fs } {
     let base = publish_origin(origin)
     if base.is_empty() || !valid_project(project) || token.is_empty() { return .Pending }
     if id.is_empty() { return .Error }
@@ -107,8 +107,10 @@ priv fn publish(origin: str, project: str, token: str, history: bool, id: str, b
         let wait = attempt + 1
         // --fail discards HTTP error bodies; exit 22 still carries the status and Retry-After.
         let transport = !(out.status is .Code(0)) && !(out.status is .Code(22))
+        http = 0
         if !transport {
             let reply = std.text.rsplit_once(out.stdout, "\n") ?? return .Error
+            if reply.before.len() >= 3 { http = std.num.parse_u64(reply.before[reply.before.len()-3..]) ?? 0 }
             let status = publish_result(reply.before, history, id, mut marker)
             if !(status is .Retry) { return status }
             wait = std.num.parse_u64(reply.after.trim()) ?? wait

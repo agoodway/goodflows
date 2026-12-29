@@ -147,18 +147,34 @@ priv fn subject_tickets(mut links: RunLinks, prefixes: Vec<str>, text: str) {
     }
 }
 
-priv fn link_git(dir: str, args: Vec<str>, deadline: u64) -> str needs { std.sys.Process, std.sys.Clock } {
+priv fn link_git(dir: str, args: Vec<str>, deadline: u64, fallback: str = "") -> str needs { std.sys.Process, std.sys.Clock, std.sys.Env } {
     let now = std.sys.Clock.now()
-    if now >= deadline { return "" }
+    if now >= deadline { return fallback.clone() }
     let cmd = std.sys.command("git")
     std.sys.in_dir(mut cmd, dir)
     cmd.args = args.clone()
-    cmd.env = .Some(["GIT_OPTIONAL_LOCKS=0", "GIT_NO_LAZY_FETCH=1", "GIT_TERMINAL_PROMPT=0"])
+    let env: Vec<str> = ["GIT_OPTIONAL_LOCKS=0", "GIT_NO_LAZY_FETCH=1", "GIT_TERMINAL_PROMPT=0"]
+    if std.sys.Env.var("GIT_CEILING_DIRECTORIES") is .Some(limit) { env.push("GIT_CEILING_DIRECTORIES=$limit") }
+    cmd.env = .Some(move env)
     cmd.stderr = .Null
     cmd.timeout_ns = deadline-now
-    let out = std.sys.run_bytes(cmd, 8388608) ?? return ""
-    if out.timed_out || out.truncated || !(out.status is .Code(0)) { return "" }
+    let out = std.sys.run_bytes(cmd, 8388608) ?? return fallback.clone()
+    if out.timed_out || out.truncated || !(out.status is .Code(0)) { return fallback.clone() }
     std.text.from_utf8_lossy(out.stdout)
+}
+
+priv fn checkout_source(dir: str) -> std.json.Value needs { std.sys.Process, std.sys.Clock, std.sys.Env } {
+    let deadline = std.sys.Clock.now()+2000000000
+    let commit = link_git(dir, ["rev-parse", "HEAD"], deadline).trim()
+    if !cr_sha(commit) { return .Null }
+    let source = std.json.object()
+    source.push("commit", .Str(commit.clone()))
+    let branch = link_git(dir, ["symbolic-ref", "--short", "-q", "HEAD"], deadline).trim()
+    let valid = !branch.is_empty() && branch.len() <= 256 && diagnostic_text(branch) == branch
+    source.push("branch", if valid { .Str(branch.clone()) } else { .Null })
+    let status = link_git(dir, ["status", "--porcelain", "--untracked-files=no"], deadline, "\0")
+    source.push("dirty", if status == "\0" { .Null } else { .Bool(!status.trim().is_empty()) })
+    source.finish()
 }
 
 priv fn link_messages(dir: str, deadline: u64) -> Vec<str> needs { std.sys.Process, std.sys.Clock, std.sys.Env } {

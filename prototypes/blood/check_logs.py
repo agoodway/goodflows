@@ -172,4 +172,27 @@ command='true'
     run()
     assert not directory.exists() and 'pruned' in logs(code=2)['message']
 
+    config.write_text('''
+[[jobs]]
+name='seed'
+command='for d in planted/*/; do ln -s ../../outside "${d}002-io.stdout.log"; done'
+[[jobs]]
+name='io'
+depends_on=['seed']
+command='echo overwritten; touch ran'
+''')
+    output = cli('run', '--log-dir', 'planted', code=1)
+    seed, io = json.loads(output.splitlines()[-1])['results']
+    assert seed['status'] == 'passed' and io['status'] == 'failed'
+    assert 'failed to create log' in io['error'] and '002-io.stdout.log' in io['error']
+    assert outside.read_text() == 'fake-test-secret' and not (root / 'ran').exists()
+
+    # Ignore SIGXFSZ so a log write returns an error while the command is still running.
+    config.write_text("[[jobs]]\nname='io'\ncommand='head -c 200000 /dev/zero >&2; sleep 5; touch escaped'\n")
+    script = 'trap "" XFSZ; ulimit -f 50; exec "$0" --log-dir limited --json'
+    limited = subprocess.run(['sh', '-c', script, binary], cwd=root, env=env, capture_output=True, timeout=3)
+    assert limited.returncode == 1 and not (root / 'escaped').exists()
+    io = json.loads(limited.stdout.splitlines()[-1])['results'][0]
+    assert io['status'] == 'failed' and 'output' in io['error']
+
 print(f'{binary}: log checks passed')

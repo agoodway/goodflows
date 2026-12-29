@@ -64,6 +64,9 @@ priv fn add_filter(mut q: ReadQuery, flag: str, input: str) fails { Invalid } {
 }
 
 priv fn history_get(remote: Reporting, query: ReadQuery, json: bool) -> str needs { std.sys.Clock, std.sys.Process, std.sys.Signals, std.os.Libc } fails { Invalid } {
+    if query.action != "calibration" && remote.project.is_empty() && !remote.project_key.is_empty() {
+        fail Invalid { code: "runtime", message: "history ${query.action} requires a project: set ${remote.project_key} (reporting project_env) or write [reporting] project = \"<slug>\"" }
+    }
     let filters = query.filters
     if (try filters.get("--from")) is .Ok(start) && (try filters.get("--to")) is .Ok(end) {
         let bad = Invalid { code: "usage", message: "--from must precede --to" }

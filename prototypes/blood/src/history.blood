@@ -31,7 +31,7 @@ priv fn history_condition(condition: Condition, masks: Vec<str>, upload: bool) -
 }
 
 // Hash the full graph in history.rs field order, but send only masked, bounded text.
-priv fn history_graph(plan: Plan, masks: Vec<str>, upload: bool) -> std.json.Value fails { Invalid } {
+priv fn history_graph(plan: Plan, masks: Vec<str>, upload: bool, hashes: Map<str, str>) -> std.json.Value fails { Invalid } {
     let jobs = Vec.new<std.json.Value>()
     for job in plan.jobs {
         if job.partition is .Some(p) && p.index != 1 { continue }
@@ -46,7 +46,8 @@ priv fn history_graph(plan: Plan, masks: Vec<str>, upload: bool) -> std.json.Val
             if dep.partition is .Some(p) && p.index != 1 { continue }
             deps.push(dep.name.clone())
         }
-        if deps.len() > 1024 || job.units.len() > 1025 || jobs.len() >= 1024 || job.timeout > 9007199254740991 {
+        if upload && job.units.len() > 1025 { fail Invalid { code: "invalid_record", message: "graph.jobs[${jobs.len()}].steps" } }
+        if upload && (deps.len() > 1024 || jobs.len() >= 1024 || job.timeout > 9007199254740991) {
             fail Invalid { message: "run graph exceeds history limits" }
         }
         row.push("depends_on", as_value(deps))
@@ -71,9 +72,12 @@ priv fn history_graph(plan: Plan, masks: Vec<str>, upload: bool) -> std.json.Val
             steps.push(step.finish())
         }
         row.push("steps", as_value(steps))
-        // A single Plan has no child graph. Include the target in the digest
-        // but omit the optional call object rather than invent a child hash.
-        if !upload && job.target is .Some(target) { row.push("workflow", history_name(target, masks)?) }
+        if job.target is .Some(target) {
+            let call = std.json.object()
+            call.push("workflow", history_name(target, masks)?)
+            call.push("graph_sha256", .Str(hashes.get(target) ?? fail Invalid { message: "missing called workflow graph" }))
+            row.push("call", call.finish())
+        }
         jobs.push(row.finish())
     }
     let graph = std.json.object()
@@ -112,12 +116,19 @@ priv fn run_host() -> std.json.Value needs { std.sys.Fs, std.sys.Env, std.os.Lib
     host.finish()
 }
 
-priv fn history_body(summary: Summary, plan: Plan, masks: Vec<str>, remote: Reporting, fingerprint: str = "") -> str fails { Invalid } {
-    let local = !fingerprint.is_empty()
+priv fn history_body(summary: Summary, plan: Plan, masks: Vec<str>, remote: Reporting, local: bool = false) -> str fails { Invalid } {
     let doc = std.json.object()
     doc.push("schema_version", std.json.Value.from_u64(1))
     doc.push("workflow", history_name(summary.workflow, masks)?)
-    if summary.event.get_view("source") is .Some(source) { doc.push("source", source) }
+    if !plan.requested.is_empty() { doc.push("requested_jobs", as_value(plan.requested)) }
+    if !remote.source.is_null() {
+        let source = std.json.object()
+        for key in ["commit", "dirty", "branch"] {
+            if key == "branch" && local && plan.sprite_cache.is_empty() { continue }
+            if remote.source.get_view(key) is .Some(value) && !value.is_null() { source.push(key, value) }
+        }
+        if !field(remote.source, "commit").is_empty() { doc.push("source", source.finish()) }
+    }
     if summary.environment is .Some(env) { doc.push("environment", history_name(env, masks)?) }
     if summary.invocation is .Some(call) && call.parent is .Some(pair) {
         doc.push("parent_run_id", history_id(pair[0])?)
@@ -127,7 +138,8 @@ priv fn history_body(summary: Summary, plan: Plan, masks: Vec<str>, remote: Repo
     let start = (summary.event.get("started_at") ?? std.json.Value.Null).as_str() ?? ""
     if start.len() < 20 || !start.ends_with("Z") { fail Invalid { message: "expected UTC run start" } }
     doc.push("started_at", .Str("${start[0..19]}Z"))
-    for key in ["outcome", "duration_ms", "parallelism", "max_in_flight", "execution"] {
+    doc.push("duration_ms", summary.event.get("execute_ms") ?? fail Invalid { message: "missing execution time" })
+    for key in ["outcome", "graph_sha256", "parallelism", "max_in_flight", "execution"] {
         let .Some(value) = summary.event.get_view(key) else { fail Invalid { message: "missing history field $key" } }
         doc.push(key, value)
     }
@@ -148,6 +160,15 @@ priv fn history_body(summary: Summary, plan: Plan, masks: Vec<str>, remote: Repo
         }
         for key in ["command", "error"] {
             if (result.get(key) ?? std.json.Value.Null).as_str() is .Some(text) {
+                if key == "error" {
+                    if (summary.event.get("log_dir") ?? .Null).as_str() is .Some(dir) && text.contains("$dir/") {
+                        let parts = std.text.split_once(text, "$dir/") ?? fail Invalid { message: "invalid log path" }
+                        let clean = "${parts.before}<log>"
+                        if (try std.text.split_once(parts.after, ": ")) is .Ok(pair) { clean.push(": ${pair.after}") }
+                        text = move clean
+                    }
+                    if plan.dir.len() > 1 { text = text.replace(plan.dir, "<workdir>") }
+                }
                 row.push(key, history_text(text, masks, true))
             } else { row.push(key, .Null) }
         }
@@ -157,13 +178,7 @@ priv fn history_body(summary: Summary, plan: Plan, masks: Vec<str>, remote: Repo
         rows.push(row.finish())
     }
     doc.push("results", as_value(rows))
-    if local { doc.push("graph_sha256", .Str(fingerprint.clone())) }
-    else {
-        let bytes = std.bytes.Bytes.new()
-        bytes.push_str(std.json.encode(history_graph(plan, masks, false)?))
-        doc.push("graph_sha256", .Str(std.enc.hex_32(std.crypto.sha256(bytes.view_of()))))
-        doc.push("graph", history_graph(plan, masks, true)?)
-    }
+    if !local { doc.push("graph", history_graph(plan, masks, true, remote.hashes)?) }
     let body = std.json.encode(doc.finish())
     if body.len() > 4194304 { fail Invalid { message: "run history exceeds 4 MiB" } }
     body

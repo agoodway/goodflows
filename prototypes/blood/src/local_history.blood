@@ -62,6 +62,10 @@ priv fn prune_history(options: HistoryOptions, older: Vec<HistoryFile>, size: u6
             std.sys.IoError { kind: .NotFound, .. } => continue,
             _ => fail Invalid { message: "cannot prune local history" }
         }
+        try { std.sys.Fs.remove("${file.path}.shape")? } catch {
+            std.sys.IoError { kind: .NotFound, .. } => continue,
+            _ => fail Invalid { message: "cannot prune history fingerprint" }
+        }
     }
 }
 
@@ -70,16 +74,18 @@ priv fn save_history(mut summary: Summary, plan: Plan, masks: Vec<str>, remote: 
     let id = (summary.event.get("run_id") ?? .Null).as_str() ?? ""
     // Summaries arrive child first, even when only the parent keeps history.
     let bytes = std.bytes.Bytes.new()
-    bytes.push_str(std.json.encode(history_graph(plan, masks, false)?))
+    bytes.push_str(remote.hashes.get(summary.workflow) ?? fail Invalid { message: "missing workflow graph" })
+    let dynamic = false
     bytes.push_str(":${plan.limit}:")
     for job in plan.jobs {
-        if job.assignment is .Some(bin) { bytes.push_str(std.json.encode(bin.files)) }
+        if job.assignment is .Some(bin) { dynamic = true; bytes.push_str(std.json.encode(bin.files)) }
     }
     let results = summary.event.get_view("results") ?? fail Invalid { message: "missing history results" }
     for i in 0..results.len() {
         let row = results.at_view(i) ?? fail Invalid { message: "invalid history result" }
         bytes.push_str("#$i:")
         if row.get_view("child_run_id").is_some() {
+            dynamic = true
             bytes.push_str(fingerprints.get(field(row, "child_run_id")) ?? fail Invalid { message: "missing child history fingerprint" })
         }
         if row.get_view("commands") is .Some(commands) {
@@ -93,7 +99,7 @@ priv fn save_history(mut summary: Summary, plan: Plan, masks: Vec<str>, remote: 
     let fingerprint = std.enc.hex_32(std.crypto.sha256(bytes.view_of()))
     fingerprints.insert(id.clone(), fingerprint.clone())
     if options.enabled != .Some(true) { return }
-    let body = history_body(summary, plan, masks, remote, fingerprint)?
+    let body = history_body(summary, plan, masks, remote, true)?
     let _ = cache_dir(options.dir, true)?
     let start = (summary.event.get("started_at") ?? .Null).as_str() ?? ""
     let path = std.path.join(options.dir, "${run_stem(start, id)}.json")
@@ -101,6 +107,7 @@ priv fn save_history(mut summary: Summary, plan: Plan, masks: Vec<str>, remote: 
     let older = try history_files(options.dir, false)
     freeze(path, "$body\n")?
     summary.event.insert("history_file", .Str(path.clone()))
+    if dynamic { freeze("$path.shape", fingerprint)? }
     if older is .Ok(files) && (try prune_history(options, files, body.len()+1)).is_ok() { return }
     std.sys.Stdio.eprintln("Warning: could not prune local history")
 }
@@ -123,6 +130,16 @@ priv fn read_history(dir: str, workflow: str, profile: Option<str>) -> Vec<std.j
         if (doc.get("environment") ?? .Null).as_str() != profile { continue }
         if data.len() > remaining { fail Invalid { message: "local history analysis exceeds 64 MiB" } }
         remaining -= data.len()
+        if (try std.sys.Fs.read_regular_bounded_nofollow("${file.path}.shape", 64)) is .Ok(data) {
+            let shape = std.text.from_utf8_lossy(data.view_of())
+            if remote_digest(shape) && doc is .Object { keys, values } {
+                let record = std.json.object()
+                for i in 0..keys.len() { record.push(keys[i], values[i]) }
+                record.push("runtime_shape", .Str(shape))
+                records.push(record.finish())
+                continue
+            }
+        }
         records.push(move doc)
     }
     if records.is_empty() { fail Invalid { code: "no_history", message: "no local history for this workflow and environment" } }

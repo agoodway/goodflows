@@ -98,7 +98,13 @@ priv fn report_rows(results: std.json.Value) -> str {
 }
 
 priv fn report_lines(mut out: str, text: str) {
-    for line in text.lines() { out.push("    ${diagnostic_text(line)}\n") }
+    let lines = std.text.split(text, "\n")
+    for i in 0..lines.len() {
+        let line = lines[i].clone()
+        if i+1 < lines.len() { line = std.text.strip_suffix(line, "\r") ?? line.clone() }
+        else if line.is_empty() { break }
+        out.push("    ${diagnostic_text(line)}\n")
+    }
 }
 
 priv fn report(s: Summary, results: std.json.Value, comma: str, enforcement: Option<std.json.Value>) -> str {

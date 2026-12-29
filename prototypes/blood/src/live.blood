@@ -4,6 +4,7 @@ priv struct LogOptions { base: str = "", display: str = "", flat: bool = false, 
 
 priv struct Live {
     workflow: str,
+    setup_error: str = "",
     worker: str = "",
     progress_changed: bool = true,
     logs: LogOptions,

@@ -39,7 +39,9 @@ priv fn job_logs(dir: str, number: u64, mut result: JobResult) needs { std.sys.F
     }
     for stream in ["stdout", "stderr"] {
         let path = "$stem.$stream.log"
-        let fd = std.sys.Fs.open_mode_os(std.path.OsPath.from_str(path), .CreateNew, 384) ?? fail Invalid { message: "cannot create log file" }
+        let fd = try { std.sys.Fs.open_mode_os(std.path.OsPath.from_str(path), .CreateNew, 384)? } catch {
+            err => fail Invalid { message: "failed to create log $path: ${err.kind.message()}" }
+        }
         std.sys.Fs.close(move fd) ?? fail Invalid { message: "cannot close log file" }
         if stream == "stdout" { result.stdout_log = .Some(path.clone()) } else { result.stderr_log = .Some(path.clone()) }
     }
@@ -70,7 +72,10 @@ priv fn poll_job(mut task: Running, mut state: Instance, job: Job, mut live: Liv
     let elapsed = std.sys.Clock.now() - state.start
     let timeout = job.timeout > 0 && elapsed / 1000000000 >= job.timeout
     let done = command_done(mut task) || cancelled || timeout
-    if !done { return drain(mut task, mut state, job, mut live, false) }
+    if !done {
+        let busy = drain(mut task, mut state, job, mut live, false)
+        if !state.stdout.log_failed && !state.stderr.log_failed { return busy }
+    }
     let kind = if state.checking { "condition" } else { "command" }
     let cost = CommandCost { kind, wall_ms: (std.sys.Clock.now() - state.launched) / 1000000 }
     let status = reap_command(mut task, mut cost)
@@ -81,7 +86,7 @@ priv fn poll_job(mut task: Running, mut state: Instance, job: Job, mut live: Liv
     let empty = std.json.object().finish()
     if cancelled { Instance.complete(mut state, job, mut live, "cancelled", .None, .Some("cancelled by signal"), empty) }
     else if timeout { Instance.complete(mut state, job, mut live, "timed_out", .None, .Some("timed out after ${job.timeout}s"), empty) }
-    else if state.stdout.log_failed || state.stderr.log_failed { Instance.complete(mut state, job, mut live, "failed", .None, .Some("cannot write job log"), empty) }
+    else if state.stdout.log_failed || state.stderr.log_failed { Instance.complete(mut state, job, mut live, "failed", .None, .Some("failed to write job output to log"), empty) }
     else {
         match status {
             .Code(code) => {
@@ -171,6 +176,7 @@ priv fn schedule_jobs(project: Project, workflow: str, watcher: std.sys.SignalWa
     let finished = Vec.new<(u64, std.json.Value)>()
     let locks = Vec.new<LogLock>()
     if project.plans.get_view(workflow) is .Some(root) { activate(mut scopes, root, workflow, .None, mut live, mut locks) }
+    if !live.setup_error.is_empty() { scopes[0].remaining = 0 }
     let signal: u8 = 0
     let pause: u64 = 0
     let check_cancel = 0u64
