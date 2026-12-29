@@ -1415,7 +1415,7 @@ fn expired(expires_at: &Value) -> bool {
 
 /// Seconds since the Unix epoch of an RFC 3339 time such as
 /// `2026-11-30T10:00:00.5Z` or `2026-11-30T12:00:00+02:00`.
-fn unix_seconds(t: &str) -> Option<i64> {
+pub(super) fn unix_seconds(t: &str) -> Option<i64> {
     let number = |range: std::ops::Range<usize>| -> Option<i64> {
         let part = t.get(range)?;
         part.bytes()
@@ -1463,6 +1463,21 @@ fn unix_seconds(t: &str) -> Option<i64> {
     let doy = (153 * ((month + 9) % 12) + 2) / 5 + day - 1;
     let days = era * 146_097 + yoe * 365 + yoe / 4 - yoe / 100 + doy - 719_468;
     Some(days * 86_400 + hour * 3600 + minute * 60 + second - offset)
+}
+
+/// Nanoseconds since the Unix epoch of an RFC 3339 time, keeping the
+/// fraction of a second that [`unix_seconds`] drops.
+pub(super) fn unix_nanos(t: &str) -> Option<i128> {
+    let seconds = unix_seconds(t)?;
+    let fraction = t[19..].strip_prefix('.').unwrap_or_default();
+    let digits: String = fraction
+        .bytes()
+        .take_while(u8::is_ascii_digit)
+        .take(9)
+        .map(char::from)
+        .collect();
+    let nanos: i128 = format!("{digits:0<9}").parse().ok()?;
+    Some(i128::from(seconds) * 1_000_000_000 + nanos)
 }
 
 /// PUTs each upload of a pending push, one at a time, then commits it.
