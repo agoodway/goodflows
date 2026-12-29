@@ -1,0 +1,91 @@
+namespace goodflows
+
+priv fn sprite_transport_error(message: str) -> Invalid {
+    Invalid { code: "sprite_transport", message: message.clone() }
+}
+
+priv fn sprite_exec_args(host: SpriteHost, args: Vec<str>, stdin: bool) -> Vec<str> {
+    let argv: Vec<str> = ["exec", "-o", host.org.clone(), "-s", host.name.clone(), "--no-port-forward", if stdin { "--stdin" } else { "--no-stdin" }, "--"]
+    for arg in args { argv.push(arg.clone()) }
+    argv
+}
+
+priv fn sprite_agent_args(host: SpriteHost, args: Vec<str>, stdin: bool) -> Vec<str> {
+    let command = r#"d=$1; shift
+if [ "$d" = current ]; then d=$(cat "$HOME/.goodflows/runners/current") || exit 97; fi
+exec "$HOME/.goodflows/runners/$d/goodflows" __sprite-agent "$@""#
+    let argv: Vec<str> = ["sh", "-c", command, "goodflows-agent", host.runner.clone()]
+    for arg in args { argv.push(arg.clone()) }
+    sprite_exec_args(host, argv, stdin)
+}
+
+// Keep the private frame in a pipe. The shell only concatenates stdin with a
+// local archive and redirects large exports; variable arguments stay in argv.
+priv fn sprite_wire(args: Vec<str>, input: [u8], file: str, output: str) -> str needs { std.sys.Process } fails { Invalid } {
+    let bad = sprite_transport_error("Sprite CLI call failed or timed out")
+    let cmd = std.sys.command("/usr/bin/timeout")
+    let seconds = if !file.is_empty() || args.contains("logs") { "900" } else { "120" }
+    cmd.args = ["-k", "5", seconds, "/bin/sh", "-c", r#"src=$1; dst=$2; shift 2
+if [ -n "$dst" ]; then umask 077; ulimit -f 1179648 || exit 1; exec >"$dst"; fi
+if [ -n "$src" ]; then /bin/cat - "$src" | sprite "$@"; else exec sprite "$@"; fi"#, "goodflows-sprite", file.clone(), output.clone()]
+    for arg in args { std.sys.arg(mut cmd, arg) }
+    cmd.stderr = .Null
+    let child = std.sys.spawn_stdin(cmd) ?? fail bad
+    let body = std.bytes.Bytes.new()
+    try {
+        child.write_all(input)?
+        child.close_stdin()
+        while child.read_within(mut body, 910000000000)? > 0 {
+            if body.len() > 67108864 { fail sprite_transport_error("Sprite response exceeded 64 MiB") }
+        }
+    } catch {
+        Invalid { message, .. } => { child.abort(); fail sprite_transport_error(message) },
+        _ => { child.abort(); fail bad },
+    }
+    let status = child.close_exit() ?? fail bad
+    if status is .Code(97) { fail Invalid { code: "sprite_refused", message: "no GoodFlows runner is installed on this Sprite" } }
+    if !(status is .Code(0)) { fail bad }
+    body.to_str() ?? fail sprite_transport_error("invalid UTF-8 from Sprite CLI")
+}
+
+priv fn sprite_cli(args: Vec<str>, input: str = "", file: str = "", output: str = "") -> str needs { std.sys.Process } fails { Invalid } {
+    sprite_wire(args, input, file, output)?
+}
+
+priv fn sprite_exec(host: SpriteHost, args: Vec<str>, input: str = "", file: str = "", output: str = "") -> str needs { std.sys.Process } fails { Invalid } {
+    sprite_cli(sprite_exec_args(host, args, !input.is_empty() || !file.is_empty()), input, file, output)?
+}
+
+priv fn sprite_agent(host: SpriteHost, args: Vec<str>, input: str = "", file: str = "", output: str = "") -> str needs { std.sys.Process } fails { Invalid } {
+    sprite_cli(sprite_agent_args(host, args, !input.is_empty() || !file.is_empty()), input, file, output)?
+}
+
+priv fn sprite_base(host: SpriteHost, id: str, output: str) -> str needs { std.sys.Fs, std.sys.FsSys } fails { Invalid } {
+    let cwd = std.sys.cwd() ?? fail Invalid { message: "cannot locate working directory" }
+    let base = if output.is_empty() { "$cwd/.goodflows/sprites/${host_scope_digest(host)}/$id" } else { std.path.normalize(std.path.join(cwd, output)) }
+    let _ = cache_dir(base, true)?
+    if output.is_empty() && cache_stat("$cwd/.goodflows/.gitignore")?.is_none() { freeze("$cwd/.goodflows/.gitignore", "*\n")? }
+    base
+}
+
+priv fn sprite_download(host: SpriteHost, id: str, output: str) -> str needs { std.sys.Fs, std.sys.FsSys, std.sys.Process, std.sys.Clock, std.os.Libc, std.sys.Random } fails { Invalid } {
+    let base = sprite_base(host, id, output)?
+    let dir = cache_stage(base)?
+    defer { let _ = try std.sys.Fs.remove_tree(dir) }
+    let archive = "$dir/export"
+    let _ = sprite_agent(host, ["export", host.scope.clone(), id.clone()], "", "", archive)?
+    sprite_collect(host, archive, base, id)?
+}
+
+priv fn sprite_emit(json: bool, event: std.json.Value, message: str) needs { std.sys.Stdio } fails { std.sys.IoError } {
+    if !json { std.sys.Stdio.write_out("${std.text.escape_term_hazards(message)}\n")?; return }
+    let row = std.json.object()
+    if event is .Object { keys, values } {
+        for i in 0..keys.len() {
+            if keys[i] != "message" && keys[i] != "schema_version" { row.push(keys[i], values[i].clone()) }
+        }
+    }
+    row.push("schema_version", as_value(1u64))
+    row.push("message", .Str(message.clone()))
+    std.sys.Stdio.write_out("${std.json.encode(row.finish())}\n")?
+}

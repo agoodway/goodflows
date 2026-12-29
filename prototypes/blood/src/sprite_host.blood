@@ -1,0 +1,205 @@
+namespace goodflows
+
+priv struct SpriteHost {
+    org: str, prefix: str, identity: str, name: str, digest: str, scope: str,
+    id: str = "", runner: str = "current",
+}
+
+priv fn host_refused(message: str) -> Invalid { Invalid { code: "sprite_refused", message: message.clone() } }
+
+priv fn host_digest(domain: str, parts: Vec<str>) -> str {
+    let hash = std.crypto.Sha256.new()
+    hash.update(domain)
+    for part in parts {
+        let length = std.bytes.Bytes.new()
+        length.push_u32_be(part.len().to_u32())
+        hash.update(length.view_of())
+        hash.update(part)
+    }
+    std.enc.hex_32(hash.finish())
+}
+
+priv fn host_org() -> str needs { std.sys.Env, std.sys.Process } fails { Invalid } {
+    let org = (std.sys.Env.var_strict("SPRITE_ORG") ?? fail host_refused("invalid SPRITE_ORG")) ?? ""
+    if org.is_empty() {
+        let listing = sprite_cli(["org", "list"])?
+        for line in std.text.split(listing, "\n") {
+            let row = line.trim()
+            if !row.ends_with("(current)") { continue }
+            if !org.is_empty() { fail host_refused("multiple current Sprite organizations; set SPRITE_ORG") }
+            org = row[0..row.len()-9].trim().clone()
+        }
+    }
+    let invalid = host_refused("could not determine the Sprite organization; set SPRITE_ORG or run `sprite org set-default <org>`")
+    if org.is_empty() || org.starts_with("-") { fail invalid }
+    for c in std.text.chars(org) { if std.text.is_whitespace(c) || c < 32 || (c >= 127 && c <= 159) { fail invalid } }
+    org
+}
+
+priv fn sprite_check_prefix(prefix: str) fails { Invalid } {
+    let bad = host_refused("settings sprite_prefix must be 1-20 bytes of lowercase ASCII letters, digits or hyphens, starting with a letter or digit")
+    if prefix.is_empty() || prefix.len() > 20 || prefix.starts_with("-") { fail bad }
+    for i in 0..prefix.len() {
+        let c = prefix.byte(i)
+        if !std.text.is_ascii_lower(c) && !std.text.is_ascii_digit(c) && c != 45 { fail bad }
+    }
+}
+
+priv fn sprite_check_identity(identity: str) fails { Invalid } {
+    if identity.is_empty() { fail Invalid { code: "usage", message: "Sprite identity must not be empty" } }
+    if identity.len() > 256 { fail Invalid { code: "usage", message: "Sprite identity must be at most 256 UTF-8 bytes" } }
+    for c in std.text.chars(identity) {
+        if c < 32 || (c >= 127 && c <= 159) { fail Invalid { code: "usage", message: "Sprite identity must not contain control characters" } }
+    }
+}
+
+priv fn sprite_host(prefix: str, identity: str) -> SpriteHost needs { std.sys.Env, std.sys.Process } fails { Invalid } {
+    sprite_check_prefix(prefix)?
+    sprite_check_identity(identity)?
+    let org = host_org()?
+    let digest = host_digest("goodflows-sprite-name/v1", [prefix.clone(), identity.clone()])
+    let name = "$prefix-${digest[0..32]}"
+    let scope = std.json.object()
+    scope.push("organization", .Str(org.clone()))
+    scope.push("prefix", .Str(prefix.clone()))
+    scope.push("identity", .Str(identity.clone()))
+    let host = SpriteHost { org, prefix: prefix.clone(), identity: identity.clone(), name, digest, scope: std.enc.hex_str(std.json.encode(scope.finish())) }
+    host.id = sprite_lookup(host)?
+    if !host.id.is_empty() { host_verify(host)? }
+    host
+}
+
+priv fn sprite_lookup(host: SpriteHost) -> str needs { std.sys.Process } fails { Invalid } {
+    let raw = sprite_cli(["list", "-o", host.org.clone(), "--prefix", host.name.clone(), "--json"])?
+    let bad = sprite_transport_error("`sprite list --json` returned unexpected output")
+    let listing = std.json.decode<std.json.Value>(raw) ?? fail bad
+    let mismatch = host_refused("organization mismatch: the Sprite CLI did not confirm ${host.org}; check the credential's organization and SPRITE_ORG")
+    if field(listing.get("org") ?? .Null, "name") != host.org { fail mismatch }
+    let sprites = listing.get("sprites") ?? fail bad
+    if !sprites.is_array() { fail bad }
+    let id = ""
+    for i in 0..sprites.len() {
+        let entry = sprites.at(i) ?? fail bad
+        if field(entry, "organization") != host.org { fail mismatch }
+        let name = field(entry, "name")
+        if name.is_empty() { fail bad }
+        if name != host.name { continue }
+        if !id.is_empty() { fail host_refused("multiple Sprites named ${host.name}; refusing to guess which one is owned") }
+        id = field(entry, "id")
+        if id.is_empty() { fail host_refused("Sprite ${host.name} has no listed resource id") }
+    }
+    id
+}
+
+priv fn host_scope_digest(host: SpriteHost) -> str {
+    host_digest("goodflows-sprite-scope/v1", [host.org.clone(), host.prefix.clone(), host.identity.clone()])
+}
+
+priv fn host_verify(host: SpriteHost) needs { std.sys.Process } fails { Invalid } {
+    let read = r#"f="$HOME/.goodflows/owner.json"; if [ -f "$f" ] && [ ! -L "$f" ]; then cat "$f"; fi"#
+    let raw = sprite_exec(host, ["sh", "-c", read])?
+    if raw.is_empty() { fail host_refused("Sprite ${host.name} exists without GoodFlows ownership; refusing to adopt, modify or destroy it") }
+    let bad = host_refused("malformed ownership record for Sprite ${host.name}")
+    let owner = std.json.decode<std.json.Value>(raw) ?? fail bad
+    if owner.len() != 10 || ((owner.get("schema") ?? .Null).as_u64() ?? 0) != 1 || field(owner, "kind") != "goodflows-sprite-owner" || !(owner.get("created_at") ?? .Null).as_str().is_some() { fail bad }
+    if field(owner, "organization") != host.org || field(owner, "prefix") != host.prefix || field(owner, "identity") != host.identity || field(owner, "name") != host.name || field(owner, "name_digest") != host.digest || field(owner, "scope_digest") != host_scope_digest(host) || field(owner, "sprite_id") != host.id {
+        fail host_refused("Sprite ${host.name} ownership does not match the requested GoodFlows scope or resource id")
+    }
+}
+
+priv fn host_create(mut host: SpriteHost) needs { std.sys.Process, std.sys.Clock } fails { Invalid } {
+    // A failed or lost create acknowledgement never authorizes an owner write.
+    let created = try sprite_cli(["create", "-o", host.org.clone(), "--skip-console", host.name.clone()])
+    for attempt in 0..10 {
+        if attempt > 0 { std.sys.Clock.sleep(std.time.millis(1000)) }
+        host.id = sprite_lookup(host)?
+        if !host.id.is_empty() { break }
+        if created is .Err(err) { fail err.clone() }
+    }
+    if host.id.is_empty() { fail sprite_transport_error("Sprite ${host.name} was created but not listed with a resource id; ownership was not recorded") }
+    if created is .Ok(_) {
+        let owner = std.json.object()
+        owner.push("schema", std.json.Value.from_u64(1))
+        owner.push("kind", .Str("goodflows-sprite-owner"))
+        owner.push("organization", .Str(host.org.clone()))
+        owner.push("prefix", .Str(host.prefix.clone()))
+        owner.push("identity", .Str(host.identity.clone()))
+        owner.push("name_digest", .Str(host.digest.clone()))
+        owner.push("scope_digest", .Str(host_scope_digest(host)))
+        owner.push("name", .Str(host.name.clone()))
+        owner.push("sprite_id", .Str(host.id.clone()))
+        owner.push("created_at", .Str("${std.sys.Clock.wall().ns / 1000000}"))
+        let record = "${std.json.encode(owner.finish())}\n"
+        let init = r#"set -eu
+umask 077
+d="$HOME/.goodflows"
+mkdir -p "$d"
+t=$(mktemp "$d/.owner.XXXXXXXX")
+trap 'rm -f "$t"' EXIT
+cat > "$t"
+test "$(sha256sum "$t" | cut -d' ' -f1)" = "$1"
+sync "$t"
+ln -T "$t" "$d/owner.json" || test -f "$d/owner.json"
+sync "$d""#
+        sprite_exec(host, ["sh", "-c", init, "init-owner", std.enc.hex_32(std.crypto.sha256(record))], record)?
+    }
+    host_verify(host)?
+}
+
+priv fn sprite_prepare(mut host: SpriteHost) needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock } fails { Invalid } {
+    let path = std.sys.Env.var("GOODFLOWS_SPRITE_RUNNER") ?? ""
+    let missing = host_refused("set GOODFLOWS_SPRITE_RUNNER to a trusted Linux goodflows ${bundle_version()} binary")
+    if path.is_empty() { fail missing }
+    let bytes = std.sys.Fs.read_regular_bounded_nofollow(path, 536870912) ?? fail missing
+    if bytes.len() == 0 { fail missing }
+    let digest = std.enc.hex_32(std.crypto.sha256(bytes.view_of()))
+    if host.id.is_empty() { host_create(mut host)? }
+    else {
+        if sprite_lookup(host)? != host.id { fail host_refused("Sprite ${host.name} changed before provisioning") }
+        host_verify(host)?
+    }
+    let machine = sprite_exec(host, ["uname", "-m"])?
+    let arch = match machine.trim() {
+        "x86_64" | "amd64" => "x86_64",
+        "aarch64" | "arm64" => "aarch64",
+        _ => fail host_refused("unsupported Sprite architecture"),
+    }
+    host.runner = "${bundle_version()}-${digest[0..16]}"
+    let check = r#"set -eu
+f="$HOME/.goodflows/runners/$1/goodflows"
+if [ -L "$f" ]; then echo conflict
+elif [ ! -e "$f" ]; then echo missing
+elif [ -f "$f" ] && [ "$(sha256sum "$f" | cut -d' ' -f1)" = "$2" ]; then echo present
+else echo conflict; fi"#
+    let existing = sprite_exec(host, ["sh", "-c", check, "check-runner", host.runner.clone(), digest.clone()])?
+    if existing.trim() == "missing" {
+        let install = r#"set -eu
+umask 077
+d="$HOME/.goodflows/runners/$1"
+mkdir -p "$d"
+t=$(mktemp "$d/.goodflows.XXXXXXXX")
+trap 'rm -f "$t"' EXIT
+cat > "$t"
+test "$(sha256sum "$t" | cut -d' ' -f1)" = "$2"
+chmod 0755 "$t"
+ln -T "$t" "$d/goodflows" 2>/dev/null || { test ! -L "$d/goodflows" && test "$(sha256sum "$d/goodflows" | cut -d' ' -f1)" = "$2"; }"#
+        sprite_exec(host, ["sh", "-c", install, "install-runner", host.runner.clone(), digest], "", path)?
+    } else if existing.trim() == "conflict" { fail host_refused("the installed runner has different content; refusing to replace it") }
+    else if existing.trim() != "present" { fail sprite_transport_error("could not inspect the installed runner") }
+    let hello = std.json.decode<std.json.Value>(sprite_agent(host, ["hello"])?) ?? fail sprite_transport_error("invalid Sprite runner hello")
+    if field(hello, "version") != bundle_version() || ((hello.get("protocol") ?? .Null).as_u64() ?? 0) != 2 || field(hello, "arch") != arch {
+        fail host_refused("the installed runner does not match this goodflows (version ${bundle_version()}, protocol 2, architecture $arch)")
+    }
+    let not_ready = sprite_transport_error("the GoodFlows supervisor is not ready")
+    let ready = std.json.decode<std.json.Value>(sprite_agent(host, ["ensure-supervisor", host.scope.clone()])?) ?? fail not_ready
+    if field(ready, "status") == "caller_busy" { fail host_refused("Sprite ${host.name} is busy with run ${std.text.escape_term_hazards(field(ready, "active_run_id"))}") }
+    if field(ready, "status") != "ready" { fail not_ready }
+    let current = r#"set -eu
+umask 077
+d="$HOME/.goodflows/runners"
+t=$(mktemp "$d/.current.XXXXXXXX")
+trap 'rm -f "$t"' EXIT
+printf '%s\n' "$1" > "$t"
+mv -fT "$t" "$d/current""#
+    let _ = sprite_exec(host, ["sh", "-c", current, "set-current", host.runner.clone()])?
+}

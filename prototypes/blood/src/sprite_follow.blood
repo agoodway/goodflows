@@ -1,0 +1,117 @@
+namespace goodflows
+
+priv struct SpriteStream {
+    printed: u64 = 0, signal: u8 = 0,
+    summary: std.json.Value = .Null, record: std.json.Value = .Null,
+}
+
+priv fn sprite_line(mut state: SpriteStream, mut seen: u64, line: str, id: str, json: bool, brief: bool) needs { std.sys.Stdio } fails { Invalid, std.sys.IoError } {
+    let event = std.json.Value.parse(line) ?? fail sprite_transport_error("invalid Sprite event")
+    let kind = field(event, "type")
+    if kind == "sprite_follow" && seen == 0 && (event.get("skip") ?? .Null).as_u64() == .Some(state.printed) {
+        seen = state.printed
+        return
+    }
+    seen += 1
+    if seen <= state.printed { return }
+    state.printed = seen
+    if kind == "sprite_record" {
+        state.record = event.get("record") ?? .Null
+        if field(state.record, "run_id") != id || (state.record.get("terminal") ?? .Null).is_null() {
+            fail sprite_transport_error("missing terminal record; check Sprite status")
+        }
+        return
+    }
+    if kind == "summary" && (event.get("parent_run_id") ?? .Null).is_null() {
+        if state.summary.is_null() && field(event, "run_id") == id { state.summary = move event }
+        return
+    }
+    if brief && kind != "summary" && kind != "run_started" && kind != "error" && !kind.starts_with("cache_") { return }
+    if json { std.sys.Stdio.write_out("$line\n")?; return }
+    let message = field(event, "message")
+    if kind == "job_output" || kind == "sprite_hook_output" { message = field(event, "data").trim_end() }
+    if kind == "sprite_phase" { message = "Sprite: ${field(event, "phase")}" }
+    if kind == "job_finished" {
+        let result = event.get("result") ?? .Null
+        message = "${field(result, "name")}: ${field(result, "status")}"
+    }
+    if !message.is_empty() { std.sys.Stdio.write_out("${std.text.escape_term_hazards(message)}\n")? }
+}
+
+priv fn sprite_follow(host: SpriteHost, id: str, watcher: std.sys.SignalWatcher, json: bool, brief: bool) -> SpriteStream needs { std.sys.Process, std.sys.Clock, std.sys.Signals, std.sys.Stdio } fails { Invalid, std.sys.IoError } {
+    let state = SpriteStream {}
+    let budget = 300000000000u64
+    let deadline = std.sys.Clock.now()+budget
+    let pause = 1000u64
+    loop {
+        let before = state.printed
+        let args: Vec<str> = ["follow", host.scope.clone(), id.clone()]
+        if before > 0 { args.push("--skip"); args.push("$before") }
+        let cmd = std.sys.command("sprite")
+        cmd.args = sprite_agent_args(host, args, false)
+        cmd.stderr = .Null
+        let child = std.sys.spawn_stdin(cmd) ?? fail sprite_transport_error("cannot follow Sprite run")
+        child.close_stdin()
+        let data = std.bytes.Bytes.new()
+        let seen = 0u64
+        let connected = std.sys.Clock.now()
+        let last = connected
+        try {
+            loop {
+                if state.signal == 0 && std.sys.Signals.try_recv(watcher)? is .Some(sig) {
+                    state.signal = if sig is .Int { 130 } else { 143 }
+                    sprite_cancel(host, id, json, brief)?
+                }
+                let now = std.sys.Clock.now()
+                if now-last >= 120000000000 || (now >= deadline && last == connected) { break }
+                let n = try { child.read_within(mut data, 100000000)? } catch {
+                    std.sys.IoError { kind: .TimedOut, .. } => continue,
+                    std.sys.IoError { .. } => break,
+                }
+                if n == 0 { break }
+                last = std.sys.Clock.now()
+                let start = 0u64
+                while start < data.len() {
+                    let end = std.bytes.find_byte(data.view_of(), start, data.len(), 10)
+                    if end == data.len() { break }
+                    let line = data.to_str_range(start, end) ?? fail sprite_transport_error("invalid Sprite event encoding")
+                    sprite_line(mut state, mut seen, line, id, json, brief)?
+                    start = end+1
+                }
+                data.consume(start)
+                if !state.record.is_null() { break }
+                if data.len() > 67108864 { fail sprite_transport_error("Sprite event exceeded 64 MiB") }
+            }
+        } catch { err => { child.abort(); fail err } }
+        child.abort()
+        if !state.record.is_null() {
+            if field(state.record, "scope_digest") != host_scope_digest(host) { fail sprite_transport_error("Sprite record belongs to a different scope") }
+            return state
+        }
+        let now = std.sys.Clock.now()
+        if state.printed > before || (last != connected && now-connected >= 30000000000) { deadline = now+budget; pause = 1000 }
+        if now >= deadline { fail sprite_transport_error("lost connection before the run finished") }
+        std.sys.Clock.sleep(std.time.millis(pause.to_i64()))
+        pause = std.num.min(pause*2, 15000u64)
+    }
+}
+
+priv fn sprite_finish(result: SpriteStream, json: bool) -> u8 needs { std.sys.Stdio } fails { Invalid, std.sys.IoError } {
+    let phase = field(result.record, "phase")
+    let terminal = result.record.get("terminal") ?? .Null
+    let native = (terminal.get("exit_code") ?? .Null).as_u64() ?? 1
+    let code = if result.signal != 0 { result.signal } else if native <= 255 { native.to_u8() } else { 1u8 }
+    if phase == "completed" || phase == "cancelled" {
+        if result.summary.is_null() && phase == "completed" { fail sprite_transport_error("missing root workflow summary") }
+        if json && result.summary is .Object { keys, values } {
+            let summary = std.json.object()
+            for i in 0..keys.len() { if keys[i] != "exit_code" { summary.push(keys[i], values[i].clone()) } }
+            summary.push("exit_code", as_value(code))
+            std.sys.Stdio.write_out("${std.json.encode(summary.finish())}\n")?
+        } else if !json { std.sys.Stdio.write_out("Sprite workflow $phase (exit code $code)\n")? }
+        return code
+    }
+    let reason = field(terminal, "reason")
+    if phase == "preparation_failed" { fail Invalid { message: "Sprite preparation failed: $reason" } }
+    fail sprite_transport_error("Sprite run $phase: $reason")
+}

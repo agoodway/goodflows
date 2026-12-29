@@ -29,6 +29,7 @@ python3 prototypes/blood/check_resolution.py
 # Build the Rust reference first with cargo build.
 python3 prototypes/blood/check_bundle.py target/debug/goodflows
 python3 prototypes/blood/check_mcp.py target/debug/goodflows
+python3 prototypes/blood/check_sprite.py target/debug/goodflows
 python3 prototypes/blood/check_uploads.py target/debug/goodflows
 python3 prototypes/blood/check_change_store.py target/debug/goodflows
 python3 prototypes/blood/check_change_read.py
@@ -51,8 +52,8 @@ see a restore from the local store instead of a hit in the working tree.
 `goodflows schema show review-policy` accepts the name alone or a version
 such as `review-policy/1`. For `qa-scenarios/2`, add `--source intent` or
 `--source diff`. Both commands accept `--json`. `goodflows agents` prints
-the bundled Rust reference guide as text. It also describes `sprite`, which
-Blood does not implement yet.
+the bundled Rust reference guide as text. See the [Sprite limits](#run-on-a-sprite)
+below before using that guide with Blood.
 
 `goodflows skills install` writes eight skills into the current project.
 It detects the harness from the environment and defaults to `.agents/skills`.
@@ -716,14 +717,52 @@ beside the config. `last` returns the saved summary and exit code, even
 after cancellation. It reads Rust's `.goodflows/last/` only when there is
 no Blood record. With neither record it reports `no_last_run` and exits 2.
 
+## Run on a Sprite
+
+Blood controls the run. The existing Rust Linux supervisor and worker run
+the jobs on the Sprite using protocol 2. For a local test, `check_sprite.py`
+uses the real debug runner with a fake `sprite` command and a local Tasks
+API socket. It needs no account and creates no cloud resources.
+
+For a live run, install and authenticate the `sprite` CLI on Linux, select
+the organization with `SPRITE_ORG`, and set `GOODFLOWS_SPRITE_RUNNER` to a
+trusted Linux GoodFlows binary matching the bundled version and the Sprite's
+architecture. Use a regular file, not a symlink. Blood does not download a
+runner. Configure `[settings] sprite_prefix` and `[sprite]` `setup` and
+`resume` as in the [Sprite guide](../../docs/sprites.md). `run` can create
+a billable Sprite. Reuse the same identity to resume it.
+
+```sh
+goodflows run ci --sprite ticket-42 --json
+goodflows sprite status ticket-42
+goodflows sprite logs ticket-42 --run "$RUN_ID"
+goodflows sprite collect ticket-42 --run "$RUN_ID" --output artifacts
+goodflows sprite cancel ticket-42 --run "$RUN_ID"
+```
+
+Use the run ID from `sprite_run` or `status`. Blood saves a receipt under
+`.goodflows/sprites/<scope>/<run-id>/` and verifies the downloaded bundle
+before publishing `result/`. Exit 3 means the outcome is unresolved. Check
+status before resubmitting. `goodflows sprite destroy ticket-42` asks for
+confirmation and permanently deletes the Sprite, including uncollected
+results. For noninteractive use, `--yes` supplies confirmation.
+
+Review the working tree first. Blood sends tracked and nonignored untracked
+files, including local edits. It skips the local config overlay and excludes
+paths such as `.env`, `.git` and `.goodflows`. Use `sprite.pass_env` only
+for values you trust the remote jobs to read. Snapshots require UTF-8 paths,
+exclude submodules by rejecting the run, and allow up to 100,000 files and
+128 MiB of source data. `--detach`, `--failed` and `--dry-run` conflict
+with `--sprite`. Blood collects report spools without publishing them,
+rejects `--require-reporting` and does not issue or revoke remote cache keys.
+
 ## Compare with Rust
 
-Blood implements 20 of the 21 top-level commands in Rust's `--help`,
-excluding generated help. This counts command names, not full compatibility.
-The remaining command is `sprite status|logs|collect|cancel|destroy`.
+Blood implements all 21 top-level commands in Rust's `--help`, excluding
+generated help. This counts command names, not full compatibility.
 
 For existing commands, the next gaps are `run --ticket` and `--thread-url`
-for history links, `run --sprite`, and command-specific help.
+for history links and command-specific help.
 Blood lacks zstd and multipart cache transfers, CPU and peak memory metrics,
 and cross-branch inheritance of change sync records. Offline validation can
 stop after the first error. Blood also has commands Rust lacks, including

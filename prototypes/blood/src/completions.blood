@@ -93,7 +93,8 @@ priv fn completion_flags(command: str) -> str {
     match command {
         "init" => "$common --interactive --template --workflow --force",
         "migrate" => "--dry-run --json --help -h",
-        "run" => "$plan --failed --detach --dry-run --output --log-dir",
+        "run" => "$plan --failed --detach --dry-run --output --log-dir --sprite",
+        "sprite" => "$common --run --output --yes",
         "validate" => plan.clone(),
         "list" => "$plan --workflows",
         "history" => "$layers --env --history-dir --regression-percent --min-delta-ms --fail-on-regression --workflow --environment --outcome --branch --commit --event --graph-sha256 --ticket --thread-url --scope --limit --cursor --job",
@@ -117,7 +118,7 @@ priv fn completion_flags(command: str) -> str {
 }
 
 priv fn completions(shell: str) -> str fails { Invalid } {
-    let commands = "init migrate validate list run last history logs config events policy features change cr timings reports status wait cancel schema agents skills mcp completions"
+    let commands = "init migrate validate list run last history logs config events policy features change cr timings reports status wait cancel schema agents skills mcp sprite completions"
     let formats = std.json.Value.parse(schema_formats()) ?? fail Invalid { message: "invalid bundled schema" }
     let ids = Vec.new<str>()
     for i in 0..formats.len() { ids.push(field(formats.at(i) ?? .Null, "format")) }
@@ -129,7 +130,7 @@ priv fn completions(shell: str) -> str fails { Invalid } {
     let outputs = "stream failures"
     let values = "--workflow --parallelism --log-runs --history-runs --history-bytes --regression-percent --min-delta-ms --timeout --environment --outcome --branch --commit --event --graph-sha256 --ticket --thread-url --scope --limit --cursor --job --from --to --stream --tail"
     values.push(" -p -n --wait --number --title --target --change --state --source-branch --source --head --note --option --digest --until --interval --base --lease --severity --type")
-    values.push(" --version --previous-version --file --assignee --priority --tags --tag --sort --before --after --color --name")
+    values.push(" --version --previous-version --file --assignee --priority --tags --tag --sort --before --after --color --name --sprite --run")
     if shell == "fish" {
         let script = "complete -c goodflows -f\ncomplete -c goodflows -n '__fish_use_subcommand' -a '$commands'\ncomplete -c goodflows -n '__fish_use_subcommand' -s h -l help\n"
         let required = std.text.split(values, " ")
@@ -146,6 +147,7 @@ priv fn completions(shell: str) -> str fails { Invalid } {
             }
             if command == "policy" { script.push("$rule -n '__fish_is_nth_token 2' -a 'calibration get set history'\n") }
             if command == "config" { script.push("$rule -n '__fish_is_nth_token 2' -a show\n") }
+            if command == "sprite" { script.push("$rule -n '__fish_is_nth_token 2' -a 'status logs collect cancel destroy'\n") }
             if command == "schema" {
                 script.push("$rule -n '__fish_is_nth_token 2' -a 'list show'\n")
                 script.push("$rule -n '__fish_is_nth_token 3; and contains -- show (commandline -opc)[3]' -a '$schemas'\n")
@@ -180,6 +182,7 @@ priv fn completions(shell: str) -> str fails { Invalid } {
                     let kind = if flag == "--env" { "env" } else { "jobs" }
                     script.push(" -x -a '(command goodflows __complete $kind (commandline -ct | string collect --allow-empty) (commandline -opc)[2..] 2>/dev/null)'")
                 }
+                else if flag == "--output" && command == "sprite" { script.push(" -x -a '(__fish_complete_directories)'") }
                 else if flag == "--output" { script.push(" -x -a '$outputs'") }
                 else if flag == "--config" || flag == "-c" || flag == "--claims" { script.push(" -rF") }
                 else if flag == "--log-dir" || flag == "--history-dir" || flag == "--dir" { script.push(" -x -a '(__fish_complete_directories)'") }
@@ -218,7 +221,7 @@ _goodflows() {
     for command in std.text.split(commands, " ") {
         script.push("            $command) choices='${completion_flags(command)}' ;;\n")
     }
-    script.push("        esac\n        case $$prev in\n            --template) choices='$templates' ;;\n            --output) choices='$outputs' ;;\n")
+    script.push("        esac\n        case $$prev in\n            --template) choices='$templates' ;;\n            --output) if [[ $$cmd == sprite ]]; then kind=directory; else choices='$outputs'; fi ;;\n")
     script.push("            --harness) choices='${harness_names()}' ;;\n            --source) if [[ $$cmd == schema ]]; then choices='intent diff'; else return 0; fi ;;\n")
     script.push("            ${values.replace(" ", "|")}) return 0 ;;\n")
     script.push("            --jobs|--require-passed) kind=jobs ;;\n            --env) kind=env ;;\n")
@@ -240,6 +243,7 @@ _goodflows() {
                     esac ;;
                     policy:2) choices='calibration get set history' ;;
                     config:2) choices=show ;;
+                    sprite:2) choices='status logs collect cancel destroy' ;;
                     schema:2) choices='list show' ;;
                     skills:2) choices='install update' ;;
                     skills:*) if [[ $prev == update ]]; then choices='--json --help -h'; fi ;;

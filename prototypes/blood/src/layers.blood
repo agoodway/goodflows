@@ -53,7 +53,7 @@ priv fn layer_file(name: str, role: str) -> str {
     "$stem.$role.toml"
 }
 
-priv fn load_layers(full: str, mode: str, completion: bool = false, provenance: bool = false) -> Layers needs { std.sys.Fs, std.sys.Env } fails { Invalid } {
+priv fn load_layers(full: str, mode: str, completion: bool = false, provenance: bool = false, sprite: bool = false) -> Layers needs { std.sys.Fs, std.sys.Env } fails { Invalid } {
     let name = std.path.file_name(full) ?? ""
     let dir = std.path.parent(full) ?? "."
     let root = read_layer(full, name, completion)?
@@ -66,6 +66,7 @@ priv fn load_layers(full: str, mode: str, completion: bool = false, provenance: 
         let path = std.path.join(dir, file)
         let state = if mode == "base_only" { "skipped_base_only" }
         else if cache_stat(path)?.is_none() { "absent" }
+        else if role == "local" && sprite { "skipped_sprite" }
         else if role == "local" && local_in_ci() { "skipped_ci" }
         else if mode == "reject_overrides" {
             fail Invalid { code: "overrides_rejected", message: "--reject-overrides: the $role layer $file would apply" }
@@ -84,6 +85,16 @@ priv fn load_layers(full: str, mode: str, completion: bool = false, provenance: 
         record_sources(root, "", "root", "", mut leaves)
         for path in origins.keys() {
             if !leaves.contains(path) { let _ = origins.remove(path) }
+        }
+    }
+    if root.get_table("settings") is .Some(settings) && settings.get_str("sprite_prefix") is .Some(prefix) { sprite_check_prefix(prefix)? }
+    if root.get_table("sprite") is .Some(options) {
+        for key in ["setup", "resume"] {
+            if options.get_str(key) is .Some(hook) && (hook.trim().is_empty() || hook.contains("\0")) { fail Invalid { message: "invalid sprite.$key" } }
+        }
+        let names = Set.new<str>()
+        for name in string_list(options, "pass_env")? {
+            if !valid_env_key(name) || !names.insert(name.clone()) { fail Invalid { message: "invalid or duplicate sprite.pass_env name '$name'" } }
         }
     }
     Layers { root: move root, states: states.finish(), sources: move origins }
@@ -114,7 +125,10 @@ priv fn check_layer(table: toml.Value, kind: str, prefix: str) fails { Invalid }
         let path = "$prefix$key"
         let value = entry.value
         let expected = match (kind, key) {
-            ("root", "workflows" | "environments" | "reporting") => key.clone(),
+            ("root", "workflows" | "environments" | "reporting" | "sprite") => key.clone(),
+            ("settings", "sprite_prefix") if prefix == "settings." => "string",
+            ("sprite", "setup" | "resume") => "string",
+            ("sprite", "pass_env") => "list",
             ("environments", _) => "profile",
             ("profile", "settings" | "cache") => key.clone(),
             ("profile", "partitions") => "counts",

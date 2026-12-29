@@ -163,6 +163,7 @@ priv fn run(args: Vec<str>, worker: str = "") -> u8 needs { std.sys.Stdio, std.s
     usage.push("\n       $schema_usage\n       goodflows agents\n       $skills_usage")
     let mcp_usage = "goodflows mcp [--config PATH] [--base-only|--reject-overrides]"
     usage.push("\n       $mcp_usage")
+    usage.push("\n       $SPRITE_USAGE")
     usage.push("\n       goodflows history list|stats [--workflow NAME] [--environment NAME] [--outcome passed|failed|cancelled] [--branch NAME] [--commit SHA] [--event NAME] [--graph-sha256 HASH] [--ticket ID] [--thread-url URL] [--scope SCOPE] [--limit 1..200] [--cursor TOKEN] [--config PATH] [--json]")
     usage.push("\n       goodflows history show RUN_ID [--config PATH] [--json]\n       goodflows history logs RUN_ID [--job NAME] [--config PATH] [--json]\n       goodflows logs RUN_ID --log-dir DIR [--workflow NAME] [--job NAME] [--stream stdout|stderr|both] [--tail N] [--json]\n       goodflows policy calibration [--from RFC3339] [--to RFC3339] [--config PATH] [--json]")
     let query = ReadQuery { filters: Map.new() }
@@ -176,6 +177,8 @@ priv fn run(args: Vec<str>, worker: str = "") -> u8 needs { std.sys.Stdio, std.s
     let all = false
     let dry = false
     let detach = false
+    let sprite = ""
+    let parallelism: Option<u64> = .None
     let timeout: Option<u64> = .None
     let history = HistoryOptions {}
     let percent: Option<u64> = .None
@@ -246,11 +249,13 @@ priv fn run(args: Vec<str>, worker: str = "") -> u8 needs { std.sys.Stdio, std.s
             else if action == "skills" { std.sys.Stdio.write_out("Usage: $skills_usage\nInstall into this project or update all existing GoodFlows installations and remove retired skills.\n")? }
             else if action == "agents" { std.sys.Stdio.write_out("Usage: goodflows agents\nPrint the bundled guide to running checks and reading failures.\n")? }
             else if action == "mcp" { std.sys.Stdio.write_out("Usage: $mcp_usage\nServe run, last, validate, list, status, wait and cancel over MCP on stdin and stdout.\n")? }
+            else if action == "sprite" { std.sys.Stdio.write_out("Usage: $SPRITE_USAGE\n")? }
             else { std.sys.Stdio.write_out("$usage\n")? }
             return 0
         }
         if arg == "--json" || arg == "--json=summary" || arg == "--json=all" { continue }
         if action.is_empty() && arg == "mcp" { action = "mcp"; continue }
+        if action.is_empty() && arg == "sprite" { action = "sprite"; continue }
         if action.is_empty() && (arg == "schema" || arg == "agents" || arg == "skills") { action = arg.clone(); continue }
         if action == "schema" || action == "agents" || action == "skills" { cr_args.push(arg.clone()); continue }
         if action.is_empty() && (arg == "cr" || arg == "change" || arg == "features" || arg == "policy" || arg == "config" || arg == "events") {
@@ -262,7 +267,7 @@ priv fn run(args: Vec<str>, worker: str = "") -> u8 needs { std.sys.Stdio, std.s
             action = "read"
             continue
         }
-        let project = action == "cr" || action == "change" || action == "features" || action == "policy" || action == "config" || action == "events"
+        let project = action == "cr" || action == "change" || action == "features" || action == "policy" || action == "config" || action == "events" || action == "sprite"
         if project && arg != "--config" && arg != "-c" && !arg.starts_with("--config=") && arg != "--base-only" && arg != "--reject-overrides" {
             cr_args.push(arg.clone())
             continue
@@ -315,6 +320,16 @@ priv fn run(args: Vec<str>, worker: str = "") -> u8 needs { std.sys.Stdio, std.s
             if option[0] != "--config" && arg != "-c" { return error(json, "usage", init_usage, "")? }
         }
         if action.is_empty() && (arg == "status" || arg == "wait" || arg == "cancel") { action = arg.clone(); continue }
+        if action == "run" && (arg == "--sprite" || arg.starts_with("--sprite=")) {
+            if !sprite.is_empty() { return error(json, "usage", SPRITE_USAGE, "")? }
+            if arg == "--sprite" {
+                if i == args.len() || args[i].starts_with("-") { return error(json, "usage", SPRITE_USAGE, "")? }
+                sprite = args[i].clone()
+                i += 1
+            } else { sprite = arg[9..arg.len()].clone() }
+            try { sprite_check_identity(sprite)? } catch { Invalid { message, .. } => return error(json, "usage", message, "")? }
+            continue
+        }
         if arg == "--detach" && !detach { detach = true; continue }
         if arg == "--dry-run" && !dry { dry = true; continue }
         if arg == "--workflows" && !all { all = true; continue }
@@ -421,6 +436,7 @@ priv fn run(args: Vec<str>, worker: str = "") -> u8 needs { std.sys.Stdio, std.s
                 args[i - 1].clone()
             } else { arg[14..arg.len()].clone() }
             limit = std.num.parse_u64(value) ?? return error(json, "usage", "expected a nonnegative integer for parallelism", "")?
+            parallelism = .Some(limit)
             if limit == 0 { limit = std.os.cpu_count() }
             continue
         }
@@ -444,6 +460,8 @@ priv fn run(args: Vec<str>, worker: str = "") -> u8 needs { std.sys.Stdio, std.s
     let plan_flags = selecting || limit != 0 || fail_fast.is_some() || history.enabled.is_some() || history.runs != 0 || history.bytes != 0
     let run_only = selection.retry || !logs.base.is_empty() || !output.is_empty() || (dry && action != "migrate") || detach
     let control = action == "status" || action == "wait" || action == "cancel"
+    if !sprite.is_empty() && (detach || selection.retry || dry) { return error(json, "usage", "--sprite conflicts with --detach, --failed and --dry-run", "")? }
+    if action == "sprite" && mode != "layered" { return error(json, "usage", SPRITE_USAGE, "")? }
     if (control && (mode != "layered" || !log_id(workflow))) || (timeout.is_some() && action != "wait") ||
         (all && (action != "list" || !workflow.is_empty())) || (dry && detach) || (!planning && plan_flags) ||
         (!worker.is_empty() && !detach) ||
@@ -539,6 +557,10 @@ priv fn run(args: Vec<str>, worker: str = "") -> u8 needs { std.sys.Stdio, std.s
         std.sys.Stdio.write_out("$text\n")?
         return code
     }
+    let management = SpriteCommand {}
+    if action == "sprite" {
+        management = try { sprite_parse(cr_args)? } catch { Invalid { message, .. } => return error(json, "usage", message, "")? }
+    }
     if config.is_empty() {
         if std.sys.Fs.exists("goodflows.toml")? { config = "goodflows.toml" }
         else if std.sys.Fs.exists(".goodflows.toml")? { config = ".goodflows.toml" }
@@ -547,6 +569,16 @@ priv fn run(args: Vec<str>, worker: str = "") -> u8 needs { std.sys.Stdio, std.s
     if !std.sys.Fs.exists(config)? { return error(json, "missing_config", "cannot read $config", "")? }
     let full = std.path.normalize(std.path.join(std.sys.cwd()?, config))
     let dir = std.path.parent(full) ?? "."
+    if action == "sprite" {
+        try {
+            let root = load_layers(full, mode, false, false, true)?.root
+            let host = sprite_host(sprite_prefix(root)?, management.identity)?
+            return sprite_manage(host, management.action, management.id, management.output, management.yes, json)?
+        } catch {
+            Invalid { code, message, .. } => return sprite_error(json, Invalid { code, message }, management.identity, management.id)?,
+            _ => ?
+        }
+    }
     if action == "events" {
         try {
             project_events(reporting(load_layers(full, mode)?.root, dir)?, cr_args, json)?
@@ -636,7 +668,7 @@ priv fn run(args: Vec<str>, worker: str = "") -> u8 needs { std.sys.Stdio, std.s
     if planning {
         let layers = try {
             if selection.retry { retry_selection(saved, mut selection, mut workflow, mut profile, mut mode)? }
-            load_layers(full, mode)?
+            load_layers(full, mode, false, false, !sprite.is_empty())?
         } catch {
             Invalid { code, message, .. } => return error(json, code, message, "")?,
         }
@@ -662,6 +694,16 @@ priv fn run(args: Vec<str>, worker: str = "") -> u8 needs { std.sys.Stdio, std.s
             }
             std.sys.Stdio.write_out("$result\n")?
             return 0
+        }
+        if !sprite.is_empty() {
+            let uuid = std.Uuid.v4() ?? return error(json, "runtime", "cannot generate Sprite run id", "")?
+            let id = uuid.text()
+            try {
+                return sprite_run(full, layers.root, plan, workflow, sprite, id, selection, parallelism, fail_fast, logs, history, json, summary_only)?
+            } catch {
+                Invalid { code, message, .. } => return sprite_error(json, Invalid { code, message }, sprite, id)?,
+                _ => ?
+            }
         }
         if detach && worker.is_empty() {
             try { return start_detached(args, group, config, workflow, plan, json)? } catch {
