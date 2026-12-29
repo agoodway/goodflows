@@ -1,6 +1,6 @@
 # GoodFlows in Blood
 
-This prototype runs local jobs, saves the latest summary and can replay or retry
+The v0.21.0 installer selects Blood by default. Blood runs local jobs, saves the latest summary and can replay or retry
 records from the Rust CLI. Remote reporting requires `[reporting]`. Only run
 trusted configs. Jobs execute with your privileges and inherit your environment
 except for `GOODFLOWS_*` variables and the configured reporting and cache tokens.
@@ -84,8 +84,8 @@ produces the same `cli-release` artifact without publishing. See the
 
 ## Rust compatibility audit
 
-Blood passed 820 of 821 unchanged Rust integration tests on Linux. The
-release build runs 646 tests. The other 175 use a private build so the
+The v0.21.0 Linux parity check runs 834 Rust integration tests. The
+release build runs 659 tests. The other 175 use a private build so the
 fixtures can pause workers, shorten timeouts and shrink multipart transfers.
 
 | Suites | Passed |
@@ -98,8 +98,8 @@ fixtures can pause workers, shorten timeouts and shrink multipart transfers.
 | Secrets, private test build | 22/22 |
 | Output | 34/34 |
 | History and config show | 39/39 |
-| Schema, agents and process handling | 77/77 |
-| Change requests | 66/66 |
+| Schema, agents and process handling | 86/86 |
+| Change requests | 70/70 |
 | Remote cache, private test build | 48/48 |
 | Reporting | 108/108 |
 | Stored changes | 78/78 |
@@ -1070,7 +1070,7 @@ Use the child run ID for a called workflow.
 
 Blood implements all 21 top-level commands in Rust's `--help`, excluding
 generated help. `check_bundle.py` compares usage lines and command-specific
-long option names for 99 command paths against Rust 0.20.0. It checks global
+long option names for 99 command paths against the matching Rust build. It checks global
 option names once at the root. Try
 `goodflows help cr scenarios upload` or `goodflows cr scenarios upload --help`.
 Matching help does not guarantee identical behavior. Blood accepts attached

@@ -34,8 +34,11 @@ matching CLI.
 Dispatch **Release** manually to inspect the `cli-release` artifact without
 publishing. It contains eight archives, their individual SHA-256 checksums,
 the version-pinned `install.sh` and `SHA256SUMS`. The installer defaults to
-Blood after v0.20.0. Keep the original Rust filenames for existing download
+Blood starting with v0.21.0. Keep the original Rust filenames for existing download
 links, Rust Sprite controllers and `install.sh --rust`.
+
+When `docs/releases/v<version>.md` exists, the workflow includes it as
+`notes.md` in the preview and puts its contents before GitHub's generated notes.
 
 On a tag push the jobs run in this order, and each stops the release if it fails:
 

@@ -7,7 +7,8 @@ The README's [Install](../README.md#install) section has the short version. This
 The [installer](../scripts/install.sh) in the repository resolves the latest GitHub release once. The `install.sh` attached to a release defaults to that release's tag. You can also pass a tag explicitly. Run the script again to upgrade or switch implementations:
 
 ```bash
-bash install.sh                 # Blood after v0.20.0, Rust through v0.20.0
+bash install.sh                 # use the installer's default version
+bash install.sh v0.21.0         # first release that defaults to Blood
 bash install.sh --rust          # choose the Rust build instead
 bash install.sh v0.20.0         # pin a known Rust release
 ```
@@ -38,8 +39,8 @@ Each archive has a `.sha256` file next to it. `SHA256SUMS` covers the archives a
 Run these in the directory that holds the archive and its `.sha256` file:
 
 ```bash
-sha256sum -c goodflows-v0.20.0-x86_64-unknown-linux-gnu.tar.gz.sha256
-tar -xzf goodflows-v0.20.0-x86_64-unknown-linux-gnu.tar.gz goodflows
+sha256sum -c goodflows-blood-v0.21.0-x86_64-unknown-linux-gnu.tar.gz.sha256
+tar -xzf goodflows-blood-v0.21.0-x86_64-unknown-linux-gnu.tar.gz goodflows
 mkdir -p ~/.local/bin
 install -m 755 goodflows ~/.local/bin/goodflows
 ```

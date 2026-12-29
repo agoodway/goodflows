@@ -75,7 +75,7 @@ export PATH="$HOME/.local/bin:$PATH"
 goodflows --version
 ```
 
-The installer selects Blood for releases after v0.20.0. Older releases, including v0.20.0, use Rust. Run `bash install-goodflows.sh --rust` to switch back to Rust. If you installed with Cargo, put `~/.local/bin` before `~/.cargo/bin` on your `PATH`.
+Starting with [v0.21.0](docs/releases/v0.21.0.md), the installer selects Blood by default. Older releases use Rust. Run `bash install-goodflows.sh --rust` to switch back to Rust. If you installed with Cargo, put `~/.local/bin` before `~/.cargo/bin` on your `PATH`.
 
 See [installation and upgrades](docs/install.md) for pinned versions, manual downloads, glibc requirements and building from source.
 

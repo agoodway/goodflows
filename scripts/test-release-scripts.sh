@@ -100,15 +100,15 @@ expect 1 "every version must be set" "a missing version fails" -- bash "$verify"
 expect 0 "" "this checkout's versions are set" -- bash "$root/scripts/verify-versions.sh"
 
 # Exercise the published installer with local archives and no GitHub credentials.
-echo 1.2.3 >"$versions/prototypes/blood/VERSION"
+echo 0.21.0 >"$versions/prototypes/blood/VERSION"
 dist="$work/dist"
 mkdir "$dist"
 (
   cd "$dist"
   for prefix in goodflows goodflows-blood; do
-    printf '#!/bin/sh\necho goodflows 1.2.3\n# %s\n' "$prefix" >goodflows
+    printf '#!/bin/sh\necho goodflows 0.21.0\n# %s\n' "$prefix" >goodflows
     for target in {x86_64,aarch64}-{unknown-linux-gnu,apple-darwin}; do
-      asset=$prefix-v1.2.3-$target.tar.gz
+      asset=$prefix-v0.21.0-$target.tar.gz
       tar czf "$asset" goodflows
       sha256sum "$asset" >"$asset.sha256"
     done
@@ -119,15 +119,16 @@ expect 0 '' 'prepare both release matrices' -- bash "$prepare" "$dist"
 cat >"$versions/scripts/curl" <<'EOF'
 #!/usr/bin/env bash
 url=${!#}
-[[ $url == https://github.com/agoodway/goodflows/releases/download/v1.2.3/* ]] || exit 22
+[[ $url == https://github.com/agoodway/goodflows/releases/download/v0.21.0/* ]] || exit 22
 cp "$FIXTURES/${url##*/}" .
 EOF
 chmod +x "$versions/scripts/curl"
 install_cli=(env PATH="$versions/scripts:$PATH" FIXTURES="$dist" GOODFLOWS_INSTALL_DIR="$work/installed bin" bash "$dist/install.sh")
-expect 0 'v1.2.3 \(blood\)' 'the pinned installer defaults to Blood' -- "${install_cli[@]}"
+expect 0 'v0.21.0 \(blood\)' 'the pinned installer defaults to Blood' -- "${install_cli[@]}"
 check 'installed the Blood executable' grep -q 'goodflows-blood' "$work/installed bin/goodflows"
-expect 0 'v1.2.3 \(rust\)' 'explicit Rust rollback works' -- "${install_cli[@]}" --rust
-missing="$dist/goodflows-v1.2.3-aarch64-apple-darwin.tar.gz"
+expect 0 'v0.21.0 \(rust\)' 'explicit Rust rollback works' -- "${install_cli[@]}" --rust
+expect 22 'Installing goodflows-v0.20.0-' 'a legacy pin requests Rust' -- "${install_cli[@]}" v0.20.0
+missing="$dist/goodflows-v0.21.0-aarch64-apple-darwin.tar.gz"
 mv "$missing" "$work/missing"
 expect 1 '' 'an incomplete release cannot publish' -- bash "$prepare" "$dist"
 mv "$work/missing" "$missing"

@@ -1,5 +1,13 @@
 namespace goodflows
 
+priv fn scenario_payload(text: str, sections: std.json.Value, approval: bool) -> str {
+    let body = std.json.object()
+    body.push("sections", sections)
+    body.push("content", .Str(text.clone()))
+    if approval { body.push("approval", .Str("change")) }
+    std.json.encode(body.finish())
+}
+
 priv fn upload_scenarios(remote: Reporting, number: u64, file: str, current: std.json.Value, json: bool) -> str needs { std.sys.Fs, std.sys.Process, std.sys.Signals, std.sys.Clock, std.os.Libc } fails { Invalid } {
     let path = "change-requests/$number"
     let shown = file.clone()
@@ -10,28 +18,43 @@ priv fn upload_scenarios(remote: Reporting, number: u64, file: str, current: std
     let text = read_markdown(shown)?
     let set = scenario_set(text)?
     if set.dirty { fail Invalid { message: "revision ends +dirty; commit the changes and regenerate the set" } }
-    let body = std.json.object()
-    body.push("sections", scenario_sections(text, set.ids)?)
-    body.push("content", .Str(move text))
+    let sections = scenario_sections(text, set.ids)?
     let approval = false
     if set.source == "intent" {
         let row = if current.is_null() { project_request(remote, path)?.body.get("data") ?? fail cr_bad() } else { current.clone() }
         cr_match_number(row, "number", number)?
         approval = (row.get("change_id") ?? .Null).as_str().is_some()
-        if approval { body.push("approval", .Str("change")) }
     }
-    let response = project_request(remote, "$path/scenario-sets", "POST", std.json.encode(body.finish()))?
+    let response = project_request(remote, "$path/scenario-sets", "POST", scenario_payload(text, sections, approval), true)?
+    let unsupported = approval && (response.status == "400" || response.status == "422")
+    if unsupported {
+        response = project_request(remote, "$path/scenario-sets", "POST", scenario_payload(text, sections, false), true)?
+    }
+    if response.status != "200" && response.status != "201" {
+        let error = cr_http_failure("scenarios upload", response)
+        if unsupported && response.status.starts_with("4") {
+            error.message = "the server refused ${diagnostic_text(shown)} with approval \"change\" and again without it, so the set is not stored; fix what the server's errors name and upload it again: ${error.message}"
+        }
+        fail error
+    }
     let stored = response.body.get("data") ?? fail cr_bad()
     let version = cr_count(stored, "version")?
+    let decision = stored.get("change_approval") ?? .Null
+    if unsupported {
+        let answer = std.json.object()
+        answer.push("recorded", .Bool(false))
+        answer.push("reason", .Str("server_unsupported"))
+        decision = answer.finish()
+    }
     if !((stored.get("digest") ?? .Null).is_null()) && field(stored, "digest") != set.digest { fail Invalid { message: "stored scenario digest differs from local SHA-256" } }
     if !json {
         let verb = if response.status == "200" { "Already stored:" } else { "Uploaded" }
         let out = "$verb ${set.source} set of change request #$number as version $version (digest ${set.digest})"
-        let decision = stored.get("change_approval") ?? .Null
         if approval && (decision.get("recorded") ?? .Null) == .Bool(false) {
             let reason = cr_text(decision, "reason")?
             out.push("\nChange approval not recorded ($reason); ")
-            if reason == "content_differs" { out.push("push the updated change and approve it by moving it to ready_for_agent with goodflows change move") }
+            if reason == "server_unsupported" { out.push("this server cannot record a change's approval of a set; the set still needs approval with goodflows cr scenarios approve") }
+            else if reason == "content_differs" { out.push("push the updated change and approve it by moving it to ready_for_agent with goodflows change move") }
             else { out.push("review the set and approve it with goodflows cr scenarios approve") }
         }
         return out
@@ -46,7 +69,7 @@ priv fn upload_scenarios(remote: Reporting, number: u64, file: str, current: std
     event.push("scenarios", as_value(set.ids))
     event.push("version", std.json.Value.from_u64(version))
     event.push("duplicate", .Bool(response.status == "200"))
-    if approval { event.push("change_approval", stored.get("change_approval") ?? .Null) }
+    if approval { event.push("change_approval", decision) }
     event.push("stored", stored)
     std.json.encode(event.finish())
 }

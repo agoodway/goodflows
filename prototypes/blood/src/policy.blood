@@ -210,6 +210,23 @@ priv fn policy_view(policy: std.json.Value, effective: bool, written: Option<boo
         for i in 0..active.len() { settings.push(cr_value(active.at(i) ?? .Null)) }
         out.push("# active settings: ${if settings.is_empty() { "none" } else { std.text.join(settings, ", ") }}\n")
     }
+    let builtin = policy.get("builtin_paths") ?? .Null
+    if builtin.is_array() && builtin.len() > 0 {
+        let authored = (policy.get("policy") ?? .Null).get("paths") ?? .Null
+        let rules = Vec.new<str>()
+        for i in 0..builtin.len() {
+            let rule = builtin.at(i) ?? .Null
+            let glob = rule.get("glob") ?? .Null
+            let outcome = rule.get("outcome") ?? .Null
+            if !glob.as_str().is_some() || !outcome.as_str().is_some() { rules.push(cr_value(rule)); continue }
+            let state = ""
+            for j in 0..authored.len() {
+                if ((authored.at(j) ?? .Null).get("glob") ?? .Null) == glob { state = ", replaced by an entry"; break }
+            }
+            rules.push("${cr_value(glob)} (${cr_value(outcome)}$state)")
+        }
+        out.push("# built-in paths, not in this document: ${std.text.join(rules, ", ")}\n")
+    }
     let doc = policy.get(if effective { "effective" } else { "policy" }) ?? .Null
     let lines = Vec.new<str>()
     policy_table(doc, "", mut lines) ?? return "$out${cr_value(doc)}"

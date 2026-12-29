@@ -120,7 +120,10 @@ jobs:
           merge-multiple: true
           path: dist
       - name: Verify both sets of archives and prepare the installer
-        run: bash scripts/prepare-release.sh dist
+        run: |
+          bash scripts/prepare-release.sh dist
+          notes="docs/releases/v$(cat prototypes/blood/VERSION).md"
+          if [[ -f $notes ]]; then cp "$notes" dist/notes.md; fi
       - uses: actions/upload-artifact@v7
         with:
           name: cli-release
@@ -146,4 +149,6 @@ jobs:
         run: |
           cd dist
           sha256sum --check SHA256SUMS
-          gh release create "$RELEASE_TAG" ./*.tar.gz ./*.sha256 install.sh SHA256SUMS --verify-tag --generate-notes --title "$RELEASE_TAG"
+          notes=()
+          if [[ -f notes.md ]]; then notes=(--notes "$(cat notes.md)"); fi
+          gh release create "$RELEASE_TAG" ./*.tar.gz ./*.sha256 install.sh SHA256SUMS --verify-tag --generate-notes "${notes[@]}" --title "$RELEASE_TAG"

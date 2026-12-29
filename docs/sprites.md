@@ -28,8 +28,10 @@ Sprite CLI.
   config.
 - A Linux runner for the Sprite's architecture. A Linux controller of the same
   architecture installs itself. Other controllers (for example macOS) download
-  the exact version's checksummed Linux release
-  (`goodflows-v<version>-<arch>-unknown-linux-gnu.tar.gz`).
+  the exact version's checksummed Linux release. Blood requests
+  `goodflows-blood-v<version>-<arch>-unknown-linux-gnu.tar.gz` first.
+  Only an HTTP 404 for that archive permits a fallback to the Rust archive,
+  `goodflows-v<version>-<arch>-unknown-linux-gnu.tar.gz`.
 
   A Linux controller's own executable can install but fail to run on the
   Sprite, for example because it needs a newer glibc than the Sprite image has.
@@ -37,8 +39,9 @@ Sprite CLI.
   `sprite_runner_fallback` event and installs the exact version's release
   instead. The event gives the reason, the release runner id, and whether the
   release came from the cache. Once GoodFlows verifies the release's published
-  checksum, it caches the release and its digest on the controller in
-  `.goodflows/sprites/runners/v<version>-<arch>/`. That directory sits under the
+  checksum, it caches the release and its digest on the controller under
+  `.goodflows/sprites/runners/`, in `blood-v<version>-<arch>/` for Blood or
+  `v<version>-<arch>/` for Rust. That directory sits under the
   Git root of the selected config, so each project has one cache, whichever
   directory you run from.
 
