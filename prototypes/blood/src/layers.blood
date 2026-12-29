@@ -17,11 +17,11 @@ priv fn local_in_ci() -> bool needs { std.sys.Env } {
     (!ci.is_empty() && ci != "0" && std.text.ascii_lower_str(ci) != "false") || (std.sys.Env.var("GITHUB_ACTIONS") ?? "") == "true"
 }
 
-priv fn load_layers(full: str, mode: str) -> Layers needs { std.sys.Fs, std.sys.Env } fails { Invalid } {
+priv fn load_layers(full: str, mode: str, completion: bool = false) -> Layers needs { std.sys.Fs, std.sys.Env } fails { Invalid } {
     let name = std.path.file_name(full) ?? ""
     let stem = if name.len() > 5 && name.ends_with(".toml") { name[0..name.len()-5].clone() } else { name.clone() }
     let dir = std.path.parent(full) ?? "."
-    let root = read_layer(full, name)?
+    let root = read_layer(full, name, completion)?
     let states = std.json.object()
     states.push("base", .Str("applied"))
     for role in ["repo", "local"] {
@@ -33,7 +33,7 @@ priv fn load_layers(full: str, mode: str) -> Layers needs { std.sys.Fs, std.sys.
         else if mode == "reject_overrides" {
             fail Invalid { code: "overrides_rejected", message: "--reject-overrides: the $role layer $file would apply" }
         } else {
-            let layer = read_layer(path, file)?
+            let layer = read_layer(path, file, completion)?
             root = merge_layer(root, layer, "root")
             "applied"
         }
@@ -42,8 +42,12 @@ priv fn load_layers(full: str, mode: str) -> Layers needs { std.sys.Fs, std.sys.
     Layers { root: move root, states: states.finish() }
 }
 
-priv fn read_layer(path: str, file: str) -> toml.Value needs { std.sys.Fs } fails { Invalid } {
-    let source = std.sys.Fs.read_text(path) ?? fail Invalid { code: "missing_config", message: "cannot read $file" }
+priv fn read_layer(path: str, file: str, completion: bool = false) -> toml.Value needs { std.sys.Fs } fails { Invalid } {
+    let missing = Invalid { code: "missing_config", message: "cannot read $file" }
+    let source = if completion {
+        let bytes = std.sys.Fs.read_regular_bounded(path, 1048576) ?? fail missing
+        bytes.to_str() ?? fail missing
+    } else { std.sys.Fs.read_text(path) ?? fail missing }
     try {
         let table = toml.parse(source)?
         check_layer(table, "root", "")?

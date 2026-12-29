@@ -13,6 +13,7 @@ and Clang (tested with Clang 19 on Linux x86-64). From the repository root:
 prototypes/blood/goodflows run ci --config prototypes/blood/demo.toml --output stream
 prototypes/blood/goodflows last --config prototypes/blood/demo.toml --json
 python3 prototypes/blood/check_init.py
+python3 prototypes/blood/check_migrate.py
 python3 prototypes/blood/check_inspection.py
 python3 prototypes/blood/check_runner.py
 python3 prototypes/blood/check_detach.py
@@ -56,6 +57,28 @@ before replacing an existing file. Without a terminal it exits 2 with
 `config_exists` unless it receives a complete `y` or `yes` answer or you
 pass `--force`. Use `--json` for a machine-readable result.
 
+For a guided setup, run `goodflows init --interactive` in a terminal.
+Choose a template, workflow name and parallelism. The generic template
+also accepts a check command. `--template` and `--workflow` skip those
+questions. Blood previews the TOML and waits for `yes` or `y` before
+creating directories or writing the file, even with `--force`. Enter or
+EOF at the final prompt cancels. With `--json`, prompts and the preview go
+to stderr and stdout contains one result.
+
+## Migrate a hidden config
+
+Run `goodflows migrate --dry-run` in the directory containing
+`.goodflows.toml` to see the filenames. `goodflows migrate` copies it to
+`goodflows.toml` and copies any `.goodflows.repo.toml` and
+`.goodflows.local.toml` to their matching visible names. Both commands
+accept `--json` and validate the CI and local plans without running jobs.
+
+Blood keeps the originals and copies each file byte for byte. It refuses
+symlinks and existing destinations, including conflicting override files.
+The filesystem must support hard links. After migration the visible config
+takes precedence. Check that Git ignores `goodflows.local.toml` before
+staging changes. The command doesn't change Git settings or move run records.
+
 ## Enable Tab completion
 
 Run the line for your shell to enable completions in the current session:
@@ -66,10 +89,17 @@ source <(goodflows completions zsh)   # Zsh
 goodflows completions fish | source   # Fish
 ```
 
-The scripts assume the command comes first, as in `goodflows run --output`.
-They suggest commands, flags, fixed choices and paths without reading a
-config. They don't suggest job names, workflows or run IDs. To exercise Tab
-in all three shells, install them and util-linux `script`, then run
+Keep the Blood binary on `PATH` as `goodflows` and put the command first.
+Tab after `goodflows run ` suggests workflows. After `run ci --jobs ` or
+`--require-passed ` it suggests jobs in `ci`, including after a comma.
+`--env` suggests profiles. `status` and `wait` complete detached run IDs;
+`cancel` omits finished runs. Put `--config PATH` before the value you're
+completing to use another config.
+
+Suggestions read local files without running jobs or fetching secrets.
+Blood skips names with spaces or shell metacharacters and ignores config
+layers over 1 MiB for completion. Static flags and paths still work without
+a config. To exercise Tab in all three shells, install them and util-linux `script`, then run
 `python3 prototypes/blood/check_completions.py` from the repository root.
 
 ## Inspect a workflow without running it

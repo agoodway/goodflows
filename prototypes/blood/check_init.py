@@ -23,6 +23,18 @@ with TemporaryDirectory() as tmp:
         assert p.returncode == code, (args, p.stdout, p.stderr)
         return json.loads(p.stdout.splitlines()[-1])
 
+    def terminal(answers, *args):
+        master, slave = pty.openpty()
+        try:
+            os.write(master, answers.encode())
+            result = subprocess.run([blood, 'init', *args], cwd=root, stdin=slave,
+                                    capture_output=True, text=True, timeout=3)
+            assert result.returncode == 0, (args, result.stdout, result.stderr)
+            return result
+        finally:
+            os.close(master)
+            os.close(slave)
+
     for marker, template, names in [('', 'generic', ['check']),
                                     ('Cargo.toml', 'rust', ['fmt', 'clippy', 'test', 'doc']),
                                     ('mix.exs', 'elixir', ['fmt', 'compile', 'test']),
@@ -46,10 +58,41 @@ with TemporaryDirectory() as tmp:
         if marker:
             (root / marker).unlink()
 
+    assert run('init', '--interactive', code=2, answer='\n\n\n\nyes\n')['code'] == 'usage'
+    assert not config.exists()
+    (root / 'Cargo.toml').touch()
+    result = terminal('\n\n\nyes\n', '--interactive')
+    assert '[rust]' in result.stderr and config.read_text() in result.stderr
+    assert result.stdout.strip() == 'Wrote goodflows.toml (rust template)'
+    assert 'parallelism =' not in config.read_text()
+
+    target = 'fresh/checks.toml'
+    for answers in ('\x04', '\n\n\n\x04', '\n\n\nn\n', '\n\n\n\n'):
+        result = terminal(answers, '--interactive', '--config', target, '--json')
+        assert json.loads(result.stdout) == dict(type='init_cancelled', schema_version=1, path=target)
+        assert not (root / 'fresh').exists()
+
     config.write_text('keep')
     config.chmod(0o600)
-    (root / 'Cargo.toml').touch()
     (root / 'go.mod').touch()
+    for extra in ([], ['--force']):
+        result = terminal('2\nno\n', '--interactive', '--template=go', '--workflow', 'ci', '--json', *extra)
+        assert json.loads(result.stdout)['type'] == 'init_cancelled'
+        assert result.stderr.count('Overwrite') == 1 and 'go test' in result.stderr
+        assert config.read_text() == 'keep'
+
+    command = 'echo "Hello"; touch forbidden'
+    answers = '\nunknown\ngeneric\n' + 'x' * 65 + f'\nci\n0\n-1\nbad\n3\n{command}\nYeS\n'
+    result = terminal(answers, '--interactive', '--json')
+    assert 'rust, go' in result.stderr and result.stderr.count('Template (') == 3
+    assert result.stderr.count('Workflow name') == 2 and result.stderr.count('Parallelism') == 4
+    assert result.stderr.count('Overwrite') == 1 and config.read_text() in result.stderr
+    assert json.loads(result.stdout) == dict(type='config_written', schema_version=1,
+                                             path=config.name, template='generic')
+    assert config.stat().st_mode & 0o777 == 0o600 and not (root / 'forbidden').exists()
+    plan = run('list', 'ci')
+    assert plan['settings']['parallelism'] == 3 and plan['jobs'][0]['command'] == command
+    config.write_text('keep')
     assert run('init', code=2)['code'] == 'config_exists'
     assert '--template' in run('init', '--force', code=2)['message']
     assert run('init', '--force', '--template=go', '--config', '', code=2)['code'] == 'usage'
@@ -68,16 +111,9 @@ with TemporaryDirectory() as tmp:
     finally:
         os.close(reader)
         os.close(writer)
-    master, slave = pty.openpty()
-    try:
-        os.write(master, b'n\n')
-        result = subprocess.run([blood, 'init', '--json'], cwd=root, stdin=slave,
-                                capture_output=True, timeout=3)
-        assert b'Overwrite?' in result.stderr and json.loads(result.stdout)['type'] == 'init_cancelled'
-        assert result.returncode == 0 and config.read_text() == 'keep'
-    finally:
-        os.close(master)
-        os.close(slave)
+    result = terminal('n\n', '--json')
+    assert 'Overwrite?' in result.stderr and json.loads(result.stdout)['type'] == 'init_cancelled'
+    assert config.read_text() == 'keep'
     run('init', '--template', 'go', answer=' YeS \r\n')
     assert config.stat().st_mode & 0o777 == 0o600
     assert 'go test' in config.read_text()

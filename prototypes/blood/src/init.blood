@@ -5,14 +5,71 @@ priv fn marker(path: str) -> bool needs { std.sys.Fs } {
     info.kind is .File
 }
 
-priv fn detect_template() -> str needs { std.sys.Fs } fails { Invalid } {
+priv fn detected_templates() -> Vec<str> needs { std.sys.Fs } {
     let found = Vec.new<str>()
     if marker("Cargo.toml") { found.push("rust") }
     if marker("mix.exs") { found.push("elixir") }
     if marker("package.json") { found.push("node") }
     if marker("go.mod") { found.push("go") }
-    if found.len() > 1 { fail Invalid { message: "multiple project types detected (${std.text.join(found, ", ")}); choose --template" } }
-    if found.is_empty() { "generic" } else { found[0].clone() }
+    found
+}
+
+priv struct InitOptions { template: str, workflow: str, parallelism: i64 = 0, command: str = "" }
+
+priv fn init_answer(prompt: str) -> Option<str> needs { std.sys.Stdio } fails { Invalid, std.sys.IoError } {
+    std.sys.Stdio.write_err_bytes(prompt)?
+    let answer = std.bytes.Bytes.new()
+    while answer.len() < 4096 {
+        if std.sys.Stdio.read_in_max(mut answer, 1)? == 0 { return .None }
+        if answer.byte(answer.len()-1) == 10 {
+            let line = answer.to_str() ?? fail Invalid { message: "expected UTF-8 input" }
+            return .Some(line.trim())
+        }
+    }
+    fail Invalid { message: "answer too long" }
+}
+
+priv fn init_options(template: str, workflow: str, interactive: bool) -> Option<InitOptions> needs { std.sys.Fs, std.sys.Stdio } fails { Invalid, std.sys.IoError } {
+    let options = InitOptions { template: template.clone(), workflow: workflow.clone() }
+    if template.is_empty() {
+        let found = detected_templates()
+        if found.len() > 1 {
+            let message = "multiple project types detected (${std.text.join(found, ", ")})"
+            if !interactive { fail Invalid { message: "$message; choose --template" } }
+            std.sys.Stdio.write_err_bytes("$message; choose a template.\n")?
+        } else { options.template = if found.is_empty() { "generic" } else { found[0].clone() } }
+    }
+    if !interactive { return .Some(move options) }
+    let templates: Vec<str> = ["rust", "elixir", "node", "go", "generic"]
+    if !template.is_empty() && !templates.contains(template) { fail Invalid { code: "usage", message: "expected --template rust, elixir, node, go or generic" } }
+    if template.is_empty() {
+        let hint = if options.template.is_empty() { "" } else { " [${options.template}]" }
+        loop {
+            let choice = init_answer("Template (rust, elixir, node, go, generic)$hint: ")? ?? return .None
+            if choice.is_empty() && !options.template.is_empty() { break }
+            if templates.contains(choice) { options.template = move choice; break }
+            std.sys.Stdio.write_err_bytes("Choose one of the listed templates.\n")?
+        }
+    }
+    if workflow.is_empty() {
+        loop {
+            let name = init_answer("Workflow name (blank for top-level jobs): ")? ?? return .None
+            if name.is_empty() || valid_name(name) { options.workflow = move name; break }
+            std.sys.Stdio.write_err_bytes("Use up to 64 bytes without control characters.\n")?
+        }
+    }
+    loop {
+        let value = init_answer("Parallelism [4]: ")? ?? return .None
+        if value.is_empty() { break }
+        options.parallelism = std.num.parse_i64(value) ?? 0
+        if options.parallelism > 0 { break }
+        std.sys.Stdio.write_err_bytes("Enter a positive integer or leave blank.\n")?
+    }
+    if options.template == "generic" {
+        options.command = init_answer("Check command (blank for failing placeholder): ")? ?? return .None
+        if options.command.contains("\0") { fail Invalid { message: "invalid check command" } }
+    }
+    .Some(move options)
 }
 
 priv struct Template { text: str, table: str }
@@ -43,9 +100,12 @@ priv fn node_template(mut config: Template) needs { std.sys.Fs } fails { Invalid
     if !any { fail Invalid { message: "package.json has no supported check scripts; use --template generic or add scripts" } }
 }
 
-priv fn generate_config(template: str, workflow: str, workdir: str) -> str needs { std.sys.Fs } fails { Invalid } {
+priv fn generate_config(options: InitOptions, workdir: str) -> str needs { std.sys.Fs } fails { Invalid } {
+    let template = options.template.clone()
+    let workflow = options.workflow.clone()
     let table = if workflow.is_empty() { "jobs" } else { "workflows.${std.json.encode(workflow)}.jobs" }
     let text = "# goodflows.toml — $template project checks\n# Commands run relative to this file's settings.workdir.\n# Set parallelism to match the machine size. Blood defaults to 4.\n\n[settings]\nworkdir = ${std.json.encode(workdir)}\n"
+    if options.parallelism > 0 { text.push("parallelism = ${options.parallelism}\n") }
     let config = Template { text, table }
     match template {
         "rust" => {
@@ -66,7 +126,7 @@ priv fn generate_config(template: str, workflow: str, workdir: str) -> str needs
             config.job("test", "go test ./...", "fmt")
         },
         "node" => node_template(mut config)?,
-        "generic" => config.job("check", "printf '%s\\n' 'Replace this command with your project checks' >&2; exit 1"),
+        "generic" => config.job("check", if options.command.is_empty() { "printf '%s\\n' 'Replace this command with your project checks' >&2; exit 1" } else { options.command.clone() }),
         _ => fail Invalid { code: "usage", message: "expected --template rust, elixir, node, go or generic" },
     }
     config.text
@@ -86,13 +146,14 @@ priv fn confirm_init(terminal: bool) -> bool needs { std.sys.Stdio, std.os.Libc 
     false
 }
 
-priv fn init_config(path: str, template: str, workflow: str, force: bool, json: bool) -> str needs { std.sys.Fs, std.sys.FsSys, std.sys.Stdio, std.os.Libc } fails { Invalid, std.sys.IoError } {
+priv fn init_config(path: str, template: str, workflow: str, force: bool, json: bool, interactive: bool) -> str needs { std.sys.Fs, std.sys.FsSys, std.sys.Stdio, std.os.Libc } fails { Invalid, std.sys.IoError } {
+    if interactive && !std.sys.Stdio.is_tty(0) { fail Invalid { code: "usage", message: "--interactive requires a terminal on stdin" } }
     let exists = std.sys.Fs.exists(path)?
     let display = std.text.escape_term_hazards(path)
     let event = std.json.object()
     event.push("schema_version", as_value(1u64))
     event.push("path", .Str(path.clone()))
-    if exists && !force {
+    if exists && !force && !interactive {
         let terminal = std.sys.Stdio.is_tty(0)
         if terminal {
             let prompt = "$display already exists. Overwrite? [y/N] "
@@ -104,11 +165,27 @@ priv fn init_config(path: str, template: str, workflow: str, force: bool, json: 
             return if json { std.json.encode(event.finish()) } else { "Kept existing $display" }
         }
     }
-    let kind = if template.is_empty() { detect_template()? } else { template.clone() }
+    let cancelled = if exists { "Kept existing $display" } else { "Cancelled; did not write $display" }
+    let .Some(options) = init_options(template, workflow, interactive)? else {
+        event.push("type", .Str("init_cancelled"))
+        return if json { std.json.encode(event.finish()) } else { cancelled }
+    }
+    let kind = options.template.clone()
     let root = std.sys.cwd()?
     let parent = std.path.parent(std.path.normalize(std.path.join(root, path))) ?? fail Invalid { message: "invalid config path" }
-    let text = generate_config(kind, workflow, std.path.relative(parent, root))?
+    let text = generate_config(options, std.path.relative(parent, root))?
     let _ = toml.parse(text) ?? fail Invalid { message: "cannot encode config as TOML" }
+    if interactive {
+        let action = if exists { "Overwrite" } else { "Write" }
+        let preview = "\nPreview for $display:\n"
+        for line in std.text.split(text, "\n") { preview.push("${std.text.escape_term_hazards(line)}\n") }
+        let answer = init_answer("$preview$action $display? [y/N] ")? ?? ""
+        let approval = std.text.ascii_lower_str(answer)
+        if approval != "y" && approval != "yes" {
+            event.push("type", .Str("init_cancelled"))
+            return if json { std.json.encode(event.finish()) } else { cancelled }
+        }
+    }
     std.sys.Fs.make_dir_all(parent) ?? fail Invalid { message: "cannot create $parent" }
     if exists {
         let target = std.sys.Fs.resolve(path) ?? fail Invalid { message: "cannot resolve $path" }

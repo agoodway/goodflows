@@ -1,5 +1,6 @@
 """Exercise Tab in real interactive shells (requires util-linux script, bash, zsh and fish)."""
 
+import json
 import os
 from pathlib import Path
 import subprocess
@@ -35,11 +36,56 @@ cases = {
     'last --js': 'last --json',
     'cancel id --tim': 'cancel id --tim',
     'status id --dry': 'status id --dry',
+    'init --inter': 'init --interactive',
+    'migrate --dr': 'migrate --dry-run',
+    'run rel': 'run release',
+    'list --base-only rel': 'list --base-only rel',
+    'history def': 'history default',
+    'validate --env sta': 'validate --env staging',
+    'run --env ': 'run --env staging',
+    'run release --env=sta': 'run release --env=staging',
+    'run release --jobs=pub': 'run release --jobs=publish',
+    'run release --jobs package,pu': 'run release --jobs package,publish',
+    'run release --jobs publish,': 'run release --jobs publish,package',
+    'list --require-passed bu': 'list --require-passed build',
+    'run --config project.toml --jobs ot': 'run --config project.toml --jobs other',
+    'run --config=project.toml --jobs ot': 'run --config=project.toml --jobs other',
+    'run --jobs pub': 'run --jobs pub',
 }
 
 with TemporaryDirectory() as tmp:
     root = Path(tmp)
-    (root / 'project.toml').touch()
+    os.mkfifo(root / 'blocked.toml')
+    (root / 'broken.toml').write_text('[[incomplete')
+    for path in ('missing.toml', 'broken.toml', 'blocked.toml'):
+        silent = subprocess.run([blood, '__complete', 'pos', '', 'run', '--config', path], cwd=root,
+                                capture_output=True, timeout=2, check=True)
+        assert not silent.stdout and not silent.stderr
+    (root / 'project.toml').write_text("[[jobs]]\nname='other'\ncommand='true'\n")
+    (root / 'goodflows.toml').write_text('''
+[environments.staging.settings]
+parallelism=2
+[[jobs]]
+name='build'
+command='true'
+[[jobs]]
+name='$(touch injected)'
+command='touch executed'
+''')
+    (root / 'goodflows.repo.toml').write_text('''
+[[workflows.release.jobs]]
+name='package'
+command='touch executed'
+[[workflows.release.jobs]]
+name='publish'
+command='touch executed'
+''')
+    assert subprocess.check_output([blood, '__complete', 'jobs', '', 'run'], cwd=root) == b'build\n'
+    started = subprocess.check_output([blood, 'run', '--jobs=build', '--detach', '--json'], cwd=root)
+    uid = json.loads(started)['run_id']
+    subprocess.check_output([blood, 'wait', uid, '--json'], cwd=root, timeout=5)
+    cases[f'status {uid[:8]}'] = f'status {uid}'
+    cases[f'cancel {uid[:8]}'] = f'cancel {uid[:8]}'
     (root / 'artifacts').mkdir()
     (root / 'artifact.txt').touch()
     (root / 'second.jsonl').touch()
@@ -53,7 +99,8 @@ with TemporaryDirectory() as tmp:
         # Record the arguments after Tab without executing workflows.
         lines = ''.join(f'goodflows {prefix}\t\n' for prefix in cases)
         session = subprocess.run(['script', '-qec', command, '/dev/null'], cwd=root,
-                                 env=dict(os.environ, HOME=tmp, TERM='xterm', INPUTRC='/dev/null'),
+                                 env=dict(os.environ, HOME=tmp, TERM='xterm', INPUTRC='/dev/null',
+                                          PATH=f'{blood.parent}:{os.environ["PATH"]}'),
                                  input=f'{setup}\nsource ./completion\n{lines}exit\n',
                                  text=True, capture_output=True, timeout=15, check=True)
         actual = results.read_text().splitlines()
@@ -61,4 +108,5 @@ with TemporaryDirectory() as tmp:
         for (prefix, expected), result in zip(cases.items(), actual):
             # Zsh removes the trailing directory slash on Enter.
             assert result.rstrip('/') == expected.rstrip('/'), (shell, prefix, expected, result)
+        assert not (root / 'executed').exists() and not (root / 'injected').exists()
         print(f'Blood {shell} completions passed')

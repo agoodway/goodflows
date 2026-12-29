@@ -1,0 +1,82 @@
+namespace goodflows
+
+priv struct MigrationFile { target: str, text: str, mode: u32 }
+
+// Publish overrides first. Keep each staging link until the base succeeds so
+// rollback can identify our inode even if another writer replaces its name.
+priv fn publish_migration(files: Vec<MigrationFile>, count: u64) needs { std.sys.Fs } fails { Invalid } {
+    let file = files[count-1]
+    let path = file.target
+    let problem = Invalid { code: "migration_failed", message: "cannot create $path" }
+    let stage = std.sys.AtomicFile.create(path, file.mode) ?? fail problem
+    let (tmp, fd) = stage.into_parts()
+    defer { let _ = try std.sys.Fs.remove_os(tmp) }
+    let info = try std.sys.Fs.stat_fd(fd)
+    let written = try std.sys.Fs.write_all(fd, file.text)
+    std.sys.Fs.close(move fd) ?? fail problem
+    let .Ok(staged) = info else { fail problem }
+    if written is .Err(_) { fail problem }
+    std.sys.Fs.link_os(tmp, std.path.OsPath.from_str(path)) ?? fail problem
+    errdefer {
+        if (try std.sys.Fs.lstat(path)) is .Ok(current) && current.file_id() == staged.file_id() {
+            let _ = try std.sys.Fs.remove(path)
+        }
+    }
+    if count > 1 { publish_migration(files, count-1)? }
+}
+
+// Check both the CI and local plans. Planner diagnostics can include private values.
+priv fn check_migration(root: toml.Value, dir: str) needs { std.sys.Fs, std.sys.Env } fails { Invalid } {
+    let layers = Layers { root: root.clone(), states: .Null }
+    let profiles: Vec<Option<str>> = [.None]
+    if root.get("environments") is .Some(.Table(entries)) {
+        for entry in entries { profiles.push(.Some(entry.key.clone())) }
+    }
+    for profile in profiles {
+        let _ = project(layers, "layered", dir, "", 0, false, profile, Selection {}, HistoryOptions {}, true) ?? fail Invalid { message: "invalid configuration after merging .goodflows.toml and overrides" }
+    }
+}
+
+priv fn migrate(dry: bool, json: bool) -> str needs { std.sys.Fs, std.sys.FsSys, std.sys.Env } fails { Invalid } {
+    let files = Vec.new<MigrationFile>()
+    let root = toml.Value.Table([])
+    let dir = std.sys.cwd() ?? fail Invalid { message: "cannot determine current directory" }
+    for target in ["goodflows.toml", "goodflows.repo.toml", "goodflows.local.toml"] {
+        if cache_stat(target)?.is_some() { fail Invalid { code: "config_exists", message: "$target already exists" } }
+        let source = ".$target"
+        let .Some(info) = cache_stat(source)? else {
+            if files.is_empty() { fail Invalid { code: "missing_config", message: "missing $source" } }
+            continue
+        }
+        if !(info.kind is .File) { fail Invalid { message: "expected a regular file: $source" } }
+        let data = std.sys.Fs.read_regular_bounded_nofollow(source, info.len) ?? fail Invalid { message: "cannot read $source" }
+        if cache_stat(source)? != .Some(info) { fail Invalid { message: "$source changed while reading" } }
+        let invalid = Invalid { message: "invalid configuration in $source" }
+        let text = data.into_str() ?? fail invalid
+        let layer = toml.parse(text) ?? fail invalid
+        check_layer(layer, "root", "") ?? fail invalid
+        if target == "goodflows.local.toml" { check_migration(root, dir)? }
+        root = merge_layer(root, layer, "root")
+        files.push(MigrationFile { target: target.clone(), text: move text, mode: info.mode.to_u32() & 511 })
+    }
+    check_migration(root, dir)?
+    if !dry { publish_migration(files, files.len())? }
+    let rows = Vec.new<std.json.Value>()
+    let lines = Vec.new<str>()
+    let verb = if dry { "Would copy" } else { "Copied" }
+    for file in files {
+        let path = file.target
+        let row = std.json.object()
+        row.push("source", .Str(".$path"))
+        row.push("target", .Str(path.clone()))
+        rows.push(row.finish())
+        lines.push("$verb .$path -> $path")
+    }
+    if !json { return std.text.join(lines, "\n") }
+    let event = std.json.object()
+    event.push("schema_version", as_value(1u64))
+    event.push("type", .Str("config_migration"))
+    event.push("dry_run", .Bool(dry))
+    event.push("files", as_value(rows))
+    std.json.encode(event.finish())
+}

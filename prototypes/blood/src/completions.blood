@@ -1,11 +1,96 @@
 namespace goodflows
 
+// The shell sends the requested value type, current token, then preceding words.
+// Never send config text back as shell syntax, even for a partially typed list.
+priv fn completion_word(name: str) -> bool {
+    if !valid_name(name) || name.starts_with("-") { return false }
+    for i in 0..name.len() {
+        let c = name.byte(i)
+        if c < 128 && !std.text.is_ascii_alnum(c) && !"_./:-".contains(name[i..i+1]) { return false }
+    }
+    true
+}
+
+priv fn complete_args(args: Vec<str>) -> str needs { std.sys.Fs, std.sys.FsSys, std.sys.Env } fails { Invalid } {
+    if args.len() < 4 { return "" }
+    let kind = args[1]
+    let command = args[3]
+    let config = ""
+    let workflow = ""
+    let mode = "layered"
+    let i = 4u64
+    while i < args.len() {
+        let word = args[i]
+        i += 1
+        if word == "--base-only" { mode = "base_only" }
+        else if word == "--reject-overrides" { mode = "reject_overrides" }
+        else if word.starts_with("--config=") { config = word[9..word.len()].clone() }
+        else if !word.starts_with("-") { workflow = word.clone() }
+        else if !word.contains("=") && i < args.len() {
+            match word {
+                "--config" | "--env" | "--jobs" | "--require-passed" | "--parallelism" | "--output" | "--timeout" | "--log-dir" | "--log-runs" | "--history-dir" | "--history-runs" | "--history-bytes" | "--regression-percent" | "--min-delta-ms" => {
+                    // Bash can split --flag=value into three words.
+                    if args[i] == "=" { i += 1 }
+                    if i < args.len() && word == "--config" { config = args[i].clone() }
+                    i += 1
+                },
+                _ => {},
+            }
+        }
+    }
+    if kind == "pos" && (!workflow.is_empty() || args.contains("--workflows") || args.contains("--failed")) { return "" }
+    if config.is_empty() { config = if std.sys.Fs.exists("goodflows.toml") ?? false { "goodflows.toml" } else { ".goodflows.toml" } }
+    config = std.path.normalize(std.path.join(std.sys.cwd() ?? return "", config))
+    let names = Vec.new<str>()
+    if command == "status" || command == "wait" || command == "cancel" {
+        let dir = std.path.parent(config) ?? "."
+        let name = std.path.file_name(config) ?? return ""
+        let group = std.path.join(dir, ".goodflows/blood-runs/${cache_hash(name)}")
+        if !cache_dir(group, false)? { return "" }
+        for entry in std.sys.Fs.list(group) ?? [] {
+            if !(entry.kind is .Dir) || !log_id(entry.name) { continue }
+            let path = std.path.join(group, entry.name)
+            if command == "cancel" && (std.sys.Fs.exists("$path/exit_code") ?? true) { continue }
+            let info = run_info(path, entry.name) ?? continue
+            names.push(info.run_id.clone())
+        }
+    } else {
+        let root = load_layers(config, mode, true)?.root
+        if kind == "jobs" {
+            if workflow.is_empty() { workflow = "default" }
+            for row in workflow_source(root, workflow)?.get_array("jobs") ?? [] {
+                if row.get_str("name") is .Some(name) { names.push(name.clone()) }
+            }
+        } else {
+            if kind == "pos" && root.get("jobs").is_some() { names.push("default") }
+            let key = if kind == "env" { "environments" } else { "workflows" }
+            if root.get(key) is .Some(.Table(entries)) { for entry in entries { names.push(entry.key.clone()) } }
+        }
+    }
+    let typed = std.text.splitn(args[2], "=", 2)
+    let current = typed[typed.len()-1]
+    let prefix = ""
+    if kind == "jobs" && (try std.text.rsplit_once(current, ",")) is .Ok(pair) {
+        for part in std.text.split(pair.before, ",") {
+            if !completion_word(part) || !names.contains(part) { return "" }
+            prefix.push("$part,")
+        }
+    }
+    names.sort()
+    let out = ""
+    for name in names {
+        if completion_word(name) && !",$prefix".contains(",$name,") && "$prefix$name".starts_with(current) { out.push("$prefix$name\n") }
+    }
+    out
+}
+
 priv fn completion_flags(command: str) -> str {
     let common = "--config --json --help -h"
     let layers = "$common --base-only --reject-overrides"
     let plan = "$layers --jobs --env --require-passed --no-require-passed --require-complete --require-reporting --parallelism --no-fail-fast --log-runs --history --no-history --history-dir --history-runs --history-bytes"
     match command {
-        "init" => "$common --template --workflow --force",
+        "init" => "$common --interactive --template --workflow --force",
+        "migrate" => "--dry-run --json --help -h",
         "run" => "$plan --failed --detach --dry-run --output --log-dir",
         "validate" => plan.clone(),
         "list" => "$plan --workflows",
@@ -19,11 +104,11 @@ priv fn completion_flags(command: str) -> str {
 }
 
 priv fn completions(shell: str) -> str fails { Invalid } {
-    let commands = "init validate list run last history timings reports status wait cancel completions"
+    let commands = "init migrate validate list run last history timings reports status wait cancel completions"
     let shells = "bash zsh fish"
     let templates = "rust elixir node go generic"
     let outputs = "stream failures"
-    let values = "--workflow --jobs --env --require-passed --parallelism --log-runs --history-runs --history-bytes --regression-percent --min-delta-ms --timeout"
+    let values = "--workflow --parallelism --log-runs --history-runs --history-bytes --regression-percent --min-delta-ms --timeout"
     if shell == "fish" {
         let script = "complete -c goodflows -f\ncomplete -c goodflows -n '__fish_use_subcommand' -a '$commands'\ncomplete -c goodflows -n '__fish_use_subcommand' -s h -l help\n"
         let required = std.text.split(values, " ")
@@ -39,11 +124,19 @@ priv fn completions(shell: str) -> str fails { Invalid } {
                 rule.push(" -n 'contains -- upload (commandline -opc)[3]'")
             }
             if command == "timings" { script.push("$rule -F\n") }
+            match command {
+                "list" | "run" | "validate" | "history" | "status" | "wait" | "cancel" => script.push("$rule -a '(command goodflows __complete pos (commandline -ct | string collect --allow-empty) (commandline -opc)[2..] 2>/dev/null)'\n"),
+                _ => {},
+            }
             for flag in std.text.split(completion_flags(command), " ") {
                 if flag == "-h" { script.push("$rule -s h\n"); continue }
                 let option = flag[2..flag.len()]
                 script.push("$rule -l $option")
                 if flag == "--template" { script.push(" -x -a '$templates'") }
+                else if flag == "--jobs" || flag == "--require-passed" || flag == "--env" {
+                    let kind = if flag == "--env" { "env" } else { "jobs" }
+                    script.push(" -x -a '(command goodflows __complete $kind (commandline -ct | string collect --allow-empty) (commandline -opc)[2..] 2>/dev/null)'")
+                }
                 else if flag == "--output" { script.push(" -x -a '$outputs'") }
                 else if flag == "--config" { script.push(" -rF") }
                 else if flag == "--log-dir" || flag == "--history-dir" { script.push(" -x -a '(__fish_complete_directories)'") }
@@ -84,6 +177,7 @@ _goodflows() {
     }
     script.push("        esac\n        case $$prev in\n            --template) choices='$templates' ;;\n            --output) choices='$outputs' ;;\n")
     script.push("            ${values.replace(" ", "|")}) return 0 ;;\n")
+    script.push("            --jobs|--require-passed) kind=jobs ;;\n            --env) kind=env ;;\n")
     script.push(r#"            --config) kind=file ;;
             --log-dir|--history-dir) kind=directory ;;
             *)
@@ -91,10 +185,16 @@ _goodflows() {
                     reports:2) choices=upload ;;
                     reports:3) kind=directory ;;
                     timings:*) kind=file ;;
+                    run:*|validate:*|list:*|history:*|status:*|wait:*|cancel:*) kind=pos ;;
 "#)
     script.push("                    completions:2) choices='$shells' ;;\n                esac ;;\n        esac\n    fi\n")
     if shell == "bash" {
-        script.push(r#"    if [[ -n $kind && $cur != -* ]]; then
+        script.push(r#"    if [[ $cur != -* && ( $kind == pos || $kind == env || $kind == jobs ) ]]; then
+        local item
+        while IFS= read -r item; do
+            COMPREPLY+=("$prefix$item")
+        done < <(command goodflows __complete "$kind" "$cur" "${COMP_WORDS[@]:1:COMP_CWORD-1}" 2>/dev/null)
+    elif [[ -n $kind && $cur != -* ]]; then
         local path
         compopt -o filenames 2>/dev/null || :
         while IFS= read -r path; do
@@ -106,7 +206,11 @@ _goodflows() {
 }
 complete -F _goodflows goodflows"#)
     } else {
-        script.push(r#"    if [[ -n $kind && $PREFIX != -* ]]; then
+        script.push(r#"    if [[ $PREFIX != -* && ( $kind == pos || $kind == env || $kind == jobs ) ]]; then
+        local -a items
+        items=("${(@f)$(command goodflows __complete "$kind" "$PREFIX" "${(@)words[2,CURRENT-1]}" 2>/dev/null)}")
+        [[ -n $items[1] ]] && compadd -- "${items[@]}"
+    elif [[ -n $kind && $PREFIX != -* ]]; then
         if [[ $kind == directory ]]; then _files -/; else _files; fi
     else
         compadd -- ${=choices}

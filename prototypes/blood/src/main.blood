@@ -154,9 +154,11 @@ priv fn run(args: Vec<str>, worker: str = "") -> u8 needs { std.sys.Stdio, std.s
     usage.push("\n       run options: [--history|--no-history] [--history-dir DIR] [--history-runs N] [--history-bytes N]\n       goodflows history [WORKFLOW] [--config PATH] [--env NAME] [--history-dir DIR] [--regression-percent N] [--min-delta-ms N] [--fail-on-regression] [--json]")
     usage.push("\n       goodflows run [WORKFLOW] --detach [run options]\n       goodflows status|wait|cancel RUN_ID [--config PATH] [--json] (wait accepts --timeout SECONDS)")
     usage.push("\n       goodflows validate [WORKFLOW] [--jobs A,B] [--env NAME] [--config PATH] [--json]\n       goodflows list [WORKFLOW | --workflows] [--jobs A,B] [--env NAME] [--config PATH] [--json]\n       goodflows run [WORKFLOW] --dry-run [run options]")
-    let init_usage = "goodflows init [--template rust|elixir|node|go|generic] [--workflow NAME] [--config PATH] [--force] [--json]"
+    let init_usage = "goodflows init [--interactive] [--template rust|elixir|node|go|generic] [--workflow NAME] [--config PATH] [--force] [--json]"
+    let migrate_usage = "goodflows migrate [--dry-run] [--json]"
     let shell_usage = "goodflows completions bash|zsh|fish"
-    usage.push("\n       $init_usage\n       $shell_usage")
+    usage.push("\n       $init_usage\n       $migrate_usage\n       $shell_usage")
+    let interactive = false
     let template = ""
     let force = false
     let all = false
@@ -173,6 +175,11 @@ priv fn run(args: Vec<str>, worker: str = "") -> u8 needs { std.sys.Stdio, std.s
     let profile: Option<str> = .None
     let retry = ""
     let json = !worker.is_empty() || args.contains("--json") || args.contains("--json=summary")
+    if !args.is_empty() && args[0] == "__complete" {
+        let suggestions = complete_args(args) ?? return 0
+        std.sys.Stdio.write_out(suggestions)?
+        return 0
+    }
     if !args.is_empty() && args[0] == "completions" {
         if args.len() != 2 { return error(json, "usage", shell_usage, "")? }
         if args[1] == "--help" || args[1] == "-h" { std.sys.Stdio.write_out("Usage: $shell_usage\n")?; return 0 }
@@ -206,13 +213,16 @@ priv fn run(args: Vec<str>, worker: str = "") -> u8 needs { std.sys.Stdio, std.s
         let arg = args[i]
         i = i + 1
         if arg == "--help" || arg == "-h" {
-            if action == "init" { std.sys.Stdio.write_out("Usage: $init_usage\nDetect the current project and write goodflows.toml. Use --force to overwrite without prompting.\n")? }
+            if action == "init" { std.sys.Stdio.write_out("Usage: $init_usage\nDetect the current project and write goodflows.toml. Use --interactive to preview the config before saving or --force to skip the normal overwrite prompt.\n")? }
+            else if action == "migrate" { std.sys.Stdio.write_out("Usage: $migrate_usage\nCopy .goodflows.toml and its overrides to visible names without replacing files.\n")? }
             else { std.sys.Stdio.write_out("$usage\n")? }
             return 0
         }
         if arg == "--json" || arg == "--json=summary" { continue }
+        if action.is_empty() && arg == "migrate" { action = "migrate"; continue }
         if action.is_empty() && arg == "init" { action = "init"; continue }
         if action == "init" {
+            if arg == "--interactive" && !interactive { interactive = true; continue }
             if arg == "--force" && !force { force = true; continue }
             let option = std.text.splitn(arg, "=", 2)
             if option[0] == "--workflow" || option[0] == "--template" {
@@ -350,17 +360,25 @@ priv fn run(args: Vec<str>, worker: str = "") -> u8 needs { std.sys.Stdio, std.s
     let planning = action == "list" || action == "validate" || action == "run"
     let offline = action == "list" || action == "validate" || dry
     let plan_flags = selecting || limit != 0 || keep_going || history.enabled.is_some() || history.runs != 0 || history.bytes != 0
-    let run_only = selection.retry || !logs.base.is_empty() || !output.is_empty() || dry || detach
+    let run_only = selection.retry || !logs.base.is_empty() || !output.is_empty() || (dry && action != "migrate") || detach
     let control = action == "status" || action == "wait" || action == "cancel"
     if (control && (mode != "layered" || !log_id(workflow))) || (timeout.is_some() && action != "wait") ||
         (all && (action != "list" || !workflow.is_empty())) || (dry && detach) || (!planning && plan_flags) ||
         (!worker.is_empty() && !detach) || (args.contains("--json=summary") && action == "run" && !detach && !dry) ||
         action.is_empty() || (action != "run" && run_only) || (action != "history" && (percent.is_some() || minimum.is_some() || gate)) ||
         (!planning && action != "history" && (profile.is_some() || !history.dir.is_empty())) || (action == "last" && mode != "layered") { return error(json, "usage", usage, "")? }
+    if action == "migrate" {
+        if !workflow.is_empty() || !config.is_empty() || mode != "layered" { return error(json, "usage", migrate_usage, "")? }
+        let result = try { migrate(dry, json)? } catch {
+            Invalid { code, message, problems } => return error(json, code, message, "", problems)?,
+        }
+        std.sys.Stdio.write_out("$result\n")?
+        return 0
+    }
     if action == "init" {
         if mode != "layered" { return error(json, "usage", init_usage, "")? }
         if config.is_empty() { config = "goodflows.toml" }
-        let result = try { init_config(config, template, workflow, force, json)? } catch {
+        let result = try { init_config(config, template, workflow, force, json, interactive)? } catch {
             Invalid { code, message, .. } => return error(json, code, message, "")?,
             _ => ?
         }
