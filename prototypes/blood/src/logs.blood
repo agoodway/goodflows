@@ -118,7 +118,8 @@ priv fn log_text(path: str, tail: u64, mut budget: u64) -> str needs { std.sys.F
     std.text.from_utf8_lossy(bytes.view_of())
 }
 
-priv fn read_logs(base: str, query: ReadQuery, json: bool) -> str needs { std.sys.Fs } fails { Invalid } {
+priv fn read_logs(base: str, query: ReadQuery, json: bool, anchored: bool = false) -> str needs { std.sys.Fs } fails { Invalid } {
+    let anchor = if anchored { base.clone() } else { "" }
     let id = query.id
     let workflow = query.filters.get("--workflow") ?? "default"
     let job = query.filters.get("--job") ?? ""
@@ -129,7 +130,7 @@ priv fn read_logs(base: str, query: ReadQuery, json: bool) -> str needs { std.sy
     if workflow == "default" { groups.push(base.clone()) }
     let dir = ""
     for group in groups {
-        if !cache_dir(group, false)? { continue }
+        if !cache_dir(group, false, anchor)? { continue }
         for entry in std.sys.Fs.list(group) ?? fail missing {
             if entry.kind is .Dir && is_run_stem(entry.name) && entry.name.ends_with(id) {
                 if !dir.is_empty() { fail missing }
@@ -139,12 +140,22 @@ priv fn read_logs(base: str, query: ReadQuery, json: bool) -> str needs { std.sy
     }
     if dir.is_empty() {
         dir = "$base/blood-${cache_hash(workflow)}/$id"
-        if !cache_dir(dir, false)? { fail missing }
+        if !cache_dir(dir, false, anchor)? { fail missing }
         let marker = std.sys.Fs.read_regular_bounded_nofollow("$dir/.blood-complete", 36) ?? fail missing
         if (std.text.from_utf8_slice(marker) ?? "") != id { fail missing }
     }
     let guard: Option<std.os.Fd> = if dir.ends_with("/$id") { .None } else { .Some(local_lock("$dir/.goodflows.lock", .SharedNonBlocking) ?? fail missing) }
     defer { if move guard is .Some(fd) { std.sys.Fs.close_quiet(move fd) } }
+    let names = Vec.new<str>()
+    if guard is .Some(fd) {
+        let size = std.sys.Fs.size(fd) ?? fail missing
+        if size > 1048576 { fail missing }
+        if size > 0 {
+            let data = std.bytes.Bytes.new()
+            if (std.sys.Fs.read_at(fd, 0, size, mut data) ?? fail missing) != size { fail missing }
+            names = std.json.decode_bytes<Vec<str>>(data.view_of()) ?? fail missing
+        }
+    }
     let leaves = Vec.new<str>()
     for entry in std.sys.Fs.list(dir) ?? fail missing {
         if entry.name.ends_with(".stdout.log") || entry.name.ends_with(".stderr.log") {
@@ -170,7 +181,11 @@ priv fn read_logs(base: str, query: ReadQuery, json: bool) -> str needs { std.sy
         if stem != "$dir/$leaf" { continue }
         if name.contains("_") || name.len() == 60 {
             let meta = "$stem.job"
-            if cache_stat(meta)? is .Some(info) {
+            if !names.is_empty() {
+                if number > names.len() { fail missing }
+                name = names[number-1].clone()
+                if !valid_name(name) || log_path(dir, number, name, index) != stem { fail missing }
+            } else if cache_stat(meta)? is .Some(info) {
                 if !(info.kind is .File) || info.nlink != 1 { fail missing }
                 let bytes = std.sys.Fs.read_regular_bounded_nofollow(meta, 64) ?? fail missing
                 name = std.text.from_utf8_slice(bytes) ?? fail missing
@@ -203,17 +218,27 @@ priv fn read_logs(base: str, query: ReadQuery, json: bool) -> str needs { std.sy
 
 priv struct LogLock { scope: u64, fd: std.os.Fd }
 
-priv fn start_logs(group: str, stem: str) -> std.os.Fd needs { std.sys.Fs } fails { Invalid } {
+priv fn start_logs(group: str, stem: str, jobs: Vec<Job> = [], anchor: str = "") -> std.os.Fd needs { std.sys.Fs } fails { Invalid } {
     let dir = std.path.join(group, stem)
     let stage = std.path.join(group, ".$stem.tmp")
     let bad = Invalid { message: "failed to create log directory $dir" }
     if !is_run_stem(stem) { fail bad }
-    let _ = cache_dir(group, true) ?? fail bad
+    let _ = cache_dir(group, true, anchor) ?? fail bad
     std.sys.Fs.create_dir_mode(stage, 448) ?? fail bad
     errdefer { let _ = try std.sys.Fs.remove_tree(stage) }
     let fd = std.sys.Fs.open_mode_os(std.path.OsPath.from_str("$stage/.goodflows.lock"), .CreateNew, 384) ?? fail bad
     errdefer std.sys.Fs.close_quiet(move fd)
     std.sys.Fs.lock(fd, .ExclusiveNonBlocking) ?? fail bad
+    // The lock lives as long as the logs. Its index preserves names that
+    // sanitize to the same filename without adding files to Rust's layout.
+    let names = Vec.new<str>()
+    let ambiguous = false
+    for job in jobs {
+        if !names.is_empty() && names[names.len()-1] == job.name { continue }
+        names.push(job.name.clone())
+        if job.name.len() >= 60 || log_path("", names.len(), job.name, 0).contains("_") { ambiguous = true }
+    }
+    if ambiguous { std.sys.Fs.write_all(fd, std.json.encode(names)) ?? fail bad }
     if cache_stat(dir)?.is_some() { fail bad }
     std.sys.Fs.rename(stage, dir) ?? fail bad
     move fd

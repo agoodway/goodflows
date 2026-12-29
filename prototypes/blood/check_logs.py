@@ -161,11 +161,15 @@ command='true'
     with (directory / '.goodflows.lock').open() as lock:
         fcntl.flock(lock, fcntl.LOCK_EX)
         assert logs(code=2)['code'] == 'missing_logs'
-    meta = next(directory.glob('*.job'))
-    meta.write_text('../outside')
+    assert not list(directory.glob('*.job'))
+    index = directory / '.goodflows.lock'
+    index.write_text(json.dumps(['../outside']))
     assert logs(code=2)['code'] == 'missing_logs'
-    for meta in directory.glob('*.job'):
-        meta.unlink()
+    index.write_bytes(b'')
+    meta = directory / '001-test___unit.p01.job'
+    meta.write_text('test / unit')
+    assert logs(*selected)['logs'][0]['partition'] == 1
+    meta.unlink()
     assert len(logs()['logs']) == 6  # Legacy names are display-only when ambiguous.
     assert logs('--job', 'test___unit', code=2)['code'] == 'missing_logs'
     config.write_text("[[jobs]]\nname='replacement'\ncommand='true'\n")

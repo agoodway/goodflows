@@ -76,7 +76,7 @@ priv fn sprite_reserved(remote: Reporting) -> Vec<str> {
     ["SPRITE_TOKEN", "SPRITES_TOKEN", "GOODFLOWS_API_KEY", "GOODFLOWS_CACHE_KEY", "OP_SERVICE_ACCOUNT_TOKEN", "GOODFLOWS_SPRITE_CACHE", "GOODFLOWS_SPRITE_SECRETS", remote.token_key.clone(), remote.cache_key.clone()]
 }
 
-priv fn sprite_forward(root: toml.Value, plan: Project, names: Vec<str>, mut sensitive: Vec<str>) -> Map<str, str> needs { std.sys.Env, std.sys.Process } fails { Invalid } {
+priv fn sprite_forward(root: toml.Value, plan: Project, names: Vec<str>, mut sensitive: Vec<str>) -> Map<str, str> needs { std.sys.Env, std.sys.Process, std.sys.Clock, std.sys.Signals } fails { Invalid } {
     let denied = sprite_reserved(plan.remote)
     sprite_check_env(root, denied)?
     for name in denied {

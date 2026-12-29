@@ -56,10 +56,10 @@ priv fn activate(mut scopes: Vec<Scope>, plan: Plan, workflow: str, caller: Opti
     if !live.logs.base.is_empty() {
         let flat = s == 0 && live.logs.flat && workflow == "default"
         let component = if flat { "" } else { path_component(workflow) }
-        let group = std.path.join(live.logs.base, component)
+        let group = std.path.join(if live.logs.anchor.is_empty() { live.logs.base.clone() } else { live.logs.anchor.clone() }, component)
         let display = if live.logs.display.is_empty() { live.logs.base.clone() } else { live.logs.display.clone() }
         let stem = run_stem(started_at, id)
-        match move (try start_logs(group, stem)) {
+        match move (try start_logs(group, stem, plan.jobs, live.logs.anchor)) {
             .Ok(fd) => {
                 locks.push(LogLock { scope: s, fd: move fd })
                 log_dir = std.path.join(std.path.join(display, component), stem)
@@ -170,10 +170,19 @@ priv fn execute(mut project: Project, workflow: str, path: str, json: bool, summ
     let masks = Vec.new<str>()
     let public_ci = Vec.new<str>()
     let forwarded: Option<RemoteCache> = .None
+    let watcher = std.sys.Signals.open([.Int, .Term])?
     let values = try {
-        if project.sprite_id.is_empty() { resolve_secrets(project.refs)? } else { agent_secrets(project, mut masks, mut public_ci, mut forwarded)? }
+        if project.sprite_id.is_empty() { read_secrets(project.refs, watcher)? } else { agent_secrets(project, mut masks, mut public_ci, mut forwarded)? }
     } catch {
-        Invalid { code, message, secret } => return error(json, code, message, "", [], "", .None, secret)?,
+        SecretInterrupted { number } => {
+            watcher.close()?
+            let _ = error(json, "runtime", "interrupted by signal $number while reading secrets", "")?
+            return 128 + number
+        },
+        Invalid { code, message, secret } => {
+            watcher.close()?
+            return error(json, code, message, "", [], "", .None, secret)?
+        },
     }
     for (name, reference) in project.refs {
         let value = values.get(reference) ?? ""
@@ -199,7 +208,6 @@ priv fn execute(mut project: Project, workflow: str, path: str, json: bool, summ
     }
     live.worker = worker.clone()
     live.run_id = if worker.is_empty() { project.sprite_id.clone() } else { std.path.file_name(worker) ?? "" }
-    let watcher = std.sys.Signals.open([.Int, .Term])?
     if project.remote.shared && (project.sprite_id.is_empty() || forwarded.is_some()) { configure_target(project.remote, mut live, forwarded) }
     configure_cache(mut live)
     let record = schedule(project, workflow, watcher, mut live)
@@ -232,7 +240,7 @@ priv fn execute(mut project: Project, workflow: str, path: str, json: bool, summ
         record.summaries[root].event.insert("exit_code", std.json.Value.from_u64(1))
     }
     record.summaries[root].event.insert("delivery", .Str(delivery))
-    if !worker.is_empty() { save_record("$worker/record.json", std.json.encode(record))? }
+    if !worker.is_empty() { save_record("$worker/last.json", rust_record(record))? }
     if project.sprite_id.is_empty() {
         let saved = try save_record(path, rust_record(record))
         if saved.is_err() { std.sys.Stdio.eprintln("Warning: could not save the last run at ${std.text.escape_term_hazards(path)}") }

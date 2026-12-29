@@ -34,10 +34,11 @@ priv fn cache_stat(path: str) -> Option<std.sys.Stat> needs { std.sys.Fs } fails
 }
 
 // Check each component before descending, including dangling links.
-priv fn cache_dir(path: str, create: bool) -> bool needs { std.sys.Fs } fails { Invalid } {
+priv fn cache_dir(path: str, create: bool, anchor: str = "") -> bool needs { std.sys.Fs } fails { Invalid } {
     if !path.starts_with("/") { fail Invalid { message: "expected an absolute cache root" } }
-    let current = ""
-    for part in std.text.split(path, "/") {
+    let current = anchor.clone()
+    let relative = std.text.strip_prefix(path, anchor) ?? fail Invalid { message: "invalid directory anchor" }
+    for part in std.text.split(relative, "/") {
         if part.is_empty() { continue }
         current = "$current/$part"
         if cache_stat(current)? is .Some(info) {

@@ -30,16 +30,12 @@ priv fn launch(scope: u64, index: u64, script: str, argv: Vec<str>, dir: str, en
     Running { scope, index, child, file }
 }
 
-priv fn job_logs(dir: str, number: u64, mut result: JobResult) needs { std.sys.Fs } fails { Invalid } {
+priv fn job_logs(logs: LogOptions, dir: str, number: u64, mut result: JobResult) needs { std.sys.Fs } fails { Invalid } {
     let index = if result.partition is .Some(p) { p.index } else { 0u64 }
     let stem = log_path(dir, number, result.name, index)
-    // Preserve the exact job name when the filename could be lossy.
-    if result.name.len() >= 60 || (std.path.file_name(stem) ?? "").contains("_") {
-        freeze("$stem.job", result.name)?
-    }
     for stream in ["stdout", "stderr"] {
         let path = "$stem.$stream.log"
-        let fd = try { std.sys.Fs.open_mode_os(std.path.OsPath.from_str(path), .CreateNew, 384)? } catch {
+        let fd = try { std.sys.Fs.open_mode_os(std.path.OsPath.from_str(log_target(logs, path)), .CreateNew, 384)? } catch {
             err => fail Invalid { message: "failed to create log $path: ${err.kind.message()}" }
         }
         std.sys.Fs.close(move fd) ?? fail Invalid { message: "cannot close log file" }
@@ -311,7 +307,7 @@ priv fn schedule_jobs(project: Project, workflow: str, watcher: std.sys.SignalWa
                         if !job.caches.is_empty() { save_progress(mut live, scopes) }
                         if slot && !scopes[s].log_dir.is_empty() {
                             let dir = scopes[s].log_dir.clone()
-                            if (try job_logs(dir, number, mut scopes[s].states[i].result)) is .Err(err) {
+                            if (try job_logs(live.logs, dir, number, mut scopes[s].states[i].result)) is .Err(err) {
                                 scopes[s].states[i].result.status = "failed"
                                 scopes[s].states[i].result.error = .Some(err.message.clone())
                             }

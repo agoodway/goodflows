@@ -50,19 +50,20 @@ see a restore from the local store instead of a hit in the working tree.
 
 ## Rust compatibility audit
 
-The Linux release build passed 401 of 416 tests across 18 unchanged Rust
-integration suites. Local cache results improved from 15 to 32 passes.
-The other 17 suites had the same results as before.
+The Linux release build passed all 416 tests across 18 unchanged Rust
+integration suites. The audit runs the Rust tests against the Blood executable.
 
-| Suite | Passed | Remaining differences |
-| --- | ---: | --- |
-| Local caches | 32/32 | None in this suite |
-| Detached runs | 4/8 | Worker state paths, retention, text output and flag errors |
-| Initialization | 14/18 | Generated TOML, Elixir defaults, help and symlinks |
-| Secrets | 19/22 | Provider diagnostics, interruption and Rust's test-only timeout override |
-| Output | 32/34 | Non-UTF-8 log paths and extra `.job` files that preserve exact job names |
-| History and config inspection | 37/39 | Non-UTF-8 history and config paths |
-| Schema, agents and process handling | 77/77 | None in these suites |
+| Suites | Passed |
+| --- | ---: |
+| Runner, scheduling, steps, workflows and requirements | 141/141 |
+| Config layers, inspection and last run | 45/45 |
+| Local caches | 32/32 |
+| Detached runs | 8/8 |
+| Initialization | 18/18 |
+| Secrets | 22/22 |
+| Output | 34/34 |
+| History and config show | 39/39 |
+| Schema, agents and process handling | 77/77 |
 
 This count excludes the Rust suites for change requests, remote caching,
 reporting, Sprites and stored changes. Blood has separate checks for those
@@ -395,9 +396,15 @@ command = 'test -n "$DATABASE_URL"'
 ```
 
 Blood runs `op read --no-newline` once per distinct reference in reachable jobs,
-including conditional jobs. Reads run serially before scheduling. A failed read
-stops the run with exit 1. The error names the secret but omits the provider's
-stderr because it can contain a value. Only requesting commands and steps get
+including conditional jobs. Reads run serially before scheduling. The first
+read has 120 seconds for sign-in. Later reads have 30 seconds each. Blood
+limits each output stream to 64 KiB and stops the provider on interruption.
+A failed read stops the run with exit 1. The error names the secret and its
+reference and includes up to 512 bytes from the first nonempty stderr line.
+Blood masks known values before truncating the message. Unlike Rust, Blood
+honors the `GOODFLOWS_TEST_SECRET_FIRST_READ_TIMEOUT_SECS` and
+`GOODFLOWS_TEST_SECRET_READ_TIMEOUT_SECS` overrides in release builds.
+Only requesting commands and steps get
 the resolved value. Conditions and cache keys still see the ordinary environment.
 On Linux, Blood disables core dumps and blocks unprivileged jobs from reading
 the runner's environment through `/proc` when it holds run credentials.
@@ -432,10 +439,12 @@ can delay the response. After 30 seconds `cancel` returns 75 if the worker
 is still busy. Otherwise it returns 0 and reports the result. A cancelled
 run returns 143 from `wait`. Cancelling a finished run leaves it unchanged.
 
-The worker keeps events, stderr, progress, the record and exit code under
-`.goodflows/blood-runs/<config hash>/<run ID>/` beside the config. Only Blood
-can control these runs. Starting a run keeps the nine newest finished runs
-of that config plus all active runs. If the worker dies without an exit code,
+The worker stores each run under `.goodflows/runs/<run ID>/` beside the
+config and saves the final result in `last.json`. Blood also looks for older
+runs under `.goodflows/blood-runs/<config hash>/`. Use the CLI that started
+the worker for live progress and cancellation. Starting a run keeps the nine
+newest previous runs of that config and skips any older runs still locked.
+If the worker dies without an exit code,
 `status` reports `lost` and `wait` exits 1. Check `stderr.log` before removing
 a lost run's directory. A hard kill can leave job processes behind.
 
@@ -858,12 +867,16 @@ Blood masks secrets before writing raw bytes, independently of the live
 output queue. Each invocation has its own `log_dir`. The JSON results list
 `stdout_log` and `stderr_log`, and `last` shows the same paths. Relative
 log roots start at the caller's current directory. Ignore them in Git.
+On Linux, foreground runs preserve non-UTF-8 bytes in `--log-dir` and
+`--history-dir`. Detached runs require UTF-8 paths. Only `config show`
+accepts a non-UTF-8 `--config` path.
 
 Read a completed run with `goodflows logs "$run_id" --log-dir logs --workflow ci
 --job test --stream stderr --tail 50`. Use the summary's `run_id`, the UUID
 after the timestamp in `log_dir`. Omit `--workflow` for the default workflow. Without filters, Blood
 reads both streams for all jobs, up to 8 MiB total. `--tail` takes the last
-N lines per stream and partition. Older logs with shortened or sanitized
+N lines per stream and partition. When filenames lose information, Blood
+saves the original job names in `.goodflows.lock`. Older logs with shortened or sanitized
 filenames may require omitting `--job` because the exact name is unknown.
 
 Both CLIs keep ten runs per workflow by default, including the current run.

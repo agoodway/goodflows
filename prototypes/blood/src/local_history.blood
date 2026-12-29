@@ -2,6 +2,7 @@ namespace goodflows
 
 priv struct HistoryOptions {
     enabled: Option<bool> = .None, dir: str = "", runs: u64 = 0, bytes: u64 = 0,
+    raw: Option<std.path.OsPath> = .None,
 }
 
 priv fn history_options(root: toml.Value, dir: str, workflow: str, profile: Option<str>, cli: HistoryOptions) -> HistoryOptions fails { Invalid } {
@@ -23,6 +24,7 @@ priv fn history_options(root: toml.Value, dir: str, workflow: str, profile: Opti
     if runs < 1 || bytes < 1 || base.trim().is_empty() || base.contains("\0") { fail Invalid { message: "invalid history directory or retention limit" } }
     let target = if cli.dir.is_empty() { std.path.normalize(std.path.join(dir, base)) } else { cli.dir.clone() }
     HistoryOptions { enabled: .Some(cli.enabled ?? (enabled || !cli.dir.is_empty())), dir: std.path.join(target, path_component(workflow)),
+        raw: if cli.raw is .Some(path) { .Some(path.join(path_component(workflow))) } else { .None },
         runs: if cli.runs == 0 { runs.to_u64() } else { cli.runs }, bytes: if cli.bytes == 0 { bytes.to_u64() } else { cli.bytes } }
 }
 
@@ -30,7 +32,6 @@ priv struct HistoryFile { path: str, stem: str, id: str, modified: i64, size: u6
 
 priv fn history_files(dir: str, reading: bool) -> Vec<HistoryFile> needs { std.sys.Fs } fails { Invalid } {
     let files = Vec.new<HistoryFile>()
-    if !cache_dir(dir, false)? { return files }
     let items = std.sys.Fs.list(dir) ?? fail Invalid { message: "cannot list local history" }
     for item in items {
         if !(item.kind is .File) { continue }
@@ -100,19 +101,29 @@ priv fn save_history(mut summary: Summary, plan: Plan, masks: Vec<str>, remote: 
     fingerprints.insert(id.clone(), fingerprint.clone())
     if options.enabled != .Some(true) { return }
     let body = history_body(summary, plan, masks, remote, true)?
-    let _ = cache_dir(options.dir, true)?
+    let handle = raw_directory(options.raw, true)?
+    defer { if move handle is .Some(fd) { fd.close_quiet() } }
+    let dir = if handle is .Some(fd) { "/proc/self/fd/${fd.borrow().raw_fd()}" }
+        else { let _ = cache_dir(options.dir, true)?; options.dir.clone() }
     let start = (summary.event.get("started_at") ?? .Null).as_str() ?? ""
-    let path = std.path.join(options.dir, "${run_stem(start, id)}.json")
+    let file = "${run_stem(start, id)}.json"
+    let path = std.path.join(dir, file)
     if cache_stat(path)?.is_some() { fail Invalid { message: "history record already exists" } }
-    let older = try history_files(options.dir, false)
+    let older = try history_files(dir, false)
     freeze(path, "$body\n")?
-    summary.event.insert("history_file", .Str(path.clone()))
+    summary.event.insert("history_file", .Str(std.path.join(options.dir, file)))
     if dynamic { freeze("$path.shape", fingerprint)? }
     if older is .Ok(files) && (try prune_history(options, files, body.len()+1)).is_ok() { return }
     std.sys.Stdio.eprintln("Warning: could not prune local history")
 }
 
-priv fn read_history(dir: str, workflow: str, profile: Option<str>) -> Vec<std.json.Value> needs { std.sys.Fs } fails { Invalid } {
+priv fn read_history(options: HistoryOptions, workflow: str, profile: Option<str>) -> Vec<std.json.Value> needs { std.sys.Fs, std.os.Libc } fails { Invalid } {
+    let handle = raw_directory(options.raw, false)?
+    defer { if move handle is .Some(fd) { fd.close_quiet() } }
+    let dir = if handle is .Some(fd) { "/proc/self/fd/${fd.borrow().raw_fd()}" } else {
+        if !cache_dir(options.dir, false)? { fail Invalid { code: "no_history", message: "no local history for this workflow and environment" } }
+        options.dir.clone()
+    }
     let records = Vec.new<std.json.Value>()
     let remaining = 67108864u64
     for file in history_files(dir, true)? {

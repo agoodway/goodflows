@@ -104,7 +104,11 @@ priv fn generate_config(options: InitOptions, workdir: str) -> str needs { std.s
     let template = options.template.clone()
     let workflow = options.workflow.clone()
     let table = if workflow.is_empty() { "jobs" } else { "workflows.${std.json.encode(workflow)}.jobs" }
-    let text = "# goodflows.toml — $template project checks\n# Commands run relative to this file's settings.workdir.\n# Parallelism defaults to the available CPU count.\n\n[settings]\nworkdir = ${std.json.encode(workdir)}\n"
+    let text = "# goodflows.toml — $template project checks\n# Commands run relative to settings.workdir (resolved from this file).\n# Omitted parallelism uses every logical CPU.\n# Set parallelism to the machine size before a run.\n"
+    if template == "elixir" {
+        text.push("# [settings.env] applies to every workflow; override per workflow with [workflows.NAME.settings.env]\n")
+    }
+    text.push("\n[settings]\nworkdir = ${std.json.encode(workdir)}\n")
     if options.parallelism > 0 { text.push("parallelism = ${options.parallelism}\n") }
     let config = Template { text, table }
     match template {
@@ -172,7 +176,15 @@ priv fn init_config(path: str, template: str, workflow: str, force: bool, json: 
     }
     let kind = options.template.clone()
     let root = std.sys.cwd()?
-    let parent = std.path.parent(std.path.normalize(std.path.join(root, path))) ?? fail Invalid { message: "invalid config path" }
+    let target = if exists { std.sys.Fs.resolve(path) ?? fail Invalid { message: "cannot resolve $path" } } else { std.path.join(root, path) }
+    let parent = std.path.parent(target) ?? fail Invalid { message: "invalid config path" }
+    // Resolve symlinked directories without creating missing ones before approval.
+    let ancestor = parent.clone()
+    while !std.sys.Fs.exists(ancestor)? {
+        ancestor = std.path.parent(ancestor) ?? fail Invalid { message: "invalid config path" }
+    }
+    let resolved = std.sys.Fs.resolve(ancestor) ?? fail Invalid { message: "cannot resolve $ancestor" }
+    parent = std.path.normalize(std.path.join(resolved, std.path.relative(ancestor, parent)))
     let text = generate_config(options, std.path.relative(parent, root))?
     let _ = toml.parse(text) ?? fail Invalid { message: "cannot encode config as TOML" }
     if interactive {
@@ -188,7 +200,6 @@ priv fn init_config(path: str, template: str, workflow: str, force: bool, json: 
     }
     std.sys.Fs.make_dir_all(parent) ?? fail Invalid { message: "cannot create $parent" }
     if exists {
-        let target = std.sys.Fs.resolve(path) ?? fail Invalid { message: "cannot resolve $path" }
         let info = std.sys.Fs.stat(target) ?? fail Invalid { message: "cannot inspect $path" }
         if !(info.kind is .File) { fail Invalid { message: "expected a regular file: $path" } }
         let file = std.sys.AtomicFile.create(target, info.mode.to_u32() & 511) ?? fail Invalid { message: "cannot overwrite $path" }

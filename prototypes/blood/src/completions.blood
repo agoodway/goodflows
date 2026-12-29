@@ -45,14 +45,16 @@ priv fn complete_args(args: Vec<str>) -> str needs { std.sys.Fs, std.sys.FsSys, 
     if command == "status" || command == "wait" || command == "cancel" {
         let dir = std.path.parent(config) ?? "."
         let name = std.path.file_name(config) ?? return ""
-        let group = std.path.join(dir, ".goodflows/blood-runs/${cache_hash(name)}")
-        if !cache_dir(group, false)? { return "" }
-        for entry in std.sys.Fs.list(group) ?? [] {
-            if !(entry.kind is .Dir) || !log_id(entry.name) { continue }
-            let path = std.path.join(group, entry.name)
-            if command == "cancel" && (std.sys.Fs.exists("$path/exit_code") ?? true) { continue }
-            let info = run_info(path, entry.name) ?? continue
-            names.push(info.run_id.clone())
+        for group in detached_groups(dir, name) {
+            if !cache_dir(group, false)? { continue }
+            for entry in std.sys.Fs.list(group) ?? [] {
+                if !(entry.kind is .Dir) || !log_id(entry.name) { continue }
+                let path = std.path.join(group, entry.name)
+                if command == "cancel" && (std.sys.Fs.exists("$path/exit_code") ?? true) { continue }
+                let info = run_info(path, entry.name) ?? continue
+                if info.config is .Some(other) && other != name { continue }
+                names.push(info.run_id.clone())
+            }
         }
     } else {
         if command == "history" && kind == "pos" { names = ["list", "show", "logs", "stats"] }

@@ -102,8 +102,8 @@ priv fn config_reporting(remote: Reporting, mut text: str) -> std.json.Value nee
     report.finish()
 }
 
-priv fn config_show(base: str, mode: str, sources: bool, json: bool) -> str needs { std.sys.Fs, std.sys.FsSys, std.sys.Env, std.os.Libc } fails { Invalid } {
-    let layers = load_layers(base, mode, false, sources)?
+priv fn config_show(base: str, mode: str, sources: bool, json: bool, raw: Option<std.path.OsPath>) -> str needs { std.sys.Fs, std.sys.FsSys, std.sys.Env, std.os.Libc } fails { Invalid } {
+    let layers = load_layers(base, mode, false, sources, false, raw)?
     let dir = std.path.parent(base) ?? "."
     let name = std.path.file_name(base) ?? ""
     let plans = project(layers, mode, dir, "", 0, .None, .None, Selection {}, HistoryOptions {}, true)?

@@ -1,6 +1,11 @@
 namespace goodflows
 
-priv struct LogOptions { base: str = "", display: str = "", flat: bool = false, keep: u64 = 0 }
+priv struct LogOptions { base: str = "", display: str = "", anchor: str = "", flat: bool = false, keep: u64 = 0 }
+
+priv fn log_target(logs: LogOptions, path: str) -> str {
+    if logs.anchor.is_empty() { return path.clone() }
+    "${logs.anchor}${path[logs.display.len()..]}"
+}
 
 priv struct Live {
     workflow: str,
@@ -218,7 +223,7 @@ pub fn Channel.publish(mut channel: Channel, mut capture: Capture, mut live: Liv
         channel.bytes.consume(consumed)
         Tail.append(mut channel.tail, masked.view_of())
         Capture.append(mut capture, masked.view_of())
-        if log is .Some(path) && !channel.log_failed { channel.log_failed = !append_log(path, masked.view_of()) }
+        if log is .Some(path) && !channel.log_failed { channel.log_failed = !append_log(log_target(live.logs, path), masked.view_of()) }
         channel.pending.push_bytes(masked.view_of())
     }
     let end = if eof { channel.pending.len() } else { complete_prefix(channel.pending.view_of()) }

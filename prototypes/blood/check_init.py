@@ -44,6 +44,13 @@ with TemporaryDirectory() as tmp:
             (root / marker).write_text('{"scripts":{"build":"a","test":"b","dev":"c","format:check":"d"}}')
         event = run('init')
         assert event == dict(type='config_written', schema_version=1, template=template, path=config.name)
+        text = config.read_text()
+        assert 'every logical CPU' in text and 'machine size' in text
+        if template == 'elixir':
+            assert text.count('MIX_ENV') == 1
+            assert '# [settings.env] applies to every workflow; override per workflow with [workflows.NAME.settings.env]' in text
+        else:
+            assert '[settings.env]' not in text
         plan = run('list')
         assert [job['name'] for job in plan['jobs']] == names
         assert plan['settings']['workdir'] == str(root)
@@ -122,6 +129,15 @@ with TemporaryDirectory() as tmp:
     run('init', '--template=elixir', '--workflow', name, '--config', path)
     plan = run('list', name, '--config', path)
     assert plan['settings']['workdir'] == str(root) and plan['settings']['env'] == {'MIX_ENV': 'test'}
+
+    config.unlink()
+    config.symlink_to(path)
+    run('init', '--template=generic', '--force')
+    assert config.is_symlink() and run('list')['settings']['workdir'] == str(root)
+    (root / 'alias').symlink_to('nested/config')
+    run('init', '--template=generic', '--config', 'alias/new/checks.toml')
+    assert run('list', '--config', 'alias/new/checks.toml')['settings']['workdir'] == str(root)
+    config.unlink()
 
     manifest = root / 'package.json'
     for bad in ('{', '{}', '{"scripts":{"test":" "}}', '{"scripts":{"test":42}}'):

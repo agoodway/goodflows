@@ -260,7 +260,7 @@ priv fn run(args: Vec<str>, worker: str = "") -> u8 needs { PrivateProcess, std.
             match key {
                 "" => text.push("\nBlood also supports migrate, completions, timings, logs, history stats, history logs and run --dry-run.\n"),
                 "run" => text.push("      --dry-run  Show the job plan without executing it\n"),
-                "init" => text.push("      --interactive  Preview the config and confirm before writing\n"),
+                "init" => text.push("\nBlood also supports init --interactive to preview the config before writing.\n"),
                 "history" => text.push("\nBlood also supports local history [WORKFLOW], history stats and history logs.\n"),
                 "reports upload" => text.push("  -c, --config <CONFIG>  Read reporting settings from this file\n"),
                 "migrate" => { text = "Usage: $migrate_usage\nCopy .goodflows.toml and its overrides to visible names without replacing files.\n" },
@@ -301,6 +301,8 @@ priv fn run(args: Vec<str>, worker: str = "") -> u8 needs { PrivateProcess, std.
     let fail_fast: Option<bool> = .None
     let output = ""
     let config = ""
+    let raw_config: Option<std.path.OsPath> = .None
+    let raw_logs: Option<std.path.OsPath> = .None
     // clap checks duplicates within each command, then propagates the deepest
     // explicit value of each global (including an entire repeated list).
     let nested = ""
@@ -356,6 +358,7 @@ priv fn run(args: Vec<str>, worker: str = "") -> u8 needs { PrivateProcess, std.
                 args[i-1].clone()
             }
             if config.is_empty() { return error(json, "usage", "expected a config path", "")? }
+            raw_config = raw_path(i-1, args[i-1], config)?
             continue
         }
         if arg == "--base-only" || arg == "--reject-overrides" {
@@ -414,6 +417,7 @@ priv fn run(args: Vec<str>, worker: str = "") -> u8 needs { PrivateProcess, std.
             if query.action != "list" && (pair[0] == "--ticket" || pair[0] == "--thread-url") {
                 return error(json, "usage", "${pair[0]} cannot be used with history commands", "")?
             }
+            if pair[0] == "--log-dir" { raw_logs = raw_path(i-1, args[i-1], value)? }
             try { add_filter(mut query, pair[0], value)? } catch {
                 Invalid { message, .. } => return error(json, "usage", message, "")?,
             }
@@ -437,6 +441,7 @@ priv fn run(args: Vec<str>, worker: str = "") -> u8 needs { PrivateProcess, std.
                 else { return error(json, "usage", init_usage, "")? }
                 continue
             }
+            if arg.starts_with("-") { return error(json, "usage", "${option[0]} cannot be used with init", "")? }
             return error(json, "usage", init_usage, "")?
         }
         if action.is_empty() && (arg == "status" || arg == "wait" || arg == "cancel") { action = arg.clone(); continue }
@@ -566,7 +571,12 @@ priv fn run(args: Vec<str>, worker: str = "") -> u8 needs { PrivateProcess, std.
             if flag == "--log-dir" || flag == "--history-dir" {
                 if value.trim().is_empty() { return error(json, "usage", usage, "")? }
                 let path = std.path.normalize(std.path.join(std.sys.cwd()?, value))
-                if flag == "--log-dir" { logs.base = move path; logs.display = std.path.normalize(value) } else { history.dir = move path }
+                let os_path = raw_path(i-1, args[i-1], value)?
+                if flag == "--log-dir" {
+                    raw_logs = move os_path
+                    logs.base = move path
+                    logs.display = std.path.normalize(value)
+                } else { history.dir = move path; history.raw = move os_path }
             } else {
                 let n = std.num.parse_u64(value) ?? return error(json, "usage", "expected an integer for $flag", "")?
                 if flag == "--regression-percent" && percent.is_none() && n <= 1000000 { percent = .Some(n) }
@@ -615,6 +625,9 @@ priv fn run(args: Vec<str>, worker: str = "") -> u8 needs { PrivateProcess, std.
     let plan_flags = selecting || limit != 0 || fail_fast.is_some() || history.enabled.is_some() || history.runs != 0 || history.bytes != 0 || !output.is_empty() || !links.tickets.is_empty() || !links.threads.is_empty()
     let run_only = selection.retry || run_logs || (dry && action != "migrate") || detach
     let control = action == "status" || action == "wait" || action == "cancel"
+    if raw_config.is_some() && action != "config" { return error(json, "usage", "this command requires a UTF-8 config path", "")? }
+    if detach && (raw_logs.is_some() || history.raw.is_some()) { return error(json, "usage", "--detach requires UTF-8 log and history paths", "")? }
+    if !planning && !selection.jobs.is_empty() { return error(json, "usage", "--jobs cannot be used with $action", "")? }
     if action == "reports" {
         for (flag, present) in [("--history", history.enabled == .Some(true)), ("--no-history", history.enabled == .Some(false)), ("--history-dir", !history.dir.is_empty()), ("--history-runs", history.runs != 0), ("--history-bytes", history.bytes != 0), ("--log-runs", logs.keep != 0)] {
             if present { return error(json, "usage", "$flag cannot be used with reports upload", "")? }
@@ -672,7 +685,10 @@ priv fn run(args: Vec<str>, worker: str = "") -> u8 needs { PrivateProcess, std.
             if !config.is_empty() || mode != "layered" || base.is_empty() { return error(json, "usage", "logs requires --log-dir and does not use a config", "")? }
             let path = std.path.normalize(std.path.join(std.sys.cwd()?, base))
             let result = try {
-                read_logs(path, query, json)?
+                let handle = raw_directory(raw_logs, false)?
+                defer { if move handle is .Some(fd) { fd.close_quiet() } }
+                if handle is .Some(fd) { read_logs("/proc/self/fd/${fd.borrow().raw_fd()}", query, json, true)? }
+                else { read_logs(path, query, json)? }
             } catch {
                 Invalid { code, message, .. } => return error(json, code, message, "")?,
             }
@@ -732,7 +748,7 @@ priv fn run(args: Vec<str>, worker: str = "") -> u8 needs { PrivateProcess, std.
         else if std.sys.Fs.exists(".goodflows.toml")? { config = ".goodflows.toml" }
         else { config = "goodflows.toml" }
     }
-    if !std.sys.Fs.exists(config)? && (planning || explicit.is_none()) {
+    if raw_config.is_none() && !std.sys.Fs.exists(config)? && (planning || explicit.is_none()) {
         let message = if explicit.is_some() { "cannot read $config" } else { "no config found (looked for goodflows.toml and .goodflows.toml)" }
         let hint = "create one with `goodflows init`, or pass --config PATH"
         let bases: Vec<str> = [config.clone()]
@@ -747,7 +763,8 @@ priv fn run(args: Vec<str>, worker: str = "") -> u8 needs { PrivateProcess, std.
         }
         return error(json, "missing_config", message, hint)?
     }
-    let full = std.sys.Fs.resolve(config) ?? return error(json, "missing_config", "cannot read $config", "")?
+    let full = if raw_config is .Some(path) { path.to_str_lossy() }
+        else { std.sys.Fs.resolve(config) ?? return error(json, "missing_config", "cannot read $config", "")? }
     let dir = std.path.parent(full) ?? "."
     if storage {
         let text = try { migrate_storage(load_layers(full, mode)?.root, full, dir, logs.base, dry, json)? } catch {
@@ -777,7 +794,7 @@ priv fn run(args: Vec<str>, worker: str = "") -> u8 needs { PrivateProcess, std.
     }
     if action == "config" {
         if cr_args != ["show"] && cr_args != ["show", "--sources"] { return error(json, "usage", "expected config show [--sources]", "")? }
-        let text = try { config_show(full, mode, cr_args.len() == 2, json)? } catch {
+        let text = try { config_show(full, mode, cr_args.len() == 2, json, raw_config)? } catch {
             Invalid { code, message, problems } => return error(json, code, message, "", problems)?,
         }
         std.sys.Stdio.write_out(text)?
@@ -827,9 +844,10 @@ priv fn run(args: Vec<str>, worker: str = "") -> u8 needs { PrivateProcess, std.
     }
     let name = std.path.file_name(full) ?? ""
     let saved = std.path.join(dir, ".goodflows/last/$name.json")
-    let group = "$dir/.goodflows/blood-runs/${cache_hash(name)}"
+    let groups = detached_groups(dir, name)
+    let group = groups[0]
     if control {
-        try { return control_run(action, "$group/$workflow", workflow, timeout, json)? } catch {
+        try { return control_run(action, "$group/$workflow", workflow, timeout, json, "${groups[1]}/$workflow", explicit)? } catch {
             Invalid { code, message } => return error(json, code, message, "")?,
             _ => ?
         }
@@ -838,7 +856,7 @@ priv fn run(args: Vec<str>, worker: str = "") -> u8 needs { PrivateProcess, std.
         if workflow.is_empty() { workflow = "default" }
         let (text, regressed) = try {
             let options = history_options(load_layers(full, mode)?.root, dir, workflow, profile, history)?
-            let records = read_history(options.dir, workflow, profile)?
+            let records = read_history(options, workflow, profile)?
             analyze_history(records, percent ?? 20, minimum ?? 100, json)?
         } catch {
             Invalid { code, message } => return error(json, code, message, "")?,
@@ -969,12 +987,17 @@ priv fn run(args: Vec<str>, worker: str = "") -> u8 needs { PrivateProcess, std.
             }
         }
         if detach && worker.is_empty() {
-            try { return start_detached(args, group, config, workflow, plan, json)? } catch {
+            try { return start_detached(args, group, name, workflow, plan, json, explicit)? } catch {
                 Invalid { code, message } => return error(json, code, message, "")?,
                 _ => ?
             }
         }
         if !worker.is_empty() && (std.path.parent(worker) ?? "") != group { return error(json, "usage", usage, "")? }
+        let handle = try { raw_directory(raw_logs, true)? } catch {
+            Invalid { message, .. } => return error(json, "runtime", message, "")?,
+        }
+        defer { if move handle is .Some(fd) { fd.close_quiet() } }
+        if handle is .Some(fd) { logs.anchor = "/proc/self/fd/${fd.borrow().raw_fd()}" }
         return execute(mut plan, workflow, saved, json, summary_only, stream, logs, worker, explicit)?
     }
     2
