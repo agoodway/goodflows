@@ -69,6 +69,12 @@ decisions:
     by: agent
     why: "Found while building: join has no queue to name without a target branch, and a server that answers an empty page at once would otherwise be polled in a tight loop."
     rejected: ["Join the project's default branch", "Poll again at once"]
+  - id: D10
+    question: Which change request do queue commands use without -n, how does wait treat its bound entry coming back at another revision, and what does queue_removed carry when the removal event has no reason?
+    answer: "Without -n, join, leave, status and wait use the current branch's one draft or open change request. A status entry with the bound entry_id but a different head or target_branch ends the wait as queue_replaced. queue_removed includes the removal event's reason and leaves reason out when that event has none."
+    by: user
+    why: "The user accepted all three recommended clarifications: \"accept all three CLI clarifications\"."
+    rejected: ["Require -n on every queue command", "Treat a changed revision under the same entry_id as queue_absent", "Report a missing reason as null or unknown"]
 left_to_builder:
   - "Choose the text layout and error wording. Name the input or state at fault and what to do next."
   - "Choose how to test each requirement. Breaking any Must scenario must fail an automated test."

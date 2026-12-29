@@ -1,9 +1,9 @@
 ## ADDED Requirements
 
 ### Requirement: Queue commands report the server's turn
-Refs: D1, D4, D5, G1, G2
+Refs: D1, D4, D5, D10, G1, G2
 All entries and both queue event payloads SHALL include the server's opaque string `entry_id`, unchanged on duplicate join and new on rejoin.
-`goodflows cr queue join|leave|status|wait` SHALL take `-n N` for one change request. `list` SHALL take no CR number. All five SHALL exit 0 on success and show the result as text or, with `--json`, one event with `type` `merge_queue`, `action` equal to the verb and `data` equal to the result. Each entry SHALL show `change_request`, `head`, `target_branch`, one-based `position`, `state` (`waiting` or `ready`) and `claim_by` (null while waiting, UTC ISO 8601 deadline five minutes from promotion when ready). No queue command SHALL acquire a lease or offer a bypass.
+`goodflows cr queue join|leave|status|wait` SHALL take `-n N` for one change request; without it they use the one draft or open change request of the current branch, as other cr commands do. `list` SHALL take no CR number. All five SHALL exit 0 on success and show the result as text or, with `--json`, one event with `type` `merge_queue`, `action` equal to the verb and `data` equal to the result. Each entry SHALL show `change_request`, `head`, `target_branch`, one-based `position`, `state` (`waiting` or `ready`) and `claim_by` (null while waiting, UTC ISO 8601 deadline five minutes from promotion when ready). No queue command SHALL acquire a lease or offer a bypass.
 
 ### Requirement: Join uses the reported revision
 Refs: D1, D2, D8, D9, G1
@@ -22,8 +22,8 @@ Refs: D1, D2, G1
 `leave` SHALL DELETE `change-requests/<N>/merge-queue` in the project and report null `data` as success whether or not the change request was queued.
 
 ### Requirement: Wait confirms the original turn against current status
-Refs: D1, D3, D4, D5, D8, D9, G2
-Bind the wait to the first status entry's `entry_id`. A different ID is a replacement even for identical revisions. For exit 1, the standard JSON error event SHALL use `code` `queue_replaced` on replacement, `queue_expired` on ready status already at or past `claim_by`, `queue_removed` for absence with a matching removal event (include `reason`), `queue_absent` for other absence and `runtime` for operational failure. Never succeed at or past the deadline.
+Refs: D1, D3, D4, D5, D8, D9, D10, G2
+Bind the wait to the first status entry's `entry_id`. A different ID is a replacement even for identical revisions. A status entry with the bound entry_id but a different head or target_branch is a replacement too. For exit 1, the standard JSON error event SHALL use `code` `queue_replaced` on replacement, `queue_expired` on ready status already at or past `claim_by`, `queue_removed` for absence with a matching removal event (include the removal event's `reason`, and leave `reason` out when that event has none), `queue_absent` for other absence and `runtime` for operational failure. Never succeed at or past the deadline.
 `wait` SHALL check status first. While waiting it SHALL long-poll the existing project `events` feed for that CR, starting at the oldest kept event and advancing by `next_cursor`. When an empty page returns in under one second, wait SHALL pause one second before the next poll. A matching event is a `merge_queue_ready` or `merge_queue_removed` event of that CR whose `data` `entry_id` is the bound entry's. Other events SHALL NOT trigger a status read. It SHALL recheck status on a matching event, a quiet poll or a retention gap, resuming after `latest_cursor` on retention loss. Both `merge_queue_ready` and `merge_queue_removed` carry `head` and `target_branch` in `data`. Ready adds `claim_by`. Removed adds `reason` (`left`, `closed`, `merged`, `head_changed`, `retargeted`, `ineligible` or `claim_expired`). Events alone SHALL NOT decide the outcome. Only current `ready` status for the original CR, head and target SHALL return the entry and exit 0. The CLI SHALL never rejoin on its own.
 
 ## MODIFIED Requirements
