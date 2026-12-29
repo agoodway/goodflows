@@ -1,0 +1,118 @@
+namespace goodflows
+
+priv fn completion_flags(command: str) -> str {
+    let common = "--config --json --help -h"
+    let layers = "$common --base-only --reject-overrides"
+    let plan = "$layers --jobs --env --require-passed --no-require-passed --require-complete --require-reporting --parallelism --no-fail-fast --log-runs --history --no-history --history-dir --history-runs --history-bytes"
+    match command {
+        "init" => "$common --template --workflow --force",
+        "run" => "$plan --failed --detach --dry-run --output --log-dir",
+        "validate" => plan.clone(),
+        "list" => "$plan --workflows",
+        "history" => "$layers --env --history-dir --regression-percent --min-delta-ms --fail-on-regression",
+        "reports" => layers.clone(),
+        "timings" => "--json --help -h",
+        "wait" => "$common --timeout",
+        "completions" => "",
+        _ => common.clone(),
+    }
+}
+
+priv fn completions(shell: str) -> str fails { Invalid } {
+    let commands = "init validate list run last history timings reports status wait cancel completions"
+    let shells = "bash zsh fish"
+    let templates = "rust elixir node go generic"
+    let outputs = "stream failures"
+    let values = "--workflow --jobs --env --require-passed --parallelism --log-runs --history-runs --history-bytes --regression-percent --min-delta-ms --timeout"
+    if shell == "fish" {
+        let script = "complete -c goodflows -f\ncomplete -c goodflows -n '__fish_use_subcommand' -a '$commands'\ncomplete -c goodflows -n '__fish_use_subcommand' -s h -l help\n"
+        let required = std.text.split(values, " ")
+        for command in std.text.split(commands, " ") {
+            let rule = "complete -c goodflows -n 'contains -- $command (commandline -opc)[2]'"
+            if command == "completions" {
+                script.push("$rule -n '__fish_is_nth_token 2' -a '$shells'\n")
+                continue
+            }
+            if command == "reports" {
+                script.push("$rule -n '__fish_is_nth_token 2' -a upload\n")
+                script.push("$rule -n '__fish_is_nth_token 3' -a '(__fish_complete_directories)'\n")
+                rule.push(" -n 'contains -- upload (commandline -opc)[3]'")
+            }
+            if command == "timings" { script.push("$rule -F\n") }
+            for flag in std.text.split(completion_flags(command), " ") {
+                if flag == "-h" { script.push("$rule -s h\n"); continue }
+                let option = flag[2..flag.len()]
+                script.push("$rule -l $option")
+                if flag == "--template" { script.push(" -x -a '$templates'") }
+                else if flag == "--output" { script.push(" -x -a '$outputs'") }
+                else if flag == "--config" { script.push(" -rF") }
+                else if flag == "--log-dir" || flag == "--history-dir" { script.push(" -x -a '(__fish_complete_directories)'") }
+                else if required.contains(flag) { script.push(" -x") }
+                script.push("\n")
+            }
+        }
+        return script.trim().clone()
+    }
+    if shell != "bash" && shell != "zsh" {
+        fail Invalid { code: "usage", message: "expected a shell: $shells" }
+    }
+    let script = if shell == "bash" { r#"_goodflows() {
+    local cur=${COMP_WORDS[COMP_CWORD]} prev=${COMP_WORDS[COMP_CWORD-1]}
+    local cmd=${COMP_WORDS[1]} index=$COMP_CWORD prefix='' choices='' kind=''
+    COMPREPLY=()
+    if [[ $cur == = ]]; then
+        cur=''
+    elif [[ $prev == = ]]; then
+        prev=${COMP_WORDS[COMP_CWORD-2]}
+    elif [[ $cur == --*=* ]]; then
+        prev=${cur%%=*}; prefix=$prev=; cur=${cur#*=}
+    fi
+"# } else { r#"if (( ! $+functions[compdef] )); then
+    autoload -Uz compinit
+    compinit -D
+fi
+_goodflows() {
+    local cmd=$words[2] index=$((CURRENT-1)) prev=$words[CURRENT-1] choices='' kind=''
+    if [[ $PREFIX == --*=* ]]; then
+        prev=${PREFIX%%=*}
+        compset -P '*='
+    fi
+"# }
+    script.push("    if (( index == 1 )); then\n        choices='$commands --help -h'\n    else\n        case $$cmd in\n")
+    for command in std.text.split(commands, " ") {
+        script.push("            $command) choices='${completion_flags(command)}' ;;\n")
+    }
+    script.push("        esac\n        case $$prev in\n            --template) choices='$templates' ;;\n            --output) choices='$outputs' ;;\n")
+    script.push("            ${values.replace(" ", "|")}) return 0 ;;\n")
+    script.push(r#"            --config) kind=file ;;
+            --log-dir|--history-dir) kind=directory ;;
+            *)
+                case $cmd:$index in
+                    reports:2) choices=upload ;;
+                    reports:3) kind=directory ;;
+                    timings:*) kind=file ;;
+"#)
+    script.push("                    completions:2) choices='$shells' ;;\n                esac ;;\n        esac\n    fi\n")
+    if shell == "bash" {
+        script.push(r#"    if [[ -n $kind && $cur != -* ]]; then
+        local path
+        compopt -o filenames 2>/dev/null || :
+        while IFS= read -r path; do
+            COMPREPLY+=("$prefix$path")
+        done < <(compgen -A "$kind" -- "$cur")
+    else
+        COMPREPLY=( $(compgen -P "$prefix" -W "$choices" -- "$cur") )
+    fi
+}
+complete -F _goodflows goodflows"#)
+    } else {
+        script.push(r#"    if [[ -n $kind && $PREFIX != -* ]]; then
+        if [[ $kind == directory ]]; then _files -/; else _files; fi
+    else
+        compadd -- ${=choices}
+    fi
+}
+compdef _goodflows goodflows"#)
+    }
+    script
+}

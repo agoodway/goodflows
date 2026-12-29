@@ -12,6 +12,7 @@ and Clang (tested with Clang 19 on Linux x86-64). From the repository root:
 (cd prototypes/blood && blood build --release -o goodflows)
 prototypes/blood/goodflows run ci --config prototypes/blood/demo.toml --output stream
 prototypes/blood/goodflows last --config prototypes/blood/demo.toml --json
+python3 prototypes/blood/check_init.py
 python3 prototypes/blood/check_inspection.py
 python3 prototypes/blood/check_runner.py
 python3 prototypes/blood/check_detach.py
@@ -25,6 +26,51 @@ The [repo layer](demo.repo.toml) adds `ci` to the [base file](demo.toml).
 Run `ci` twice. The second run skips `install`, checks the cached file and
 calls `default` again. Remove `prototypes/blood/demo-deps` between runs to
 see a restore from the local store instead of a hit in the working tree.
+
+## Start a project
+
+With the Blood binary on your `PATH`, run `goodflows init` in the project
+root. It writes `goodflows.toml` without running any project commands.
+If multiple markers exist, choose one with `--template`.
+
+| Marker | Template | Checks |
+| --- | --- | --- |
+| `Cargo.toml` | `rust` | Format, Clippy, tests and docs |
+| `mix.exs` | `elixir` | Format, compile and test with `MIX_ENV=test` |
+| `go.mod` | `go` | Format, vet and test |
+| `package.json` | `node` | Declared `format:check`, `lint`, `typecheck`, `check`, `test` and `build` scripts |
+| None | `generic` | A placeholder that fails until you replace it |
+
+Node uses the lockfile to select npm, pnpm, Yarn or Bun. Without a lockfile
+it uses npm. Conflicting managers or missing check scripts stop generation.
+
+To put jobs in a named workflow and keep the config in a subdirectory:
+
+```sh
+goodflows init --template rust --workflow ci --config checks/ci.toml
+goodflows run ci --config checks/ci.toml --dry-run
+```
+
+The generated `workdir` points back to the project root. Blood prompts
+before replacing an existing file. Without a terminal it exits 2 with
+`config_exists` unless it receives a complete `y` or `yes` answer or you
+pass `--force`. Use `--json` for a machine-readable result.
+
+## Enable Tab completion
+
+Run the line for your shell to enable completions in the current session:
+
+```sh
+source <(goodflows completions bash)  # Bash
+source <(goodflows completions zsh)   # Zsh
+goodflows completions fish | source   # Fish
+```
+
+The scripts assume the command comes first, as in `goodflows run --output`.
+They suggest commands, flags, fixed choices and paths without reading a
+config. They don't suggest job names, workflows or run IDs. To exercise Tab
+in all three shells, install them and util-linux `script`, then run
+`python3 prototypes/blood/check_completions.py` from the repository root.
 
 ## Inspect a workflow without running it
 
@@ -365,7 +411,8 @@ no Blood record. With neither record it reports `no_last_run` and exits 2.
 Use `demo.toml` rather than this repo's CI config. The reporting and remote
 cache checks use loopback servers and synthetic credentials. After building
 the Rust CLI, pass `target/debug/goodflows` to `check_runner.py` or
-`check_detach.py` to run the same cases against Rust, to
+`check_detach.py` to run the same cases against Rust, to `check_init.py`
+to compare the generated job plans, to
 `check_inspection.py` to compare `validate` and `list` JSON, or to
 `check_remote_cache.py` to exchange archives
 in both directions.
