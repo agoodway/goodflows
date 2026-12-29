@@ -106,6 +106,20 @@ $C session end 1                        # fails when the scenario took 30 minute
 
 The framing is the whole of what tells a skill who spoke, so never paraphrase a turn or carry one kind's text into another. The person's turns are the ones the recipe gives; when the skill asks the person something the recipe does not answer, record the question in the transcript and stop the scenario as `fail` with that question, rather than inventing an answer.
 
+### The Amp plugin in a session
+
+`session plugin <name> <action> ...` loads this checkout's `.amp/plugins/goodflows.ts` once in a simulated Amp host ([`scripts/plugin-host.mjs`](scripts/plugin-host.mjs)), with the session's CLI, URL, key and `HOME`, does one action, and exits. Every call loads the plugin with the same cache directory, `session/plugin/cache/`, so each call is also a reload that restores and rechecks the watches the earlier calls left. Amp's webhook URLs are kept per key in `session/plugin/urls.json` and never printed; the server cannot reach them, so deliveries are handed to the plugin by `deliver`.
+
+- `load`: load, restore and recover, and exit.
+- `watch <thread> <change id> <version>` and `watch-cr <thread> <number>`: the session calls `goodflows_watch_change` or `goodflows_watch_change_request` from thread `<thread>` and prints the tool's result. When the skill calls the tool, run this; a session with no such tool runs nothing. `--refuse-webhooks` makes Amp refuse the registration, so the tool fails as it does outside an orb.
+- `deliver <thread>`: hand the thread's change webhook each `change_state_changed`, `change_pushed` and `change_deleted` event of the run project's feed after the last one this thread was handed, as Amp would deliver it. `--twice` hands each one over twice at once.
+- `inject <thread> <body file>`: hand the thread's change webhook a raw body, such as a malformed one or a fabricated approval.
+- `--fail-appends <n>`: the first `n` appends to any thread fail.
+- `--fail-deletes <n>`: the plugin's first `n` `goodflows cr webhooks delete` calls in this load fail, through a `goodflows` wrapper put first on the plugin's `PATH`, so a release keeps the project webhook and logs the failure. The next call without it is the reload that deletes it.
+- `--during-recovery`: `deliver` and `inject` hand their bodies over as soon as the thread's change webhook is registered, while the load's recovery checks still run, instead of after them, so a delivery races recovery. The host reads the events or the body before the load, hands every body over at once, and returns the registration to the plugin's recovery only once the hand-over has started, so recovery cannot check that thread's watches first. Each hand-over that started before the load finished prints `delivery handed over while load recovery still runs`, and `plugin.log` records the hold and the hand-over. Without it they wait for recovery to finish.
+
+The messages the plugin appends go to `session/plugin/messages.jsonl`, one JSON object per line with `thread`, `at` and `content`, and its log to `session/plugin/plugin.log`. A plugin wake is a turn of kind `event`: pass its `content` to `session say <name> event` before the session acts on it. Check messages with `session expect run:<name>` on a `session run` that reads `messages.jsonl`, and the webhooks the server holds with `$C api`.
+
 ### What proves a scenario
 
 Proof is the server state and the git state the session leaves, read with `session state` and checked with `session expect`, never the skill's wording or your account of what you did. Each recipe in [features/skill-sessions.md](features/skill-sessions.md) names the state that proves pass or fail. Record a scenario with `$C record skill-<n> "<skill>" pass|fail session/checks.md session/state/<name>/summary.json session/transcript.md`.

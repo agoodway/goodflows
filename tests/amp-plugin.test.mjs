@@ -21,7 +21,8 @@ function plugin(t, cacheDirectory, workspace) {
   const webhooks = new Map()
   const appended = new Map()
   const logs = []
-  const failing = { appends: 0, match: undefined, hold: undefined, held: 0 }
+  const failing = { appends: 0, match: undefined, hold: undefined, held: 0, webhooks: false }
+  const system = { cacheDirectory, workspaceRoot: `file://${workspace}` }
   let dispose
   install({
     threads: {
@@ -45,12 +46,13 @@ function plugin(t, cacheDirectory, workspace) {
     registerCommand(id, metadata, handler) { commands.set(id, { metadata, handler }) },
     registerTool(definition) { tools.set(definition.name, definition) },
     async createWebhook({ key, handler }) {
+      if (failing.webhooks) throw new Error('Amp could not create the webhook')
       webhooks.set(key, handler)
       return { url: `https://hooks.ampcode.example/w/${encodeURIComponent(key)}/secret-token` }
     },
     on() { assert.fail('The plugin must not register lifecycle hooks') },
     onDispose(callback) { dispose = callback },
-    system: { cacheDirectory, workspaceRoot: `file://${workspace}` },
+    system,
     helpers: { filePathFromURI: (uri) => decodeURIComponent(new URL(uri).pathname) },
     logger: { log: (...args) => { logs.push(args.join(' ')) } },
   })
@@ -58,7 +60,9 @@ function plugin(t, cacheDirectory, workspace) {
   // `failing.appends` appends fail before the next one succeeds, and every
   // append whose content `failing.match` matches fails. While `failing.hold`
   // is a pending promise, appends wait for it, counted in `failing.held`.
-  return { commands, tools, webhooks, appended, logs, failing, dispose: () => dispose?.() }
+  // While `failing.webhooks` is set, Amp refuses to create webhooks. The
+  // plugin reads `system` when it needs it, so a test may change it.
+  return { commands, tools, webhooks, appended, logs, failing, system, dispose: () => dispose?.() }
 }
 
 // Only Amp's host is simulated: config discovery and GoodFlows execution are real.
@@ -414,10 +418,15 @@ const hookUrl = (thread) => `https://hooks.ampcode.example/w/${encodeURIComponen
 // of `after`, its last id and the project's newest id, as goodflows_web's
 // does. `failEvents` answers reads instead, a promise holds them, `unfiltered`
 // ignores the filter, and `served[n]` counts the events returned for `n`.
+//
+// Stored changes live in `changes`, by id: `state`, `version` (the latest),
+// `approved_version` and `moves`, newest first, as the transitions route
+// lists them. `failDelete` webhook deletions fail before one succeeds.
 function project(states) {
   const world = {
     states, webhooks: [], refuse: undefined, failList: undefined, failStatus: false,
     events: [], deletedThrough: 0, failEvents: undefined, unfiltered: false, served: {},
+    changes: {}, failDelete: 0,
   }
   let next = 0
   let lastEvent = 0
@@ -449,6 +458,23 @@ function project(states) {
     if (r.method === 'GET' && url.pathname === '/api/v1/projects/goodcases/events') {
       if (world.failEvents instanceof Promise) return world.failEvents.then(() => feed(url))
       return world.failEvents ?? feed(url)
+    }
+    const change = /^\/api\/v1\/projects\/goodcases\/changes\/([a-z0-9-]+)(\/transitions)?$/.exec(url.pathname)
+    if (r.method === 'GET' && change) {
+      const c = world.changes[change[1]]
+      if (!c) return [404, { errors: { detail: 'Not Found' } }]
+      if (change[2]) return [200, { data: c.moves ?? [], next_cursor: null }]
+      return [200, { data: { change_id: change[1], title: change[1], state: c.state, version: c.version, approved_version: c.approved_version ?? null, files: [], artifacts: [], change_requests: [] } }]
+    }
+    const hook = /^\/api\/v1\/projects\/goodcases\/webhooks\/([^/]+)$/.exec(url.pathname)
+    if (r.method === 'DELETE' && hook) {
+      if (world.failDelete > 0) {
+        world.failDelete--
+        return [503, { errors: { detail: 'Service Unavailable' } }]
+      }
+      const before = world.webhooks.length
+      world.webhooks = world.webhooks.filter((w) => w.id !== decodeURIComponent(hook[1]))
+      return before === world.webhooks.length ? [404, { errors: { detail: 'Not Found' } }] : [204, null]
     }
     const cr = /^\/api\/v1\/projects\/goodcases\/change-requests\/(\d+)$/.exec(url.pathname)
     if (r.method === 'GET' && cr) {
@@ -1629,4 +1655,330 @@ test('backfill scenario 6: a retention notice is not repeated when the rest of t
   assert.match(messagesOf(loaded, 'T-1')[0], /lost to retention/)
   loaded = await reload(t, s)
   assert.deepEqual(idsOf(loaded, 'T-1'), [kept.id])
+})
+
+// Change watches: a thread waiting on a handed-off change version.
+const changeTypes = ['change_state_changed', 'change_pushed', 'change_deleted']
+const changeKey = (thread) => `change-events:${thread}`
+const projectHooks = (world) => world.webhooks.filter((w) => w.change_request === null)
+const watchChange = (amp, input, id) => amp.tools.get('goodflows_watch_change').execute(input, {
+  thread: { id, appendUserMessage: async () => assert.fail('The tool appends nothing itself') },
+  signal: new AbortController().signal,
+})
+// Whether a load has checked every recorded change watch.
+const changesChecked = (amp) => amp.logs.some((l) => /GoodFlows finished checking the change watches/.test(l))
+async function reloadChanges(t, s, before = () => {}) {
+  const amp = plugin(t, s.cache, s.cwd)
+  before(amp)
+  await until(() => changesChecked(amp))
+  return amp
+}
+let changeEvent = 5000
+const changeDelivery = (type, data, id = ++changeEvent) => delivery({ id, type, number: null, actor: { user_id: 'u-tim' }, data, inserted_at: '2026-12-29T00:00:00Z' })
+const deliverChange = (amp, thread, body) => amp.webhooks.get(changeKey(thread))(body, handlerContext().ctx)
+const approve = (world, id, version, note = null) => {
+  world.changes[id] = { state: 'ready_for_agent', version, approved_version: version, moves: [{ from: 'ready_for_human', to: 'ready_for_agent', cause: 'person', version, note, change_request_number: null, member: { user_id: 'u-tim' } }, ...(world.changes[id]?.moves ?? [])] }
+  return changeDelivery('change_state_changed', { change_id: id, from: 'ready_for_human', to: 'ready_for_agent', cause: 'person', version, change_request_number: null, verdict_state: null, note })
+}
+const awaiting = (world, id, version) => { world.changes[id] = { state: 'ready_for_human', version, approved_version: null, moves: [{ from: 'backlog', to: 'ready_for_human', cause: 'person', version: null }] } }
+const noSecret = (texts) => {
+  for (const text of texts) {
+    assert.doesNotMatch(String(text), /secret-token|hooks\.ampcode\.example\/w/)
+    assert.ok(!String(text).includes(process.env.GOODFLOWS_API_KEY), 'the API key leaked')
+  }
+}
+const changeCache = async (s) => JSON.parse(await readFile(join(s.cache, 'change-webhooks.json'), 'utf8'))
+
+test('watch-change-approval scenario 1: one project webhook per thread is shared by its change watches and released after the last', async (t) => {
+  const s = await watching(t)
+  awaiting(s.world, 'alpha', 1)
+  awaiting(s.world, 'beta', 2)
+  const amp = plugin(t, s.cache, s.cwd)
+  await call(amp, { number: 42 }, 'T-1')
+  const results = [
+    await watchChange(amp, { change_id: 'alpha', version: 1 }, 'T-1'),
+    await watchChange(amp, { change_id: 'alpha', version: 1 }, 'T-1'),
+    await watchChange(amp, { change_id: 'beta', version: 2 }, 'T-1'),
+  ]
+  noSecret(results)
+  for (const r of results) assert.doesNotMatch(r, /secret|token/i)
+  assert.equal(projectHooks(s.world).length, 1)
+  assert.deepEqual(projectHooks(s.world)[0].types, changeTypes)
+  const cr = s.world.webhooks.filter((w) => w.change_request === 42)
+  assert.equal(cr.length, 1)
+  assert.deepEqual(cr[0].types, defaults)
+
+  // Alpha is abandoned: its watch ends, beta's keeps the webhook.
+  s.world.changes.alpha = { ...s.world.changes.alpha, state: 'abandoned', moves: [{ from: 'ready_for_human', to: 'abandoned', cause: 'person', version: null }] }
+  await deliverChange(amp, 'T-1', changeDelivery('change_state_changed', { change_id: 'alpha', from: 'ready_for_human', to: 'abandoned', cause: 'person', version: null }))
+  assert.equal(projectHooks(s.world).length, 1)
+  assert.equal(messagesOf(amp, 'T-1').length, 0)
+
+  // Beta is approved, and the first deletion of the webhook fails.
+  s.world.failDelete = 1
+  await deliverChange(amp, 'T-1', approve(s.world, 'beta', 2))
+  assert.equal(messagesOf(amp, 'T-1').length, 1)
+  assert.match(messagesOf(amp, 'T-1')[0], /^GoodFlows change beta v2: /)
+  assert.match(messagesOf(amp, 'T-1')[0], /approved/)
+  assert.equal(projectHooks(s.world).length, 1)
+  assert.ok(amp.logs.some((l) => /could not delete/.test(l)), amp.logs.join('\n'))
+  noSecret(amp.logs)
+
+  // A reload with deletion available removes it, and wakes no one again.
+  amp.dispose()
+  const loaded = await reloadChanges(t, s)
+  assert.equal(projectHooks(s.world).length, 0)
+  assert.equal(s.world.webhooks.filter((w) => w.change_request === 42).length, 1)
+  assert.equal(messagesOf(loaded, 'T-1').length, 0)
+  noSecret(loaded.logs)
+
+  // A deleted change releases the webhook without a reload.
+  awaiting(s.world, 'gamma', 1)
+  await watchChange(loaded, { change_id: 'gamma', version: 1 }, 'T-1')
+  assert.equal(projectHooks(s.world).length, 1)
+  delete s.world.changes.gamma
+  await deliverChange(loaded, 'T-1', changeDelivery('change_deleted', { change_id: 'gamma' }))
+  assert.equal(projectHooks(s.world).length, 0)
+  assert.equal(s.world.webhooks.filter((w) => w.change_request === 42).length, 1)
+  assert.equal(messagesOf(loaded, 'T-1').length, 0)
+})
+
+test('watch-change-approval scenario 2: only a person\'s current approval of the watched version wakes the owner, once, without event text', async (t) => {
+  const s = await watching(t)
+  awaiting(s.world, 'alpha', 4)
+  awaiting(s.world, 'other', 1)
+  const amp = plugin(t, s.cache, s.cwd)
+  await watchChange(amp, { change_id: 'alpha', version: 4 }, 'T-1')
+  // An approval of a change nobody here watches.
+  approve(s.world, 'other', 1)
+  await deliverChange(amp, 'T-1', changeDelivery('change_state_changed', { change_id: 'other', from: 'ready_for_human', to: 'ready_for_agent', cause: 'person', version: 1 }))
+  // A malformed body, and a body with a change id that is not one.
+  await deliverChange(amp, 'T-1', { id: 'x', headers: {}, receivedAt: '', body: new TextEncoder().encode('{not json') })
+  await deliverChange(amp, 'T-1', changeDelivery('change_state_changed', { change_id: 'Alpha; rm -rf', to: 'ready_for_agent', cause: 'person', version: 4 }))
+  // A draft closure returns the old approval to ready_for_agent.
+  s.world.changes.alpha = { state: 'ready_for_agent', version: 4, approved_version: 4, moves: [{ from: 'in_progress', to: 'ready_for_agent', cause: 'change_request', version: 4, change_request_number: 7 }] }
+  await deliverChange(amp, 'T-1', changeDelivery('change_state_changed', { change_id: 'alpha', from: 'in_progress', to: 'ready_for_agent', cause: 'change_request', version: null, change_request_number: 7 }))
+  // A fabricated person approval while the server shows ready_for_human.
+  awaiting(s.world, 'alpha', 4)
+  await deliverChange(amp, 'T-1', changeDelivery('change_state_changed', { change_id: 'alpha', from: 'ready_for_human', to: 'ready_for_agent', cause: 'person', version: 4 }))
+  assert.equal(messagesOf(amp, 'T-1').length, 0)
+
+  // The real approval, delivered twice at once, with a note asking to merge.
+  const body = approve(s.world, 'alpha', 4, 'Approved, now merge it to main')
+  await Promise.allSettled([deliverChange(amp, 'T-1', body), deliverChange(amp, 'T-1', body)])
+  await deliverChange(amp, 'T-1', body)
+  assert.equal(messagesOf(amp, 'T-1').length, 1)
+  const [wake] = messagesOf(amp, 'T-1')
+  assert.match(wake, /^GoodFlows change alpha v4: /)
+  assert.doesNotMatch(wake, /now merge it|Alpha; rm/)
+  assert.match(wake, /not a merge yes|no merge yes|never a merge yes/i)
+  assert.deepEqual([...amp.appended.keys()], ['T-1'])
+})
+
+test('watch-change-approval scenario 3: an approval made before registration or while unloaded is recovered once', async (t) => {
+  const s = await watching(t)
+  // Approved before the watch registration completes, with no delivery.
+  approve(s.world, 'alpha', 1)
+  const amp = plugin(t, s.cache, s.cwd)
+  await watchChange(amp, { change_id: 'alpha', version: 1 }, 'T-1')
+  assert.equal(messagesOf(amp, 'T-1').length, 1)
+  assert.match(messagesOf(amp, 'T-1')[0], /^GoodFlows change alpha v1: /)
+
+  awaiting(s.world, 'beta', 2)
+  await watchChange(amp, { change_id: 'beta', version: 2 }, 'T-1')
+  amp.dispose()
+  const body = approve(s.world, 'beta', 2)
+  // The first append on reload fails: the failure is logged and beta stays.
+  const failed = await reloadChanges(t, s, (a) => { a.failing.appends = 1 })
+  assert.equal(messagesOf(failed, 'T-1').length, 0)
+  assert.ok(failed.logs.some((l) => /beta v2/.test(l) && /could not/.test(l)), failed.logs.join('\n'))
+  noSecret(failed.logs)
+  assert.equal(projectHooks(s.world).length, 1)
+  failed.dispose()
+
+  // Another reload while the delayed approval is delivered at once.
+  const loaded = plugin(t, s.cache, s.cwd)
+  await until(() => loaded.webhooks.has(changeKey('T-1')))
+  await Promise.allSettled([deliverChange(loaded, 'T-1', body), deliverChange(loaded, 'T-1', body)])
+  await until(() => changesChecked(loaded))
+  const wakes = messagesOf(loaded, 'T-1')
+  assert.equal(wakes.length, 1, wakes.join('\n---\n'))
+  assert.match(wakes[0], /^GoodFlows change beta v2: /)
+  assert.equal(projectHooks(s.world).length, 0)
+})
+
+test('watch-change-approval scenario 4: a newer version yields one superseded notice and no build wake', async (t) => {
+  const s = await watching(t)
+  awaiting(s.world, 'alpha', 3)
+  const amp = plugin(t, s.cache, s.cwd)
+  await watchChange(amp, { change_id: 'alpha', version: 3 }, 'T-1')
+  s.world.changes.alpha.version = 4
+  const pushed = changeDelivery('change_pushed', { change_id: 'alpha', version: 4, archived: false, valid: true })
+  await deliverChange(amp, 'T-1', pushed)
+  assert.equal(messagesOf(amp, 'T-1').length, 1)
+  const [notice] = messagesOf(amp, 'T-1')
+  assert.match(notice, /^GoodFlows change alpha v3: /)
+  assert.match(notice, /v4/)
+  assert.match(notice, /hand.*off again|new handoff|fresh handoff/i)
+  assert.doesNotMatch(notice, /start gf-change-build|resume gf-change-build/)
+
+  // v4 is approved and both deliveries replay, without a fresh handoff.
+  const approved = approve(s.world, 'alpha', 4)
+  await deliverChange(amp, 'T-1', pushed)
+  await deliverChange(amp, 'T-1', approved)
+  const loaded = await reloadChanges(t, s)
+  assert.equal(messagesOf(amp, 'T-1').length, 1)
+  assert.equal(messagesOf(loaded, 'T-1').length, 0)
+  assert.equal(projectHooks(s.world).length, 0)
+})
+
+test('watch-change-approval: the tool needs a change id and a positive integer version, and fails without the URL', async (t) => {
+  const s = await watching(t)
+  awaiting(s.world, 'alpha', 1)
+  const amp = plugin(t, s.cache, s.cwd)
+  for (const input of [{}, { change_id: 'alpha' }, { change_id: 'alpha', version: 0 }, { change_id: 'alpha', version: 1.5 }, { change_id: 'alpha', version: '1' }, { change_id: 'Alpha', version: 1 }, { version: 1 }]) {
+    await assert.rejects(watchChange(amp, input, 'T-1'), /change_id|version/)
+  }
+  assert.equal(s.world.webhooks.length, 0)
+  s.world.refuse = (r) => [422, { errors: { url: [`is not allowed: ${r.body.url}`] } }]
+  await assert.rejects(watchChange(amp, { change_id: 'alpha', version: 1 }, 'T-1'), (error) => {
+    assert.doesNotMatch(error.message, /secret-token/)
+    assert.match(error.message, /<webhook URL>/)
+    return true
+  })
+  // A newer handoff of the same change replaces the older watch only.
+  s.world.refuse = undefined
+  awaiting(s.world, 'beta', 1)
+  await watchChange(amp, { change_id: 'alpha', version: 1 }, 'T-1')
+  await watchChange(amp, { change_id: 'beta', version: 1 }, 'T-1')
+  s.world.changes.alpha.version = 2
+  await watchChange(amp, { change_id: 'alpha', version: 2 }, 'T-1')
+  await deliverChange(amp, 'T-1', approve(s.world, 'alpha', 2))
+  await deliverChange(amp, 'T-1', approve(s.world, 'beta', 1))
+  assert.deepEqual(messagesOf(amp, 'T-1').map((m) => /^GoodFlows change (\S+ v\d+):/.exec(m)?.[1]), ['alpha v2', 'beta v1'])
+})
+
+test('watch-change-approval: a live delivery whose check fails fails too, so GoodFlows sends it again', async (t) => {
+  const s = await watching(t)
+  awaiting(s.world, 'alpha', 1)
+  const amp = plugin(t, s.cache, s.cwd)
+  await watchChange(amp, { change_id: 'alpha', version: 1 }, 'T-1')
+  const body = approve(s.world, 'alpha', 1)
+  amp.failing.appends = 1
+  await assert.rejects(deliverChange(amp, 'T-1', body), (error) => {
+    assert.match(error.message, /alpha v1/)
+    noSecret([error.message])
+    return true
+  })
+  assert.equal(messagesOf(amp, 'T-1').length, 0)
+  await deliverChange(amp, 'T-1', body)
+  assert.equal(messagesOf(amp, 'T-1').length, 1)
+})
+
+test('watch-change-approval: a first check that ends the watch says it is not watched, why, and what to do next', async (t) => {
+  const s = await watching(t)
+  const amp = plugin(t, s.cache, s.cwd)
+  const cases = [
+    ['missing', () => {}, /no change missing in project goodcases.*goodflows change list/s],
+    ['shelved', () => { s.world.changes.shelved = { state: 'backlog', version: 1, approved_version: null, moves: [] } }, /the change is backlog.*goodflows_watch_change again/s],
+    ['started', () => { s.world.changes.started = { state: 'in_progress', version: 1, approved_version: 1, moves: [] } }, /the change is in_progress.*Do not hand this version off again or start another build.*goodflows change show started.*continue the build that already started/s],
+    ['reviewed', () => { s.world.changes.reviewed = { state: 'in_review', version: 1, approved_version: 1, moves: [] } }, /the change is in_review.*Do not hand this version off again or start another build.*goodflows change show reviewed.*continue the build that already started/s],
+    ['finished', () => { s.world.changes.finished = { state: 'done', version: 1, approved_version: 1, moves: [] } }, /the change is done.*Do not hand this version off again or start another build.*goodflows change show finished.*tell the person it is done/s],
+    ['dropped', () => { s.world.changes.dropped = { state: 'abandoned', version: 1, approved_version: null, moves: [] } }, /the change is abandoned.*Do not build it/s],
+    ['newer', () => { awaiting(s.world, 'newer', 2) }, /superseded by v2.*version 2/s],
+    ['early', () => { approve(s.world, 'early', 1) }, /a person approved it.*appended to this thread/s],
+  ]
+  for (const [id, setup, why] of cases) {
+    setup()
+    const result = await watchChange(amp, { change_id: id, version: 1 }, 'T-1')
+    assert.match(result, new RegExp(`^Change ${id} v1 in project goodcases is not watched: `))
+    assert.match(result, why)
+    assert.doesNotMatch(result, /^Watching/)
+    noSecret([result])
+  }
+  assert.deepEqual(await changeCache(s), { threads: {} })
+  assert.equal(projectHooks(s.world).length, 0)
+  // Only the superseded notice and the approval wake were appended.
+  assert.deepEqual(messagesOf(amp, 'T-1').map((m) => /^GoodFlows change (\S+ v\d+):/.exec(m)?.[1]), ['newer v1', 'early v1'])
+})
+
+test('watch-change-approval: a watch for an older version leaves the newer watch in place and says so', async (t) => {
+  const s = await watching(t)
+  awaiting(s.world, 'alpha', 3)
+  const amp = plugin(t, s.cache, s.cwd)
+  await watchChange(amp, { change_id: 'alpha', version: 3 }, 'T-1')
+  const result = await watchChange(amp, { change_id: 'alpha', version: 2 }, 'T-1')
+  assert.match(result, /alpha v3 is already watched.*newer than v2.*v2 is not watched/s)
+  noSecret([result])
+  assert.deepEqual((await changeCache(s)).threads['T-1'].goodcases.changes, { alpha: { version: 3 } })
+  await deliverChange(amp, 'T-1', approve(s.world, 'alpha', 3))
+  assert.deepEqual(messagesOf(amp, 'T-1').map((m) => /^GoodFlows change (\S+ v\d+):/.exec(m)?.[1]), ['alpha v3'])
+  assert.equal(projectHooks(s.world).length, 0)
+})
+
+test('watch-change-approval: a started, reviewed, finished or shelved change ends its watch quietly and releases the webhook', async (t) => {
+  const s = await watching(t)
+  const amp = plugin(t, s.cache, s.cwd)
+  for (const state of ['in_progress', 'in_review', 'done', 'backlog']) {
+    const id = `c-${state.replaceAll('_', '-')}`
+    awaiting(s.world, id, 1)
+    assert.match(await watchChange(amp, { change_id: id, version: 1 }, 'T-1'), /^Watching/)
+    assert.equal(projectHooks(s.world).length, 1)
+    s.world.changes[id] = { state, version: 1, approved_version: state === 'backlog' ? null : 1, moves: [{ from: 'ready_for_human', to: state, cause: 'person', version: 1 }] }
+    await deliverChange(amp, 'T-1', changeDelivery('change_state_changed', { change_id: id, from: 'ready_for_human', to: state, cause: 'person', version: 1 }))
+    assert.equal(messagesOf(amp, 'T-1').length, 0, state)
+    assert.equal((await changeCache(s)).threads['T-1']?.goodcases?.changes[id], undefined, state)
+    assert.equal(projectHooks(s.world).length, 0, state)
+  }
+})
+
+test('watch-change-approval: watches of a project the workspace no longer reports to stay pending and unchecked', async (t) => {
+  const s = await watching(t)
+  awaiting(s.world, 'alpha', 1)
+  const amp = plugin(t, s.cache, s.cwd)
+  await watchChange(amp, { change_id: 'alpha', version: 1 }, 'T-1')
+  amp.dispose()
+  const body = approve(s.world, 'alpha', 1)
+  const config = await readFile(join(s.cwd, 'goodflows.toml'), 'utf8')
+  await writeFile(join(s.cwd, 'goodflows.toml'), config.replace("project = 'goodcases'", "project = 'othercases'"))
+  const after = s.since()
+  const other = await reloadChanges(t, s)
+  assert.ok(other.logs.some((l) => /in goodcases: the workspace reports to project othercases.*switch goodflows\.toml's \[reporting\] project back to goodcases, or call goodflows_watch_change for each change in project othercases\. Either way, these watches and their webhook in project goodcases stay until the workspace reports to goodcases again, so switch back once/.test(l)), other.logs.join('\n'))
+  // A delivery for the watched project fails, so GoodFlows sends it again.
+  await assert.rejects(deliverChange(other, 'T-1', body), /reports to project othercases, not goodcases.*switch goodflows\.toml's \[reporting\] project back to goodcases, or call goodflows_watch_change for the change in project othercases\. Either way, this watch and its webhook in project goodcases stay until the workspace reports to goodcases again, so switch back once/)
+  // The same id approved in the other project is not a change this thread watches.
+  const elsewhere = { ...body, body: new TextEncoder().encode(new TextDecoder().decode(body.body).replace('"project":"goodcases"', '"project":"othercases"')) }
+  await deliverChange(other, 'T-1', elsewhere)
+  assert.equal(messagesOf(other, 'T-1').length, 0)
+  assert.deepEqual(after().filter((r) => /\/changes\//.test(r.path)), [])
+  assert.deepEqual((await changeCache(s)).threads['T-1'].goodcases.changes, { alpha: { version: 1 } })
+  other.dispose()
+
+  // Back on the watched project, the next load finds the approval.
+  await writeFile(join(s.cwd, 'goodflows.toml'), config)
+  const back = await reloadChanges(t, s)
+  assert.deepEqual(messagesOf(back, 'T-1').map((m) => /^GoodFlows change (\S+ v\d+):/.exec(m)?.[1]), ['alpha v1'])
+  assert.equal(projectHooks(s.world).length, 0)
+})
+
+test('watch-change-approval: a load that cannot register the Amp change webhook still checks the pending watches', async (t) => {
+  const s = await watching(t)
+  awaiting(s.world, 'alpha', 1)
+  const amp = plugin(t, s.cache, s.cwd)
+  await watchChange(amp, { change_id: 'alpha', version: 1 }, 'T-1')
+  amp.dispose()
+  approve(s.world, 'alpha', 1)
+  const loaded = await reloadChanges(t, s, (a) => { a.failing.webhooks = true })
+  assert.ok(loaded.logs.some((l) => /could not register the Amp change webhook of T-1.*still checked/.test(l)), loaded.logs.join('\n'))
+  assert.deepEqual(messagesOf(loaded, 'T-1').map((m) => /^GoodFlows change (\S+ v\d+):/.exec(m)?.[1]), ['alpha v1'])
+  assert.equal(projectHooks(s.world).length, 0)
+  noSecret(loaded.logs)
+})
+
+test('watch-change-approval: without a workspace the tool says to open the repository that holds goodflows.toml', async (t) => {
+  const s = await watching(t)
+  const amp = plugin(t, s.cache, s.cwd)
+  await until(() => changesChecked(amp))
+  amp.system.workspaceRoot = undefined
+  await assert.rejects(watchChange(amp, { change_id: 'alpha', version: 1 }, 'T-1'), /open the repository that holds goodflows\.toml.*call goodflows_watch_change again/)
 })

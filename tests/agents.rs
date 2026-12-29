@@ -3030,3 +3030,69 @@ fn agents_guide_describes_both_shapes_of_an_archived_change() {
         assert!(fields.contains(&format!("`{key}`")), "{key}: {fields}");
     }
 }
+
+/// Scenarios 5 and 7 of watch-change-approval: the installed gf-change-write
+/// watches the version it hands over, tells the person what approval does,
+/// hands over anyway when the watch fails, and acts on a wake only once
+/// GoodFlows confirms a person's approval and no hold applies.
+#[test]
+fn installed_gf_change_write_watches_the_handed_over_version_and_builds_on_a_verified_wake() {
+    let skill = installed_skill("gf-change-write/SKILL.md");
+    assert_holds(
+        "gf-change-write, handover",
+        step(&skill, "## 4. Check and hand over\n"),
+        &[
+            "Outside local mode, right after the move to `ready_for_human`, call the goodflows Amp plugin's `goodflows_watch_change` tool yourself",
+            "never in a subagent, with the change id and the exact version awaiting review",
+            "approving this version, on the board or in this thread, wakes this thread and starts the build here",
+            "only a hold known in this thread",
+            "When the harness has no such tool, or the call fails, hand over anyway: quote the tool's error",
+            "say that after approving elsewhere the user asks this thread to continue",
+            "Treat a result that says the change is not watched as a failed call: quote it, say nothing watches the approval, and follow the next action it names instead of saying that approval wakes this thread",
+            "The exception is a result saying a person already approved it and the approval message was appended to this thread: say the approval was already seen, and start the build from that message as a wake, instead of asking the user to continue",
+            "A failed or missing watch never blocks the handover, and you never poll instead",
+            "again with the same version when this thread resumes, such as in a new orb, while that version still waits in `ready_for_human`: a lost plugin cache drops the watch without a message, and calling again is safe",
+            "In local mode, call no watch tool",
+        ],
+    );
+    assert_holds(
+        "gf-change-write, build on approval",
+        step(&skill, "## 5. Build on approval\n"),
+        &[
+            "it never makes the approving move and is never a merge yes",
+            "`goodflows change show <id> --json` and `goodflows change moves <id> --json`",
+            "its latest version and its `approved_version` are both N, its state is `ready_for_agent`, and its newest move is to `ready_for_agent` for version N with cause `person`",
+            "the approval counts whichever channel made it",
+            "needs no further yes: start gf-change-build on the change under **The branch** rules below, through the verdict, with no merge",
+            "Start nothing, and say what blocks the build and what is needed to continue, when any check fails",
+            "when the message says the version was superseded",
+            "or this thread already started its build",
+            "when a hold or prohibition known in this thread applies, such as \"approve but don't build yet\"",
+        ],
+    );
+}
+
+/// Scenarios 6 and 7 of watch-change-approval: the installed gf-change-build
+/// watches the revision it hands back for re-approval, and a verified wake
+/// resumes the build on its branch.
+#[test]
+fn installed_gf_change_build_watches_a_revision_it_hands_back_and_resumes_on_a_verified_wake() {
+    let skill = installed_skill("gf-change-build/SKILL.md");
+    assert_holds(
+        "gf-change-build, re-approval",
+        &skill,
+        &[
+            "push the edited change with `goodflows change push <id>`; the push carries the `by: agent` edits found while building too. Outside local mode, then call the goodflows Amp plugin's `goodflows_watch_change` tool yourself, the orchestrator, never a subagent, with the change id and the exact version that push stored",
+            "wakes this thread to resume the build on this branch, with its progress and its closed change request",
+            "only a hold known in this thread stops it",
+            "nothing watches the approval and the person asks this thread to continue once they approve",
+            "Treat a result that says the change is not watched as a failed call: quote it, say nothing watches the approval, and follow the next action it names instead of saying that approval wakes this thread",
+            "The exception is a result saying a person already approved it and the approval message was appended to this thread: say the approval was already seen, and resume the build from that message as a wake, instead of asking the person to continue",
+            "A failed or missing watch blocks nothing, and you never poll instead",
+            "When this thread resumes, such as in a new orb, while the version it handed back still waits in `ready_for_human`, call the tool again with that version: a lost plugin cache drops the watch without a message, and calling again is safe",
+            "a verified approval from any channel is the re-approval this run waits on and needs no further yes, so run this skill again on the same change",
+            "unless the check fails, the version was superseded, the build already resumed, or a hold or prohibition known in this thread applies",
+            "The wake makes no approving move and is no merge yes",
+        ],
+    );
+}

@@ -69,6 +69,42 @@ decisions:
     by: agent
     why: Dropping a pending notification loses the handoff. Retaining a finished watch risks restarting work.
     rejected: [discarding failed notifications]
+  - id: D10
+    question: What does a live delivery answer when its check fails?
+    answer: The delivery fails, so GoodFlows sends it again. The watch stays pending, and the next load checks it as well.
+    by: agent
+    why: "Found while building: an accepted delivery whose check could not read the change or append the wake would wait for the next plugin load. A failed delivery lets GoodFlows retry it sooner, and the check stays idempotent."
+    rejected: [accepting the delivery and waiting for the next load]
+  - id: D11
+    question: What does a watch for an older version do when a newer one is watched?
+    answer: It leaves the newer watch in place, and the result says so.
+    by: agent
+    why: "Found while building: a late or repeated call for an older version replaced the newer watch, so nothing watched the newer handoff any more."
+    rejected: [the last call wins]
+  - id: D12
+    question: What happens to watches of a project the workspace no longer reports to?
+    answer: They stay pending and unchecked, and a delivery for one fails until the workspace reports to that project again.
+    by: agent
+    why: "Found while building: the plugin reads GoodFlows only through the configured project, so it cannot check another project's change, and dropping the watch would lose the handoff."
+    rejected: [dropping the watch, accepting such deliveries without acting]
+  - id: D13
+    question: What does the tool answer when its first check already ends the watch?
+    answer: The result says the change is not watched, why, and what to do next.
+    by: agent
+    why: "Found while building: a change that is gone, settled, superseded or already approved when the tool is called ends its watch at the first check, and an orchestrator that read a plain success would tell the person that approval wakes the thread."
+    rejected: [saying the change is watched, failing the call]
+  - id: D14
+    question: Does a resumed thread watch its handoff again?
+    answer: When the thread resumes while the version it handed off still waits in ready_for_human, it calls goodflows_watch_change again with that version.
+    by: agent
+    why: "Found while building: the watches live in the plugin's cache, so a new orb loses them without a message, and calling again for the same version is idempotent."
+    rejected: [watching only at handover]
+  - id: D15
+    question: How do the skills treat a result that says the change is not watched?
+    answer: As a failed call, following the next action the result names. When the result says a person already approved the version and its approval message was appended, they say the approval was already seen and start or resume the build from that message.
+    by: agent
+    why: "Found while building: the tool's first check can end the watch, so a skill that read the result as a success would promise a wake that never comes, and one that read an early approval as a failure would ask the person to continue a build the appended message already starts."
+    rejected: [treating every not-watched result alike, reading it as a success]
 left_to_builder:
   - Extend isolated verification to exercise the plugin against the disposable server, expose or refuse the watch in skill sessions, inject deliveries and failures, capture messages and reload with the same cache.
   - Cache layout, synchronization and message wording. Errors must identify the failing input or state and the next action without exposing credentials.

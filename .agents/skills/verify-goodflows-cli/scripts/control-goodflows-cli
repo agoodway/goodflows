@@ -21,6 +21,7 @@
 #   control-goodflows-cli session state <name> <change id>     # server and git state of a change
 #   control-goodflows-cli session expect <state>|run:<run> <label> <jq filter>
 #   control-goodflows-cli session url run|old-server|dead | binary current|<rev> | begin|end <scenario>
+#   control-goodflows-cli session plugin <name> load|watch|watch-cr|deliver|inject ... [--fail-appends N] [--fail-deletes N] [--refuse-webhooks] [--twice] [--during-recovery]
 #   control-goodflows-cli record <feature-id> <entry-point> <pass|fail> <artifact>...
 #   control-goodflows-cli result <scenario-id> <passed|failed|not_run> [--step N] [--reason TEXT] [evidence...]
 #   control-goodflows-cli drift <text>
@@ -803,6 +804,29 @@ session_run() {
   return 0
 }
 
+# One load of this checkout's Amp plugin in a simulated Amp host (plugin-host.mjs),
+# against the run's server through the session's CLI, with one cache directory
+# per run, so each call is also a reload. Messages the plugin appends go to
+# session/plugin/messages.jsonl and its log to session/plugin/plugin.log.
+session_plugin() {
+  [[ $# -ge 2 ]] || die "usage: session plugin <name> load|watch|watch-cr|deliver|inject ..."
+  [[ $GF_SESSION_URL =~ $session_loopback ]] || die "the session URL is not loopback; never drive another server"
+  local name=$1 out="$run_dir/session/run/$1" code=0 dir="$run_dir/session/plugin"
+  shift
+  mkdir -p "$dir"
+  printf 'plugin %s\n' "$*" >"$out.cmd"
+  (cd "$GF_CHECKOUT" && env -i PATH="$GF_SCRATCH/session/bin:$(dirname "$(command -v node)"):/usr/local/bin:/usr/bin:/bin" HOME="$GF_HOME" \
+    LANG=C.UTF-8 NO_COLOR=1 TERM=dumb GOODFLOWS_URL="$GF_SESSION_URL" GOODFLOWS_API_KEY="$GOODFLOWS_API_KEY" \
+    node "$repo/.agents/skills/verify-goodflows-cli/scripts/plugin-host.mjs" "$dir" "$GF_CHECKOUT" "$repo/.amp/plugins/goodflows.ts" "$@") \
+    >"$out.stdout" 2>"$out.stderr" </dev/null || code=$?
+  echo "$code" >"$out.exit"
+  printf -- '- %s `%s` plugin `%s`: exit %s\n' "$(date -u +%H:%M:%SZ)" "$name" "$*" "$code" >>"$run_dir/session/transcript.md"
+  echo "exit $code  ($out.stdout)"
+  cat "$out.stdout"
+  [[ -s $out.stderr ]] && sed 's/^/stderr: /' "$out.stderr"
+  return 0
+}
+
 session_say() {
   [[ $# -eq 3 ]] || die "usage: session say <name> person|relayed|brief|event <text>"
   local name=$1 kind=$2 text=$3 framed
@@ -930,11 +954,11 @@ cmd_session() {
   shift || true
   case $sub in
     install) session_install ;;
-    binary | url | run | stub) session_env; "session_$sub" "$@" ;;
+    binary | url | run | stub | plugin) session_env; "session_$sub" "$@" ;;
     say | reply) mkdir -p "$run_dir/session"; "session_$sub" "$@" ;;
     state | expect) "session_$sub" "$@" ;;
     begin | end) mkdir -p "$run_dir/session"; session_clock "$sub" "$@" ;;
-    *) die "usage: session install|binary|url|run|say|reply|stub|state|expect|begin|end ..." ;;
+    *) die "usage: session install|binary|url|run|plugin|say|reply|stub|state|expect|begin|end ..." ;;
   esac
 }
 
@@ -943,5 +967,5 @@ shift || true
 case $command in
   launch | doctor | cli | git | api | key | session | record | result | drift | finish | cleanup) "cmd_$command" "$@" ;;
   old-server | old-cli) "cmd_${command//-/_}" "$@" ;;
-  *) sed -n '2,31p' "${BASH_SOURCE[0]}" | sed 's/^# \{0,1\}//'; exit 2 ;;
+  *) sed -n '2,32p' "${BASH_SOURCE[0]}" | sed 's/^# \{0,1\}//'; exit 2 ;;
 esac

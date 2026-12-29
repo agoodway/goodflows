@@ -1,8 +1,8 @@
 ## ADDED Requirements
 
 ### Requirement: The waiting orchestrator registers the handoff
-Refs: D1, D3, D7, G1, G2
-Outside local mode, `gf-change-write` at handover and `gf-change-build` when handing back a revision for approval SHALL call `goodflows_watch_change` themselves for the exact version awaiting review. They SHALL tell the person whether approval will start or resume work, that only holds known in this thread apply, and, if the tool is absent or fails, how to ask this thread to continue after approval. Failure SHALL neither block handoff nor start polling. Local mode SHALL register nothing.
+Refs: D1, D3, D7, D14, D15, G1, G2
+Outside local mode, `gf-change-write` at handover and `gf-change-build` when handing back a revision for approval SHALL call `goodflows_watch_change` themselves for the exact version awaiting review. When the thread resumes while the version it handed off still waits in `ready_for_human`, it SHALL call `goodflows_watch_change` again with that version. They SHALL tell the person whether approval will start or resume work, that only holds known in this thread apply, and, if the tool is absent or fails, how to ask this thread to continue after approval. A result that says the change is not watched SHALL be treated as a failed call, and the thread SHALL follow the next action it names. When that result says a person already approved the version and its approval message was appended, the thread SHALL instead say the approval was already seen and start or resume the build from that message. Failure SHALL neither block handoff nor start polling. Local mode SHALL register nothing.
 
 ### Requirement: The waiting thread acts only on verified approval
 Refs: D1, D2, D3, D4, D5, G1, G2
