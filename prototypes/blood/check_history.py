@@ -1,12 +1,15 @@
 """Exercise local retention, comparable runs and the regression exit code."""
 
 import json
+import os
 from pathlib import Path
 import subprocess
+import sys
 from tempfile import TemporaryDirectory
 
 
 binary = Path(__file__).with_name('goodflows').resolve()
+rust = Path(sys.argv[1]).resolve() if len(sys.argv) > 1 else None
 
 with TemporaryDirectory() as tmp:
     root = Path(tmp)
@@ -49,7 +52,12 @@ command='test ! -f fail'
         path = Path(summary['history_file'])
         assert path.parent == root / 'records/default' and not path.stat().st_mode & 0o077
         doc = json.loads(path.read_text())
+        stamp = doc['started_at'].replace('-', '').replace(':', '')
+        assert path.name == f"{stamp}-{summary['run_id']}.json"
+        assert doc['run_id'] == summary['run_id'] and doc['schema_version'] == 1
+        assert 'graph' not in doc and 'ci' not in doc
         first, other, join = doc['results']
+        assert not {'outputs', 'stdout_log', 'stderr_log', 'stdout_tail', 'stderr_tail'} & first.keys()
         assert first['commands'][0]['wall_ms'] >= 30
         assert other['queued_ms'] >= 30 and join['blocked_ms'] >= 30
         doc['duration_ms'] = 1000
@@ -74,10 +82,26 @@ command='test ! -f fail'
 
     sibling = path.with_name('blood-not-a-run.json')
     sibling.write_text('untouched')
-    run('run', '--history-runs=2')
-    assert run('history')['runs'] == 2
+    legacy = path.rename(path.with_name(f"blood-{doc['run_id']}.json"))
+    original = legacy.read_bytes()
+    assert run('history')['runs'] == 7
+    # Retention uses names, not mtimes. Legacy files are readable but outside both caps.
+    newest_name = max(path.parent.glob('????????T??????Z-*.json'))
+    os.utime(newest_name, (1, 1))
+    current = Path(run('run', '--history-runs=2')['history_file'])
+    assert set(path.parent.glob('????????T??????Z-*.json')) == {newest_name, current}
     newest = Path(run('run', '--history-bytes=1')['history_file'])
-    assert run('history')['runs'] == 1 and sibling.read_text() == 'untouched'
+    assert run('history')['runs'] == 2 and sibling.read_text() == 'untouched'
+    assert legacy.read_bytes() == original and run('history')['baseline_runs'] == 1
+    if rust:
+        subprocess.run([rust, 'run', '--history-runs=1', '--json'], cwd=root, check=True,
+                       capture_output=True, timeout=5)
+        assert not newest.exists() and run('history')['runs'] == 2
+        newest = Path(run('run', '--history-runs=1')['history_file'])
+        assert run('history')['runs'] == 2 and legacy.read_bytes() == original
+    mismatched = newest.rename(newest.with_name('20000101T000000Z-' + newest.name[17:]))
+    assert run('history', code=2)['type'] == 'error'
+    mismatched.rename(newest)
     newest.write_text('{')
     assert run('history', code=2)['type'] == 'error'
 

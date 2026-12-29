@@ -1,6 +1,6 @@
 namespace goodflows
 
-priv struct LogOptions { base: str = "", keep: u64 = 0 }
+priv struct LogOptions { base: str = "", display: str = "", flat: bool = false, keep: u64 = 0 }
 
 priv struct Live {
     workflow: str,

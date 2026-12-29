@@ -92,7 +92,7 @@ priv fn completion_flags(command: str) -> str {
     let plan = "$layers --jobs --env --require-passed --no-require-passed --require-complete --require-reporting --parallelism -p --fail-fast --no-fail-fast --log-runs --history --no-history --history-dir --history-runs --history-bytes"
     match command {
         "init" => "$common --interactive --template --workflow --force",
-        "migrate" => "--dry-run --json --help -h",
+        "migrate" => "$common --storage --log-dir --dry-run",
         "run" => "$plan --failed --detach --dry-run --output --log-dir --sprite --ticket --thread-url",
         "sprite" => "$common --run --output --yes",
         "validate" => plan.clone(),

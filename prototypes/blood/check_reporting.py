@@ -4,6 +4,7 @@ from http.server import BaseHTTPRequestHandler, HTTPServer
 import json
 from pathlib import Path
 import subprocess
+import sys
 from tempfile import TemporaryDirectory
 from threading import Thread
 import time
@@ -11,6 +12,8 @@ from uuid import uuid4
 
 
 binary = Path(__file__).with_name('goodflows').resolve()
+repo = Path(__file__).resolve().parents[2]
+rust = Path(sys.argv[1]).resolve() if len(sys.argv) > 1 else repo / 'target/debug/goodflows'
 requests = []
 token = 'demo-auth-value'
 secret = 'demo-private-value'
@@ -116,8 +119,8 @@ secrets=['UNUSED']
 command='exit 1'
 """)
 
-    def run(*args, code=0):
-        p = subprocess.run([binary, *args, '--json'], cwd=root, env=env, capture_output=True, text=True, timeout=8)
+    def run(*args, code=0, cli=binary):
+        p = subprocess.run([cli, *args, '--json'], cwd=root, env=env, capture_output=True, text=True, timeout=12)
         for value in [secret, token, 'private-slug']:
             assert value not in p.stdout + p.stderr
         assert p.returncode == code, (p.stdout, p.stderr)
@@ -154,7 +157,7 @@ command='exit 1'
     assert [r['status'] for r in summary['results']] == ['passed', 'passed', 'skipped']
     assert summary['results'][0]['outputs'] == {'key': '[redacted]'}
     for stream in ('stdout_log', 'stderr_log'):
-        assert Path(summary['results'][0][stream]).read_bytes() == b'[redacted]\n'
+        assert (root / summary['results'][0][stream]).read_bytes() == b'[redacted]\n'
     assert ''.join(e['data'] for e in events if e['type'] == 'job_output').count('[redacted]') == 2
     assert (root / 'reads').read_text().splitlines() == ['read --no-newline op://ci/demo/key']
     assert run('last') == [summary]
@@ -182,7 +185,7 @@ command='exit 1'
     assert 'outputs' not in json.loads(requests[1][2])['results'][0]
     server.offline = False
     retry = ('reports', 'upload', folder)
-    snapshot = folder / '0.json'
+    snapshot = folder / 'test/pending/000.json'
     snapshot.write_bytes(requests[0][2] + b' ')
     assert run(*retry, code=1)[0]['status'] == 'invalid' and len(requests) == 2
     snapshot.write_bytes(requests[0][2])
@@ -233,8 +236,8 @@ command='exit 1'
         events = run('run', '--jobs=plain') if status == 422 else run('run', '--jobs=plain', '--require-reporting', code=1)
         assert events[-1]['delivery'] == delivery and events[-1]['success']
         directory = Path(events[-2]['run_dir'])
-        assert directory.parent == root / '.goodflows/blood-reports'
-        assert (directory / '0.json').read_bytes() == requests[0][2]
+        assert directory.parent == root / '.goodflows/reports'
+        assert (directory / 'run-record.json').read_bytes() == requests[0][2]
         assert requests[0][1] == 'Bearer test key'
         assert requests == [requests[0]] * attempts
         if status == 409:
@@ -282,6 +285,90 @@ command='exit 1'
     stopped = run('cancel', uid)[0]
     assert stopped['state'] == 'finished' and stopped['passed'] == ['plain'], stopped
     assert run('wait', uid)[0]['delivery'] == 'pending' and len(requests) == 1
+
+    env.update(GOODFLOWS_URL=env['ENDPOINT'], GOODFLOWS_API_KEY=token)
+    for case in ['E22', 'E34']:
+        scenario = json.loads((repo / f'tests/fixtures/enforcement/cases/{case}.json').read_bytes())['cli']
+        config.write_text(scenario['config'])
+        requests.clear()
+        if case == 'E22':
+            server.responses = [(422, None)]
+        else:
+            env['GOODFLOWS_URL'] = scenario['env']['GOODFLOWS_URL']
+        summary = run(*scenario['argv'], code=scenario['expect']['exit'])[-1]
+        assert summary['delivery'] == scenario['expect']['delivery']
+        directory = root / '.goodflows/reports' / summary['run_id']
+        raw = (directory / 'run-record.json').read_bytes()
+        assert json.loads(raw)['outcome'] == 'passed' and json.loads(raw)['execution']['scope'] == 'full'
+        assert [r[2] for r in requests] == ([raw] if case == 'E22' else [])
+        env['GOODFLOWS_URL'] = env['ENDPOINT']
+        requests.clear()
+        run('reports', 'upload', directory, cli=rust)
+        run('reports', 'upload', directory)
+        assert [r[2] for r in requests] == [raw]
+
+    for producer, consumer in [(binary, rust), (rust, binary)]:
+        config.write_text('''[reporting]
+project = 'demo'
+history = true
+spool_dir = 'custom/reports'
+[[jobs]]
+name = 'Test.v1'
+reports = ['test-timings']
+command = 'cp timings "$GOODFLOWS_REPORT_DIR/report.jsonl"'
+''')
+        server.responses = [(401, None), (401, None)]
+        summary = run('run', cli=producer)[-1]
+        directory = root / 'custom/reports' / summary['run_id']
+        timing = directory / '%54est%2Ev1/pending/000.json'
+        record = directory / 'run-record.json'
+        assert (directory / '%54est%2Ev1/reports/report.jsonl').is_file()
+        requests.clear()
+        run('reports', 'upload', directory, cli=consumer)
+        assert [req[2] for req in requests] == [timing.read_bytes(), record.read_bytes()]
+        assert (directory / '%54est%2Ev1/acks/000.json').is_file() and (directory / 'run-record.ack.json').is_file()
+        run('reports', 'upload', directory, cli=producer)
+        assert len(requests) == 2
+        if producer == binary:
+            legacy = directory.parent / 'blood-reports' / directory.name
+            legacy.mkdir(parents=True)
+            old = json.loads((directory / 'blood-digests.json').read_bytes())
+            old['items'][0]['status'] = 'acknowledged'
+            (legacy / 'manifest.json').write_text(json.dumps(old))
+            (legacy / '0.json').write_bytes(timing.read_bytes())
+            (legacy / '1.json').write_bytes(record.read_bytes())
+            requests.clear()
+            expected = record.read_bytes()
+            directory.rename(root / 'before-migration')
+            preview = run('migrate', '--storage', '--dry-run')[0]
+            assert not directory.exists() and preview['files'][0]['target'] == str(directory)
+            assert run('migrate', '--storage')[0] == dict(preview, dry_run=False)
+            assert not requests and (legacy / '1.json').read_bytes() == expected
+            run('reports', 'upload', directory, cli=rust)
+            run('reports', 'upload', directory)
+            assert [req[2] for req in requests] == [expected]
+            requests.clear()
+            run('reports', 'upload', legacy)
+            run('reports', 'upload', legacy)
+            assert [req[2] for req in requests] == [record.read_bytes()]
+
+        config.write_text('''[reporting]
+project = 'demo'
+[[jobs]]
+name = 'test'
+partitions = 2
+reports = ['test-timings']
+command = 'sed "s/report-1/report-$GOODFLOWS_PARTITION/" timings > "$GOODFLOWS_REPORT_DIR/report.jsonl"'
+''')
+        server.responses = [(201, None), (401, None)]
+        summary = run('run', cli=producer)[-1]
+        directory = root / '.goodflows/reports' / summary['run_id']
+        assert json.loads((directory / 'manifest.json').read_bytes())['version'] == 2
+        assert (directory / 'test/p1/acks/000.json').exists()
+        requests.clear()
+        run('reports', 'upload', directory, cli=consumer)
+        run('reports', 'upload', directory, cli=producer)
+        assert [req[2] for req in requests] == [(directory / 'test/p2/pending/000.json').read_bytes()]
     server.shutdown()
 
 print('Blood secret and reporting checks passed')

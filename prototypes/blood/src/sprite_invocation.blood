@@ -107,7 +107,7 @@ priv fn agent_workflow(run: str) -> u8 needs { std.tasks.Tasks, std.sys.Stdio, s
     let selection = Selection { jobs, cli: flags.cli_required.clone(), retry: flags.retry, diagnostic: flags.diagnostic, complete: flags.require_complete }
     let history = HistoryOptions { enabled: (request.get("history") ?? .Null).as_bool(),
         runs: (request.get("history_runs") ?? .Null).as_u64() ?? 0, bytes: (request.get("history_bytes") ?? .Null).as_u64() ?? 0 }
-    let logs = LogOptions { base: if (request.get("logs") ?? .Null).as_bool() ?? false { "$run/results/logs" } else { "" }, keep: (request.get("log_runs") ?? .Null).as_u64() ?? 0 }
+    let logs = LogOptions { flat: root.get("jobs").is_some(), base: if (request.get("logs") ?? .Null).as_bool() ?? false { "$run/results/logs" } else { "" }, keep: (request.get("log_runs") ?? .Null).as_u64() ?? 0 }
     let layers = Layers { root, states: flags.config_layers.clone() }
     let limit = (request.get("parallelism") ?? .Null).as_u64() ?? 0
     let fast = (request.get("fail_fast") ?? .Null).as_bool()

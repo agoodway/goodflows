@@ -26,9 +26,11 @@ priv struct Invocation {
 priv fn last_record_path(saved: str, fallback: str) -> (str, bool) needs { std.sys.Fs } fails { std.sys.IoError } {
     try {
         let _ = std.sys.Fs.lstat(saved)?
-        (saved.clone(), false)
+        (saved.clone(), true)
     } catch {
-        std.sys.IoError { kind: .NotFound, .. } => (fallback.clone(), true),
+        std.sys.IoError { kind: .NotFound, .. } => {
+            if (try std.sys.Fs.lstat(fallback)).is_ok() { (fallback.clone(), false) } else { (saved.clone(), true) }
+        },
         _ => ?
     }
 }
@@ -190,7 +192,7 @@ priv fn run(args: Vec<str>, worker: str = "") -> u8 needs { std.tasks.Tasks, std
     usage.push("\n       goodflows run [WORKFLOW] --detach [run options]\n       goodflows status|wait|cancel RUN_ID [--config PATH] [--json] (wait accepts --timeout SECONDS)")
     usage.push("\n       goodflows validate [WORKFLOW] [--jobs A,B] [--env NAME] [--config PATH] [--json]\n       goodflows list [WORKFLOW | --workflows] [--jobs A,B] [--env NAME] [--config PATH] [--json]\n       goodflows run [WORKFLOW] --dry-run [run options]")
     let init_usage = "goodflows init [--interactive] [--template rust|elixir|node|go|generic] [--workflow NAME] [--config PATH] [--force] [--json]"
-    let migrate_usage = "goodflows migrate [--dry-run] [--json]"
+    let migrate_usage = "goodflows migrate [--storage [--config PATH] [--log-dir DIR]] [--dry-run] [--json]"
     let shell_usage = "goodflows completions bash|zsh|fish"
     usage.push("\n       $init_usage\n       $migrate_usage\n       $shell_usage")
     let schema_usage = "goodflows schema list [--json]\n       goodflows schema show FORMAT [--source intent|diff] [--json]"
@@ -211,6 +213,7 @@ priv fn run(args: Vec<str>, worker: str = "") -> u8 needs { std.tasks.Tasks, std
     let force = false
     let all = false
     let dry = false
+    let storage = false
     let detach = false
     let sprite = ""
     let parallelism: Option<u64> = .None
@@ -416,6 +419,7 @@ priv fn run(args: Vec<str>, worker: str = "") -> u8 needs { std.tasks.Tasks, std
             continue
         }
         if action.is_empty() && arg == "migrate" { action = "migrate"; continue }
+        if action == "migrate" && arg == "--storage" && !storage { storage = true; continue }
         if action.is_empty() && arg == "init" { action = "init"; continue }
         if action == "init" {
             if arg == "--interactive" && !interactive { interactive = true; continue }
@@ -561,7 +565,7 @@ priv fn run(args: Vec<str>, worker: str = "") -> u8 needs { std.tasks.Tasks, std
             if flag == "--log-dir" || flag == "--history-dir" {
                 if value.trim().is_empty() { return error(json, "usage", usage, "")? }
                 let path = std.path.normalize(std.path.join(std.sys.cwd()?, value))
-                if flag == "--log-dir" { logs.base = move path } else { history.dir = move path }
+                if flag == "--log-dir" { logs.base = move path; logs.display = std.path.normalize(value) } else { history.dir = move path }
             } else {
                 let n = std.num.parse_u64(value) ?? return error(json, "usage", "expected an integer for $flag", "")?
                 if flag == "--regression-percent" && percent.is_none() && n <= 1000000 { percent = .Some(n) }
@@ -602,18 +606,19 @@ priv fn run(args: Vec<str>, worker: str = "") -> u8 needs { std.tasks.Tasks, std
         cr_args.push("--ticket=${links.tickets[0]}")
         links.tickets = []
     }
-    let selecting = !selection.jobs.is_empty() || !selection.cli.is_empty() || selection.retry || selection.complete || selection.diagnostic || selection.reporting || !logs.base.is_empty() || logs.keep != 0
+    let run_logs = !storage && !logs.base.is_empty()
+    let selecting = !selection.jobs.is_empty() || !selection.cli.is_empty() || selection.retry || selection.complete || selection.diagnostic || selection.reporting || run_logs || logs.keep != 0
     if action.is_empty() && !detach && !dry && !selection.retry { action = "run" }
     let planning = action == "list" || action == "validate" || action == "run"
     let offline = action == "list" || action == "validate" || dry
     let plan_flags = selecting || limit != 0 || fail_fast.is_some() || history.enabled.is_some() || history.runs != 0 || history.bytes != 0 || !output.is_empty() || !links.tickets.is_empty() || !links.threads.is_empty()
-    let run_only = selection.retry || !logs.base.is_empty() || (dry && action != "migrate") || detach
+    let run_only = selection.retry || run_logs || (dry && action != "migrate") || detach
     let control = action == "status" || action == "wait" || action == "cancel"
     if !planning && (!links.tickets.is_empty() || !links.threads.is_empty()) {
         let flag = if links.tickets.is_empty() { "--thread-url" } else { "--ticket" }
         return error(json, "usage", "$flag cannot be used with $action", "")?
     }
-    if action != "run" && !logs.base.is_empty() { return error(json, "usage", "--log-dir cannot be used with $action", "")? }
+    if action != "run" && run_logs { return error(json, "usage", "--log-dir cannot be used with $action", "")? }
     if !sprite.is_empty() && (detach || selection.retry || dry) { return error(json, "usage", "--sprite conflicts with --detach, --failed and --dry-run", "")? }
     if action == "sprite" && mode != "layered" { return error(json, "usage", SPRITE_USAGE, "")? }
     if (action == "reports" && retry.is_empty()) || (control && (mode != "layered" || !log_id(workflow))) || (timeout.is_some() && action != "wait") ||
@@ -669,8 +674,8 @@ priv fn run(args: Vec<str>, worker: str = "") -> u8 needs { std.tasks.Tasks, std
             return 0
         }
     }
-    if action == "migrate" {
-        if !workflow.is_empty() || !config.is_empty() || mode != "layered" { return error(json, "usage", migrate_usage, "")? }
+    if action == "migrate" && (!workflow.is_empty() || (!storage && !config.is_empty()) || mode != "layered") { return error(json, "usage", migrate_usage, "")? }
+    if action == "migrate" && !storage {
         let result = try { migrate(dry, json)? } catch {
             Invalid { code, message, problems } => return error(json, code, message, "", problems)?,
         }
@@ -738,6 +743,13 @@ priv fn run(args: Vec<str>, worker: str = "") -> u8 needs { std.tasks.Tasks, std
     }
     let full = std.sys.Fs.resolve(config) ?? return error(json, "missing_config", "cannot read $config", "")?
     let dir = std.path.parent(full) ?? "."
+    if storage {
+        let text = try { migrate_storage(load_layers(full, mode)?.root, full, dir, logs.base, dry, json)? } catch {
+            Invalid { code, message, .. } => return error(json, code, message, "")?,
+        }
+        std.sys.Stdio.write_out("$text\n")?
+        return 0
+    }
     if action == "sprite" {
         try {
             let root = load_layers(full, mode, false, false, true)?.root
@@ -808,7 +820,7 @@ priv fn run(args: Vec<str>, worker: str = "") -> u8 needs { std.tasks.Tasks, std
         return 0
     }
     let name = std.path.file_name(full) ?? ""
-    let saved = std.path.join(dir, ".goodflows/blood-last/$name.json")
+    let saved = std.path.join(dir, ".goodflows/last/$name.json")
     let group = "$dir/.goodflows/blood-runs/${cache_hash(name)}"
     if control {
         try { return control_run(action, "$group/$workflow", workflow, timeout, json)? } catch {
@@ -849,7 +861,7 @@ priv fn run(args: Vec<str>, worker: str = "") -> u8 needs { std.tasks.Tasks, std
         if selection.retry && (!selection.jobs.is_empty() || selection.complete) {
             return error(json, "usage", "--failed conflicts with --jobs and --require-complete", "")?
         }
-        let (path, rust) = last_record_path(saved, std.path.join(dir, ".goodflows/last/$name.json"))?
+        let (path, rust) = last_record_path(saved, std.path.join(dir, ".goodflows/blood-last/$name.json"))?
         if rust {
             try {
                 let _ = std.sys.Fs.lstat(path)?
@@ -860,7 +872,7 @@ priv fn run(args: Vec<str>, worker: str = "") -> u8 needs { std.tasks.Tasks, std
         }
         let bytes = std.sys.Fs.read_regular_bounded_nofollow(path, 67108864) ?? return error(json, "invalid_record", "invalid last run: $path", "")?
         let record = std.json.decode_bytes<Record>(bytes) ?? return error(json, "invalid_record", "invalid last run: $path", "")?
-        if record.summaries.is_empty() { return error(json, "invalid_record", "invalid last run: $path", "")? }
+        if !valid_last_record(record, rust) { return error(json, "invalid_record", "invalid last run: $path", "")? }
         if action == "last" {
             return try { replay(move record, json, rust)? } catch {
                 std.Malformed { .. } => error(json, "invalid_record", "invalid last run: $path", "")?,
@@ -877,6 +889,7 @@ priv fn run(args: Vec<str>, worker: str = "") -> u8 needs { std.tasks.Tasks, std
         } catch {
             Invalid { code, message, problems, hint } => return error(json, code, message, hint, problems, workflow, profile)?,
         }
+        logs.flat = layers.root.get("jobs").is_some()
         let aggregate = all || (action == "validate" && workflow.is_empty() && layers.root.get("workflows").is_some())
         if aggregate && (!selection.jobs.is_empty() || !selection.cli.is_empty() || selection.complete || selection.diagnostic || selection.reporting) {
             return error(json, "usage", "job selection and requirements need a single workflow", "")?

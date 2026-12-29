@@ -1,5 +1,6 @@
 """Exercise retained local logs from real Blood runs, without a server."""
 
+import fcntl
 import json
 import os
 from pathlib import Path
@@ -46,7 +47,8 @@ command='printf "abc\377end"'
 
     first = run()
     suite = run('suite')
-    directory = Path(first['log_dir'])
+    directory = root / first['log_dir']
+    assert directory.parent == root / 'logs' and directory.name.endswith('-' + first['run_id'])
     config.write_text(r'''
 [settings]
 fail_fast=false
@@ -112,12 +114,12 @@ command='true'
     config.unlink()  # No dependency on current configuration, last run, or secret provider.
     op.unlink()
 
-    def logs(*args, run_id=directory.name, base='logs', code=0):
+    def logs(*args, run_id=first['run_id'], base='logs', code=0):
         return json.loads(cli('logs', run_id, '--log-dir', base, *args, code=code))
 
     report = logs()
     assert report['type'] == 'local_logs'
-    assert report['run_id'] == directory.name and report['workflow'] == 'default'
+    assert report['run_id'] == first['run_id'] and report['workflow'] == 'default'
     assert len(report['logs']) == 6
     assert report['logs'][0]['text'] == 'first\n[redacted]\npart 1\n'
     assert report['logs'][-1]['text'] == ''
@@ -126,15 +128,15 @@ command='true'
     assert [(r['partition'], r['text']) for r in rows] == [(1, 'part 1\n'), (2, 'part 2\n')]
     assert [r['text'] for r in logs('--job=test___unit', '--stream=stdout')['logs']] == ['other']
     assert logs('--job', 'test ? unit', code=2)['code'] == 'missing_logs'
-    text = cli('logs', directory.name, '--log-dir', 'logs', '--stream', 'stderr', json_mode=False)
+    text = cli('logs', first['run_id'], '--log-dir', 'logs', '--stream', 'stderr', json_mode=False)
     assert r'\x1b[31merr\r!' in text and 'part 1' not in text
-    suite_id = Path(suite['log_dir']).name
+    suite_id = suite['run_id']
     assert logs(run_id=suite_id, code=2)['code'] == 'missing_logs'
     assert logs('--workflow', 'suite', run_id=suite_id)['logs'][0]['text'] == 'abc�end'
     assert logs(run_id='../outside', code=2)['code'] == 'usage'
 
     # A sparse multi-gigabyte file must only need a small read at the end.
-    path = Path(first['results'][0]['stdout_log'])
+    path = root / first['results'][0]['stdout_log']
     with path.open('wb') as f:
         f.seek(1 << 32)
         f.write(b'\n' + b'x' * 17000 + b'\nend')
@@ -156,10 +158,9 @@ command='true'
     path.write_text('restored')
     (root / 'linked').symlink_to(root / 'logs', target_is_directory=True)
     logs(base='linked', code=2)
-    marker = directory / '.blood-complete'
-    marker.write_text(suite_id)
-    assert logs(code=2)['code'] == 'missing_logs'
-    marker.write_text(directory.name)
+    with (directory / '.goodflows.lock').open() as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        assert logs(code=2)['code'] == 'missing_logs'
     meta = next(directory.glob('*.job'))
     meta.write_text('../outside')
     assert logs(code=2)['code'] == 'missing_logs'

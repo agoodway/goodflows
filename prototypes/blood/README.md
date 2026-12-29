@@ -165,6 +165,20 @@ The filesystem must support hard links. After migration the visible config
 takes precedence. Check that Git ignores `goodflows.local.toml` before
 staging changes. The command doesn't change Git settings or move run records.
 
+## Copy earlier Blood runs into Rust storage
+
+Preview with `goodflows migrate --storage --dry-run --log-dir logs`. Remove
+`--dry-run` to copy the last run for the selected config, finalized report
+folders for its project and completed logs for workflows in that config.
+Omit `--log-dir` to skip logs. Use `--config PATH` to select another config
+and `--json` for a list of sources and destinations.
+
+The command leaves originals and existing destinations alone. It never runs
+jobs or uploads reports. If a write fails, earlier copies can remain. Rerun
+the command to copy missing entries. Use the new report directory for retries:
+the old copy won't see new acknowledgements. Old local history files remain
+readable in place. Detached workers keep their own state.
+
 ## Enable Tab completion
 
 Run the line for your shell to enable completions in the current session:
@@ -435,7 +449,7 @@ was cancelled or executed no jobs yields no regression. Missing history or
 unreadable records return 2. Check the run's own exit code separately.
 
 Set `history = true` in `[settings]` to record every run. `--no-history`
-disables recording for one run. Blood writes private `blood-<uuid>.json`
+disables recording for one run. Both CLIs write `YYYYMMDDTHHMMSSZ-<uuid>.json`
 files under `goodflows/history/<workflow>/` beside the config. They include
 command text, so keep secrets out of commands. They exclude logs, output
 objects and environment values. Add the directory to `.gitignore` if needed.
@@ -444,8 +458,10 @@ objects and environment values. Add the directory to `.gitignore` if needed.
 from the current directory and enables recording on `run`. `history_runs`
 and `history_bytes` default to 1,000 runs and 10 MiB per workflow across
 profiles. Override them with `--history-runs` and `--history-bytes`. Blood
-always keeps the newest record and leaves Rust files alone. A write failure
-prints a warning without changing the run outcome.
+keeps the current record and prunes older records from either CLI by filename.
+It reads `blood-<uuid>.json` files without pruning them. Blood includes runtime
+details in its graph fingerprint, so Rust and Blood runs can have separate
+regression baselines. A write failure warns without changing the run outcome.
 
 To link a run to its work, use `goodflows run ci --history --ticket GF-42
 --thread-url https://example.org/threads/42`. Both flags repeat. Blood takes
@@ -482,11 +498,12 @@ HTTP 429 and 5xx, and HTTP 408 for workflow runs only. It waits one second
 before the second attempt and two before the third, unless the server sends
 `Retry-After` in seconds. If the delay would use up the remaining budget,
 Blood leaves the report pending without waiting. Retry a pending upload with
-`goodflows reports upload .goodflows/blood-reports/<run-id>` using the same
+`goodflows reports upload .goodflows/reports/<run-id>` using the same
 config. Use `--budget 120` to allow two minutes for the timing reports and
 run record together. The default is 30 seconds, with a range of 1 to 3600.
-A custom `spool_dir` replaces `.goodflows` in that path. Only retry trusted
-directories. The manifest is specific to Blood.
+A custom `spool_dir` replaces `.goodflows/reports` in that path. Both CLIs
+read the manifest and delivery markers. Blood also saves `blood-digests.json`
+to check its frozen payloads. Only retry trusted directories.
 
 The run summary's `delivery` describes workflow history. `acknowledged` means
 the server confirmed the run ID. `pending` covers throttling, cancellation
@@ -798,23 +815,25 @@ output queue. Each invocation has its own `log_dir`. The JSON results list
 log roots start at the caller's current directory. Ignore them in Git.
 
 Read a completed run with `goodflows logs "$run_id" --log-dir logs --workflow ci
---job test --stream stderr --tail 50`. The run ID is the last component of
-`log_dir`. Omit `--workflow` for the default workflow. Without filters, Blood
+--job test --stream stderr --tail 50`. Use the summary's `run_id`, the UUID
+after the timestamp in `log_dir`. Omit `--workflow` for the default workflow. Without filters, Blood
 reads both streams for all jobs, up to 8 MiB total. `--tail` takes the last
 N lines per stream and partition. Older logs with shortened or sanitized
 filenames may require omitting `--job` because the exact name is unknown.
 
-Blood keeps ten completed runs per workflow by default. Set `log_runs` in
-settings or override it with `--log-runs`. Blood prunes only marked Blood
-runs. It leaves active runs alone, so overlapping runs can temporarily
-exceed the limit and a hard crash can leave a directory for manual cleanup.
+Both CLIs keep ten runs per workflow by default, including the current run.
+Set `log_runs` in settings or override it with `--log-runs`. Top-level
+`[[jobs]]` use the log root directly. Named and called workflows use an
+encoded subdirectory. At startup, Blood skips directories locked by either
+CLI, so overlapping runs can temporarily exceed the limit. It leaves older
+Blood directories with hashed workflow names alone.
 
 When saving local state, Blood creates `.goodflows/.gitignore` with `*` if
 it is missing. It leaves existing rules alone.
-Blood atomically replaces `.goodflows/blood-last/<config filename>.json`
+Blood atomically replaces `.goodflows/last/<config filename>.json`
 beside the config. `last` returns the saved summary and exit code, even
-after cancellation. Both `last` and `run --failed` read Rust's `.goodflows/last/`
-only when there is no Blood record. An invalid Blood record stops the command.
+after cancellation. Both `last` and `run --failed` read `.goodflows/blood-last/`
+only when the shared record is absent. An invalid shared record stops the command.
 With neither record the CLI reports `no_last_run` and exits 2.
 
 ## Run on a Sprite
@@ -902,7 +921,7 @@ leave the exit code alone.
 
 `sprite collect` never publishes. The original `results/reports/` in the
 bundle stays unchanged. For an attached run, retry the controller's local
-copy with `goodflows reports upload .goodflows/blood-reports/<run-id>`.
+copy with `goodflows reports upload .goodflows/reports/<run-id>`.
 Use the `run_dir` from `reporting_finished` for a custom spool directory.
 
 After a disconnect, collect the completed bundle and retry each invocation

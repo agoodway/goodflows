@@ -2,7 +2,7 @@ namespace goodflows
 
 priv struct Reporting {
     enabled: bool, project: str, project_key: str, url_key: str, token_key: str,
-    origin: str, token: str, history: bool, spool: str,
+    origin: str, token: str, history: bool, spool: str, legacy_spool: str = "",
     cache_key: str, cache_scope: str, shared: bool, dir: str,
     source: std.json.Value = .Null,
     links: std.json.Value = .Null, ci: std.json.Value = .Null, host: std.json.Value = .Null,
@@ -31,10 +31,15 @@ priv fn reporting(root: toml.Value, dir: str, offline: bool = false) -> Reportin
     }
     if enabled && (!project.is_empty() || project_key.is_empty()) && !valid_project(project) { fail Invalid { message: "invalid reporting project" } }
     let spool = ""
+    let legacy_spool = ""
     if enabled {
-        let base = table.get_str("spool_dir") ?? ".goodflows"
+        let base = table.get_str("spool_dir") ?? ".goodflows/reports"
         if base.trim().is_empty() || base.contains("\0") { fail Invalid { message: "invalid spool_dir" } }
-        if offline || !project.is_empty() { spool = std.path.normalize(std.path.join(dir, "$base/blood-reports")) }
+        if offline || !project.is_empty() {
+            spool = std.path.normalize(std.path.join(dir, base))
+            let old = table.get_str("spool_dir") ?? ".goodflows"
+            legacy_spool = std.path.normalize(std.path.join(dir, "$old/blood-reports"))
+        }
     }
     let origin = if enabled && !offline { std.sys.Env.var(url_key) ?? "" } else { "" }
     let token = if enabled && !offline { std.sys.Env.var(token_key) ?? "" } else { "" }
@@ -45,7 +50,7 @@ priv fn reporting(root: toml.Value, dir: str, offline: bool = false) -> Reportin
     if !valid_env_key(cache_key) || cache_key == url_key || cache_key == project_key { fail Invalid { message: "invalid cache token_env" } }
     let cache_scope = cache.get_str("scope") ?? ""
     if cache.get("scope").is_some() { check_expression(cache_scope, Map.new(), Map.new(), Map.new())? }
-    Reporting { enabled, project, project_key, url_key, token_key, origin, token, spool, history: table.get_bool("history") ?? false, cache_key, cache_scope, shared, dir: dir.clone() }
+    Reporting { enabled, project, project_key, url_key, token_key, origin, token, spool, legacy_spool, history: table.get_bool("history") ?? false, cache_key, cache_scope, shared, dir: dir.clone() }
 }
 
 @derive(std.Json)
@@ -61,10 +66,12 @@ priv fn freeze(path: str, body: str) needs { std.sys.Fs } fails { Invalid } {
     file.commit() ?? fail Invalid { message: "cannot commit snapshot" }
 }
 
-priv fn snapshot(dir: str, mut manifest: Manifest, history: bool, id: str, body: str) needs { std.sys.Fs } fails { Invalid } {
+priv fn snapshot(dir: str, mut manifest: Manifest, history: bool, id: str, body: str, sprite: bool, mut writer: SpoolWriter) needs { std.sys.Fs } fails { Invalid } {
     if body.len() > 33554432 || manifest.items.len() >= 1024 { fail Invalid { message: "report limit exceeded" } }
-    freeze("$dir/${manifest.items.len()}.json", body)?
-    manifest.items.push(Snapshot { history, id: id.clone(), digest: cache_hash(body) })
+    let item = Snapshot { history, id: id.clone(), digest: cache_hash(body) }
+    if sprite { freeze("$dir/${manifest.items.len()}.json", body)? }
+    else { spool_write(dir, mut writer, manifest, item, body)? }
+    manifest.items.push(move item)
 }
 
 priv fn check_timing(row: std.json.Value, event: str) fails { Invalid } {
@@ -148,50 +155,69 @@ priv fn timing(path: str, manifest: Manifest, job: Job, status: str, masks: Vec<
     (id, body)
 }
 
-priv fn collect_run(remote: Reporting, summary: Summary, plan: Plan, masks: Vec<str>, dir: str, id: str) -> Manifest needs { std.sys.Fs, std.sys.Stdio, std.os.Libc } fails { Invalid } {
+priv fn collect_run(remote: Reporting, summary: Summary, plan: Plan, masks: Vec<str>, dir: str, id: str, sprite: bool) -> Manifest needs { std.sys.Fs, std.sys.Stdio, std.os.Libc } fails { Invalid } {
     let manifest = Manifest { project: remote.project.clone(), run_id: id.clone(), workflow: summary.workflow.clone(), environment: summary.environment.clone(), items: [] }
+    let writer = SpoolWriter {}
     let results = summary.event.get("results") ?? .Null
     for i in 0..plan.jobs.len() {
-        let folder = "$dir/input/$i"
+        let folder = "$dir/${spool_base(plan.jobs[i].name, plan.jobs[i].partition)}/reports"
         if !plan.jobs[i].reports || !cache_dir(folder, false)? { continue }
         let files = std.sys.Fs.list(folder) ?? fail Invalid { message: "cannot list reports" }
         let status = field(results.at(i) ?? .Null, "status")
         for file in files {
             if !file.name.ends_with(".jsonl") { continue }
             let parsed = try timing("$folder/${file.name}", manifest, plan.jobs[i], status, masks, remote.source)
-            if move parsed is .Ok(pair) { snapshot(dir, mut manifest, false, pair.0, pair.1)? }
+            if move parsed is .Ok(pair) { snapshot(dir, mut manifest, false, pair.0, pair.1, sprite, mut writer)? }
             else { std.sys.Stdio.eprintln("Warning: skipped invalid or sensitive timing report") }
         }
     }
     if remote.history {
         let _ = cache_dir(dir, true)?
         let body = try history_body(summary, plan, masks, remote)
-        if body is .Ok(text) { snapshot(dir, mut manifest, true, id, text)? }
+        if body is .Ok(text) { snapshot(dir, mut manifest, true, id, text, sprite, mut writer)? }
         else { std.sys.Stdio.eprintln("Warning: cannot encode run history") }
     }
-    if !manifest.items.is_empty() { freeze("$dir/manifest.json", std.json.encode(manifest))? }
+    if !manifest.items.is_empty() {
+        if sprite { freeze("$dir/manifest.json", std.json.encode(manifest))? }
+        else { spool_finish(remote, dir, writer, manifest)? }
+    }
     manifest
 }
 
 priv struct ReportResult { status: str = "invalid", delivery: str = "error" }
 
 priv fn deliver(remote: Reporting, dir: str, mut manifest: Manifest, seconds: u64 = 30, worker: str = "") -> ReportResult needs { std.sys.Fs, std.sys.Clock, std.sys.Process } fails { Invalid } {
-    if remote.project.is_empty() || remote.project != manifest.project || manifest.items.is_empty() || manifest.run_id != (std.path.file_name(dir) ?? "") { fail Invalid { message: "report manifest mismatch" } }
+    let bad = Invalid { message: "report manifest mismatch" }
+    let inputs = Vec.new<SpriteInput>()
+    let source = std.json.Value.Null
+    let saved = spool_load(remote, dir, mut inputs, mut source)?
+    if !manifest.run_id.is_empty() && std.json.encode(manifest) != std.json.encode(saved) { fail bad }
+    manifest = move saved
+    if remote.project.is_empty() || remote.project != manifest.project || manifest.items.is_empty() || manifest.run_id != (std.path.file_name(dir) ?? "") { fail bad }
     let outcome = ReportResult { status: "acknowledged", delivery: "disabled" }
     let deadline = std.sys.Clock.now() + seconds * 1000000000
     for i in 0..manifest.items.len() {
+        if !inputs.is_empty() { manifest.items[i].status = spool_status(dir, inputs[i], manifest.items[i])? }
         let item = manifest.items[i].clone()
         if item.history { outcome.delivery = item.status.clone() }
         if item.status == "acknowledged" { continue }
         if item.status == "rejected" { outcome.status = "rejected"; continue }
         if std.sys.Clock.now() >= deadline { outcome.status = "pending"; continue }
-        let data = std.sys.Fs.read_regular_bounded_nofollow("$dir/$i.json", 33554432) ?? fail Invalid { message: "missing snapshot" }
-        let body = std.text.from_utf8_slice(data) ?? fail Invalid { message: "invalid snapshot" }
+        let path = if inputs.is_empty() { "$i.json" } else { inputs[i].path.clone() }
+        let body = spool_read("$dir/$path", if item.history { 4194304u64 } else { 33554432u64 })?
         let doc = std.json.Value.parse(body) ?? fail Invalid { message: "invalid snapshot" }
-        let run_key = if item.history { "run_id" } else { "workflow_run_id" }
-        let id = if item.history { manifest.run_id.clone() } else { field(doc.get("report") ?? .Null, "report_id") }
-        if cache_hash(body) != item.digest || field(doc, run_key) != manifest.run_id || field(doc, "workflow") != manifest.workflow || field(doc, "environment") != (manifest.environment ?? "") || id != item.id { fail Invalid { message: "invalid snapshot identity" } }
-        let sent = publish(remote.origin, remote.project, remote.token, item.history, id, body, deadline, worker)
+        if (!item.digest.is_empty() || inputs.is_empty()) && cache_hash(body) != item.digest { fail bad }
+        spool_check(doc, manifest, item)?
+        if !inputs.is_empty() && !item.history {
+            let input = inputs[i]
+            if field(doc, "job") != input.job || field(doc, "job_status") != input.status || !sprite_same(doc.get("source") ?? fail bad, source) { fail bad }
+            let report = doc.get_view("report") ?? fail bad
+            if input.partition is .Some(p) {
+                if field(report, "partition") != "${p.index}" || (report.get("partition_count") ?? fail bad).as_u64() != .Some(p.count) { fail bad }
+            } else if !(report.get("partition") ?? fail bad).is_null() || !(report.get("partition_count") ?? fail bad).is_null() { fail bad }
+        }
+        let marker = ""
+        let sent = publish(remote.origin, remote.project, remote.token, item.history, item.id, body, deadline, worker, mut marker)
         let status = match sent {
             .Acknowledged => "acknowledged",
             .Terminal => "rejected",
@@ -206,8 +232,12 @@ priv fn deliver(remote: Reporting, dir: str, mut manifest: Manifest, seconds: u6
         }
         if status != "acknowledged" { outcome.status = status.clone() }
         if status != "pending" {
-            manifest.items[i].status = status
-            if (try freeze("$dir/manifest.json", std.json.encode(manifest))).is_err() {
+            manifest.items[i].status = status.clone()
+            let written = if inputs.is_empty() { try freeze("$dir/manifest.json", std.json.encode(manifest)) } else {
+                let target = if status == "acknowledged" { inputs[i].ack.clone() } else { inputs[i].rejected.clone() }
+                try freeze("$dir/$target", marker)
+            }
+            if written.is_err() {
                 // A lost local marker does not undo the server's answer.
                 manifest.items[i].status = "pending"
                 outcome.status = "pending"
@@ -249,7 +279,7 @@ priv fn report_runs(project: Project, record: Record, masks: Vec<str>, json: boo
         let .Some(plan) = project.plans.get_view(summary.workflow) else { continue }
         let id = (summary.event.get("run_id") ?? .Null).as_str() ?? ""
         let dir = "${remote.spool}/$id"
-        let collected = try collect_run(remote, summary, plan, masks, dir, id)
+        let collected = try collect_run(remote, summary, plan, masks, dir, id, !project.sprite_id.is_empty())
         let .Ok(manifest) = move collected else {
             report_status(json, dir, "invalid")
             if remote.history && delivery != "rejected" { delivery = "error" }
@@ -269,11 +299,9 @@ priv fn report_runs(project: Project, record: Record, masks: Vec<str>, json: boo
 }
 
 priv fn retry_reports(remote: Reporting, dir: str, json: bool, recovered: Option<Manifest>, seconds: u64) -> u8 needs { std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Stdio } fails { std.sys.IoError } {
-    if remote.spool.is_empty() || (std.path.parent(dir) ?? "") != remote.spool || !(cache_dir(dir, false) ?? false) { return error(json, "upload_failed", "expected a Blood run directory for this project", "")? }
-    let manifest = recovered ?? {
-        let data = std.sys.Fs.read_regular_bounded_nofollow("$dir/manifest.json", 1048576) ?? return error(json, "upload_failed", "cannot read report manifest", "")?
-        std.json.decode_bytes<Manifest>(data) ?? return error(json, "upload_failed", "invalid report manifest", "")?
-    }
+    let parent = std.path.parent(dir) ?? ""
+    if remote.spool.is_empty() || (parent != remote.spool && parent != remote.legacy_spool) || !(cache_dir(dir, false) ?? false) { return error(json, "upload_failed", "expected a report run directory for this project", "")? }
+    let manifest = recovered ?? Manifest { project: "", run_id: "", workflow: "", environment: .None, items: [] }
     let result = deliver(remote, dir, mut manifest, seconds) ?? ReportResult {}
     report_status(json, dir, result.status, result.delivery)
     if result.status == "acknowledged" { 0 } else { 1 }

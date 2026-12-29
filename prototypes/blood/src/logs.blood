@@ -49,6 +49,33 @@ priv fn log_id(id: str) -> bool {
     uuid.text() == id
 }
 
+priv fn path_component(name: str) -> str {
+    let component = ""
+    let digits = "0123456789ABCDEF"
+    for i in 0..name.len() {
+        let b = name.byte(i)
+        if std.text.is_ascii_digit(b) || std.text.is_ascii_lower(b) || b == 45 || b == 95 { component.push(name[i..i+1]) }
+        else {
+            let hi = b.to_u64() / 16
+            let lo = b.to_u64() % 16
+            component.push("%${digits[hi..hi+1]}${digits[lo..lo+1]}")
+        }
+    }
+    component
+}
+
+priv fn run_stem(start: str, id: str) -> str {
+    if start.len() < 19 { return "" }
+    let stamp = start[0..19].clone().replace("-", "").replace(":", "")
+    "${stamp}Z-$id"
+}
+
+priv fn is_run_stem(name: str) -> bool {
+    if name.len() != 53 || name.byte(8) != 84 || name.byte(15) != 90 || name.byte(16) != 45 { return false }
+    for i in 0..15 { if i != 8 && !std.text.is_ascii_digit(name.byte(i)) { return false } }
+    log_id(name[17..53])
+}
+
 @derive(std.Json)
 priv struct LogStream { job: str, partition: Option<u64>, stream: str, text: str }
 @derive(std.Json)
@@ -97,11 +124,27 @@ priv fn read_logs(base: str, query: ReadQuery, json: bool) -> str needs { std.sy
     let job = query.filters.get("--job") ?? ""
     let stream = query.filters.get("--stream") ?? "both"
     let tail = std.num.parse_u64(query.filters.get("--tail") ?? "0") ?? 0
-    let dir = "$base/blood-${cache_hash(workflow)}/$id"
     let missing = Invalid { code: "missing_logs", message: "logs missing or pruned for run $id" }
-    if !cache_dir(dir, false)? { fail missing }
-    let marker = std.sys.Fs.read_regular_bounded_nofollow("$dir/.blood-complete", 36) ?? fail missing
-    if (std.text.from_utf8_slice(marker) ?? "") != id { fail missing }
+    let groups: Vec<str> = [std.path.join(base, path_component(workflow))]
+    if workflow == "default" { groups.push(base.clone()) }
+    let dir = ""
+    for group in groups {
+        if !cache_dir(group, false)? { continue }
+        for entry in std.sys.Fs.list(group) ?? fail missing {
+            if entry.kind is .Dir && is_run_stem(entry.name) && entry.name.ends_with(id) {
+                if !dir.is_empty() { fail missing }
+                dir = std.path.join(group, entry.name)
+            }
+        }
+    }
+    if dir.is_empty() {
+        dir = "$base/blood-${cache_hash(workflow)}/$id"
+        if !cache_dir(dir, false)? { fail missing }
+        let marker = std.sys.Fs.read_regular_bounded_nofollow("$dir/.blood-complete", 36) ?? fail missing
+        if (std.text.from_utf8_slice(marker) ?? "") != id { fail missing }
+    }
+    let guard: Option<std.os.Fd> = if dir.ends_with("/$id") { .None } else { .Some(local_lock("$dir/.goodflows.lock", .SharedNonBlocking) ?? fail missing) }
+    defer { if move guard is .Some(fd) { std.sys.Fs.close_quiet(move fd) } }
     let leaves = Vec.new<str>()
     for entry in std.sys.Fs.list(dir) ?? fail missing {
         if entry.name.ends_with(".stdout.log") || entry.name.ends_with(".stderr.log") {
@@ -158,44 +201,49 @@ priv fn read_logs(base: str, query: ReadQuery, json: bool) -> str needs { std.sy
     out
 }
 
-priv fn start_logs(base: str, workflow: str, id: str) -> str needs { std.sys.Fs } fails { Invalid } {
-    if !log_id(id) { fail Invalid { message: "expected a run UUID for logs" } }
-    let group = "$base/blood-${cache_hash(workflow)}"
-    let _ = cache_dir(group, true)?
-    let dir = "$group/$id"
-    std.sys.Fs.create_dir_mode(dir, 448) ?? fail Invalid { message: "cannot create log directory $dir" }
-    freeze("$dir/.blood-active", id)?
-    dir
+priv struct LogLock { scope: u64, fd: std.os.Fd }
+
+priv fn start_logs(group: str, stem: str) -> std.os.Fd needs { std.sys.Fs } fails { Invalid } {
+    let dir = std.path.join(group, stem)
+    let stage = std.path.join(group, ".$stem.tmp")
+    let bad = Invalid { message: "failed to create log directory $dir" }
+    if !is_run_stem(stem) { fail bad }
+    let _ = cache_dir(group, true) ?? fail bad
+    std.sys.Fs.create_dir_mode(stage, 448) ?? fail bad
+    errdefer { let _ = try std.sys.Fs.remove_tree(stage) }
+    let fd = std.sys.Fs.open_mode_os(std.path.OsPath.from_str("$stage/.goodflows.lock"), .CreateNew, 384) ?? fail bad
+    errdefer std.sys.Fs.close_quiet(move fd)
+    std.sys.Fs.lock(fd, .ExclusiveNonBlocking) ?? fail bad
+    if cache_stat(dir)?.is_some() { fail bad }
+    std.sys.Fs.rename(stage, dir) ?? fail bad
+    move fd
 }
 
-priv struct CompletedLog { path: str, started: i64 }
+priv fn prune_log(path: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let lock = "$path/.goodflows.lock"
+    let fd = try { std.sys.Fs.open(lock, .ReadNonBlockNoFollow)? } catch {
+        std.sys.IoError { kind: .NotFound, .. } => { std.sys.Fs.remove_tree(path)?; return },
+        _ => ?
+    }
+    defer std.sys.Fs.close_quiet(move fd)
+    let info = std.sys.Fs.stat_fd(fd)?
+    if !(info.kind is .File) { fail std.sys.IoError { kind: .Invalid, path: lock } }
+    std.sys.Fs.lock(fd, .ExclusiveNonBlocking)?
+    if std.sys.Fs.lstat(lock)?.file_id() == info.file_id() { std.sys.Fs.remove_tree(path)? }
+}
 
-priv fn finish_logs(dir: str, keep: u64) needs { std.sys.Fs } fails { Invalid } {
-    if keep == 0 { fail Invalid { message: "log retention must be positive" } }
-    let group = std.path.parent(dir) ?? fail Invalid { message: "missing log directory parent" }
-    if !cache_dir(dir, false)? { fail Invalid { message: "missing log directory $dir" } }
-    // Snapshot before publishing completion so two concurrent finishers cannot prune each other.
-    let items = std.sys.Fs.list(group) ?? fail Invalid { message: "cannot list logs in $group" }
-    let older: Vec<CompletedLog> = []
-    for item in items {
-        if !(item.kind is .Dir) || !log_id(item.name) { continue }
-        let path = "$group/${item.name}"
-        if path == dir || cache_stat("$path/.blood-active")?.is_some() { continue }
-        let marker = "$path/.blood-complete"
-        let data = std.sys.Fs.read_regular_bounded_nofollow(marker, 36) ?? continue
-        if (std.text.from_utf8_slice(data) ?? "") != item.name { continue }
-        if cache_stat(marker)? is .Some(info) { older.push(CompletedLog { path, started: info.modified.ns }) }
+priv fn prune_logs(group: str, stem: str, keep: u64) -> bool needs { std.sys.Fs } {
+    let older = Vec.new<str>()
+    for item in std.sys.Fs.list(group) ?? return false {
+        if item.kind is .Dir && item.name != stem && is_run_stem(item.name) { older.push(item.name.clone()) }
     }
-    // Rename preserves the start timestamp. Crashed runs stay unmarked and are never pruned.
-    std.sys.Fs.rename("$dir/.blood-active", "$dir/.blood-complete") ?? fail Invalid { message: "cannot mark logs complete in $dir" }
-    older.sort_by { a, b =>
-        if a.started == b.started { std.bytes.cmp(b.path, a.path) } else { b.started.cmp(a.started) }
-    }
-    for i in (keep - 1)..older.len() {
-        let path = older[i].path
-        try { std.sys.Fs.remove_tree(path)? } catch {
-            std.sys.IoError { kind: .NotFound, .. } => continue,
-            _ => fail Invalid { message: "cannot prune logs in $path" }
+    older.sort()
+    let ok = true
+    for i in 0..older.len() {
+        if older.len() - i < keep { break }
+        if (try prune_log(std.path.join(group, older[i]))) is .Err(err) {
+            if !(err.kind is .NotFound) && !(err.kind is .WouldBlock) { ok = false }
         }
     }
+    ok
 }

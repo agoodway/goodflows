@@ -288,7 +288,10 @@ command = 'cp timings "$GOODFLOWS_REPORT_DIR/report.jsonl"'
         recovered = Path(next(e['bundle'] for e in first if e['type'] == 'sprite_collected'))
         suite = next(e['run_id'] for e in first if e['type'] == 'summary' and e.get('parent_run_id'))
         spool = recovered / 'results/reports' / suite
-        shutil.rmtree(project / '.goodflows/blood-reports' / suite)
+        local_spool = project / '.goodflows/reports' / suite
+        assert (local_spool / 'run-record.ack.json').is_file()
+        assert json.loads((local_spool / 'manifest.json').read_bytes())['version'] == 3
+        shutil.rmtree(local_spool)
         original_report = (spool / '0.json').read_bytes()
         (spool / '0.json').write_bytes(original_report + b' ')
         run('reports', 'upload', spool, code=1, **creds)
@@ -306,7 +309,7 @@ command = 'cp timings "$GOODFLOWS_REPORT_DIR/report.jsonl"'
         child_id = next(e['run_id'] for e in second if e['type'] == 'summary' and e.get('parent_run_id'))
         assert [e['run_id'] for e in second if e['type'] == 'run_uploaded'] == [second[-1]['run_id']]
         assert second[-1]['success'] and second[-1]['outcome'] == 'passed'
-        retry = project / '.goodflows/blood-reports' / child_id
+        retry = project / '.goodflows/reports' / child_id
         count = len(requests)
         ProjectAPI.pending = ''
         assert run('reports', 'upload', retry, '--base-only', **creds)[-1]['status'] == 'acknowledged'
@@ -443,7 +446,7 @@ command = 'cp timings "$GOODFLOWS_REPORT_DIR/report.jsonl"'
             ('test-reports', 'suite'), ('workflow-runs', 'suite'), ('workflow-runs', 'build')], requests
         recovered = Path(next(e['bundle'] for e in fallback if e['type'] == 'sprite_collected'))
         rid = fallback[-1]['run_id']
-        shutil.rmtree(project / '.goodflows/blood-reports' / rid)
+        shutil.rmtree(project / '.goodflows/reports' / rid)
         assert run('reports', 'upload', recovered / 'results/reports' / rid, **creds)[-1]['status'] == 'acknowledged'
         assert requests[-1][3]['run_id'] == rid
         api.ready = False

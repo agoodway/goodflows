@@ -50,11 +50,8 @@ priv fn sprite_report_tree(id: str, workflow: str, plan: Project, result: Sprite
 
 priv fn sprite_timing_snapshot(doc: std.json.Value, item: Snapshot, event: std.json.Value, plan: Plan) fails { Invalid } {
     let bad = Invalid { message: "invalid Sprite timing snapshot" }
-    submission_fields(doc, ["format", "workflow_run_id", "workflow", "environment", "job", "job_status", "source", "report"])?
+    check_timing_snapshot(doc, item, field(event, "run_id"))?
     let report = doc.get_view("report") ?? fail bad
-    submission_fields(report, ["suite_id", "report_id", "partition", "partition_count", "truncated", "records"])?
-    let suite = field(report, "suite_id")
-    if field(doc, "format") != "test-timings/1" || field(doc, "workflow_run_id") != field(event, "run_id") || !timing_id(item.id) || field(report, "report_id") != item.id || !timing_id(suite) { fail bad }
     let rows = event.get_view("results") ?? fail bad
     let matched = for i in 0..plan.jobs.len() {
         let job = plan.jobs[i]
@@ -65,6 +62,15 @@ priv fn sprite_timing_snapshot(doc: std.json.Value, item: Snapshot, event: std.j
         break field(rows.at_view(i) ?? fail bad, "status") == field(doc, "job_status")
     } else { false }
     if !matched { fail bad }
+}
+
+priv fn check_timing_snapshot(doc: std.json.Value, item: Snapshot, run: str) fails { Invalid } {
+    let bad = Invalid { message: "invalid timing snapshot" }
+    submission_fields(doc, ["format", "workflow_run_id", "workflow", "environment", "job", "job_status", "source", "report"])?
+    let report = doc.get_view("report") ?? fail bad
+    submission_fields(report, ["suite_id", "report_id", "partition", "partition_count", "truncated", "records"])?
+    let suite = field(report, "suite_id")
+    if field(doc, "format") != "test-timings/1" || field(doc, "workflow_run_id") != run || !timing_id(item.id) || field(report, "report_id") != item.id || !timing_id(suite) { fail bad }
     let records = report.get_view("records") ?? fail bad
     if records.len() == 0 || records.len() > 100000 { fail bad }
     for i in 0..records.len() {
@@ -161,6 +167,7 @@ priv fn sprite_report_copy(path: str, plan: Project, event: std.json.Value, expe
     if !reuse { std.sys.Fs.create_dir_mode(dir, 448) ?? fail Invalid { message: "cannot create private Sprite retry directory" } }
     defer { if !reuse && !(std.sys.Fs.exists("$dir/manifest.json") ?? true) { let _ = try std.sys.Fs.remove_tree(dir) } }
     let history = false
+    let writer = SpoolWriter {}
     for i in 0..manifest.items.len() {
         let item = manifest.items[i].clone()
         if item.status != "pending" || history || (item.history && (!remote.history || item.id != id)) { fail bad }
@@ -184,17 +191,17 @@ priv fn sprite_report_copy(path: str, plan: Project, event: std.json.Value, expe
             }
             sprite_timing_snapshot(doc, item, event, selected)?
         }
-        if !reuse { freeze("$dir/$i.json", body)? }
+        if !reuse { spool_write(dir, mut writer, manifest, manifest.items[i], body)? }
     }
     if reuse {
-        let prior = std.sys.Fs.read_regular_bounded_nofollow("$dir/manifest.json", 1048576) ?? fail bad
+        let prior = std.sys.Fs.read_regular_bounded_nofollow("$dir/blood-digests.json", 1048576) ?? fail bad
         let saved = std.json.decode_bytes<Manifest>(prior) ?? fail bad
         if saved.items.len() != manifest.items.len() { fail bad }
         for i in 0..manifest.items.len() { manifest.items[i].status = saved.items[i].status.clone() }
         if std.json.encode(saved) != std.json.encode(manifest) { fail bad }
         return .Some(move manifest)
     }
-    freeze("$dir/manifest.json", std.json.encode(manifest))?
+    spool_finish(remote, dir, writer, manifest)?
     .Some(move manifest)
 }
 

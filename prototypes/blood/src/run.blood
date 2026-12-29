@@ -10,7 +10,7 @@ priv fn ignore_state(dir: str) needs { std.sys.Fs } fails { std.sys.IoError } {
     if written is .Err(err) { fail err }
 }
 
-priv fn save_record(path: str, record: Record) needs { std.sys.Fs } fails { std.sys.IoError } {
+priv fn save_record(path: str, text: str) needs { std.sys.Fs } fails { std.sys.IoError } {
     let dir = std.path.parent(path) ?? "."
     let parent = std.path.parent(dir) ?? "."
     for folder in [parent.clone(), dir.clone()] {
@@ -24,7 +24,7 @@ priv fn save_record(path: str, record: Record) needs { std.sys.Fs } fails { std.
     if (std.path.file_name(parent) ?? "") == ".goodflows" { ignore_state(parent)? }
     ignore_state(dir)?
     let file = std.sys.AtomicFile.create(path, 384)?
-    try { file.write_all("${std.json.encode(record)}\n")? } catch {
+    try { file.write_all("$text\n")? } catch {
         err => { file.abort(); fail err }
     }
     file.commit()?
@@ -45,11 +45,29 @@ priv fn select_scope(mut live: Live, scopes: Vec<Scope>, s: u64) {
     live.invocation = scopes[s].invocation.clone()
 }
 
-priv fn activate(mut scopes: Vec<Scope>, plan: Plan, workflow: str, caller: Option<(u64, u64)>, mut live: Live) needs { std.sys.Clock, std.sys.Random, std.sys.Fs } {
+priv fn activate(mut scopes: Vec<Scope>, plan: Plan, workflow: str, caller: Option<(u64, u64)>, mut live: Live, mut locks: Vec<LogLock>) needs { std.sys.Clock, std.sys.Random, std.sys.Fs, std.sys.Stdio } {
     let s = scopes.len()
     let id = if s == 0 && !live.run_id.is_empty() { live.run_id.clone() }
         else if (try std.Uuid.v4()) is .Ok(uuid) { uuid.text() } else { "${std.sys.Clock.now()}-$s" }
-    let log_dir = if live.logs.base.is_empty() { "" } else { start_logs(live.logs.base, workflow, id) ?? "" }
+    let started_at = std.time.format_rfc3339(std.sys.Clock.wall())
+    let log_dir = ""
+    let problem = ""
+    if !live.logs.base.is_empty() {
+        let flat = s == 0 && live.logs.flat && workflow == "default"
+        let component = if flat { "" } else { path_component(workflow) }
+        let group = std.path.join(live.logs.base, component)
+        let display = if live.logs.display.is_empty() { live.logs.base.clone() } else { live.logs.display.clone() }
+        let stem = run_stem(started_at, id)
+        match move (try start_logs(group, stem)) {
+            .Ok(fd) => {
+                locks.push(LogLock { scope: s, fd: move fd })
+                log_dir = std.path.join(std.path.join(display, component), stem)
+                let keep = if live.logs.keep == 0 { plan.log_runs } else { live.logs.keep }
+                if !prune_logs(group, stem, keep) { std.sys.Stdio.eprintln("Warning: failed to prune log runs in ${diagnostic_text(group)}") }
+            },
+            .Err(err) => { problem = err.message.clone() }
+        }
+    }
     let lineage = Vec.new<u64>()
     let parent: Option<Vec<str>> = .None
     let calls = caller.is_some()
@@ -66,14 +84,14 @@ priv fn activate(mut scopes: Vec<Scope>, plan: Plan, workflow: str, caller: Opti
         let command: Option<str> = if job.units.len() == 1 && job.target.is_none() { .Some(mask_text(job.units[0].command, live.masks)) } else { .None }
         let result = JobResult { name: job.name.clone(), workflow: job.target.clone(), command, partition: job.partition, steps: [], outputs: std.json.object().finish() }
         result.assignment = job.assignment.clone()
-        if !live.logs.base.is_empty() && log_dir.is_empty() {
+        if !problem.is_empty() {
             result.status = "failed"
-            result.error = .Some("cannot create run log directory")
+            result.error = .Some(problem.clone())
         }
         states.push(Instance { result, hits: Map.new(), steps: Map.new(), needs_outputs: Map.new(), stdout: Channel { bytes: std.bytes.Bytes.new() }, stderr: Channel { bytes: std.bytes.Bytes.new() } })
     }
     let invocation: Option<Invocation> = if calls { .Some(Invocation { id: id.clone(), parent }) } else { .None }
-    scopes.push(Scope { workflow: workflow.clone(), id, invocation, caller, lineage, states, log_dir, remaining: plan.jobs.len(), start: std.sys.Clock.now(), started_at: std.time.format_rfc3339(std.sys.Clock.wall()), limit: plan.limit, fail_fast: plan.fail_fast })
+    scopes.push(Scope { workflow: workflow.clone(), id, invocation, caller, lineage, states, log_dir, remaining: plan.jobs.len(), start: std.sys.Clock.now(), started_at, limit: plan.limit, fail_fast: plan.fail_fast })
     select_scope(mut live, scopes, s)
     if live.json {
         let begin = event_fields(live, "run_started")
@@ -84,6 +102,12 @@ priv fn activate(mut scopes: Vec<Scope>, plan: Plan, workflow: str, caller: Opti
         live.queue.push_str("${std.json.encode(begin)}\n")
     } else {
         live.queue.push_str(run_header(workflow, live.profile, live.invocation, plan.limit, plan.fail_fast, plan.jobs.len(), plan.dir))
+    }
+    if !problem.is_empty() && caller is .Some(pair) {
+        let (owner, index) = pair
+        scopes[s].remaining = 0
+        scopes[owner].states[index].result.status = "failed"
+        scopes[owner].states[index].result.error = .Some("workflow '$workflow': $problem")
     }
 }
 
@@ -190,9 +214,9 @@ priv fn execute(mut project: Project, workflow: str, path: str, json: bool, summ
         record.summaries[root].event.insert("exit_code", std.json.Value.from_u64(1))
     }
     record.summaries[root].event.insert("delivery", .Str(delivery))
-    if !worker.is_empty() { save_record("$worker/record.json", record)? }
+    if !worker.is_empty() { save_record("$worker/record.json", std.json.encode(record))? }
     if project.sprite_id.is_empty() {
-        let saved = try save_record(path, record)
+        let saved = try save_record(path, rust_record(record))
         if saved.is_err() { std.sys.Stdio.eprintln("Warning: could not save the last run at ${std.text.escape_term_hazards(path)}") }
     }
     if flushed is .Err(err) { fail err }

@@ -134,7 +134,7 @@ priv fn advance(index: u64, mut state: Instance, job: Job, plan: Plan, base: Map
                 env.insert(key.clone(), live.values.get(reference) ?? "")
             }
             if job.reports && !live.spool.is_empty() {
-                let folder = "${live.spool}/${live.run_id}/input/$index"
+                let folder = "${live.spool}/${live.run_id}/${spool_base(job.name, job.partition)}/reports"
                 if cache_dir(folder, true) ?? false {
                     env.insert("GOODFLOWS_REPORT_DIR", folder)
                     env.insert("GOODFLOWS_RUN_ID", live.run_id.clone())
@@ -169,7 +169,8 @@ priv fn schedule_jobs(project: Project, workflow: str, watcher: std.sys.SignalWa
     let transfers = Transfers {}
     let scopes = Vec.new<Scope>()
     let finished = Vec.new<(u64, std.json.Value)>()
-    if project.plans.get_view(workflow) is .Some(root) { activate(mut scopes, root, workflow, .None, mut live) }
+    let locks = Vec.new<LogLock>()
+    if project.plans.get_view(workflow) is .Some(root) { activate(mut scopes, root, workflow, .None, mut live, mut locks) }
     let signal: u8 = 0
     let pause: u64 = 0
     let check_cancel = 0u64
@@ -302,7 +303,7 @@ priv fn schedule_jobs(project: Project, workflow: str, watcher: std.sys.SignalWa
                         }
                         Live.event(mut live, "job_started", job, "")
                         if !job.caches.is_empty() { save_progress(mut live, scopes) }
-                        if job.target.is_none() && !scopes[s].log_dir.is_empty() {
+                        if slot && !scopes[s].log_dir.is_empty() {
                             let dir = scopes[s].log_dir.clone()
                             if (try job_logs(dir, number, mut scopes[s].states[i].result)) is .Err(err) {
                                 scopes[s].states[i].result.status = "failed"
@@ -332,7 +333,7 @@ priv fn schedule_jobs(project: Project, workflow: str, watcher: std.sys.SignalWa
                 if outcome == "calling" {
                     if job.target is .Some(target) {
                         if project.plans.get_view(target) is .Some(child) {
-                            activate(mut scopes, child, target.clone(), .Some((s, i)), mut live)
+                            activate(mut scopes, child, target.clone(), .Some((s, i)), mut live, mut locks)
                             select_scope(mut live, scopes, s)
                         }
                     }
@@ -347,6 +348,11 @@ priv fn schedule_jobs(project: Project, workflow: str, watcher: std.sys.SignalWa
                     scopes[s].states[i].result.blocked_ms = (until - begin) / 1000000
                     scopes[s].states[i].result.queued_ms = (now - until) / 1000000
                 }
+                // Rust keeps a call's shell-condition files but only links command jobs.
+                if job.target.is_some() {
+                    scopes[s].states[i].result.stdout_log = .None
+                    scopes[s].states[i].result.stderr_log = .None
+                }
                 Instance.finish(mut scopes[s].states[i], job, mut live)
                 for k in 0..scopes[s].states[i].entries.len() {
                     transfers.saves.push(CacheId { scope: s, job: i, index: k })
@@ -358,9 +364,11 @@ priv fn schedule_jobs(project: Project, workflow: str, watcher: std.sys.SignalWa
             let (requirements, met) = assess(plan, scopes[s].states, project.scope)
             if !met { mark_failed(mut scopes, s) }
             let code: u8 = if signal != 0 { signal } else if scopes[s].failed { 1 } else { 0 }
-            if !scopes[s].log_dir.is_empty() {
-                let keep = if live.logs.keep == 0 { plan.log_runs } else { live.logs.keep }
-                if (try finish_logs(scopes[s].log_dir, keep)).is_err() { std.sys.Stdio.eprintln("Warning: cannot prune run logs") }
+            for k in 0..locks.len() {
+                if locks[k].scope != s { continue }
+                let lock = locks.remove(k) ?? break
+                std.sys.Fs.close_quiet(move lock.fd)
+                break
             }
             scopes[s].ended = std.sys.Clock.now()
             scopes[s].exit = code
@@ -395,6 +403,7 @@ priv fn schedule_jobs(project: Project, workflow: str, watcher: std.sys.SignalWa
         if busy { requested = true }
         pause = if busy || signal != 0 { 0 } else { 5000000 }
     }
+    for lock in move locks { std.sys.Fs.close_quiet(move lock.fd) }
     scopes[0].ended = std.sys.Clock.now()
     if signal != 0 { scopes[0].exit = signal }
     let code = scopes[0].exit

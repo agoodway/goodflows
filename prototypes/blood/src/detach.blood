@@ -43,6 +43,8 @@ priv fn run_info(dir: str, id: str) -> RunInfo needs { std.sys.Fs } fails { Inva
     info
 }
 
+priv struct CompletedLog { path: str, started: i64 }
+
 priv fn prune_runs(group: str, current: str) needs { std.sys.Fs } fails { Invalid } {
     let items = std.sys.Fs.list(group) ?? fail Invalid { message: "cannot list detached runs" }
     let older: Vec<CompletedLog> = []

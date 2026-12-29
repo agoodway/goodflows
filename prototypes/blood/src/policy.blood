@@ -11,13 +11,12 @@ priv fn retry_selection(record: Record, rust: bool, mut selection: Selection, mu
     if (!workflow.is_empty() && workflow != root.workflow) || (profile.is_some() && profile != root.environment) { fail Invalid { code: "no_last_run", message: "workflow or environment differs from last run" } }
     workflow = root.workflow.clone()
     profile = root.environment.clone()
-    let execution = root.event.get("execution") ?? .Null
-    let flags = record.enforcement ?? .Null
-    let original = (flags.get("config_mode") ?? .Null).as_str() ?? (if rust { "layered" } else { (execution.get("config_mode") ?? .Null).as_str() ?? "layered" })
+    let flags = last_enforcement(record, rust)
+    let original = (flags.get("config_mode") ?? .Null).as_str() ?? "layered"
     if mode != "layered" && mode != original { fail Invalid { code: "usage", message: "--failed keeps the previous config mode" } }
     if original != "layered" && original != "base_only" && original != "reject_overrides" { fail Invalid { code: "invalid_record", message: "invalid config mode" } }
     mode = original
-    let diagnostic = (flags.get("diagnostic") ?? .Null).as_bool() ?? (!rust && field(execution, "scope") == "diagnostic")
+    let diagnostic = (flags.get("diagnostic") ?? .Null).as_bool() ?? false
     selection.diagnostic = selection.diagnostic || diagnostic
     let req = root.event.get("requirements") ?? .Null
     let sources = req.get("sources") ?? .Null
@@ -25,8 +24,7 @@ priv fn retry_selection(record: Record, rust: bool, mut selection: Selection, mu
         selection.reporting = selection.reporting || ((flags.get("require_reporting") ?? .Null).as_bool() ?? false)
         let prior = Vec.new<str>()
         for source in ["config", "cli"] {
-            let names = sources.get(source) ?? .Null
-            if source == "cli" { names = flags.get("cli_required") ?? (if rust { .Null } else { names.clone() }) }
+            let names = if source == "cli" { flags.get("cli_required") ?? .Null } else { sources.get("config") ?? .Null }
             for i in 0..names.len() {
                 let name = (names.at(i) ?? .Null).as_str() ?? fail Invalid { code: "invalid_record", message: "invalid requirement" }
                 if source == "config" { prior.push(move name) } else { selection.inherited.push(move name) }

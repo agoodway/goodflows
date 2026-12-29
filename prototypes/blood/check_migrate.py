@@ -85,4 +85,38 @@ with TemporaryDirectory() as tmp:
         assert original[p] == (p.read_bytes(), p.stat().st_mode) == (dest.read_bytes(), dest.stat().st_mode)
     assert len(list(root.iterdir())) == 6
 
+    # The earlier Blood layout used the BLAKE3 hash of "default".
+    run_id = 'e83c7d08-b27d-401b-b696-650b5347028a'
+    old = root / 'logs/blood-f78761cf8c3621e851097dff9a4b04633626e62e1f419444898fae02960d89ef' / run_id
+    old.mkdir(parents=True)
+    marker = old / '.blood-complete'
+    marker.write_text(run_id)
+    os.utime(marker, (0, 0))
+    data = b'\xff' + bytes(300000) + b'end'
+    (old / '001-check.stdout.log').write_bytes(data)
+    stderr = old / '001-check.stderr.log'
+    stderr.symlink_to(base)
+    saved = root / '.goodflows/blood-last/goodflows.toml.json'
+    saved.parent.mkdir(parents=True)
+    event = dict(type='summary', run_id=run_id, log_dir=str(old), success=True,
+                 results=[dict(name='check', started=True, status='passed')])
+    original = json.dumps(dict(exit_code=0, summaries=[dict(workflow='default', interrupted=False, event=event)]))
+    saved.write_text(original)
+    args = ['--storage', '--log-dir', 'logs', '--json']
+    run(*args, code=2)
+    stderr.unlink()
+    stderr.write_bytes(b'')
+    target = root / 'logs' / ('19700101T000000Z-' + run_id)
+    last = root / '.goodflows/last/goodflows.toml.json'
+    preview = run(*args, '--dry-run')
+    assert [f['target'] for f in preview['files']] == [str(target), str(last)]
+    assert not target.exists() and not last.parent.exists()
+    assert run(*args) == dict(preview, dry_run=False)
+    assert (target / '001-check.stdout.log').read_bytes() == data
+    assert (target / '.goodflows.lock').is_file()
+    assert json.loads(last.read_bytes())['summaries'][0]['event']['log_dir'] == str(target)
+    assert saved.read_text() == original and (old / '001-check.stdout.log').read_bytes() == data
+    last.write_text('newer')
+    assert run(*args)['files'] == [] and last.read_text() == 'newer'
+
 print('migration checks passed')

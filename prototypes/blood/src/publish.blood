@@ -30,12 +30,17 @@ priv fn publish_origin(origin: str) -> str {
 @derive(Copy)
 priv enum Publication { Acknowledged, Terminal, Refused, Error, Pending, Retry }
 
-priv fn publish_result(output: str, history: bool, id: str) -> Publication {
+priv fn publish_result(output: str, history: bool, id: str, mut marker: str) -> Publication {
     if output.len() < 3 { return .Error }
     let end = output.len() - 3
     let code = output[end..output.len()]
     if code == "429" || code.starts_with("5") || (history && code == "408") { return .Retry }
     if code == "400" || code == "409" || code == "415" || (!history && (code == "413" || code == "422")) {
+        let rejection = std.json.object()
+        rejection.push(if history { "run_id" } else { "report_id" }, .Str(id.clone()))
+        rejection.push("reason", .Str(match code { "409" => "conflict", "413" => "request_too_large", "422" => "rejected", _ => "http_error" }))
+        rejection.push("http_status", as_value(std.num.parse_u64(code) ?? return .Error))
+        marker = std.json.encode(rejection.finish())
         return .Terminal
     }
     if code != "200" && code != "201" { return .Refused }
@@ -51,10 +56,14 @@ priv fn publish_result(output: str, history: bool, id: str) -> Publication {
         let status = field(data, "status")
         if field(data, "report_id") != id || (status != "complete" && status != "incomplete") { return .Error }
     }
+    let saved = std.json.object()
+    for key in ["id", "duplicate", if history { "run_id" } else { "report_id" }] { saved.push(key, data.get(key) ?? return .Error) }
+    if !history { saved.push("status", data.get("status") ?? return .Error) }
+    marker = std.json.encode(saved.finish())
     .Acknowledged
 }
 
-priv fn publish(origin: str, project: str, token: str, history: bool, id: str, body: str, deadline: u64, worker: str) -> Publication needs { std.sys.Process, std.sys.Clock, std.sys.Fs } {
+priv fn publish(origin: str, project: str, token: str, history: bool, id: str, body: str, deadline: u64, worker: str, mut marker: str) -> Publication needs { std.sys.Process, std.sys.Clock, std.sys.Fs } {
     let base = publish_origin(origin)
     if base.is_empty() || !valid_project(project) || token.is_empty() { return .Pending }
     if id.is_empty() { return .Error }
@@ -100,7 +109,7 @@ priv fn publish(origin: str, project: str, token: str, history: bool, id: str, b
         let transport = !(out.status is .Code(0)) && !(out.status is .Code(22))
         if !transport {
             let reply = std.text.rsplit_once(out.stdout, "\n") ?? return .Error
-            let status = publish_result(reply.before, history, id)
+            let status = publish_result(reply.before, history, id, mut marker)
             if !(status is .Retry) { return status }
             wait = std.num.parse_u64(reply.after.trim()) ?? wait
         } else if !out.timed_out {

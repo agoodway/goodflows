@@ -1,0 +1,214 @@
+namespace goodflows
+
+priv fn spool_base(name: str, partition: Option<Partition>) -> str {
+    let base = path_component(name)
+    if partition is .Some(p) { return "$base/p${p.index}" }
+    base
+}
+
+priv fn spool_input(name: str, partition: Option<Partition>, status: str, n: u64) -> SpriteInput {
+    if name.is_empty() { return SpriteInput { path: "run-record.json", ack: "run-record.ack.json", rejected: "run-record.rejected.json" } }
+    let base = spool_base(name, partition)
+    let file = if n < 10 { "00$n" } else if n < 100 { "0$n" } else { "$n" }
+    SpriteInput { path: "$base/pending/$file.json", ack: "$base/acks/$file.json", rejected: "$base/acks/$file.rejected.json", job: name.clone(), partition, status: status.clone() }
+}
+
+@derive(std.Json)
+priv struct SpoolReport { report_id: str, index: u64 }
+priv struct SpoolJob { name: str, partition: Option<Partition>, status: str, reports: Vec<SpoolReport> = [] }
+priv struct SpoolWriter { jobs: Vec<SpoolJob> = [], source: std.json.Value = .Null, history: bool = false, dry: bool = false }
+
+priv fn spool_check(doc: std.json.Value, manifest: Manifest, item: Snapshot) fails { Invalid } {
+    let bad = Invalid { message: "invalid snapshot identity" }
+    if field(doc, "workflow") != manifest.workflow || std.json.encode(doc.get("environment") ?? .Null) != std.json.encode(manifest.environment) { fail bad }
+    if item.history {
+        submission_fields(doc, ["schema_version", "workflow", "environment", "source", "parent_run_id", "caller_job", "run_id", "started_at", "outcome", "duration_ms", "parallelism", "max_in_flight", "execution", "requirements", "host", "results", "graph_sha256", "graph", "requested_jobs", "links", "ci"])?
+        if item.id != manifest.run_id || field(doc, "run_id") != item.id || (doc.get("schema_version") ?? fail bad).as_u64() != .Some(1) || !remote_digest(field(doc, "graph_sha256")) { fail bad }
+        let .List(rows) = doc.get_view("results") ?? fail bad else { fail bad }
+        if rows.len() > 1024 || !(doc.get_view("host") ?? fail bad).is_object() || (doc.get("duration_ms") ?? fail bad).as_u64().is_none() { fail bad }
+        for i in 0..rows.len() {
+            let row = rows[i]
+            submission_fields(row, ["name", "workflow", "partition", "child_run_id", "status", "exit_code", "duration_ms", "started", "executed", "command", "error", "blocked_ms", "queued_ms", "commands", "caches"])?
+            if !valid_name(field(row, "name")) || field(row, "status").is_empty() { fail bad }
+        }
+        return
+    }
+    if !valid_name(field(doc, "job")) || field(doc, "job_status").is_empty() { fail bad }
+    check_timing_snapshot(doc, item, manifest.run_id)?
+}
+
+// Only local state is mutable. Neither a Sprite export nor a legacy source
+// directory is a destination for files in the new layout.
+priv fn spool_write(dir: str, mut writer: SpoolWriter, manifest: Manifest, item: Snapshot, body: str) needs { std.sys.Fs } fails { Invalid } {
+    let bad = Invalid { message: "invalid frozen report" }
+    if writer.history || cache_hash(body) != item.digest { fail bad }
+    let doc = std.json.Value.parse(body) ?? fail bad
+    spool_check(doc, manifest, item)?
+    let input = if item.history {
+        writer.history = true
+        if writer.source.is_null() { writer.source = doc.get("source") ?? .Null }
+        spool_input("", .None, "", 0)
+    } else {
+        let source = doc.get("source") ?? fail bad
+        if writer.source.is_null() { writer.source = source.clone() }
+        if !sprite_same(source, writer.source) { fail bad }
+        let name = field(doc, "job")
+        let status = field(doc, "job_status")
+        let report = doc.get_view("report") ?? fail bad
+        let partition: Option<Partition> = if (report.get("partition") ?? fail bad).is_null() { .None } else {
+            let index = std.num.parse_u64(field(report, "partition")) ?? fail bad
+            let count = (report.get("partition_count") ?? fail bad).as_u64() ?? fail bad
+            if index == 0 || index > count || count > 64 || field(report, "partition") != "$index" { fail bad }
+            .Some(Partition { index, count })
+        }
+        let base = spool_base(name, partition)
+        let len = writer.jobs.len()
+        if len == 0 || spool_base(writer.jobs[len-1].name, writer.jobs[len-1].partition) != base {
+            if !writer.dry { for sub in ["pending", "acks", "reports"] { let _ = cache_dir("$dir/$base/$sub", true)? } }
+            writer.jobs.push(SpoolJob { name: name.clone(), partition, status: status.clone() })
+        }
+        let j = writer.jobs.len()-1
+        if writer.jobs[j].status != status || std.json.encode(writer.jobs[j].partition) != std.json.encode(partition) { fail bad }
+        let index = writer.jobs[j].reports.len()
+        writer.jobs[j].reports.push(SpoolReport { report_id: item.id.clone(), index })
+        spool_input(name, partition, status, index)
+    }
+    if item.status != "pending" && item.status != "acknowledged" && item.status != "rejected" { fail bad }
+    if writer.dry { return }
+    if cache_stat("$dir/${input.path}")?.is_some() || cache_stat("$dir/${input.ack}")?.is_some() || cache_stat("$dir/${input.rejected}")?.is_some() { fail bad }
+    freeze("$dir/${input.path}", body)?
+    // Old Blood recorded only the disposition, not the server id or HTTP code.
+    if item.status != "pending" {
+        let marker = std.json.object()
+        marker.push(if item.history { "run_id" } else { "report_id" }, .Str(item.id.clone()))
+        if item.status == "acknowledged" {
+            marker.push("id", .Str(""))
+            marker.push("duplicate", .Bool(false))
+            if !item.history { marker.push("status", .Str("unknown")) }
+            freeze("$dir/${input.ack}", std.json.encode(marker.finish()))?
+        } else {
+            marker.push("reason", .Str("legacy_rejection"))
+            marker.push("http_status", as_value(0u64))
+            freeze("$dir/${input.rejected}", std.json.encode(marker.finish()))?
+        }
+    }
+}
+
+priv fn spool_finish(remote: Reporting, dir: str, writer: SpoolWriter, manifest: Manifest) needs { std.sys.Fs } fails { Invalid } {
+    let jobs = Vec.new<std.json.Value>()
+    let version = 1u64
+    for job in writer.jobs {
+        let row = std.json.object()
+        row.push("name", .Str(job.name.clone()))
+        row.push("dir", .Str(path_component(job.name)))
+        if job.partition.is_some() { row.push("partition", as_value(job.partition)); version = 2 }
+        row.push("status", .Str(job.status.clone()))
+        row.push("executed", .Bool(true))
+        let collection = std.json.object()
+        collection.push("outcome", .Str("collected"))
+        collection.push("rejected", std.json.object().finish())
+        collection.push("reports", as_value(job.reports))
+        row.push("collection", collection.finish())
+        jobs.push(row.finish())
+    }
+    let header = std.json.object()
+    header.push("version", as_value(if writer.history { 3u64 } else { version }))
+    header.push("state", .Str("finalized"))
+    header.push("workflow_run_id", .Str(manifest.run_id.clone()))
+    header.push("project", .Str(manifest.project.clone()))
+    header.push("workflow", .Str(manifest.workflow.clone()))
+    header.push("environment", as_value(manifest.environment))
+    header.push("url_env", .Str(remote.url_key.clone()))
+    header.push("token_env", .Str(remote.token_key.clone()))
+    let source = std.json.object()
+    for key in ["commit", "branch", "dirty"] { source.push(key, writer.source.get(key) ?? .Null) }
+    header.push("source", source.finish())
+    header.push("jobs", as_value(jobs))
+    if writer.history {
+        let record = std.json.object()
+        record.push("schema_version", as_value(1u64))
+        header.push("run_record", record.finish())
+    }
+    let doc = header.finish()
+    let inputs = Vec.new<SpriteInput>()
+    let _ = spool_manifest(doc, remote, mut inputs)?
+    if writer.dry { return }
+    // Rust denies extra manifest fields. Keep Blood's integrity check separate.
+    freeze("$dir/blood-digests.json", std.json.encode(manifest))?
+    freeze("$dir/manifest.json", std.json.encode(doc))?
+}
+
+priv fn spool_read(path: str, limit: u64) -> str needs { std.sys.Fs } fails { Invalid } {
+    let bad = Invalid { message: "cannot read frozen report" }
+    if !cache_dir(std.path.parent(path) ?? fail bad, false)? { fail bad }
+    let bytes = std.sys.Fs.read_regular_bounded_nofollow(path, limit) ?? fail bad
+    std.text.from_utf8_slice(bytes) ?? fail bad
+}
+
+priv fn spool_load(remote: Reporting, dir: str, mut inputs: Vec<SpriteInput>, mut source: std.json.Value) -> Manifest needs { std.sys.Fs } fails { Invalid } {
+    let bad = Invalid { message: "invalid report manifest" }
+    let raw = spool_read("$dir/manifest.json", 16777216)?
+    if (std.path.parent(dir) ?? "") == remote.legacy_spool {
+        return std.json.decode<Manifest>(raw) ?? fail bad
+    }
+    let doc = std.json.Value.parse(raw) ?? fail bad
+    let manifest = spool_manifest(doc, remote, mut inputs)?
+    source = doc.get("source") ?? fail bad
+    let file = "$dir/blood-digests.json"
+    if cache_stat(file)?.is_some() {
+        let digests = std.json.decode<Manifest>(spool_read(file, 1048576)?) ?? fail bad
+        if digests.items.len() != manifest.items.len() { fail bad }
+        for i in 0..manifest.items.len() {
+            if !remote_digest(digests.items[i].digest) { fail bad }
+            manifest.items[i].digest = digests.items[i].digest.clone()
+            manifest.items[i].status = digests.items[i].status.clone()
+        }
+        if std.json.encode(manifest) != std.json.encode(digests) { fail bad }
+    }
+    manifest
+}
+
+priv fn spool_status(dir: str, input: SpriteInput, item: Snapshot) -> str needs { std.sys.Fs } fails { Invalid } {
+    let bad = Invalid { message: "invalid report marker" }
+    if !cache_dir(std.path.parent("$dir/${input.ack}") ?? fail bad, false)? { fail bad }
+    let key = if item.history { "run_id" } else { "report_id" }
+    for name in [input.ack.clone(), input.rejected.clone()] {
+        let path = "$dir/$name"
+        if cache_stat(path)?.is_none() { continue }
+        let doc = std.json.Value.parse(spool_read(path, 65536)?) ?? fail bad
+        if field(doc, key) != item.id { fail bad }
+        if name == input.ack {
+            let keys: Vec<str> = [key.clone(), "id", "duplicate"]
+            if !item.history { keys.push("status"); let _ = (doc.get("status") ?? fail bad).as_str() ?? fail bad }
+            submission_fields(doc, keys)?
+            let _ = (doc.get("id") ?? fail bad).as_str() ?? fail bad
+            let _ = (doc.get("duplicate") ?? fail bad).as_bool() ?? fail bad
+            return "acknowledged"
+        }
+        submission_fields(doc, [key.clone(), "reason", "http_status"])?
+        if field(doc, "reason").is_empty() || ((doc.get("http_status") ?? fail bad).as_u64() ?? fail bad) > 65535 { fail bad }
+        return "rejected"
+    }
+    "pending"
+}
+
+priv fn migrate_report_folder(remote: Reporting, dir: str, dry: bool) -> str needs { std.sys.Fs } fails { Invalid } {
+    let bad = Invalid { message: "expected a legacy Blood report directory for this project" }
+    if remote.project.is_empty() || remote.spool.is_empty() || (std.path.parent(dir) ?? "") != remote.legacy_spool { fail bad }
+    let manifest = std.json.decode<Manifest>(spool_read("$dir/manifest.json", 1048576)?) ?? fail bad
+    if !log_id(manifest.run_id) || manifest.run_id != (std.path.file_name(dir) ?? "") || manifest.project != remote.project || manifest.items.is_empty() || manifest.items.len() > 1024 { fail bad }
+    let dest = "${remote.spool}/${manifest.run_id}"
+    if cache_dir(remote.spool, !dry)? && cache_stat(dest)?.is_some() { fail Invalid { message: "report destination already exists" } }
+    if !dry { std.sys.Fs.create_dir_mode(dest, 448) ?? fail Invalid { message: "cannot create report destination" } }
+    let complete = dry
+    defer { if !complete { let _ = try std.sys.Fs.remove_tree(dest) } }
+    let writer = SpoolWriter { dry }
+    for i in 0..manifest.items.len() {
+        let item = manifest.items[i]
+        let body = spool_read("$dir/$i.json", if item.history { 4194304u64 } else { 33554432u64 })?
+        spool_write(dest, mut writer, manifest, item, body)?
+    }
+    spool_finish(remote, dest, writer, manifest)?
+    complete = true
+    dest.clone()
+}

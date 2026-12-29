@@ -22,38 +22,33 @@ priv fn history_options(root: toml.Value, dir: str, workflow: str, profile: Opti
     }
     if runs < 1 || bytes < 1 || base.trim().is_empty() || base.contains("\0") { fail Invalid { message: "invalid history directory or retention limit" } }
     let target = if cli.dir.is_empty() { std.path.normalize(std.path.join(dir, base)) } else { cli.dir.clone() }
-    // Match the Rust workflow component without letting names become paths.
-    let component = ""
-    for i in 0..workflow.len() {
-        let b = workflow.byte(i)
-        if std.text.is_ascii_digit(b) || std.text.is_ascii_lower(b) || b == 45 || b == 95 { component.push(workflow[i..i+1]) }
-        else {
-            let digits = "0123456789ABCDEF"
-            let hi = b.to_u64() / 16
-            let lo = b.to_u64() % 16
-            component.push("%${digits[hi..hi+1]}${digits[lo..lo+1]}")
-        }
-    }
-    HistoryOptions { enabled: .Some(cli.enabled ?? (enabled || !cli.dir.is_empty())), dir: std.path.join(target, component),
+    HistoryOptions { enabled: .Some(cli.enabled ?? (enabled || !cli.dir.is_empty())), dir: std.path.join(target, path_component(workflow)),
         runs: if cli.runs == 0 { runs.to_u64() } else { cli.runs }, bytes: if cli.bytes == 0 { bytes.to_u64() } else { cli.bytes } }
 }
 
-priv struct HistoryFile { path: str, id: str, modified: i64, size: u64 }
+priv struct HistoryFile { path: str, stem: str, id: str, modified: i64, size: u64 }
 
-priv fn history_files(dir: str) -> Vec<HistoryFile> needs { std.sys.Fs } fails { Invalid } {
+priv fn history_files(dir: str, reading: bool) -> Vec<HistoryFile> needs { std.sys.Fs } fails { Invalid } {
     let files = Vec.new<HistoryFile>()
     if !cache_dir(dir, false)? { return files }
     let items = std.sys.Fs.list(dir) ?? fail Invalid { message: "cannot list local history" }
     for item in items {
-        if !(item.kind is .File) || !item.name.starts_with("blood-") || !item.name.ends_with(".json") || item.name.len() != 47 { continue }
-        let id = item.name[6..42].clone()
-        let uuid = std.Uuid.parse(id) ?? continue
-        if uuid.text() != id { continue }
+        if !(item.kind is .File) { continue }
+        let stem = std.text.strip_suffix(item.name, ".json") ?? continue
+        let id = if is_run_stem(stem) { stem[17..].clone() } else {
+            if !reading || !stem.starts_with("blood-") || !log_id(stem[6..]) { continue }
+            stem[6..].clone()
+        }
         let path = std.path.join(dir, item.name)
         let .Some(info) = cache_stat(path)? else { continue }
-        if info.kind is .File { files.push(HistoryFile { path, id, modified: info.modified.ns, size: info.len }) }
+        if info.kind is .File { files.push(HistoryFile { path, stem: stem.clone(), id, modified: info.modified.ns, size: info.len }) }
     }
-    files.sort_by { a, b => if a.modified == b.modified { std.bytes.cmp(b.id, a.id) } else { b.modified.cmp(a.modified) } }
+    // Analytics follows completion order. Rust retention uses descending run names instead.
+    if reading {
+        files.sort_by { a, b => if a.modified == b.modified { std.bytes.cmp(b.id, a.id) } else { b.modified.cmp(a.modified) } }
+    } else {
+        files.sort_by { a, b => std.bytes.cmp(b.stem, a.stem) }
+    }
     files
 }
 
@@ -100,8 +95,10 @@ priv fn save_history(mut summary: Summary, plan: Plan, masks: Vec<str>, remote: 
     if options.enabled != .Some(true) { return }
     let body = history_body(summary, plan, masks, remote, fingerprint)?
     let _ = cache_dir(options.dir, true)?
-    let path = std.path.join(options.dir, "blood-$id.json")
-    let older = try history_files(options.dir)
+    let start = (summary.event.get("started_at") ?? .Null).as_str() ?? ""
+    let path = std.path.join(options.dir, "${run_stem(start, id)}.json")
+    if cache_stat(path)?.is_some() { fail Invalid { message: "history record already exists" } }
+    let older = try history_files(options.dir, false)
     freeze(path, "$body\n")?
     summary.event.insert("history_file", .Str(path.clone()))
     if older is .Ok(files) && (try prune_history(options, files, body.len()+1)).is_ok() { return }
@@ -111,11 +108,17 @@ priv fn save_history(mut summary: Summary, plan: Plan, masks: Vec<str>, remote: 
 priv fn read_history(dir: str, workflow: str, profile: Option<str>) -> Vec<std.json.Value> needs { std.sys.Fs } fails { Invalid } {
     let records = Vec.new<std.json.Value>()
     let remaining = 67108864u64
-    for file in history_files(dir)? {
+    for file in history_files(dir, true)? {
         let data = std.sys.Fs.read_regular_bounded_nofollow(file.path, 4194305) ?? fail Invalid { message: "cannot read history file ${file.path}" }
         let doc = std.json.Value.parse_bytes(data.view_of()) ?? fail Invalid { message: "invalid history file ${file.path}" }
         if field(doc, "run_id") != file.id || field(doc, "workflow") != workflow || (doc.get("schema_version") ?? .Null).as_u64() != .Some(1) {
             fail Invalid { message: "history record identity mismatch: ${file.path}" }
+        }
+        if !file.stem.starts_with("blood-") {
+            let start = field(doc, "started_at")
+            if start.len() != 20 || !start.ends_with("Z") || (try std.time.parse_rfc3339(start)).is_err() || run_stem(start, file.id) != file.stem {
+                fail Invalid { message: "history record timestamp mismatch: ${file.path}" }
+            }
         }
         if (doc.get("environment") ?? .Null).as_str() != profile { continue }
         if data.len() > remaining { fail Invalid { message: "local history analysis exceeds 64 MiB" } }
