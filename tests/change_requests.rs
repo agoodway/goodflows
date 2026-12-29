@@ -2793,7 +2793,9 @@ fn lease_acquire_names_the_holder_of_a_taken_slot() {
     let error = stderr(&output);
     assert!(
         error.contains("cr lease acquire failed: another lease holds the merge slot")
-            && error.contains("change request #3 holds it until 2026-11-21T10:10:00Z"),
+            && error.contains(
+                "change request #3 holds it until 2026-11-21T10:10:00Z; wait for it to merge or expire, then acquire again"
+            ),
         "{error}"
     );
     let request = mock.requests().pop().unwrap();
@@ -4881,7 +4883,8 @@ fn queue_join_posts_the_reported_revision_and_reports_new_and_duplicate_entries(
     for _ in 0..2 {
         let output = run(&p, &mock, &["cr", "queue", "join", "-n", "1", "--json"]);
         success(&output);
-        let event = last_event(&output);
+        // The whole stdout is exactly one JSON event.
+        let event: Value = serde_json::from_str(&stdout(&output)).unwrap();
         assert_eq!(event["type"], "merge_queue");
         assert_eq!(event["action"], "join");
         assert_eq!(event["data"], entry);
@@ -5143,6 +5146,123 @@ fn queue_list_status_and_leave_report_the_server_queue() {
 }
 
 #[test]
+fn queue_commands_without_a_number_use_the_current_branch_change_request() {
+    let p = checkout();
+    let head = "c".repeat(40);
+    let entry = queue_entry(5, "e5", &head, "main", 1, Some(FUTURE));
+    let (stored_head, stored_entry) = (head.clone(), entry.clone());
+    let mock = Mock::start(move |r: &Request, _| {
+        let path = r.path.split('?').next().unwrap();
+        let mut stored = cr(5, "open", None);
+        stored["head"] = json!(stored_head);
+        match (r.method.as_str(), path) {
+            ("GET", QUEUE) if r.path.contains("state=open") => ok(json!({"data": [stored]})),
+            ("GET", QUEUE) => ok(json!({"data": []})),
+            ("GET", p) if p == format!("{QUEUE}/5") => ok(json!({"data": stored})),
+            ("DELETE", p) if p == format!("{QUEUE}/5/merge-queue") => {
+                Reply::Status(204, vec![], String::new())
+            }
+            (_, p) if p == format!("{QUEUE}/5/merge-queue") => ok(json!({"data": stored_entry})),
+            _ => Reply::Status(404, vec![], String::new()),
+        }
+    });
+    for verb in ["join", "leave", "status", "wait"] {
+        let output = run(&p, &mock, &["cr", "queue", verb, "--json"]);
+        success(&output);
+        let event = last_event(&output);
+        assert_eq!(event["action"], verb);
+        let expected = if verb == "leave" {
+            Value::Null
+        } else {
+            entry.clone()
+        };
+        assert_eq!(event["data"], expected, "{verb}");
+    }
+    let branch =
+        |state: &str| format!("GET {QUEUE}?state={state}&source_branch=feat%2Flogin&limit=200");
+    let lookup = [branch("draft"), branch("open")];
+    let after = |calls: &[&str]| {
+        lookup
+            .iter()
+            .cloned()
+            .chain(calls.iter().map(|c| c.to_string()))
+            .collect::<Vec<_>>()
+    };
+    let expected: Vec<String> = [
+        after(&[
+            &format!("GET {QUEUE}/5"),
+            &format!("POST {QUEUE}/5/merge-queue"),
+        ]),
+        after(&[&format!("DELETE {QUEUE}/5/merge-queue")]),
+        after(&[&format!("GET {QUEUE}/5/merge-queue")]),
+        after(&[&format!("GET {QUEUE}/5/merge-queue")]),
+    ]
+    .concat();
+    assert_eq!(calls(&mock), expected);
+}
+
+#[test]
+fn queue_commands_without_a_number_leave_a_draft_to_the_server() {
+    let p = checkout();
+    let mock = Mock::start(move |r: &Request, _| {
+        let path = r.path.split('?').next().unwrap();
+        let mut stored = cr(6, "draft", None);
+        stored["head"] = json!("c".repeat(40));
+        match (r.method.as_str(), path) {
+            ("GET", QUEUE) if r.path.contains("state=draft") => ok(json!({"data": [stored]})),
+            ("GET", QUEUE) => ok(json!({"data": []})),
+            ("GET", p) if p == format!("{QUEUE}/6") => ok(json!({"data": stored})),
+            ("POST", p) if p == format!("{QUEUE}/6/merge-queue") => Reply::Status(
+                409,
+                vec![],
+                json!({"errors": {"error": "not_open", "detail": "x"}}).to_string(),
+            ),
+            ("DELETE", p) if p == format!("{QUEUE}/6/merge-queue") => {
+                Reply::Status(204, vec![], String::new())
+            }
+            ("GET", p) if p == format!("{QUEUE}/6/merge-queue") => ok(json!({"data": null})),
+            _ => Reply::Status(404, vec![], String::new()),
+        }
+    });
+
+    let join = run(&p, &mock, &["cr", "queue", "join", "--json"]);
+    assert_eq!(join.status.code(), Some(1), "{}", stdout(&join));
+    let message = last_event(&join)["message"].as_str().unwrap().to_owned();
+    assert!(
+        message.contains("not_open") && message.contains("goodflows cr ready -n 6"),
+        "{message}"
+    );
+
+    let leave = run(&p, &mock, &["cr", "queue", "leave", "--json"]);
+    success(&leave);
+    assert!(last_event(&leave)["data"].is_null());
+
+    let status = run(&p, &mock, &["cr", "queue", "status", "--json"]);
+    success(&status);
+    let event = last_event(&status);
+    assert_eq!(event["action"], "status");
+    assert!(event.get("data").is_some_and(Value::is_null), "{event}");
+
+    let wait = run(&p, &mock, &["cr", "queue", "wait", "--json"]);
+    assert_eq!(wait.status.code(), Some(1), "{}", stdout(&wait));
+    assert_eq!(last_event(&wait)["code"], "queue_absent");
+
+    let queue_calls: Vec<String> = calls(&mock)
+        .into_iter()
+        .filter(|c| c.contains("/merge-queue"))
+        .collect();
+    assert_eq!(
+        queue_calls,
+        [
+            format!("POST {QUEUE}/6/merge-queue"),
+            format!("DELETE {QUEUE}/6/merge-queue"),
+            format!("GET {QUEUE}/6/merge-queue"),
+            format!("GET {QUEUE}/6/merge-queue"),
+        ]
+    );
+}
+
+#[test]
 fn queue_wait_rechecks_status_after_a_promotion_event() {
     let p = checkout();
     let head = "b".repeat(40);
@@ -5347,6 +5467,30 @@ fn queue_wait_ignores_old_events_and_ends_on_removal_absence_replacement_or_expi
     );
     assert_eq!(wait_error(&p, &replaced)["code"], "queue_replaced");
     assert!(replaced.requests().iter().all(|r| r.method == "GET"));
+
+    // The same entry_id back at another head or target is a replacement too,
+    // whether the moved entry is ready or still waiting.
+    for (head, target) in [("d".repeat(40), "main"), (head.clone(), "release")] {
+        for claim_by in [Some(FUTURE), None] {
+            let moved = wait_server(
+                vec![
+                    waiting(),
+                    ok(json!({"data": queue_entry(2, "e2", &head, target, 1, claim_by)})),
+                ],
+                vec![page(vec![], Some(4)), page(vec![], Some(4))],
+            );
+            assert_eq!(
+                wait_error(&p, &moved)["code"],
+                "queue_replaced",
+                "{target} {claim_by:?}"
+            );
+            let polls = calls(&moved)
+                .iter()
+                .filter(|c| c.contains("/events"))
+                .count();
+            assert_eq!(polls, 1, "{target} {claim_by:?}: {:?}", calls(&moved));
+        }
+    }
 
     // A ready entry whose claim deadline passed.
     let expired = wait_server(
