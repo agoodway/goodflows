@@ -131,6 +131,12 @@ decisions:
     by: agent
     why: "Found while building: D17 makes a relayed \"decide Q4 yourself\" a by agent decision, and gf-change-write records it that way, but the requirement said every decision taken from a relayed answer is by user."
     rejected: []
+  - id: D22
+    question: Does the person's answer to a dialog count as their own approval?
+    answer: Yes. The person's answer to a dialog that the thread doing the work raises, such as an ask_user_choice question, counts as their own approval of the change, also when another thread shows them that dialog through get_thread_status with relay_dialogs. A relayed message still does not approve. The rule covers approving and re-approving a change only; merge yeses, --local and the other typed-only messages stay typed.
+    by: user
+    why: "Accepted recommendation, answered by tbrewer in this thread's dialog on 2026-12-29: the person answers the dialog themselves, so it is their own answer, not a relay."
+    rejected: [count dialog answers for merge yeses too, keep approval typed only]
 left_to_builder:
   - Wording and placement of each skill's new text, as long as each rule sits in the skill that acts on it and merges with edits other changes landed in the same skills.
   - How the receiving thread compares the quoted words with the message, as long as a changed, added or missing word fails the check and whitespace, quote style and Markdown emphasis do not.

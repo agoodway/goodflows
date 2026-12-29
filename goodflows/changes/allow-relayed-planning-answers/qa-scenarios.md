@@ -74,6 +74,7 @@ Run against the skills `goodflows skills install --harness amp` writes into an e
 
 1. Read gf-change-write, gf-change-land and gf-change-merge.
    - Expect: a relay does not approve or re-approve a change, choose --local, or say "don't ask me anything" in gf-change-write.
+   - Expect: the person's answer to a dialog the acting thread raised approves or re-approves the change, also when another thread shows the dialog through relay_dialogs, and a dialog answer stands in for no other typed-only message.
    - Expect: in gf-change-land a relay records no review answer or intent-set approval and is no merge yes, and gf-change-merge accepts no relayed merge or relayed yes to anything it asks.
    - Expect: a relay does not tell gf-change-build to ship with questions open or start a build held at approval, while a relayed request for a separate build thread counts.
 2. Run the existing skill-text tests (`cargo nextest run --locked -E 'binary(agents)'`).
