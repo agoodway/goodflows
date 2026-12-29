@@ -1,7 +1,7 @@
 namespace goodflows
 
-// V1 subset: one 512-byte tar header per entry, no extension records.
-priv const ARCHIVE_LIMIT: u64 = 67_108_864
+// Both formats use one 512-byte tar header per entry, no extension records.
+priv const ARCHIVE_LIMIT: u64 = 134_217_728
 
 @derive(std.Json)
 priv struct CacheHeader { format: u64, key: str, partial: str, paths: Vec<str>, size: u64 }
@@ -73,7 +73,41 @@ priv fn tar_tree(dir: str, path: str, mut out: std.bytes.Bytes, budget: CacheBud
     size
 }
 
-priv fn pack_cache(dir: str, paths: Vec<str>, key: str, partial: str, file: str, budget: CacheBudget) needs { std.sys.Fs, std.sys.Clock, std.os.Libc } fails { Invalid } {
+priv fn cache_zstd_encode(input: [u8], budget: CacheBudget) -> Vec<u8> needs { std.sys.Clock, std.os.Libc } fails { Invalid } {
+    // Blood exposes a window, not a level. Use the level-1 streaming window.
+    let encoder = std.compress.zstd.Encoder.with_options(std.compress.zstd.EncodeOptions { window_log: 19, checksum: true })
+    let out: Vec<u8> = []
+    let at: u64 = 0
+    while at < input.len() {
+        check_budget(budget)?
+        let end = std.num.min(input.len(), at + 1048576)
+        encoder.push(input[at..end], mut out)
+        if out.len() > ARCHIVE_LIMIT { fail Invalid { message: "compressed cache too large" } }
+        at = end
+    }
+    encoder.finish(mut out) ?? fail Invalid { message: "cannot compress cache" }
+    out
+}
+
+priv fn cache_zstd_decode(input: [u8], budget: CacheBudget) -> Vec<u8> needs { std.sys.Clock, std.os.Libc } fails { Invalid } {
+    let opts = std.compress.zstd.DecodeOptions.strict_window(ARCHIVE_LIMIT, ARCHIVE_LIMIT)
+    let decoder = std.compress.zstd.Decoder.with_options(opts)
+    let out: Vec<u8> = []
+    let at: u64 = 0
+    let bad = Invalid { message: "invalid or oversized zstd" }
+    loop {
+        check_budget(budget)?
+        let end = std.num.min(input.len(), at + 1048576)
+        let (used, produced) = decoder.push_bounded(input[at..end], 1048576, mut out) ?? fail bad
+        at += used
+        if at == input.len() && produced == 0 { break }
+    }
+    decoder.finish(mut out) ?? fail bad
+    out
+}
+
+priv fn pack_cache(dir: str, paths: Vec<str>, key: str, partial: str, file: str, budget: CacheBudget, format: u64) needs { std.sys.Fs, std.sys.Clock, std.os.Libc } fails { Invalid } {
+    if format != 1 && format != 2 { fail Invalid { message: "unsupported cache format" } }
     archive_paths(paths)?
     let body = std.bytes.Bytes.new()
     let size: u64 = 0
@@ -81,7 +115,7 @@ priv fn pack_cache(dir: str, paths: Vec<str>, key: str, partial: str, file: str,
         if !cache_dir("$dir/$path", false)? { fail Invalid { message: "missing cache directory" } }
         size += tar_tree(dir, path, mut body, budget)?
     }
-    let json = std.json.encode(CacheHeader { format: 1, key: key.clone(), partial: partial.clone(), paths: paths.clone(), size })
+    let json = std.json.encode(CacheHeader { format, key: key.clone(), partial: partial.clone(), paths: paths.clone(), size })
     let total = 512 + tar_end(json.len()) + body.len() + 1024
     if json.len() > 1048576 || total > ARCHIVE_LIMIT { fail Invalid { message: "cache archive too large" } }
     let tar = std.bytes.Bytes.with_capacity(total)
@@ -89,10 +123,10 @@ priv fn pack_cache(dir: str, paths: Vec<str>, key: str, partial: str, file: str,
     tar.push_bytes(body.view_of())
     tar.resize(total, 0)
     check_budget(budget)?
-    let gzip = std.compress.gzip.compress_level(tar.view_of(), 1)
+    let encoded = if format == 1 { std.compress.gzip.compress_level(tar.view_of(), 1) } else { cache_zstd_encode(tar.view_of(), budget)? }
     check_budget(budget)?
-    if gzip.len() > ARCHIVE_LIMIT { fail Invalid { message: "compressed cache too large" } }
-    std.sys.Fs.write_atomic(file, gzip) ?? fail Invalid { message: "cannot write cache archive" }
+    if encoded.len() > ARCHIVE_LIMIT { fail Invalid { message: "compressed cache too large" } }
+    std.sys.Fs.write_atomic(file, encoded) ?? fail Invalid { message: "cannot write cache archive" }
 }
 
 priv fn tar_number(data: [u8]) -> u64 fails { Invalid } {
@@ -129,17 +163,21 @@ priv fn tar_next(tar: std.bytes.Bytes, mut at: u64) -> TarEntry fails { Invalid 
     TarEntry { name, directory, mode, start, end: start + size }
 }
 
-priv fn unpack_cache(file: str, paths: Vec<str>, key: str, partial: str, stage: str, budget: CacheBudget) needs { std.sys.Fs, std.sys.Clock, std.os.Libc } fails { Invalid } {
+priv fn unpack_cache(file: str, paths: Vec<str>, key: str, partial: str, stage: str, budget: CacheBudget, format: u64) needs { std.sys.Fs, std.sys.Clock, std.os.Libc } fails { Invalid } {
     check_budget(budget)?
     archive_paths(paths)?
-    let gzip = std.sys.Fs.read_regular_bounded_nofollow(file, ARCHIVE_LIMIT) ?? fail Invalid { message: "unreadable or oversized cache archive" }
-    let decoded = std.compress.gzip.decompress(gzip.view_of(), ARCHIVE_LIMIT) ?? fail Invalid { message: "invalid or oversized gzip" }
+    let encoded = std.sys.Fs.read_regular_bounded_nofollow(file, ARCHIVE_LIMIT) ?? fail Invalid { message: "unreadable or oversized cache archive" }
+    let decoded = if format == 1 {
+        std.compress.gzip.decompress(encoded.view_of(), ARCHIVE_LIMIT) ?? fail Invalid { message: "invalid or oversized gzip" }
+    } else if format == 2 {
+        cache_zstd_decode(encoded.view_of(), budget)?
+    } else { fail Invalid { message: "unsupported cache format" } }
     let tar = std.bytes.Bytes.from_vec(move decoded)
     let at: u64 = 0
     let first = tar_next(tar, mut at)?
     if first.name != "goodflows-cache.json" || first.directory || first.end - first.start > 1048576 { fail Invalid { message: "missing cache header" } }
     let header = std.json.decode_bytes<CacheHeader>(tar.view_range(first.start, first.end)) ?? fail Invalid { message: "invalid cache header" }
-    if header.format != 1 || header.key != key || header.partial != partial || header.paths != paths { fail Invalid { message: "cache header mismatch" } }
+    if header.format != format || header.key != key || header.partial != partial || header.paths != paths { fail Invalid { message: "cache header mismatch" } }
 
     // Validate the entire tree before writing. Require explicit parent directories,
     // as emitted by the Rust writer; only the suffix below a declared root survives.

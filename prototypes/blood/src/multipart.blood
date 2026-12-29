@@ -1,0 +1,120 @@
+namespace goodflows
+
+priv fn use_parts(size: u64, part: u64) -> bool {
+    size >= 4 * part && (size + part - 1) / part <= 10000
+}
+
+priv struct CachePart { config: str, file: str, start: u64, end: u64 }
+priv struct PartRequest { index: u64, child: std.sys.PipeChild, body: std.bytes.Bytes, limit: u64 }
+
+// Only the first range can be answered with a complete object. Check the
+// exact trailer at the expected offset, never search the binary body for it.
+priv fn accept_part(part: CachePart, body: std.bytes.Bytes, mut output: std.bytes.Bytes) -> bool {
+    if body.len() < 3 { return false }
+    let status = body.to_str_range(body.len()-3, body.len()) ?? return false
+    if !part.file.is_empty() { return status.starts_with("2") }
+    let whole = status == "200" && part.start == 0
+    let len = if whole { output.len() } else { part.end-part.start }
+    let expected = if whole { "\n200" } else { "\nbytes ${part.start}-${part.end-1}/${output.len()}206" }
+    if body.len() != len+expected.len() || (body.to_str_range(len, body.len()) ?? "") != expected { return false }
+    output.copy_from_slice(part.start, body.view_of(), 0, len)
+    true
+}
+
+// Keep the cache deadline and cancellation shared across all curl processes.
+// A retry starts a fresh request for only the failed slice.
+priv fn transfer_parts(parts: Vec<CachePart>, mut output: std.bytes.Bytes, budget: CacheBudget) -> bool needs { std.sys.Process, std.sys.Clock, std.os.Libc } fails { Invalid } {
+    let pending = Vec.new<u64>()
+    for i in 0..parts.len() { pending.push(i) }
+    for attempt in 0..3u64 {
+        for _ in 0..(attempt * 5) {
+            check_budget(budget)?
+            std.sys.Clock.sleep(std.time.millis(50))
+        }
+        let retry = Vec.new<u64>()
+        let active = Vec.new<PartRequest>()
+        let next = 0u64
+        let whole = false
+        loop {
+            let checked = try check_budget(budget)
+            if checked.is_err() || (active.is_empty() && next == pending.len()) {
+                for task in move active { task.child.abort() }
+                if checked is .Err(error) { fail error }
+                break
+            }
+            while next < pending.len() && active.len() < 8 {
+                let index = pending[next]
+                next += 1
+                let part = parts[index]
+                let upload = !part.file.is_empty()
+                let limit = if upload { 1048576u64 } else if part.start == 0 { output.len() } else { part.end-part.start }
+                let trailer = if upload { "%{http_code}" } else { "\n%header{content-range}%{http_code}" }
+                let child = http_start(part.config, part.file, limit, 30, trailer) ?? { retry.push(index); continue }
+                active.push(PartRequest { index, child: move child, body: std.bytes.Bytes.new(), limit })
+            }
+            let running = Vec.new<PartRequest>()
+            let busy = false
+            for task in move active {
+                let count = try { task.child.read_within(mut task.body, 0)? } catch {
+                    std.sys.IoError { kind: .TimedOut, .. } => { running.push(move task); continue },
+                    std.sys.IoError { .. } => { retry.push(task.index); task.child.abort(); continue },
+                }
+                busy = true
+                if task.body.len() > task.limit+128 { retry.push(task.index); task.child.abort(); continue }
+                if count != 0 { running.push(move task); continue }
+                let exit = task.child.close_exit() ?? std.sys.Exit.Unknown
+                if !(exit is .Code(0)) || !accept_part(parts[task.index], task.body, mut output) { retry.push(task.index) }
+                else if !output.is_empty() && task.body.len() == output.len()+4 { whole = true }
+            }
+            active = move running
+            if !busy { std.sys.Clock.sleep(std.time.millis(1)) }
+        }
+        if retry.is_empty() { return whole }
+        pending = move retry
+    }
+    fail Invalid { message: "cache part transfer failed after three attempts" }
+}
+
+priv fn download_parts(config: str, size: u64, part: u64, budget: CacheBudget) -> std.bytes.Bytes needs { std.sys.Process, std.sys.Clock, std.os.Libc } fails { Invalid } {
+    let output = std.bytes.Bytes.new()
+    output.resize(size, 0)
+    let parts = Vec.new<CachePart>()
+    let start = 0u64
+    while start < size {
+        let end = std.num.min(start+part, size)
+        parts.push(CachePart { config: "${config}range = \"$start-${end-1}\"\n", file: "", start, end })
+        if start == 0 {
+            if transfer_parts(parts, mut output, budget)? { return output }
+            parts.clear()
+        }
+        start = end
+    }
+    let _ = transfer_parts(parts, mut output, budget)?
+    output
+}
+
+priv fn upload_parts(listed: std.json.Value, media: str, md5s: Vec<str>, bytes: std.bytes.Bytes, file: str, part: u64, budget: CacheBudget) needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.os.Libc } fails { Invalid } {
+    let bad = Invalid { message: "invalid multipart cache reservation" }
+    if !listed.is_array() || md5s.is_empty() || listed.len() != md5s.len() { fail bad }
+    let origin = ""
+    let parts = Vec.new<CachePart>()
+    for i in 0..md5s.len() {
+        let row = listed.at_view(i) ?? fail bad
+        if (row.get("number") ?? .Null).as_u64() != .Some(i+1) { fail bad }
+        let url = std.url.parse(field(row, "url")) ?? fail bad
+        if i == 0 { origin = url.origin() }
+        if origin != url.origin() { fail bad }
+        let start = i * part
+        let end = std.num.min(start+part, bytes.len())
+        let config = upload_config(row, end-start, media, md5s[i])?
+        parts.push(CachePart { config, file: "$file.$i", start, end })
+    }
+    // Staged files live under the private archive directory. Retries read
+    // identical bytes, independent of the other connections' offsets.
+    for item in parts {
+        check_budget(budget)?
+        std.sys.Fs.write_atomic(item.file, bytes.view_range(item.start, item.end)) ?? fail Invalid { message: "cannot stage cache part" }
+    }
+    let empty = std.bytes.Bytes.new()
+    let _ = transfer_parts(parts, mut empty, budget)?
+}

@@ -692,12 +692,23 @@ checks local and remote exact matches before local and remote fallbacks.
 Set `local = false` for remote only or `write = false` to prevent saves to
 both stores.
 
+Blood writes zstd v2 archives by default. For older servers set
+`GOODFLOWS_CACHE_COMPRESSION=gzip` in the caller's environment. Remote
+lookups try zstd before gzip v1 regardless of the write setting. Each format
+has its own keys. If the server rejects zstd, Blood warns and skips further
+remote saves for that run.
+
+For compressed archives of at least 64 MiB, Blood requests 16 MiB parts,
+with up to eight transfers at once and three attempts per part. It checks
+signed lengths and MD5s before uploading and checks each download range.
+If the server rejects `parts`, Blood retries the reservation once for a
+single upload. A store that ignores the first range can send the whole file.
+
 Blood verifies the download size, SHA-256 digest and archive contents before
-restoring directories. It supports single-object gzip v1 archives with a
-64 MiB limit on both compressed and unpacked data. Tar names must fit in
-100 bytes. Blood requires explicit directories and rejects links. Transfers
-block the scheduler. For Rust interoperability, set `GOODFLOWS_CACHE_COMPRESSION=gzip`
-on the Rust side. Blood does not support zstd or multipart uploads.
+restoring directories. Both compressed and expanded archives must fit in
+128 MiB. Tar names must fit in 100 bytes. Blood requires explicit directories
+and rejects links. Transfers block the scheduler. Multipart uploads stage
+an extra copy of the compressed archive on disk.
 
 ## Watch and replay a run
 
@@ -840,8 +851,8 @@ already acknowledged there. Use the child run ID for a called workflow.
 Blood implements all 21 top-level commands in Rust's `--help`, excluding
 generated help. This counts command names, not full compatibility.
 
-Blood lacks command-specific help for some commands, zstd and multipart cache transfers,
-and cross-branch inheritance of change sync records. Offline validation can
+Blood lacks command-specific help for some commands and cross-branch
+inheritance of change sync records. Offline validation can
 stop after the first error. Blood also has commands Rust lacks, including
 `migrate`, `completions`, `timings` and `logs`, plus `run --dry-run`.
 

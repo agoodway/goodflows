@@ -73,6 +73,20 @@ priv fn cache_event(mut live: Live, job: Job, report: CacheReport, kind: str, de
 }
 
 priv fn configure_cache(settings: Reporting, mut live: Live, forwarded: Option<RemoteCache> = .None) needs { std.sys.Env, std.sys.Process, std.sys.Stdio } {
+    configure_target(settings, mut live, forwarded)
+    if live.cache.disabled { return }
+    let compression = (std.sys.Env.var_strict("GOODFLOWS_CACHE_COMPRESSION") ?? .Some("invalid")) ?? ""
+    if compression != "" && compression != "zstd" {
+        live.cache.format = 1
+        if compression != "gzip" { std.sys.Stdio.eprintln("Warning: GOODFLOWS_CACHE_COMPRESSION must be empty, gzip or zstd; saving gzip archives") }
+    }
+    if publish_origin(live.cache.origin).starts_with("http://") {
+        let size = std.num.parse_u64(std.sys.Env.var("GOODFLOWS_TEST_CACHE_PART_BYTES") ?? "") ?? 0
+        if size > 0 && size < live.cache.part { live.cache.part = size }
+    }
+}
+
+priv fn configure_target(settings: Reporting, mut live: Live, forwarded: Option<RemoteCache>) needs { std.sys.Env, std.sys.Process, std.sys.Stdio } {
     if forwarded is .Some(cache) {
         if !cache.token.is_empty() && !live.masks.contains(cache.token) { live.masks.push(cache.token.clone()) }
         live.cache = cache.clone()
@@ -186,6 +200,11 @@ priv fn save_all(mut state: Instance, job: Job, plan: Plan, mut live: Live, sign
                 },
             }
         } else { "error" }
+        if !live.cache.warning.is_empty() {
+            let warning = live.cache.warning.clone()
+            live.cache.warning = ""
+            cache_event(mut live, job, state.result.caches[i], "cache_warning", warning, start)
+        }
         if !state.result.caches[i].saved.is_empty() {
             let tiers = std.text.join(state.result.caches[i].saved, ", ")
             cache_event(mut live, job, state.result.caches[i], "cache_saved", tiers, start, bytes)

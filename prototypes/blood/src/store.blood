@@ -152,10 +152,15 @@ priv fn restore_cache(plan: Plan, name: str, paths: Vec<str>, files: Vec<str>, v
     let (digest, wire) = cache_files(dir, files, budget, !remote.disabled)?
     let local_group = cache_hash("${std.os.target_os()}:$cpu:${std.json.encode(name)}:${std.json.encode(paths)}:$values")
     let key = cache_hash("$local_group:$digest:$unique")
-    // GoodFlows gzip v1 hashes compact JSON arrays, independently of the local store.
+    // Both wire formats hash the same inputs, but have distinct lineages.
     let os = if std.os.target() is .MacOs { "macos" } else { "linux" }
-    let partial = std.enc.hex_32(std.crypto.sha256("[1,${std.json.encode(name)},\"$os\",\"$cpu\",$values]"))
-    let remote_key = std.enc.hex_32(std.crypto.sha256("[\"$partial\",\"$wire\",$unique]"))
+    let partials = Vec.new<str>()
+    let keys = Vec.new<str>()
+    for version in [1u64, 2u64] {
+        let partial = std.enc.hex_32(std.crypto.sha256("[$version,${std.json.encode(name)},\"$os\",\"$cpu\",$values]"))
+        keys.push(std.enc.hex_32(std.crypto.sha256("[\"$partial\",\"$wire\",$unique]")))
+        partials.push(partial)
+    }
     check_budget(budget)?
     let group = ""
     if plan.local && !plan.sprite_cache.is_empty() {
@@ -172,7 +177,7 @@ priv fn restore_cache(plan: Plan, name: str, paths: Vec<str>, files: Vec<str>, v
     }
     let stamps = "$dir/.goodflows/cache-stamps"
     let stamp = "$stamps/blood-${cache_hash(name)}"
-    let entry = CacheEntry { result: "miss", tier: "", group, key, stamp, remote_key, partial }
+    let entry = CacheEntry { result: "miss", tier: "", group, key, stamp, remote_key: keys[remote.format-1].clone(), partial: partials[remote.format-1].clone() }
     if missing.is_empty() {
         entry.result = "present"
         entry.tier = "workdir"
@@ -189,7 +194,7 @@ priv fn restore_cache(plan: Plan, name: str, paths: Vec<str>, files: Vec<str>, v
     let stage = cache_stage(dir)?
     defer { let _ = try std.sys.Fs.remove_tree(stage) }
     let folder = "$stage/restore"
-    let archive = "$stage/archive.tgz"
+    let archive = "$stage/archive"
     for exact in [true, false] {
         if !exact && !fallback { break }
         if available && exact && cache_dir(source, false)? { entry.result = "exact"; break }
@@ -206,17 +211,21 @@ priv fn restore_cache(plan: Plan, name: str, paths: Vec<str>, files: Vec<str>, v
             if entry.result == "fallback" { break }
         }
         if remote.disabled || !entry.warning.is_empty() { continue }
-        let wanted = if exact { entry.remote_key.clone() } else { "" }
-        let found = try fetch_cache(mut remote, wanted, entry.partial, archive, budget)
-        if found is .Err(err) { entry.warning = err.message.clone(); continue }
-        if found is .Ok(id) && !id.is_empty() {
+        for version in [2u64, 1u64] {
+            let wanted = if exact { keys[version-1].clone() } else { "" }
+            let partial = partials[version-1]
+            let id = try { fetch_cache(mut remote, wanted, partial, archive, budget)? } catch {
+                Invalid { message, .. } => { entry.warning = message.clone(); break },
+            }
+            if id.is_empty() { continue }
             let _ = cache_dir(folder, true)?
-            unpack_cache(archive, paths, id, entry.partial, folder, budget)?
+            unpack_cache(archive, paths, id, partial, folder, budget, version)?
             entry.result = if exact { "exact" } else { "fallback" }
             entry.tier = "remote"
             if cache_stat(archive)? is .Some(info) { entry.bytes = info.len }
             break
         }
+        if entry.tier == "remote" { break }
     }
     if entry.result == "miss" { return entry }
     if entry.tier.is_empty() {
@@ -269,8 +278,9 @@ priv fn save_remote(dir: str, cache: Cache, entry: CacheEntry, mut remote: Remot
     if remote.read_only { return "read_only" }
     let stage = cache_stage(dir)?
     defer { let _ = try std.sys.Fs.remove_tree(stage) }
-    let file = "$stage/archive.tgz"
-    pack_cache(dir, cache.paths, entry.remote_key, entry.partial, file, budget)?
+    if remote.zstd_refused { return "error" }
+    let file = "$stage/archive"
+    pack_cache(dir, cache.paths, entry.remote_key, entry.partial, file, budget, remote.format)?
     let status = upload_cache(mut remote, cache.name, entry, file, budget)?
     if status == "saved" && cache_stat(file)? is .Some(info) { bytes = info.len }
     status
