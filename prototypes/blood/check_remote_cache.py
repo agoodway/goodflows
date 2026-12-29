@@ -215,6 +215,14 @@ key.values=['env.PLATFORM']
                 assert restored['tier'] == 'remote'
             assert (root / 'deps/built').read_text() == content
             assert not list(root.glob('.stage-*'))
+            if dual and expected == 'exact':
+                count = len(requests)
+                (root / 'deps/built').unlink()
+                (root / 'deps').rmdir()
+                again = subprocess.check_output([binary, 'run', '--json'], env=env, cwd=root, timeout=10)
+                hit = next(e for e in map(json.loads, again.splitlines()) if e['type'] == 'cache_restored')
+                assert hit['tier'] == 'local' and hit['result'] == 'exact' and len(requests) == count
+                assert (root / 'deps/built').read_text() == content
             return events
 
     for writer, reader in [(blood, peer), (peer, blood)]:
@@ -276,6 +284,7 @@ key.values=['env.PLATFORM']
     reset()
     both = run(blood, 'first', 'miss', 'first', dual=True)
     assert next(e['tiers'] for e in both if e['type'] == 'cache_saved') == ['local', 'remote'], both
+    run(blood, 'first', 'exact', 'first', dual=True)
     server.corrupt = True
     corrupt = run(blood, 'first', 'miss', 'first', readonly=True)
     assert any(e['type'] == 'cache_warning' for e in corrupt)

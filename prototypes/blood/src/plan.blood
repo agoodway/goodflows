@@ -28,6 +28,7 @@ priv struct Plan {
     env: Map<str, str>, defined: u64,
     history: HistoryOptions = HistoryOptions {},
     jobs: Vec<Job>, limit: u64, fail_fast: bool, dir: str, write: bool, local: bool,
+    local_bytes: u64,
     sprite_cache: str = "",
     required: Vec<str>, cli: Vec<str> = [], log_runs: u64, balanced: Map<str, toml.Value>,
 }
@@ -252,10 +253,12 @@ priv fn plan_workflow(root: toml.Value, workflow: str, dir: str, limit: u64, fai
     let workdir = dir.clone()
     let write = true
     let local = true
+    let local_bytes = 5_368_709_120u64
     for table in [root.get("cache"), selected.get("cache"), profile.get("cache")] {
         let .Some(policy) = table else { continue }
         write = cache_flag(policy, "write", write)?
         local = cache_flag(policy, "local", local)?
+        if policy.get_int("local_bytes") is .Some(n) { local_bytes = n.to_u64() }
     }
     let env = Map.new<str, str>()
     let secrets = Map.new<str, str>()
@@ -449,5 +452,5 @@ priv fn plan_workflow(root: toml.Value, workflow: str, dir: str, limit: u64, fai
             }
         } else { instances.push(move job) }
     }
-    Plan { jobs: move instances, env, defined: rows.len(), limit: if limit > 0 { limit } else { parallelism }, fail_fast: fail_fast_override ?? fail_fast, dir: workdir, write, local, required, log_runs, balanced }
+    Plan { jobs: move instances, env, defined: rows.len(), limit: if limit > 0 { limit } else { parallelism }, fail_fast: fail_fast_override ?? fail_fast, dir: workdir, write, local, local_bytes, required, log_runs, balanced }
 }

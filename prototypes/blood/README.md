@@ -38,6 +38,7 @@ python3 prototypes/blood/check_change_local.py
 python3 prototypes/blood/check_change_archive.py
 python3 prototypes/blood/check_features_policy.py
 python3 prototypes/blood/check_reporting.py
+python3 prototypes/blood/check_local_cache.py
 python3 prototypes/blood/check_remote_cache.py
 ```
 
@@ -662,14 +663,17 @@ one `*` in the filename and an optional `**/` before it.
 Blood saves after a pass, or also after a failure with `save = "always"`.
 Set `[cache] write = false` for read-only use or `local = false` to disable
 the store. A cache error warns without failing the job. Cache operations
-check their own `timeout_secs` (default 300) and cancellation between files.
-Copies run synchronously, so large files can delay other jobs and signals.
-Avoid concurrent writes to cached paths. Blood refuses symlinks during copies.
+check their own `timeout_secs` (default 300) and cancellation between chunks.
+Avoid concurrent writes to cached paths. Keep credentials out of cached directories.
 
-The store keeps uncompressed copies per working directory under
+Blood stores compressed archives per working directory under
 `$XDG_CACHE_HOME/goodflows-blood-v1` (default `~/.cache/goodflows-blood-v1`).
-It has no eviction or cross-checkout sharing. Keep credentials out of cached
-directories.
+The first writer wins for each key. After a save, Blood evicts the least
+recently used archives across both formats until they fit in 5 GiB. It skips
+archives in use and keeps the new entry even if it exceeds the budget.
+Set `[cache] local_bytes` to a positive byte count to change the budget.
+`[workflows.NAME.cache]` overrides it, then `[environments.NAME.cache]`.
+Blood still reads older directory copies but leaves them outside this budget.
 
 ## Share caches across checkouts
 
@@ -689,11 +693,11 @@ Blood uses the reporting URL and falls back to the reporting token if the
 cache token is empty. Without a scope value, Blood tries the current Git
 branch. With neither, it reads without a scope and skips uploads. Blood
 checks local and remote exact matches before local and remote fallbacks.
-Set `local = false` for remote only or `write = false` to prevent saves to
-both stores.
+Blood keeps verified downloads locally for later runs. Set `local = false`
+for remote only or `write = false` to skip publishing job outputs to both stores.
 
 Blood writes zstd v2 archives by default. For older servers set
-`GOODFLOWS_CACHE_COMPRESSION=gzip` in the caller's environment. Remote
+`GOODFLOWS_CACHE_COMPRESSION=gzip` in the caller's environment. Both stores'
 lookups try zstd before gzip v1 regardless of the write setting. Each format
 has its own keys. If the server rejects zstd, Blood warns and skips further
 remote saves for that run.
@@ -704,11 +708,12 @@ signed lengths and MD5s before uploading and checks each download range.
 If the server rejects `parts`, Blood retries the reservation once for a
 single upload. A store that ignores the first range can send the whole file.
 
-Blood verifies the download size, SHA-256 digest and archive contents before
-restoring directories. Both compressed and expanded archives must fit in
-128 MiB. Tar names must fit in 100 bytes. Blood requires explicit directories
-and rejects links. Transfers block the scheduler. Multipart uploads stage
-an extra copy of the compressed archive on disk.
+Blood checks the size, SHA-256 digest and archive contents before restoring
+directories. It streams files in 1 MiB chunks and limits compressed archives
+to 5,000,000,000 bytes. Leave disk space for the expanded tree and up to eight
+upload parts. Transfers still block the scheduler. Tar names must fit in 100
+bytes, including `workdir/`, and each file must be smaller than 8 GiB. Blood
+requires explicit directories and rejects links.
 
 ## Watch and replay a run
 
@@ -803,8 +808,8 @@ with `--sprite`.
 ### Cache jobs across Sprite runs
 
 Each run gets a fresh source tree. The Blood worker keeps job caches under
-`$GOODFLOWS_SPRITE_STATE_DIR/caches/goodflows-blood-v1/` until you destroy
-the Sprite. The Rust worker has its own store. Set `local = false` to skip
+`$GOODFLOWS_SPRITE_STATE_DIR/caches/goodflows-blood-v1/` with the same
+`local_bytes` budget. The Rust worker has its own store. Set `local = false` to skip
 the local store or `write = false` to restore without saving.
 
 With `[cache] remote = "goodflows"`, the controller requests a cache key

@@ -140,7 +140,8 @@ priv fn execute(mut project: Project, workflow: str, path: str, json: bool, summ
     live.worker = worker.clone()
     live.run_id = if worker.is_empty() { project.sprite_id.clone() } else { std.path.file_name(worker) ?? "" }
     let watcher = std.sys.Signals.open([.Int, .Term])?
-    if project.remote.shared && (project.sprite_id.is_empty() || forwarded.is_some()) { configure_cache(project.remote, mut live, forwarded) }
+    if project.remote.shared && (project.sprite_id.is_empty() || forwarded.is_some()) { configure_target(project.remote, mut live, forwarded) }
+    configure_cache(mut live)
     let record = schedule(project, workflow, watcher, mut live)
     watcher.close()?
     let flushed = try std.sys.Stdio.write_out_no_sigpipe(live.queue)

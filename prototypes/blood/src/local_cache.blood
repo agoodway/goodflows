@@ -1,0 +1,125 @@
+namespace goodflows
+
+@derive(std.Json)
+priv struct LocalMeta {
+    name: str, partial: str, sha256: str, size: u64, created_at_ms: u64, accessed_at_ms: u64,
+}
+
+priv struct LocalArchive { key: str, file: str, meta: LocalMeta }
+
+priv fn local_suffix(version: u64) -> str { if version == 2 { ".tar.zst" } else { ".tgz" } }
+
+priv fn archive_meta(root: str, key: str) -> Option<LocalMeta> needs { std.sys.Fs } {
+    let data = std.sys.Fs.read_regular_bounded_nofollow("$root/$key.meta", 1048576) ?? return .None
+    let meta = std.json.decode_bytes<LocalMeta>(data.view_of()) ?? return .None
+    if !remote_digest(meta.partial) || !remote_digest(meta.sha256) || meta.size > ARCHIVE_LIMIT { return .None }
+    .Some(move meta)
+}
+
+priv fn local_lock(file: str, mode: std.os.FlockMode) -> Option<std.os.Fd> needs { std.sys.Fs } {
+    let fd = std.sys.Fs.open(file, .ReadNonBlockNoFollow) ?? return .None
+    if (try std.sys.Fs.lock(fd, mode)).is_ok() && (try std.sys.Fs.stat_fd(fd)) is .Ok(info) && info.kind is .File && (try std.sys.Fs.lstat(file)) is .Ok(current) && current.file_id() == info.file_id() {
+        return .Some(move fd)
+    }
+    std.sys.Fs.close_quiet(move fd)
+    .None
+}
+
+priv fn oldest_access(a: LocalArchive, b: LocalArchive) -> std.Ordering {
+    if a.meta.accessed_at_ms < b.meta.accessed_at_ms { return .Less }
+    if a.meta.accessed_at_ms > b.meta.accessed_at_ms { return .Greater }
+    std.bytes.cmp(a.key, b.key)
+}
+
+priv fn prune_local(root: str, keep: str, limit: u64, budget: CacheBudget) needs { std.sys.Fs, std.sys.Clock, std.os.Libc } fails { Invalid } {
+    let entries = Vec.new<LocalArchive>()
+    let total = 0u64
+    let now = std.sys.Clock.wall().ns
+    let items = std.sys.Fs.list(root) ?? fail Invalid { message: "cannot list cache store" }
+    for item in items {
+        check_budget(budget)?
+        if !(item.kind is .File) { continue }
+        let file = "$root/${item.name}"
+        let key = std.text.strip_suffix(item.name, ".tar.zst") ?? (std.text.strip_suffix(item.name, ".tgz") ?? "")
+        if !remote_digest(key) && !item.name.starts_with(".tmp-") { continue }
+        if !key.is_empty() && archive_meta(root, key) is .Some(meta) {
+            total += meta.size
+            entries.push(LocalArchive { key: key.clone(), file, meta: meta.clone() })
+        } else if cache_stat(file)? is .Some(info) && info.modified.ns < now - 3_600_000_000_000 {
+            let .Some(fd) = local_lock(file, .ExclusiveNonBlocking) else { continue }
+            defer std.sys.Fs.close_quiet(move fd)
+            if key.is_empty() || !cache_stat("$root/$key.meta")?.is_some() { std.sys.Fs.remove(file) ?? continue }
+        }
+    }
+    if total <= limit { return }
+    entries.sort_by(oldest_access)
+    for entry in entries {
+        if total <= limit { break }
+        check_budget(budget)?
+        if entry.key == keep { continue }
+        let .Some(fd) = local_lock(entry.file, .ExclusiveNonBlocking) else { continue }
+        defer std.sys.Fs.close_quiet(move fd)
+        let .Some(current) = archive_meta(root, entry.key) else { continue }
+        if current.accessed_at_ms != entry.meta.accessed_at_ms || current.created_at_ms != entry.meta.created_at_ms { continue }
+        if (try std.sys.Fs.remove("$root/${entry.key}.meta")).is_ok() && (try std.sys.Fs.remove(entry.file)).is_ok() { total -= entry.meta.size }
+    }
+}
+
+priv fn publish_local(root: str, name: str, version: u64, key: str, partial: str, file: str, limit: u64, budget: CacheBudget) -> str needs { std.sys.Fs, std.sys.Clock, std.os.Libc } fails { Invalid } {
+    let bad = Invalid { message: "cannot publish local cache archive" }
+    let target = "$root/$key${local_suffix(version)}"
+    let fd = local_lock(file, .SharedNonBlocking) ?? fail bad
+    defer std.sys.Fs.close_quiet(move fd)
+    let size = (std.sys.Fs.stat_fd(fd) ?? fail bad).len
+    let sha256 = archive_sha(file, budget)?
+    let now = (std.sys.Clock.wall().ns / 1000000).to_u64()
+    let meta = LocalMeta { name: name.clone(), partial: partial.clone(), sha256, size, created_at_ms: now, accessed_at_ms: now }
+    try { std.sys.Fs.link_os(std.path.OsPath.from_str(file), std.path.OsPath.from_str(target))? } catch {
+        std.sys.IoError { kind: .Exists, .. } => return "exists",
+        _ => fail bad,
+    }
+    if (try std.sys.Fs.write_atomic("$root/$key.meta", std.json.encode(meta))).is_err() {
+        std.sys.Fs.remove(target) ?? fail bad
+        fail bad
+    }
+    prune_local(root, key, limit, budget)?
+    "saved"
+}
+
+priv fn read_local(root: str, wanted: str, partial: str, version: u64, paths: Vec<str>, folder: str, budget: CacheBudget) -> u64 needs { std.sys.Fs, std.sys.Clock, std.os.Libc } fails { Invalid } {
+    let suffix = local_suffix(version)
+    let key = wanted.clone()
+    if key.is_empty() {
+        let latest = 0u64
+        let items = std.sys.Fs.list(root) ?? fail Invalid { message: "cannot list cache store" }
+        for item in items {
+            check_budget(budget)?
+            let id = std.text.strip_suffix(item.name, suffix) ?? continue
+            if !(item.kind is .File) || !remote_digest(id) { continue }
+            let .Some(meta) = archive_meta(root, id) else { continue }
+            if meta.partial == partial && (meta.created_at_ms > latest || (meta.created_at_ms == latest && std.bytes.cmp(id, key) is .Greater)) {
+                key = id.clone()
+                latest = meta.created_at_ms
+            }
+        }
+        if key.is_empty() { return 0 }
+    }
+    let file = "$root/$key$suffix"
+    let .Some(fd) = local_lock(file, .SharedNonBlocking) else { return 0 }
+    defer std.sys.Fs.close_quiet(move fd)
+    let meta = archive_meta(root, key) ?? return 0
+    if meta.partial != partial { return 0 }
+    let info = std.sys.Fs.stat_fd(fd) ?? fail Invalid { message: "cannot inspect local archive" }
+    if info.len != meta.size || archive_sha(file, budget)? != meta.sha256 {
+        if (try std.sys.Fs.lock(fd, .ExclusiveNonBlocking)).is_ok() && cache_stat(file)? is .Some(current) && current.file_id() == info.file_id() {
+            std.sys.Fs.remove("$root/$key.meta") ?? fail Invalid { message: "cannot remove corrupt cache metadata" }
+            std.sys.Fs.remove(file) ?? fail Invalid { message: "cannot remove corrupt cache archive" }
+        }
+        fail Invalid { message: "local cache archive failed verification" }
+    }
+    let _ = cache_dir(folder, true)?
+    unpack_cache(file, paths, key, partial, folder, budget, version)?
+    meta.accessed_at_ms = (std.sys.Clock.wall().ns / 1000000).to_u64()
+    std.sys.Fs.write_atomic("$root/$key.meta", std.json.encode(meta)) ?? return meta.size
+    meta.size
+}

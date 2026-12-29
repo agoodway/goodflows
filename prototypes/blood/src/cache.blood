@@ -72,15 +72,13 @@ priv fn cache_event(mut live: Live, job: Job, report: CacheReport, kind: str, de
     }
 }
 
-priv fn configure_cache(settings: Reporting, mut live: Live, forwarded: Option<RemoteCache> = .None) needs { std.sys.Env, std.sys.Process, std.sys.Stdio } {
-    configure_target(settings, mut live, forwarded)
-    if live.cache.disabled { return }
+priv fn configure_cache(mut live: Live) needs { std.sys.Env, std.sys.Stdio } {
     let compression = (std.sys.Env.var_strict("GOODFLOWS_CACHE_COMPRESSION") ?? .Some("invalid")) ?? ""
     if compression != "" && compression != "zstd" {
         live.cache.format = 1
         if compression != "gzip" { std.sys.Stdio.eprintln("Warning: GOODFLOWS_CACHE_COMPRESSION must be empty, gzip or zstd; saving gzip archives") }
     }
-    if publish_origin(live.cache.origin).starts_with("http://") {
+    if !live.cache.disabled && publish_origin(live.cache.origin).starts_with("http://") {
         let size = std.num.parse_u64(std.sys.Env.var("GOODFLOWS_TEST_CACHE_PART_BYTES") ?? "") ?? 0
         if size > 0 && size < live.cache.part { live.cache.part = size }
     }
@@ -186,13 +184,7 @@ priv fn save_all(mut state: Instance, job: Job, plan: Plan, mut live: Live, sign
         else if state.entries[i] is .Some(entry) {
             let budget = CacheBudget { start, seconds: cache.timeout, signal_fd, worker: live.worker.clone() }
             try {
-                let local = save_cache(plan.dir, cache.paths, entry, plan.write, budget, mut bytes)?
-                if local == "saved" { state.result.caches[i].saved.push("local") }
-                if !live.cache.disabled && plan.write && entry.result != "exact" && entry.warning.is_empty() {
-                    let remote = save_remote(plan.dir, cache, entry, mut live.cache, budget, mut bytes)?
-                    if remote == "saved" { state.result.caches[i].saved.push("remote") }
-                    remote
-                } else { local }
+                save_cache(plan, cache, entry, mut live.cache, budget, mut bytes, mut state.result.caches[i].saved)?
             } catch {
                 Invalid { message, .. } => {
                     cache_event(mut live, job, state.result.caches[i], "cache_warning", message, start)

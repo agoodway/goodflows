@@ -1,7 +1,7 @@
 namespace goodflows
 
 priv struct CacheEntry {
-    result: str, tier: str, group: str, key: str, stamp: str, bytes: u64 = 0,
+    result: str, tier: str, root: str, key: str, stamp: str, bytes: u64 = 0,
     remote_key: str, partial: str, warning: str = "",
 }
 
@@ -73,7 +73,7 @@ priv fn key_matches(dir: str, base: str, leaf: str, recursive: bool, depth: u64,
     }
 }
 
-priv fn cache_files(dir: str, files: Vec<str>, budget: CacheBudget, shared: bool) -> (str, str) needs { std.sys.Fs, std.sys.Clock, std.os.Libc } fails { Invalid } {
+priv fn cache_files(dir: str, files: Vec<str>, budget: CacheBudget) -> (str, str) needs { std.sys.Fs, std.sys.Clock, std.os.Libc } fails { Invalid } {
     let matches: Vec<str> = []
     for pattern in files {
         let leaf = std.path.file_name(pattern) ?? fail Invalid { message: "invalid cache key file: $pattern" }
@@ -98,13 +98,11 @@ priv fn cache_files(dir: str, files: Vec<str>, budget: CacheBudget, shared: bool
         let data = std.sys.Fs.read_regular_bounded_nofollow("$dir/$path", 67108864) ?? fail Invalid { message: "cannot read cache key file $path (regular files up to 64 MiB only)" }
         hash.update(std.hash.blake3(path))
         hash.update(std.hash.blake3(data))
-        if shared {
-            let length = std.bytes.Bytes.new()
-            length.push_u64_be(path.len())
-            wire.update(length.view_of())
-            wire.update(path)
-            wire.update(std.crypto.sha256(data))
-        }
+        let length = std.bytes.Bytes.new()
+        length.push_u64_be(path.len())
+        wire.update(length.view_of())
+        wire.update(path)
+        wire.update(std.crypto.sha256(data))
     }
     (std.enc.hex_32(hash.finish()), std.enc.hex_32(wire.finish()))
 }
@@ -149,7 +147,7 @@ priv fn restore_cache(plan: Plan, name: str, paths: Vec<str>, files: Vec<str>, v
     }
     let arch = std.os.host_arch() ?? fail Invalid { message: "unknown cache architecture" }
     let cpu = if arch is .X86_64 { "x86_64" } else { "aarch64" }
-    let (digest, wire) = cache_files(dir, files, budget, !remote.disabled)?
+    let (digest, wire) = cache_files(dir, files, budget)?
     let local_group = cache_hash("${std.os.target_os()}:$cpu:${std.json.encode(name)}:${std.json.encode(paths)}:$values")
     let key = cache_hash("$local_group:$digest:$unique")
     // Both wire formats hash the same inputs, but have distinct lineages.
@@ -162,9 +160,9 @@ priv fn restore_cache(plan: Plan, name: str, paths: Vec<str>, files: Vec<str>, v
         partials.push(partial)
     }
     check_budget(budget)?
-    let group = ""
+    let store = ""
     if plan.local && !plan.sprite_cache.is_empty() {
-        group = "${plan.sprite_cache}/$local_group"
+        store = plan.sprite_cache.clone()
     } else if plan.local {
         let base = std.os.env("XDG_CACHE_HOME") ?? ""
         if base.is_empty() {
@@ -173,11 +171,11 @@ priv fn restore_cache(plan: Plan, name: str, paths: Vec<str>, files: Vec<str>, v
         }
         let root = std.path.join(std.path.normalize(base), "goodflows-blood-v1")
         if dir == "/" || root == dir || root.starts_with("$dir/") || dir.starts_with("$root/") { fail Invalid { message: "cache store overlaps workdir" } }
-        group = "$root/${cache_hash(dir)}/$local_group"
+        store = "$root/${cache_hash(dir)}"
     }
     let stamps = "$dir/.goodflows/cache-stamps"
     let stamp = "$stamps/blood-${cache_hash(name)}"
-    let entry = CacheEntry { result: "miss", tier: "", group, key, stamp, remote_key: keys[remote.format-1].clone(), partial: partials[remote.format-1].clone() }
+    let entry = CacheEntry { result: "miss", tier: "", root: store, key, stamp, remote_key: keys[remote.format-1].clone(), partial: partials[remote.format-1].clone() }
     if missing.is_empty() {
         entry.result = "present"
         entry.tier = "workdir"
@@ -188,34 +186,55 @@ priv fn restore_cache(plan: Plan, name: str, paths: Vec<str>, files: Vec<str>, v
         return entry
     }
     if cache_dir(stamps, false)? && cache_stat(entry.stamp)?.is_some() { cache_stamp(dir, entry.stamp, "")? }
-    let available = plan.local && cache_dir(entry.group, false)?
-    let source = "${entry.group}/${entry.key}"
+    let available = plan.local && cache_dir(entry.root, !remote.disabled)?
+    let legacy = "${entry.root}/$local_group"
+    let source = "$legacy/${entry.key}"
     if !available && remote.disabled { return entry }
     let stage = cache_stage(dir)?
     defer { let _ = try std.sys.Fs.remove_tree(stage) }
     let folder = "$stage/restore"
-    let archive = "$stage/archive"
+    let archive = if available { "${entry.root}/.tmp-${std.sys.Clock.now()}" } else { "$stage/archive" }
+    defer { let _ = try std.sys.Fs.remove(archive) }
+    let remote_failed = false
     for exact in [true, false] {
         if !exact && !fallback { break }
+        if available {
+            for version in [2u64, 1u64] {
+                let wanted = if exact { keys[version-1].clone() } else { "" }
+                entry.bytes = try { read_local(entry.root, wanted, partials[version-1], version, paths, folder, budget)? } catch {
+                    Invalid { message, .. } => {
+                        entry.warning = message.clone()
+                        check_budget(budget)?
+                        0u64
+                    },
+                }
+                if entry.bytes > 0 { break }
+            }
+            if entry.bytes > 0 {
+                entry.result = if exact { "exact" } else { "fallback" }
+                entry.tier = "local"
+                break
+            }
+        }
         if available && exact && cache_dir(source, false)? { entry.result = "exact"; break }
-        if available && !exact {
-            let entries = std.sys.Fs.list(entry.group) ?? fail Invalid { message: "cannot list cache entries" }
+        if available && !exact && cache_dir(legacy, false)? {
+            let entries = std.sys.Fs.list(legacy) ?? fail Invalid { message: "cannot list cache entries" }
             let latest = 0i64
             for item in entries {
                 if !remote_digest(item.name) || !(item.kind is .Dir) { continue }
-                let path = "${entry.group}/${item.name}"
+                let path = "$legacy/${item.name}"
                 if cache_stat(path)? is .Some(info) {
                     if info.modified.ns > latest { latest = info.modified.ns; source = path; entry.result = "fallback" }
                 }
             }
             if entry.result == "fallback" { break }
         }
-        if remote.disabled || !entry.warning.is_empty() { continue }
+        if remote.disabled || remote_failed { continue }
         for version in [2u64, 1u64] {
             let wanted = if exact { keys[version-1].clone() } else { "" }
             let partial = partials[version-1]
             let id = try { fetch_cache(mut remote, wanted, partial, archive, budget)? } catch {
-                Invalid { message, .. } => { entry.warning = message.clone(); break },
+                Invalid { message, .. } => { entry.warning = message.clone(); remote_failed = true; break },
             }
             if id.is_empty() { continue }
             let _ = cache_dir(folder, true)?
@@ -223,6 +242,11 @@ priv fn restore_cache(plan: Plan, name: str, paths: Vec<str>, files: Vec<str>, v
             entry.result = if exact { "exact" } else { "fallback" }
             entry.tier = "remote"
             if cache_stat(archive)? is .Some(info) { entry.bytes = info.len }
+            if available {
+                try { let _ = publish_local(entry.root, name, version, id, partial, archive, plan.local_bytes, budget)? } catch {
+                    Invalid { message, .. } => { entry.warning = message.clone() },
+                }
+            }
             break
         }
         if entry.tier == "remote" { break }
@@ -249,39 +273,27 @@ priv fn restore_cache(plan: Plan, name: str, paths: Vec<str>, files: Vec<str>, v
     entry
 }
 
-priv fn save_cache(dir: str, paths: Vec<str>, entry: CacheEntry, write: bool, budget: CacheBudget, mut bytes: u64) -> str needs { std.sys.Fs, std.sys.Clock, std.os.Libc } fails { Invalid } {
+priv fn save_cache(plan: Plan, cache: Cache, entry: CacheEntry, mut remote: RemoteCache, budget: CacheBudget, mut bytes: u64, mut saved: Vec<str>) -> str needs { std.sys.Fs, std.sys.Clock, std.sys.Process, std.os.Libc } fails { Invalid } {
     check_budget(budget)?
-    cache_stamp(dir, entry.stamp, entry.key)?
+    cache_stamp(plan.dir, entry.stamp, entry.key)?
     if entry.result == "exact" { return "hit" }
-    if !write { return "read_only" }
-    if entry.group.is_empty() { return "error" }
-    let _ = cache_dir(entry.group, true)?
-    let target = "${entry.group}/${entry.key}"
-    if cache_dir(target, false)? { return "exists" }
-    let stage = cache_stage(entry.group)?
-    defer { let _ = try std.sys.Fs.remove_tree(stage) }
-    for i in 0..paths.len() {
-        let source = "$dir/${paths[i]}"
-        if !cache_dir(source, false)? { fail Invalid { message: "missing cache path $source" } }
-        bytes += cache_copy(source, "$stage/$i", 0, budget)?
+    if !plan.write { return "read_only" }
+    let skip = if remote.disabled || !entry.warning.is_empty() || remote.zstd_refused { "error" }
+        else if remote.scope.is_empty() { "no_scope" } else if remote.read_only { "read_only" } else { "" }
+    if !plan.local && !skip.is_empty() { return skip }
+    let root = if plan.local { entry.root.clone() } else { cache_stage(plan.dir)? }
+    defer { if !plan.local { let _ = try std.sys.Fs.remove_tree(root) } }
+    let _ = cache_dir(root, true)?
+    let file = "$root/.tmp-${std.sys.Clock.now()}"
+    defer { let _ = try std.sys.Fs.remove(file) }
+    pack_cache(plan.dir, cache.paths, entry.remote_key, entry.partial, file, budget, remote.format)?
+    if cache_stat(file)? is .Some(info) { bytes = info.len }
+    if plan.local {
+        let local = publish_local(root, cache.name, remote.format, entry.remote_key, entry.partial, file, plan.local_bytes, budget)?
+        if local == "saved" { saved.push("local") }
+        if !skip.is_empty() { return local }
     }
-    check_budget(budget)?
-    if (try std.sys.Fs.rename(stage, target)).is_err() {
-        if cache_dir(target, false)? { return "exists" }
-        fail Invalid { message: "cannot publish cache entry" }
-    }
-    "saved"
-}
-
-priv fn save_remote(dir: str, cache: Cache, entry: CacheEntry, mut remote: RemoteCache, budget: CacheBudget, mut bytes: u64) -> str needs { std.sys.Fs, std.sys.Clock, std.sys.Process, std.os.Libc } fails { Invalid } {
-    if remote.scope.is_empty() { return "no_scope" }
-    if remote.read_only { return "read_only" }
-    let stage = cache_stage(dir)?
-    defer { let _ = try std.sys.Fs.remove_tree(stage) }
-    if remote.zstd_refused { return "error" }
-    let file = "$stage/archive"
-    pack_cache(dir, cache.paths, entry.remote_key, entry.partial, file, budget, remote.format)?
     let status = upload_cache(mut remote, cache.name, entry, file, budget)?
-    if status == "saved" && cache_stat(file)? is .Some(info) { bytes = info.len }
+    if status == "saved" { saved.push("remote") }
     status
 }

@@ -152,6 +152,7 @@ priv fn check_layer(table: toml.Value, kind: str, prefix: str) fails { Invalid }
             ("root" | "workflow", "settings" | "jobs" | "cache") => key.clone(),
             ("root" | "workflow", "require_passed") => "list",
             ("cache", "remote" | "token_env" | "scope") if prefix == "cache." => "string",
+            ("cache", "local_bytes") => "integer",
             ("settings", "parallelism" | "log_runs") | ("jobs" | "caches", "timeout_secs") | ("partitions", "count") => "integer",
             ("partitions", "files" | "timings") => "list",
             ("settings", "fail_fast") | ("cache", "local" | "write") | ("caches", "fallback") => "boolean",
@@ -163,6 +164,7 @@ priv fn check_layer(table: toml.Value, kind: str, prefix: str) fails { Invalid }
             _ => fail Invalid { message: "Blood runner does not support '$path'" },
         }
         match (expected, value) {
+            ("integer", .Int(n)) if kind == "cache" && n <= 0 => fail Invalid { message: "$path must be positive" },
             ("string" | "condition", .Str(_)) | ("integer" | "partitions", .Int(_)) | ("boolean", .Bool(_)) => {},
             ("list", .Array(items)) => {
                 for item in items {
