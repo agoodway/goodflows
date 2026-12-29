@@ -733,6 +733,12 @@ priv fn run(args: Vec<str>, worker: str = "") -> u8 needs { std.sys.Stdio, std.s
 pub fn main() -> u8 fails { std.sys.IoError } {
     provide { std.sys.Host, std.sys.FsSys, std.os.Libc } {
         let args = std.os.args()
+        if args.len() > 1 && args[0] == "__sprite-agent" {
+            try { return sprite_dispatch(args)? } catch {
+                Invalid { message, .. } => { std.sys.Stdio.eprintln(std.text.escape_term_hazards(message)); return 1 },
+                _ => ?
+            }
+        }
         if args.len() > 2 && args[0] == "--blood-worker" { return detached_worker(args)? }
         run(args)?
     }

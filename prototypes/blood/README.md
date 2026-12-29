@@ -719,16 +719,23 @@ no Blood record. With neither record it reports `no_last_run` and exits 2.
 
 ## Run on a Sprite
 
-Blood controls the run. The existing Rust Linux supervisor and worker run
-the jobs on the Sprite using protocol 2. For a local test, `check_sprite.py`
-uses the real debug runner with a fake `sprite` command and a local Tasks
-API socket. It needs no account and creates no cloud resources.
+Blood copies its own Linux executable to the Sprite. `sprite-env` runs it
+as a supervisor that admits one run at a time. A separate Blood worker
+renews the wake hold, runs setup or resume, then starts the workflow with
+`/usr/bin/setpriv`. If the controller disconnects, the worker keeps running.
+Use `status`, `logs` and `collect` to recover the result.
 
-For a live run, install and authenticate the `sprite` CLI on Linux, select
-the organization with `SPRITE_ORG`, and set `GOODFLOWS_SPRITE_RUNNER` to a
-trusted Linux GoodFlows binary matching the bundled version and the Sprite's
-architecture. Use a regular file, not a symlink. Blood does not download a
-runner. Configure `[settings] sprite_prefix` and `[sprite]` `setup` and
+`check_sprite.py` runs the service locally with a fake `sprite` command and
+a local Tasks API socket. It uses the Rust debug binary to check protocol 2
+compatibility. It needs no account and creates no cloud resources.
+
+For a live run, authenticate the `sprite` CLI and select the organization
+with `SPRITE_ORG`. If the local binary cannot run on the Sprite, set
+`GOODFLOWS_SPRITE_RUNNER` to a trusted Linux GoodFlows executable matching
+the bundled version and the Sprite's architecture. Use a regular file, not
+a symlink. Blood does not download a runner.
+
+Configure `[settings] sprite_prefix` and `[sprite]` `setup` and
 `resume` as in the [Sprite guide](../../docs/sprites.md). `run` can create
 a billable Sprite. Reuse the same identity to resume it.
 
@@ -753,8 +760,9 @@ paths such as `.env`, `.git` and `.goodflows`. Use `sprite.pass_env` only
 for values you trust the remote jobs to read. Snapshots require UTF-8 paths,
 exclude submodules by rejecting the run, and allow up to 100,000 files and
 128 MiB of source data. `--detach`, `--failed` and `--dry-run` conflict
-with `--sprite`. Blood collects report spools without publishing them,
-rejects `--require-reporting` and does not issue or revoke remote cache keys.
+with `--sprite`. The Blood worker disables local and remote job caches.
+It saves pending reports under `results/reports/` in the collected bundle.
+Blood does not publish them and rejects `--require-reporting`.
 
 ## Compare with Rust
 

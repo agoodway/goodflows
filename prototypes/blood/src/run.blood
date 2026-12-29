@@ -36,7 +36,7 @@ priv fn select_scope(mut live: Live, scopes: Vec<Scope>, s: u64) {
 
 priv fn activate(mut scopes: Vec<Scope>, plan: Plan, workflow: str, caller: Option<(u64, u64)>, mut live: Live) needs { std.sys.Clock, std.sys.Random, std.sys.Fs } {
     let s = scopes.len()
-    let id = if s == 0 && !live.worker.is_empty() { std.path.file_name(live.worker) ?? "" }
+    let id = if s == 0 && !live.run_id.is_empty() { live.run_id.clone() }
         else if (try std.Uuid.v4()) is .Ok(uuid) { uuid.text() } else { "${std.sys.Clock.now()}-$s" }
     let log_dir = if live.logs.base.is_empty() { "" } else { start_logs(live.logs.base, workflow, id) ?? "" }
     let lineage = Vec.new<u64>()
@@ -108,10 +108,12 @@ priv fn summarize(scope: Scope, project: Project, root_id: str, code: u8, droppe
 }
 
 priv fn execute(project: Project, workflow: str, path: str, json: bool, summary_only: bool, stream: bool, logs: LogOptions, worker: str) -> u8 needs { std.sys.Stdio, std.sys.Process, std.sys.Clock, std.sys.Signals, std.sys.Env, std.sys.Fs, std.sys.Random, std.os.Libc } fails { std.sys.IoError } {
-    let values = try { resolve_secrets(project.refs)? } catch {
+    let masks = Vec.new<str>()
+    let values = try {
+        if project.sprite_id.is_empty() { resolve_secrets(project.refs)? } else { agent_secrets(project.refs, mut masks)? }
+    } catch {
         Invalid { code, message } => return error(json, code, message, "")?,
     }
-    let masks = Vec.new<str>()
     for reference in project.refs {
         let value = values.get(reference) ?? ""
         if value.len() >= 4 { masks.push(move value) }
@@ -125,6 +127,7 @@ priv fn execute(project: Project, workflow: str, path: str, json: bool, summary_
         if !(std.sys.Fs.exists(ignore) ?? true) && (try freeze(ignore, "*\n")).is_err() { std.sys.Stdio.eprintln("Warning: could not ignore report files") }
     }
     live.worker = worker.clone()
+    live.run_id = if worker.is_empty() { project.sprite_id.clone() } else { std.path.file_name(worker) ?? "" }
     let watcher = std.sys.Signals.open([.Int, .Term])?
     let record = schedule(project, workflow, watcher, mut live)
     watcher.close()?
@@ -149,8 +152,10 @@ priv fn execute(project: Project, workflow: str, path: str, json: bool, summary_
     }
     record.summaries[root].event.insert("delivery", .Str(delivery))
     if !worker.is_empty() { save_record("$worker/record.json", record)? }
-    let saved = try save_record(path, record)
-    if saved.is_err() { std.sys.Stdio.eprintln("Warning: could not save the last run at ${std.text.escape_term_hazards(path)}") }
+    if project.sprite_id.is_empty() {
+        let saved = try save_record(path, record)
+        if saved.is_err() { std.sys.Stdio.eprintln("Warning: could not save the last run at ${std.text.escape_term_hazards(path)}") }
+    }
     if flushed is .Err(err) { fail err }
     if live.dropped { std.sys.Stdio.eprintln("Warning: slow reader, some live output was dropped") }
     try { replay(move record, json, false)? } catch {

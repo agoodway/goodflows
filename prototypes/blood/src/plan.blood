@@ -30,7 +30,7 @@ priv struct Plan {
     jobs: Vec<Job>, limit: u64, fail_fast: bool, dir: str, write: bool, local: bool,
     required: Vec<str>, cli: Vec<str> = [], log_runs: u64, balanced: Map<str, toml.Value>,
 }
-priv struct Project { plans: Map<str, Plan>, mode: str, layers: std.json.Value, profile: Option<str>, refs: Vec<str>, remote: Reporting, scope: str, require_reporting: bool, require_complete: bool }
+priv struct Project { plans: Map<str, Plan>, mode: str, layers: std.json.Value, profile: Option<str>, refs: Vec<str>, remote: Reporting, scope: str, require_reporting: bool, require_complete: bool, sprite_id: str = "" }
 
 priv fn check_keys(table: toml.Value, allowed: Vec<str>) fails { Invalid } {
     let .Table(entries) = table else { fail Invalid { message: "expected a TOML table" } }
@@ -86,7 +86,7 @@ priv fn unit(row: toml.Value, id: str, inherited: Map<str, str>) -> Unit fails {
     Unit { id: id.clone(), command, condition, env }
 }
 
-priv fn project(layers: Layers, mode: str, dir: str, workflow: str, limit: u64, fail_fast_override: Option<bool>, profile: Option<str>, selection: Selection, history: HistoryOptions, offline: bool) -> Project needs { std.sys.Env, std.sys.Fs, std.os.Libc } fails { Invalid } {
+priv fn project(layers: Layers, mode: str, dir: str, workflow: str, limit: u64, fail_fast_override: Option<bool>, profile: Option<str>, selection: Selection, history: HistoryOptions, offline: bool, sprite_id: str = "") -> Project needs { std.sys.Env, std.sys.Fs, std.os.Libc } fails { Invalid } {
     let root = layers.root
     let remote = reporting(root, dir, offline)?
     if selection.reporting && (!remote.history || (!offline && (remote.project.is_empty() || remote.token.is_empty() || remote.origin.is_empty()))) {
@@ -180,6 +180,7 @@ priv fn project(layers: Layers, mode: str, dir: str, workflow: str, limit: u64, 
         let name = reachable[i].clone()
         i += 1
         let .Some(plan) = plans.remove(name) else { continue }
+        if !sprite_id.is_empty() { plan.local = false }
         plan.history = history_options(root, dir, name, profile, history)?
         for j in 0..plan.jobs.len() {
             if plan.jobs[j].partition.is_none() && selected.get_table("partitions") is .Some(counts) && counts.get(plan.jobs[j].name).is_some() {
@@ -199,7 +200,7 @@ priv fn project(layers: Layers, mode: str, dir: str, workflow: str, limit: u64, 
         }
         plans.insert(name.clone(), move plan)
     }
-    Project { plans, mode: mode.clone(), layers: layers.states.clone(), profile: profile.clone(), refs, remote, scope, require_reporting: selection.reporting, require_complete: selection.complete }
+    Project { plans, mode: mode.clone(), layers: layers.states.clone(), profile: profile.clone(), refs, remote, scope, require_reporting: selection.reporting, require_complete: selection.complete, sprite_id: sprite_id.clone() }
 }
 
 priv fn check_settings(source: toml.Value, remote: Reporting, mut defined: Map<str, str>, profile: bool) fails { Invalid } {

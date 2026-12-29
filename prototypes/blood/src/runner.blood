@@ -141,6 +141,7 @@ priv fn mark_failed(mut scopes: Vec<Scope>, s: u64) {
 priv fn schedule(project: Project, workflow: str, watcher: std.sys.SignalWatcher, mut live: Live) -> Record needs { std.sys.Clock, std.sys.Signals, std.sys.Process, std.sys.Env, std.sys.Fs, std.sys.Stdio, std.sys.Random, std.os.Libc } {
     let base = Map.new<str, str>()
     for pair in std.sys.Env.vars() {
+        if !project.sprite_id.is_empty() && pair.0 == "GOODFLOWS_SPRITE_STATE_DIR" { base.insert(pair.0.clone(), pair.1.clone()) }
         if !pair.0.starts_with("GOODFLOWS_") && pair.0 != project.remote.token_key && pair.0 != project.remote.cache_key { base.insert(pair.0.clone(), pair.1.clone()) }
     }
     if project.profile is .Some(name) { base.insert("GOODFLOWS_ENVIRONMENT", name.clone()) }

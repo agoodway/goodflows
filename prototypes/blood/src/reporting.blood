@@ -217,7 +217,7 @@ priv fn report_runs(project: Project, record: Record, masks: Vec<str>, json: boo
             if remote.history && delivery != "rejected" { delivery = "error" }
             continue
         }
-        let status = if manifest.items.is_empty() { "invalid" } else if summary.interrupted { "pending" } else { deliver(remote, dir, mut manifest) ?? "invalid" }
+        let status = if manifest.items.is_empty() { "invalid" } else if summary.interrupted || !project.sprite_id.is_empty() { "pending" } else { deliver(remote, dir, mut manifest) ?? "invalid" }
         if remote.history {
             let history = for item in manifest.items { if item.history { break item.status.clone() } } else { "error" }
             if history == "rejected" { delivery = "rejected" }
