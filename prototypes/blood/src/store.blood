@@ -140,7 +140,8 @@ priv fn cache_stamp(dir: str, stamp: str, key: str) needs { std.sys.Fs } fails {
     std.sys.Fs.write_atomic(stamp, key) ?? fail Invalid { message: "cannot write cache stamp" }
 }
 
-priv fn restore_cache(dir: str, name: str, paths: Vec<str>, files: Vec<str>, values: str, unique: str, fallback: bool, budget: CacheBudget, local: bool, mut remote: RemoteCache) -> CacheEntry needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.os.Libc, std.sys.Process } fails { Invalid } {
+priv fn restore_cache(plan: Plan, name: str, paths: Vec<str>, files: Vec<str>, values: str, unique: str, fallback: bool, budget: CacheBudget, mut remote: RemoteCache) -> CacheEntry needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.os.Libc, std.sys.Process } fails { Invalid } {
+    let dir = plan.dir
     archive_paths(paths)?
     let missing: Vec<u64> = []
     for i in 0..paths.len() {
@@ -157,7 +158,9 @@ priv fn restore_cache(dir: str, name: str, paths: Vec<str>, files: Vec<str>, val
     let remote_key = std.enc.hex_32(std.crypto.sha256("[\"$partial\",\"$wire\",$unique]"))
     check_budget(budget)?
     let group = ""
-    if local {
+    if plan.local && !plan.sprite_cache.is_empty() {
+        group = "${plan.sprite_cache}/$local_group"
+    } else if plan.local {
         let base = std.os.env("XDG_CACHE_HOME") ?? ""
         if base.is_empty() {
             let home = std.os.env("HOME") ?? fail Invalid { message: "no user cache directory" }
@@ -180,7 +183,7 @@ priv fn restore_cache(dir: str, name: str, paths: Vec<str>, files: Vec<str>, val
         return entry
     }
     if cache_dir(stamps, false)? && cache_stat(entry.stamp)?.is_some() { cache_stamp(dir, entry.stamp, "")? }
-    let available = local && cache_dir(entry.group, false)?
+    let available = plan.local && cache_dir(entry.group, false)?
     let source = "${entry.group}/${entry.key}"
     if !available && remote.disabled { return entry }
     let stage = cache_stage(dir)?

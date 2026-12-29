@@ -28,6 +28,7 @@ priv struct Plan {
     env: Map<str, str>, defined: u64,
     history: HistoryOptions = HistoryOptions {},
     jobs: Vec<Job>, limit: u64, fail_fast: bool, dir: str, write: bool, local: bool,
+    sprite_cache: str = "",
     required: Vec<str>, cli: Vec<str> = [], log_runs: u64, balanced: Map<str, toml.Value>,
 }
 priv struct Project { plans: Map<str, Plan>, mode: str, layers: std.json.Value, profile: Option<str>, refs: Vec<str>, remote: Reporting, scope: str, require_reporting: bool, require_complete: bool, sprite_id: str = "" }
@@ -174,13 +175,20 @@ priv fn project(layers: Layers, mode: str, dir: str, workflow: str, limit: u64, 
         plans.insert(workflow.clone(), move root_plan)
         reachable.push(workflow.clone())
     }
+    let sprite_cache = ""
+    if !sprite_id.is_empty() {
+        // Derive the persistent store from the runner's source, never the job environment.
+        let suffix = "/runs/$sprite_id/source"
+        if !dir.starts_with("/") || !dir.ends_with(suffix) { fail Invalid { message: "invalid Sprite source directory" } }
+        sprite_cache = "${dir[0..dir.len() - suffix.len()]}/state/caches/goodflows-blood-v1"
+    }
     let refs = Vec.new<str>()
     let i = 0u64
     while i < reachable.len() {
         let name = reachable[i].clone()
         i += 1
         let .Some(plan) = plans.remove(name) else { continue }
-        if !sprite_id.is_empty() { plan.local = false }
+        plan.sprite_cache = sprite_cache.clone()
         plan.history = history_options(root, dir, name, profile, history)?
         for j in 0..plan.jobs.len() {
             if plan.jobs[j].partition.is_none() && selected.get_table("partitions") is .Some(counts) && counts.get(plan.jobs[j].name).is_some() {

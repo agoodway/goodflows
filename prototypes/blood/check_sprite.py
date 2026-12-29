@@ -1,6 +1,6 @@
 """Exercise the native Sprite service and both CLIs through the local Sprite fixture."""
 
-from http.server import BaseHTTPRequestHandler
+from http.server import BaseHTTPRequestHandler, HTTPServer
 import json
 import os
 from pathlib import Path
@@ -21,6 +21,54 @@ rust = Path(sys.argv[1]).resolve() if len(sys.argv) > 1 else here.parents[1] / '
 fixture = here.parents[1] / 'tests/fixtures/fake-sprite'
 identity = 'T-42; echo not-a-command'
 holds = []
+publisher = 'sk_controller_fixture'
+grant = 'ck_one_run_fixture'
+requests = []
+
+
+class ProjectAPI(BaseHTTPRequestHandler):
+    mint = 201
+    revoke = 204
+    pending = ''
+
+    def log_message(self, *args):
+        pass
+
+    def handle_request(self):
+        raw = self.rfile.read(int(self.headers.get('Content-Length', 0)))
+        path = self.path.removeprefix('/api/v1/projects/demo/')
+        body = json.loads(raw) if raw and path != '/object' else {}
+        requests.append((self.command, path, self.headers.get('Authorization'), body))
+        status, data = 200, {}
+        if path == 'cache-keys':
+            status, data = self.mint, dict(id='key-1', token=grant)
+        elif path == 'cache-keys/key-1':
+            status = self.revoke
+        elif path == 'workflow-runs':
+            status = 503 if body['workflow'] == self.pending else 201
+            data = dict(id=str(uuid.uuid4()), run_id=body['run_id'], duplicate=False)
+        elif path == 'test-reports':
+            data = dict(id=str(uuid.uuid4()), report_id=body['report']['report_id'], duplicate=True, status='complete')
+        elif path.startswith('caches/entries/') and self.command == 'POST':
+            self.server.entry = dict(body, key=path.split('/')[-1], download_url=origin + '/object')
+            status, data = 201, dict(upload_id='first', upload_url=origin + '/object',
+                                     upload_headers={'content-type': 'application/gzip'})
+        elif path == '/object' and self.command == 'PUT':
+            self.server.archive = raw
+        elif path == '/object':
+            data = self.server.archive
+        elif path == 'caches/uploads/first/commit':
+            self.server.ready = True
+        elif getattr(self.server, 'ready', False) and path.startswith('caches/entries/' + self.server.entry['key']):
+            data = self.server.entry
+        else:
+            status = 404
+        self.send_response(status)
+        self.end_headers()
+        if status != 204:
+            self.wfile.write(data if isinstance(data, bytes) else json.dumps(dict(data=data)).encode())
+
+    do_GET = do_POST = do_PUT = do_DELETE = handle_request
 
 
 class Tasks(BaseHTTPRequestHandler):
@@ -35,14 +83,20 @@ class Tasks(BaseHTTPRequestHandler):
     do_DELETE = do_PUT
 
 
-with TemporaryDirectory() as tmp, socketserver.UnixStreamServer(tmp + '/api.sock', Tasks) as server:
+with TemporaryDirectory() as tmp, socketserver.UnixStreamServer(tmp + '/api.sock', Tasks) as server, \
+        HTTPServer(('127.0.0.1', 0), ProjectAPI) as api:
+    origin = f'http://127.0.0.1:{api.server_port}'
+    threading.Thread(target=api.serve_forever, daemon=True).start()
     root = Path(tmp)
     project = root / 'repo'
     project.mkdir()
     shutil.copytree(fixture, root / 'bin')
     env = dict(PATH=f'{root}/bin:/usr/bin:/bin', HOME=tmp, SPRITE_ORG='testorg', FAKE_SPRITE_ROOT=tmp,
                SPRITE_TOKEN='dummy-controller-only', FORWARD='private-demo-value')
-    subprocess.run(['git', 'init', '-q'], cwd=project, env=env, check=True)
+    subprocess.run(['git', 'init', '-q', '-b', 'fixture'], cwd=project, env=env, check=True)
+    subprocess.run(['git', '-c', 'user.name=Fixture', '-c', 'user.email=fixture@example.org',
+                    'commit', '-q', '--no-gpg-sign', '--allow-empty', '-m', 'baseline'], cwd=project, env=env, check=True)
+    commit = subprocess.check_output(['git', 'rev-parse', 'HEAD'], cwd=project, env=env, text=True).strip()
     config = project / 'goodflows.toml'
     text = '''[settings]
 sprite_prefix = 'blood'
@@ -71,6 +125,7 @@ command = 'exit 17'
         result = subprocess.run([binary, *args, '--json'], cwd=project, env=env | extra, timeout=35,
                                 capture_output=True, text=True, stdin=subprocess.DEVNULL)
         assert env['FORWARD'] not in result.stdout + result.stderr and env['SPRITE_TOKEN'] not in result.stdout + result.stderr
+        assert all(key not in result.stdout + result.stderr for key in (publisher, grant))
         assert result.returncode == code, (args, result.returncode, result.stdout[-1500:], result.stderr)
         return [json.loads(line) for line in result.stdout.splitlines()]
 
@@ -153,9 +208,103 @@ command = 'exit 17'
         failed = run('run', 'broken', '--sprite', identity, code=1)
         assert failed[-1]['type'] == 'summary' and not failed[-1]['success']
         assert any(e['type'] == 'sprite_collected' and e['complete'] for e in failed)
+        cached = text + '''
+[reporting]
+project_env = 'PROJECT'
+history = true
+[cache]
+remote = 'goodflows'
+scope = 'env.BRANCH'
+[workflows.build.cache]
+local = false
+[[workflows.build.jobs]]
+name = 'install'
+command = 'test -z "$GOODFLOWS_API_KEY$GOODFLOWS_CACHE_KEY$GOODFLOWS_SPRITE_CACHE$BRANCH" && (test -f deps/file || (mkdir deps && echo fresh > deps/file))'
+[[workflows.build.jobs.caches]]
+name = 'deps'
+paths = ['deps']
+[[workflows.build.jobs]]
+name = 'verify'
+workflow = 'suite'
+[[workflows.suite.jobs]]
+name = 'test'
+reports = ['test-timings']
+command = 'cp timings "$GOODFLOWS_REPORT_DIR/report.jsonl"'
+'''
+        (project / 'timings').write_text(json.dumps(dict(event='suite_started', format='test-timings/1',
+            suite_id='demo', report_id='report-1', started_at='2026-11-01T00:00:00Z', runner=dict(name='jest', version='1'),
+            partition=None, partition_count=None, seed=None, filters=dict(include=[], exclude=[]), received_offset_us=0)) + '\n')
+        config.write_text(cached)
+        creds = dict(GOODFLOWS_API_KEY=publisher, GOODFLOWS_URL=origin, PROJECT='demo', BRANCH='topic/cache')
+        build = ('run', 'build', '--sprite', identity)
+        assert run(*build, '--require-reporting', code=2)[0]['code'] == 'reporting_unavailable'
+        first = run(*build, '--require-reporting', **creds)
+        assert first[-1]['delivery'] == 'acknowledged'
+        assert requests[0][1] == 'cache-keys' and requests[0][3] == dict(name='goodflows sprite run',
+            access='read_write', scope='topic/cache', ttl_seconds=86400)
+        assert any(method == 'DELETE' and path == 'cache-keys/key-1' for method, path, _, _ in requests)
+        assert [(p, b['workflow']) for _, p, _, b in requests if p in ('workflow-runs', 'test-reports')] == [
+            ('test-reports', 'suite'), ('workflow-runs', 'suite'), ('workflow-runs', 'build')], requests
+        assert all(b['source'] == dict(commit=commit, branch='fixture', dirty=True)
+                   for _, p, _, b in requests if p in ('workflow-runs', 'test-reports'))
+        assert api.ready
+        count = len(requests)
+        assert run('sprite', 'collect', identity, '--run', first[-1]['run_id'], **creds)[0]['already_collected']
+        assert len(requests) == count
+        ProjectAPI.pending = 'suite'
+        second = run(*build, '--require-reporting', code=1, **creds)
+        assert second[-1]['delivery'] == 'pending' and second[-1]['exit_code'] == 1
+        assert any(e['type'] == 'cache_restored' and e.get('tier') == 'remote' for e in second), second
+        assert any('scope=topic%2Fcache' in path for _, path, _, _ in requests)
+        child_id = next(e['run_id'] for e in second if e['type'] == 'summary' and e.get('parent_run_id'))
+        assert [e['run_id'] for e in second if e['type'] == 'run_uploaded'] == [second[-1]['run_id']]
+        assert second[-1]['success'] and second[-1]['outcome'] == 'passed'
+        retry = project / '.goodflows/blood-reports' / child_id
+        count = len(requests)
+        ProjectAPI.pending = ''
+        assert run('reports', 'upload', retry, '--base-only', **creds)[-1]['status'] == 'acknowledged'
+        assert len(requests) == count + 1 and requests[-1][3]['run_id'] == child_id
+        ProjectAPI.pending = 'suite'
+        for _, path, auth, _ in requests:
+            expected = grant if path.startswith('caches/') else publisher
+            assert auth == (None if path == '/object' else 'Bearer ' + expected), path
+        ProjectAPI.mint = 403
+        config.write_text(cached.replace('local = false', 'local = true'))
+        fallback = run(*build, **creds)
+        assert sum(e['type'] == 'cache_remote_unavailable' for e in fallback) == 1
+        assert fallback[-1]['delivery'] == 'pending'
+        again = run(*build, **creds)
+        assert any(e['type'] == 'cache_restored' and e.get('tier') == 'local' for e in again), again
+        ProjectAPI.mint, ProjectAPI.revoke, ProjectAPI.pending = 201, 503, ''
+        config.write_text(cached + '\n[environments.ro.cache]\nwrite = false\n')
+        requests.clear()
+        read = run(*build, '--env=ro', **creds)
+        assert requests[0][3]['access'] == 'read' and read[-1]['delivery'] == 'acknowledged'
+        receipt = Path(next(e['receipt'] for e in read if e['type'] == 'sprite_run')).parent
+        assert (receipt / 'cache-key.json').exists()
+        ProjectAPI.revoke = 204
+        run(*status, **(creds | {'PROJECT': 'different'}))
+        assert (receipt / 'cache-key.json').exists()
+        run(*status, **creds)
+        assert not (receipt / 'cache-key.json').exists()
+        requests.clear()
+        (root / 'inject-summaries').write_text(json.dumps(dict(type='summary', run_id='../bad',
+            parent_run_id='@ROOT@', workflow='suite')) + '\n')
+        (root / 'inject-after-summary').touch()
+        clean = run(*build, '--require-reporting', **(creds | {'BRANCH': ''}))
+        (root / 'inject-summaries').unlink()
+        assert clean[-1]['delivery'] == 'acknowledged' and requests[0][3]['scope'] == 'fixture'
+        assert len([e for e in clean if e['type'] == 'run_uploaded']) == 2
+        assert all(key not in (root / 'argv.log').read_text() for key in (publisher, grant))
+        for folder in (project / '.goodflows', owner.parent / 'runs'):
+            for file in folder.rglob('*'):
+                if file.is_file():
+                    data = file.read_bytes()
+                    assert publisher.encode() not in data and grant.encode() not in data, file
         for by_signal in (False, True):
+            requests.clear()
             child = subprocess.Popen([blood, 'run', 'slow', '--sprite', identity, '--json'], cwd=project,
-                                     env=env, stdout=subprocess.PIPE, text=True)
+                                     env=env | creds, stdout=subprocess.PIPE, text=True)
             deadline = time.monotonic() + 15
             while time.monotonic() < deadline:
                 current = run(*status)[0]
@@ -179,13 +328,16 @@ command = 'exit 17'
                 run('run', 'ci', '--sprite', identity, code=1)
                 run('sprite', 'destroy', identity, '--yes', code=1)
                 assert run(*status)[0]['active_run_id'] == active
-                assert not run('sprite', 'collect', identity, '--run', active)[0]['complete']
+                assert not run('sprite', 'collect', identity, '--run', active, **creds)[0]['complete']
+                assert not any(method == 'DELETE' for method, *_ in requests)
                 assert run('sprite', 'cancel', identity, '--run', active, binary=rust)[-1]['acknowledged']
                 deadline = time.monotonic() + 10
                 while run(*status)[0]['busy']:
                     assert time.monotonic() < deadline
                     time.sleep(.1)
-                assert run('sprite', 'collect', identity, '--run', active)[0]['phase'] == 'cancelled'
+                assert run('sprite', 'collect', identity, '--run', active, **creds)[0]['phase'] == 'cancelled'
+                assert [path for method, path, *_ in requests if method == 'DELETE'] == ['cache-keys/key-1']
+                assert not any(path == 'workflow-runs' for _, path, *_ in requests)
                 assert ('DELETE', task) in holds
                 child.stdout.close()
                 continue
@@ -193,6 +345,7 @@ command = 'exit 17'
             rows = [json.loads(line) for line in output.splitlines()]
             assert any(e['type'] == 'sprite_collected' and e['phase'] == 'cancelled' for e in rows), rows
             assert child.returncode == 143 and any(e['type'] == 'sprite_cancel' and e['acknowledged'] for e in rows)
+            assert [path for method, path, *_ in requests if method == 'DELETE'] == ['cache-keys/key-1']
         # A version-matched Rust agent can resume an idle Blood-owned Sprite.
         config.write_text(text.replace(' && echo "$FORWARD"', ''))
         resumed = run('run', 'ci', '--sprite', identity, GOODFLOWS_SPRITE_RUNNER=str(rust))
@@ -203,10 +356,12 @@ command = 'exit 17'
         run('sprite', 'destroy', identity, '--yes', FAKE_SPRITE_DESTROY='lose-ack')
         assert run(*status)[0]['state'] == 'absent'
     finally:
+        api.shutdown()
         server.shutdown()
         for pidfile in root.glob('s/*/.service-goodflows-supervisor.pid'):
             pid = int(pidfile.read_text())
-            if Path(f'/proc/{pid}/exe').resolve().is_relative_to(root):
+            cmd = Path(f'/proc/{pid}/cmdline')
+            if cmd.exists() and cmd.read_bytes().startswith(os.fsencode(root) + b'/'):
                 os.killpg(pid, signal.SIGKILL)
 
 print('Sprite execution, recovery, cancellation, ownership and destruction passed')

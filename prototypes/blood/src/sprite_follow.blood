@@ -3,6 +3,7 @@ namespace goodflows
 priv struct SpriteStream {
     printed: u64 = 0, signal: u8 = 0,
     summary: std.json.Value = .Null, record: std.json.Value = .Null,
+    children: Vec<std.json.Value> = [],
 }
 
 priv fn sprite_line(mut state: SpriteStream, mut seen: u64, line: str, id: str, json: bool, brief: bool) needs { std.sys.Stdio } fails { Invalid, std.sys.IoError } {
@@ -15,6 +16,8 @@ priv fn sprite_line(mut state: SpriteStream, mut seen: u64, line: str, id: str, 
     seen += 1
     if seen <= state.printed { return }
     state.printed = seen
+    // Only the controller knows the local retry directory and delivery state.
+    if kind == "reporting_finished" || kind == "reporting_skipped" { return }
     if kind == "sprite_record" {
         state.record = event.get("record") ?? .Null
         if field(state.record, "run_id") != id || (state.record.get("terminal") ?? .Null).is_null() {
@@ -26,6 +29,7 @@ priv fn sprite_line(mut state: SpriteStream, mut seen: u64, line: str, id: str, 
         if state.summary.is_null() && field(event, "run_id") == id { state.summary = move event }
         return
     }
+    if kind == "summary" { state.children.push(event.clone()) }
     if brief && kind != "summary" && kind != "run_started" && kind != "error" && !kind.starts_with("cache_") { return }
     if json { std.sys.Stdio.write_out("$line\n")?; return }
     let message = field(event, "message")
@@ -96,16 +100,18 @@ priv fn sprite_follow(host: SpriteHost, id: str, watcher: std.sys.SignalWatcher,
     }
 }
 
-priv fn sprite_finish(result: SpriteStream, json: bool) -> u8 needs { std.sys.Stdio } fails { Invalid, std.sys.IoError } {
+priv fn sprite_finish(result: SpriteStream, json: bool, delivery: str, required: bool) -> u8 needs { std.sys.Stdio } fails { Invalid, std.sys.IoError } {
     let phase = field(result.record, "phase")
     let terminal = result.record.get("terminal") ?? .Null
     let native = (terminal.get("exit_code") ?? .Null).as_u64() ?? 1
     let code = if result.signal != 0 { result.signal } else if native <= 255 { native.to_u8() } else { 1u8 }
+    if code == 0 && required && delivery != "acknowledged" { code = 1 }
     if phase == "completed" || phase == "cancelled" {
         if result.summary.is_null() && phase == "completed" { fail sprite_transport_error("missing root workflow summary") }
         if json && result.summary is .Object { keys, values } {
             let summary = std.json.object()
-            for i in 0..keys.len() { if keys[i] != "exit_code" { summary.push(keys[i], values[i].clone()) } }
+            for i in 0..keys.len() { if keys[i] != "exit_code" && keys[i] != "delivery" { summary.push(keys[i], values[i].clone()) } }
+            summary.push("delivery", .Str(delivery.clone()))
             summary.push("exit_code", as_value(code))
             std.sys.Stdio.write_out("${std.json.encode(summary.finish())}\n")?
         } else if !json { std.sys.Stdio.write_out("Sprite workflow $phase (exit code $code)\n")? }

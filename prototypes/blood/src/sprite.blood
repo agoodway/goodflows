@@ -72,8 +72,12 @@ priv fn sprite_check_env(value: toml.Value, denied: Vec<str>) fails { Invalid } 
     } else if value is .Array(items) { for item in items { sprite_check_env(item, denied)? } }
 }
 
-priv fn sprite_forward(root: toml.Value, plan: Project, names: Vec<str>, mut sensitive: Vec<str>) -> str needs { std.sys.Env, std.sys.Process } fails { Invalid } {
-    let denied: Vec<str> = ["SPRITE_TOKEN", "SPRITES_TOKEN", "GOODFLOWS_API_KEY", "GOODFLOWS_CACHE_KEY", "OP_SERVICE_ACCOUNT_TOKEN", "GOODFLOWS_SPRITE_CACHE", "GOODFLOWS_SPRITE_SECRETS", plan.remote.token_key.clone(), plan.remote.cache_key.clone()]
+priv fn sprite_reserved(remote: Reporting) -> Vec<str> {
+    ["SPRITE_TOKEN", "SPRITES_TOKEN", "GOODFLOWS_API_KEY", "GOODFLOWS_CACHE_KEY", "OP_SERVICE_ACCOUNT_TOKEN", "GOODFLOWS_SPRITE_CACHE", "GOODFLOWS_SPRITE_SECRETS", remote.token_key.clone(), remote.cache_key.clone()]
+}
+
+priv fn sprite_forward(root: toml.Value, plan: Project, names: Vec<str>, mut sensitive: Vec<str>) -> Map<str, str> needs { std.sys.Env, std.sys.Process } fails { Invalid } {
+    let denied = sprite_reserved(plan.remote)
     sprite_check_env(root, denied)?
     for name in denied {
         if std.sys.Env.var(name) is .Some(value) && !value.is_empty() { sensitive.push(value.clone()) }
@@ -93,7 +97,7 @@ priv fn sprite_forward(root: toml.Value, plan: Project, names: Vec<str>, mut sen
         }
         forwarded.insert("GOODFLOWS_SPRITE_SECRETS", std.json.encode(secrets))
     }
-    std.json.encode(forwarded)
+    forwarded
 }
 
 priv fn sprite_frame(mut body: std.bytes.Bytes, text: str) {
@@ -123,7 +127,6 @@ priv fn sprite_run(full: str, root: toml.Value, plan: Project, workflow: str, id
     let setup = options.get_str("setup") ?? fail Invalid { message: "Sprite runs require [sprite] setup" }
     let resume = options.get_str("resume") ?? fail Invalid { message: "Sprite runs require [sprite] resume" }
     let names = string_list(options, "pass_env")?
-    if selection.reporting { fail Invalid { message: "Blood cannot enforce Sprite report delivery yet" } }
     let sensitive = Vec.new<str>()
     let forwarded = sprite_forward(root, plan, names, mut sensitive)?
     let dir = "${std.sys.temp_dir()}/goodflows-sprite-$id"
@@ -190,12 +193,27 @@ priv fn sprite_run(full: str, root: toml.Value, plan: Project, workflow: str, id
     header.push("upload_timeout_secs", as_value(600u64))
     let body = std.bytes.Bytes.new()
     sprite_frame(mut body, std.json.encode(header.finish()))
-    sprite_frame(mut body, forwarded)
     if std.sys.Signals.try_recv(watcher)? is .Some(sig) { return if sig is .Int { 130 } else { 143 } }
+    let admission = agent_lock("$base/cache-admission.lock")?
+    defer std.sys.Fs.close_quiet(move admission)
+    if plan.remote.shared {
+        let branch = field(snapshot.get("provenance") ?? .Null, "branch")
+        let scope = cache_scope(plan.remote, .Some(branch))
+        let write = plan.plans.get_view(workflow) is .Some(selected) && selected.write
+        let key = sprite_mint(plan.remote, scope, write, base, json)
+        if !key.is_empty() { forwarded.insert("GOODFLOWS_SPRITE_CACHE", move key) }
+    }
+    sprite_frame(mut body, std.json.encode(forwarded))
+    if std.sys.Signals.try_recv(watcher)? is .Some(sig) {
+        sprite_revoke(plan.remote, base, json)
+        return if sig is .Int { 130 } else { 143 }
+    }
     let transfer = std.sys.Clock.now()
     let reply = sprite_wire(sprite_agent_args(host, ["submit", host.scope.clone()], true), body.view_of(), "$dir/source.tar", "")?
     let ack = std.json.Value.parse(reply) ?? fail sprite_transport_error("invalid submission reply")
-    match field(ack, "status") {
+    let status = field(ack, "status")
+    if status == "caller_busy" || status == "refused" || status == "transfer_failed" { sprite_revoke(plan.remote, base, json) }
+    match status {
         "accepted" | "existing" => {},
         "caller_busy" => fail Invalid { message: "Sprite is busy with run ${field(ack, "active_run_id")}" },
         "refused" => fail Invalid { message: "Sprite refused the run: ${field(ack, "reason")}" },
@@ -203,6 +221,7 @@ priv fn sprite_run(full: str, root: toml.Value, plan: Project, workflow: str, id
     }
     let accepted = std.sys.Clock.now()
     let result = sprite_follow(host, id, watcher, json, brief)?
+    sprite_revoke(plan.remote, base, json)
     let collect = std.sys.Clock.now()
     let path = sprite_download(host, id, "") ?? fail sprite_transport_error("required collection failed; retry with `goodflows sprite collect`")
     if path != "$base/result" { fail sprite_transport_error("required collection is incomplete") }
@@ -218,5 +237,7 @@ priv fn sprite_run(full: str, root: toml.Value, plan: Project, workflow: str, id
         timing.push("remote", result.record.get("timings") ?? .Null)
         sprite_emit(json, timing.finish(), "Sprite run $id: ${field(result.record, "phase")}")?
     }
-    sprite_finish(result, json)?
+    let delivery = sprite_publish(path, id, workflow, plan, result, sprite_source(snapshot), json)?
+    if result.signal == 0 && std.sys.Signals.try_recv(watcher)? is .Some(sig) { result.signal = if sig is .Int { 130 } else { 143 } }
+    sprite_finish(result, json, delivery, selection.reporting)?
 }

@@ -4,6 +4,7 @@ priv struct Reporting {
     enabled: bool, project: str, project_key: str, url_key: str, token_key: str,
     origin: str, token: str, history: bool, spool: str,
     cache_key: str, cache_scope: str, shared: bool, dir: str,
+    source: std.json.Value = .Null,
 }
 
 priv fn reporting(root: toml.Value, dir: str, offline: bool = false) -> Reporting needs { std.sys.Env } fails { Invalid } {
@@ -79,7 +80,16 @@ priv fn check_timing(row: std.json.Value, event: str) fails { Invalid } {
     }
 }
 
-priv fn timing(path: str, manifest: Manifest, job: Job, status: str, masks: Vec<str>) -> (str, str) needs { std.sys.Fs } fails { Invalid } {
+priv fn timing_id(name: str) -> bool {
+    if name.is_empty() || name.len() > 128 || !std.text.is_ascii_alnum(name.byte(0)) { return false }
+    for i in 0..name.len() {
+        let b = name.byte(i)
+        if !std.text.is_ascii_alnum(b) && b != '_' && b != '-' && b != '.' { return false }
+    }
+    true
+}
+
+priv fn timing(path: str, manifest: Manifest, job: Job, status: str, masks: Vec<str>, source: std.json.Value) -> (str, str) needs { std.sys.Fs } fails { Invalid } {
     let data = std.sys.Fs.read_regular_bounded_nofollow(path, 33554432) ?? fail Invalid { message: "cannot read timing report" }
     let text = std.text.from_utf8_slice(data) ?? fail Invalid { message: "invalid timing encoding" }
     let records = Vec.new<std.json.Value>()
@@ -92,13 +102,7 @@ priv fn timing(path: str, manifest: Manifest, job: Job, status: str, masks: Vec<
         if records.is_empty() {
             id = field(row, "report_id")
             suite = field(row, "suite_id")
-            for name in [id.clone(), suite.clone()] {
-                if name.is_empty() || name.len() > 128 || !std.text.is_ascii_alnum(name.byte(0)) { fail Invalid { message: "invalid timing identifier" } }
-                for i in 0..name.len() {
-                    let b = name.byte(i)
-                    if !std.text.is_ascii_alnum(b) && b != '_' && b != '-' && b != '.' { fail Invalid { message: "invalid timing identifier" } }
-                }
-            }
+            if !timing_id(id) || !timing_id(suite) { fail Invalid { message: "invalid timing identifier" } }
             if event != "suite_started" || field(row, "format") != "test-timings/1" { fail Invalid { message: "invalid timing header" } }
             if job.partition is .Some(p) && row is .Object { keys, values } {
                 let header = std.json.object()
@@ -127,7 +131,7 @@ priv fn timing(path: str, manifest: Manifest, job: Job, status: str, masks: Vec<
     doc.push("environment", as_value(manifest.environment))
     doc.push("job", .Str(job.name.clone()))
     doc.push("job_status", .Str(status.clone()))
-    doc.push("source", std.json.Value.parse("{\"commit\":null,\"branch\":null,\"dirty\":null}") ?? .Null)
+    doc.push("source", if source.is_null() { std.json.Value.parse("{\"commit\":null,\"branch\":null,\"dirty\":null}") ?? .Null } else { source.clone() })
     doc.push("report", report.finish())
     let body = std.json.encode(doc.finish())
     for mask in masks {
@@ -147,7 +151,7 @@ priv fn collect_run(remote: Reporting, summary: Summary, plan: Plan, masks: Vec<
         let status = field(results.at(i) ?? .Null, "status")
         for file in files {
             if !file.name.ends_with(".jsonl") { continue }
-            let parsed = try timing("$folder/${file.name}", manifest, plan.jobs[i], status, masks)
+            let parsed = try timing("$folder/${file.name}", manifest, plan.jobs[i], status, masks, remote.source)
             if move parsed is .Ok(pair) { snapshot(dir, mut manifest, false, pair.0, pair.1)? }
             else { std.sys.Stdio.eprintln("Warning: skipped invalid or sensitive timing report") }
         }
@@ -203,6 +207,14 @@ priv fn report_status(json: bool, dir: str, status: str) needs { std.sys.Stdio }
     } else { std.sys.Stdio.eprintln("Reports: $status ${std.text.escape_term_hazards(dir)}") }
 }
 
+priv fn history_delivery(previous: str, manifest: Manifest, status: str) -> str {
+    let history = for item in manifest.items { if item.history { break item.status.clone() } } else { "error" }
+    if previous == "rejected" || history == "rejected" { return "rejected" }
+    if previous == "error" || history == "error" || status == "invalid" { return "error" }
+    if previous == "pending" || history == "pending" { return "pending" }
+    "acknowledged"
+}
+
 priv fn report_runs(project: Project, record: Record, masks: Vec<str>, json: bool) -> str needs { std.sys.Fs, std.sys.Clock, std.sys.Env, std.sys.Process, std.sys.Stdio, std.os.Libc } {
     let remote = project.remote
     if remote.project.is_empty() { report_status(json, "", "project_unset"); return "disabled" }
@@ -219,10 +231,7 @@ priv fn report_runs(project: Project, record: Record, masks: Vec<str>, json: boo
         }
         let status = if manifest.items.is_empty() { "invalid" } else if summary.interrupted || !project.sprite_id.is_empty() { "pending" } else { deliver(remote, dir, mut manifest) ?? "invalid" }
         if remote.history {
-            let history = for item in manifest.items { if item.history { break item.status.clone() } } else { "error" }
-            if history == "rejected" { delivery = "rejected" }
-            else if delivery != "rejected" && (history == "error" || status == "invalid") { delivery = "error" }
-            else if delivery == "acknowledged" && history == "pending" { delivery = "pending" }
+            delivery = history_delivery(delivery, manifest, status)
         } else if manifest.items.is_empty() { continue }
         report_status(json, dir, status)
     }

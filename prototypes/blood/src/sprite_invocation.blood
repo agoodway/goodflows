@@ -1,10 +1,9 @@
 namespace goodflows
 
-priv fn agent_secrets(refs: Vec<str>, mut masks: Vec<str>) -> Map<str, str> needs { std.sys.Env, std.sys.Stdio } fails { Invalid } {
+priv fn agent_secrets(project: Project, mut masks: Vec<str>, mut cache: Option<RemoteCache>) -> Map<str, str> needs { std.sys.Stdio } fails { Invalid } {
     let bad = Invalid { code: "secret_unavailable", message: "missing or invalid secret forwarded by the Sprite controller" }
     let key = "GOODFLOWS_SPRITE_SECRETS"
-    let raw = std.sys.Env.var(key) ?? "{}"
-    // The worker can pipe the private map instead of putting it in environ.
+    let raw = "{}"
     if !std.sys.Stdio.is_tty(0) {
         let bytes = std.bytes.Bytes.new()
         while bytes.len() <= 67108864 {
@@ -15,6 +14,15 @@ priv fn agent_secrets(refs: Vec<str>, mut masks: Vec<str>) -> Map<str, str> need
         if !bytes.is_empty() {
             let env = std.json.decode_bytes<Map<str, str>>(bytes) ?? fail bad
             raw = env.get(key) ?? "{}"
+            if project.remote.shared && env.get_view("GOODFLOWS_SPRITE_CACHE") is .Some(text) {
+                let grant = std.json.Value.parse(text) ?? fail bad
+                let origin = publish_origin(field(grant, "url"))
+                let token = field(grant, "token")
+                let scope = field(grant, "scope")
+                if origin.is_empty() || !token.starts_with("ck_") || !valid_project(project.remote.project) { fail bad }
+                let read_only = scope.is_empty()
+                cache = .Some(RemoteCache { origin, token, project: project.remote.project.clone(), scope, read_only })
+            }
             for name in env.keys_view() {
                 if name == key || name == "GOODFLOWS_SPRITE_CACHE" { continue }
                 let value = env.get(name) ?? ""
@@ -24,7 +32,7 @@ priv fn agent_secrets(refs: Vec<str>, mut masks: Vec<str>) -> Map<str, str> need
     }
     let forwarded = std.json.Value.parse(raw) ?? fail bad
     let values = Map.new<str, str>()
-    for reference in refs {
+    for reference in project.refs {
         let value = (forwarded.get(reference) ?? .Null).as_str() ?? fail bad
         if value.contains("\0") || value.len() > 65536 { fail bad }
         values.insert(reference.clone(), move value)
@@ -100,7 +108,7 @@ priv fn agent_workflow(run: str) -> u8 needs { std.sys.Stdio, std.sys.Process, s
     let limit = (request.get("parallelism") ?? .Null).as_u64() ?? 0
     let fast = (request.get("fail_fast") ?? .Null).as_bool()
     let plan = project(layers, flags.config_mode, "$run/source", workflow, limit, fast, profile, selection, history, true, field(header, "run_id"))?
-    plan.remote.shared = false
+    plan.remote.source = sprite_source(header)
     if !plan.remote.spool.is_empty() { plan.remote.spool = "$run/results/reports" }
     if flags.selected && plan.scope == "full" { plan.scope = "selected" }
     execute(plan, workflow, "", true, false, true, logs, "")?

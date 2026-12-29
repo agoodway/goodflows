@@ -1,0 +1,194 @@
+namespace goodflows
+
+priv fn sprite_source(snapshot: std.json.Value) -> std.json.Value {
+    let provenance = snapshot.get("provenance") ?? .Null
+    if field(provenance, "commit").is_empty() { return .Null }
+    let source = std.json.object()
+    for key in ["commit", "branch", "dirty"] { source.push(key, provenance.get(key) ?? .Null) }
+    source.finish()
+}
+
+// Walk from the controller's root, never from directories in the export. A
+// summary can authorize a call only in the corresponding selected job slot.
+priv fn sprite_report_tree(id: str, workflow: str, plan: Project, result: SpriteStream) -> Vec<u64> fails { Invalid } {
+    let bad = Invalid { message: "Sprite report tree does not match this run" }
+    if !log_id(id) || field(result.summary, "run_id") != id || field(result.summary, "workflow") != workflow || !(result.summary.get("parent_run_id") ?? .Null).is_null() { fail bad }
+    let children = Map.new<str, u64>()
+    for i in 0..result.children.len() {
+        let child = field(result.children[i], "run_id")
+        if !log_id(child) || child == id { continue }
+        if children.contains(child) { fail bad }
+        children.insert(child, i)
+    }
+    let root = result.children.len()
+    let todo: Vec<u64> = [root]
+    let order = Vec.new<u64>()
+    while !todo.is_empty() {
+        let at = todo.pop() ?? fail bad
+        order.push(at)
+        let event = if at == root { result.summary } else { result.children[at] }
+        let selected = plan.plans.get_view(field(event, "workflow")) ?? fail bad
+        let rows = event.get_view("results") ?? fail bad
+        if rows.len() != selected.jobs.len() || std.json.encode(event.get("environment") ?? .Null) != std.json.encode(plan.profile) { fail bad }
+        let execution = event.get("execution") ?? fail bad
+        if field(execution, "root_run_id") != id || field(execution, "scope") != plan.scope || field(execution, "config_mode") != plan.mode { fail bad }
+        for i in 0..selected.jobs.len() {
+            let row = rows.at_view(i) ?? fail bad
+            let job = selected.jobs[i]
+            if field(row, "name") != job.name || std.json.encode(row.get("partition") ?? .Null) != std.json.encode(job.partition) || std.json.encode(row.get("workflow") ?? .Null) != std.json.encode(job.target) { fail bad }
+            if row.get_view("child_run_id").is_none() { continue }
+            let target = job.target ?? fail bad
+            let index = children.remove(field(row, "child_run_id")) ?? fail bad
+            let child = result.children[index]
+            if field(child, "parent_run_id") != field(event, "run_id") || field(child, "caller_job") != job.name || field(child, "workflow") != target { fail bad }
+            todo.push(index)
+        }
+    }
+    order.sort_by { a, b => a.cmp(b) }
+    order
+}
+
+priv fn sprite_timing_snapshot(doc: std.json.Value, item: Snapshot, event: std.json.Value, plan: Plan) fails { Invalid } {
+    let bad = Invalid { message: "invalid Sprite timing snapshot" }
+    submission_fields(doc, ["format", "workflow_run_id", "workflow", "environment", "job", "job_status", "source", "report"])?
+    let report = doc.get_view("report") ?? fail bad
+    submission_fields(report, ["suite_id", "report_id", "partition", "partition_count", "truncated", "records"])?
+    let suite = field(report, "suite_id")
+    if field(doc, "format") != "test-timings/1" || field(doc, "workflow_run_id") != field(event, "run_id") || !timing_id(item.id) || field(report, "report_id") != item.id || !timing_id(suite) { fail bad }
+    let rows = event.get_view("results") ?? fail bad
+    let matched = for i in 0..plan.jobs.len() {
+        let job = plan.jobs[i]
+        if !job.reports || job.name != field(doc, "job") { continue }
+        if job.partition is .Some(p) {
+            if field(report, "partition") != "${p.index}" || (report.get("partition_count") ?? .Null).as_u64() != .Some(p.count) { continue }
+        } else if !(report.get("partition") ?? .Null).is_null() || !(report.get("partition_count") ?? .Null).is_null() { continue }
+        break field(rows.at_view(i) ?? fail bad, "status") == field(doc, "job_status")
+    } else { false }
+    if !matched { fail bad }
+    let records = report.get_view("records") ?? fail bad
+    if records.len() == 0 || records.len() > 100000 { fail bad }
+    for i in 0..records.len() {
+        let row = records.at_view(i) ?? fail bad
+        let kind = field(row, "event")
+        check_timing(row, kind)?
+        if field(row, "report_id") != item.id || field(row, "suite_id") != suite || (kind == "suite_started") != (i == 0) || (kind == "suite_finished" && i+1 != records.len()) { fail bad }
+        if i == 0 {
+            if field(row, "format") != "test-timings/1" { fail bad }
+            for key in ["partition", "partition_count"] {
+                if std.json.encode(row.get(key) ?? fail bad) != std.json.encode(report.get(key) ?? fail bad) { fail bad }
+            }
+        }
+    }
+}
+
+priv fn sprite_history_snapshot(doc: std.json.Value, event: std.json.Value, plan: Plan) fails { Invalid } {
+    let bad = Invalid { message: "Sprite history does not match this invocation" }
+    submission_fields(doc, ["schema_version", "workflow", "environment", "source", "parent_run_id", "caller_job", "run_id", "started_at", "outcome", "duration_ms", "parallelism", "max_in_flight", "execution", "requirements", "host", "results", "graph_sha256", "graph"])?
+    let hash = std.enc.hex_32(std.crypto.sha256(std.json.encode(history_graph(plan, [], false)?)))
+    if (doc.get("schema_version") ?? .Null).as_u64() != .Some(1) || field(doc, "graph_sha256") != hash { fail bad }
+    let start = field(event, "started_at")
+    if start.len() < 20 || !start.ends_with("Z") || std.text.floor_char_boundary(start, 19) != 19 || field(doc, "started_at") != "${start[0..19]}Z" { fail bad }
+    for key in ["run_id", "parent_run_id", "caller_job", "outcome", "duration_ms", "parallelism", "max_in_flight", "execution", "requirements"] {
+        if std.json.encode(doc.get(key) ?? .Null) != std.json.encode(event.get(key) ?? .Null) { fail bad }
+    }
+    let rows = doc.get_view("results") ?? fail bad
+    let expected = event.get_view("results") ?? fail bad
+    let graph = doc.get_view("graph") ?? fail bad
+    let jobs = graph.get_view("jobs") ?? fail bad
+    let index = 0u64
+    if rows.len() != expected.len() { fail bad }
+    for i in 0..rows.len() {
+        let row = rows.at_view(i) ?? fail bad
+        let original = expected.at_view(i) ?? fail bad
+        for key in ["name", "workflow", "partition", "child_run_id", "status", "exit_code", "duration_ms", "started", "executed"] {
+            if std.json.encode(row.get(key) ?? .Null) != std.json.encode(original.get(key) ?? .Null) { fail bad }
+        }
+        if plan.jobs[i].partition is .Some(p) && p.index != 1 { continue }
+        if field(jobs.at_view(index) ?? fail bad, "name") != plan.jobs[i].name { fail bad }
+        index += 1
+    }
+    if index != jobs.len() { fail bad }
+}
+
+// Validate the whole manifest before the first POST. Only a fresh private
+// directory in the local retry spool gets mutable acknowledgement state.
+priv fn sprite_report_copy(path: str, plan: Project, event: std.json.Value, expected: std.json.Value) -> Option<Manifest> needs { std.sys.Fs } fails { Invalid } {
+    let id = field(event, "run_id")
+    let source = "$path/results/reports/$id"
+    let remote = plan.remote
+    let bad = Invalid { message: "Sprite report manifest does not match this invocation" }
+    if !cache_dir(source, false)? || cache_stat("$source/manifest.json")?.is_none() { return .None }
+    let data = std.sys.Fs.read_regular_bounded_nofollow("$source/manifest.json", 1048576) ?? fail bad
+    let manifest = std.json.decode_bytes<Manifest>(data) ?? fail bad
+    if std.json.encode(manifest) != (std.text.from_utf8_slice(data) ?? fail bad) || manifest.run_id != id || manifest.project != remote.project || manifest.environment != plan.profile || manifest.workflow != field(event, "workflow") || manifest.items.is_empty() || manifest.items.len() > 1024 { fail bad }
+    let selected = plan.plans.get_view(manifest.workflow) ?? fail bad
+    let dir = "${remote.spool}/$id"
+    if remote.spool.is_empty() || dir.starts_with("$path/") || !cache_dir(remote.spool, true)? { fail bad }
+    std.sys.Fs.create_dir_mode(dir, 448) ?? fail Invalid { message: "cannot create private Sprite retry directory" }
+    defer { if !(std.sys.Fs.exists("$dir/manifest.json") ?? true) { let _ = try std.sys.Fs.remove_tree(dir) } }
+    let history = false
+    for i in 0..manifest.items.len() {
+        let item = manifest.items[i]
+        if item.status != "pending" || history || (item.history && (!remote.history || item.id != id)) { fail bad }
+        let limit = if item.history { 4194304u64 } else { 33554432u64 }
+        let bytes = std.sys.Fs.read_regular_bounded_nofollow("$source/$i.json", limit) ?? fail bad
+        let body = std.text.from_utf8_slice(bytes) ?? fail bad
+        if cache_hash(body) != item.digest { fail bad }
+        let doc = std.json.Value.parse(body) ?? fail bad
+        let provenance = doc.get("source") ?? .Null
+        if !provenance.is_null() { submission_fields(provenance, ["commit", "branch", "dirty"])? }
+        for key in ["commit", "branch", "dirty"] {
+            if std.json.encode(provenance.get(key) ?? .Null) != std.json.encode(expected.get(key) ?? .Null) { fail bad }
+        }
+        if field(doc, "workflow") != manifest.workflow || std.json.encode(doc.get("environment") ?? .Null) != std.json.encode(plan.profile) { fail bad }
+        if item.history { sprite_history_snapshot(doc, event, selected)?; history = true }
+        else { sprite_timing_snapshot(doc, item, event, selected)? }
+        freeze("$dir/$i.json", body)?
+    }
+    freeze("$dir/manifest.json", std.json.encode(manifest))?
+    .Some(move manifest)
+}
+
+priv fn sprite_refused(id: str, reason: str, json: bool) needs { std.sys.Stdio } fails { std.sys.IoError } {
+    let event = std.json.object()
+    event.push("type", .Str("sprite_publication_refused"))
+    event.push("run_id", .Str(id.clone()))
+    event.push("reason", .Str(reason.clone()))
+    sprite_emit(json, event.finish(), "Report publication refused: $reason")?
+}
+
+priv fn sprite_publish(path: str, id: str, workflow: str, plan: Project, result: SpriteStream, source: std.json.Value, json: bool) -> str needs { std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Stdio } fails { std.sys.IoError } {
+    let remote = plan.remote
+    if !remote.enabled || result.summary.is_null() { return "disabled" }
+    if remote.project.is_empty() { report_status(json, "", "project_unset"); return "disabled" }
+    let delivery = if remote.history { "acknowledged" } else { "disabled" }
+    let order = try sprite_report_tree(id, workflow, plan, result)
+    let .Ok(indices) = move order else {
+        sprite_refused(id, "Sprite report tree does not match this run", json)?
+        return if remote.history { "error" } else { "disabled" }
+    }
+    for index in indices {
+        let event = if index == result.children.len() { result.summary } else { result.children[index] }
+        let run = field(event, "run_id")
+        let dir = "${remote.spool}/$run"
+        let copied = try sprite_report_copy(path, plan, event, source)
+        if copied is .Err(err) { sprite_refused(run, err.message, json)? }
+        let .Ok(.Some(manifest)) = move copied else {
+            if remote.history && delivery != "rejected" { delivery = "error" }
+            continue
+        }
+        let status = deliver(remote, dir, mut manifest) ?? "invalid"
+        report_status(json, dir, status)
+        if remote.history {
+            let state = history_delivery("acknowledged", manifest, status)
+            delivery = history_delivery(delivery, manifest, status)
+            if json {
+                let row = std.json.object()
+                row.push("type", .Str(if state == "acknowledged" { "run_uploaded" } else { "run_upload_$state" }))
+                row.push("run_id", .Str(run.clone()))
+                sprite_emit(true, row.finish(), "")?
+            }
+        }
+    }
+    delivery
+}

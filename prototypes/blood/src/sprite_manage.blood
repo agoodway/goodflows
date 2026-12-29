@@ -64,7 +64,7 @@ priv fn sprite_logs(text: str, id: str, json: bool) needs { std.sys.Stdio } fail
     }
 }
 
-priv fn sprite_collect_event(path: str, id: str, existing: bool, json: bool) needs { std.sys.Fs, std.sys.Stdio } fails { Invalid, std.sys.IoError } {
+priv fn sprite_collect_event(path: str, id: str, existing: bool, json: bool) -> bool needs { std.sys.Fs, std.sys.Stdio } fails { Invalid, std.sys.IoError } {
     let bad = Invalid { code: "sprite_transport", message: "cannot read collected bundle manifest for run $id" }
     let bytes = std.sys.Fs.read_regular_bounded_nofollow("$path/bundle.json", 16_777_216) ?? fail bad
     let manifest = std.json.decode_bytes<SpriteInventory>(bytes.view_of()) ?? fail bad
@@ -79,6 +79,7 @@ priv fn sprite_collect_event(path: str, id: str, existing: bool, json: bool) nee
     event.push("already_collected", .Bool(manifest.complete && existing))
     let kind = if manifest.complete { "final" } else { "partial" }
     sprite_emit(json, event.finish(), "Collected $kind results (${manifest.phase}): $path")?
+    manifest.complete
 }
 
 priv fn sprite_delete_rejected(message: str) -> bool {
@@ -181,7 +182,34 @@ priv fn sprite_destroy(host: SpriteHost, json: bool, watcher: std.sys.SignalWatc
     fail Invalid { code: "sprite_transport", message: "destruction of ${host.name} may still be in progress, so new runs stay refused. Check `goodflows sprite status` and run `goodflows sprite destroy` again" }
 }
 
-priv fn sprite_manage(host: SpriteHost, action: str, id: str, output: str, yes: bool, json: bool) -> u8 needs { std.sys.Fs, std.sys.FsSys, std.sys.Process, std.sys.Clock, std.sys.Signals, std.sys.Random, std.sys.Stdio, std.os.Libc } fails { Invalid, std.sys.IoError } {
+// Snapshot keys before asking for status: an admission can finish and release
+// its lock while an earlier idle reply is still in transit. Run IDs are unique.
+priv fn sprite_idle_candidates(host: SpriteHost) -> Vec<str> needs { std.sys.Fs, std.sys.FsSys } {
+    let cwd = std.sys.cwd() ?? return []
+    let dir = "$cwd/.goodflows/sprites/${host_scope_digest(host)}"
+    if !(cache_dir(dir, false) ?? false) { return [] }
+    let ids = Vec.new<str>()
+    for entry in std.sys.Fs.list(dir) ?? [] {
+        if !(entry.kind is .Dir) || !log_id(entry.name) { continue }
+        let base = "$dir/${entry.name}"
+        let info = std.sys.Fs.lstat("$base/cache-key.json") ?? continue
+        if !(info.kind is .File) { continue }
+        let guard = agent_lock("$base/cache-admission.lock", false) ?? continue
+        defer std.sys.Fs.close_quiet(move guard)
+        ids.push(entry.name.clone())
+    }
+    ids
+}
+
+priv fn sprite_recover_keys(root: toml.Value, host: SpriteHost, ids: Vec<str>, json: bool) needs { std.sys.Env, std.sys.Fs, std.sys.FsSys, std.sys.Process, std.sys.Clock, std.sys.Stdio, std.os.Libc } {
+    if ids.is_empty() { return }
+    let cwd = std.sys.cwd() ?? return
+    let dir = "$cwd/.goodflows/sprites/${host_scope_digest(host)}"
+    let remote = reporting(root, cwd) ?? return
+    for id in ids { sprite_revoke(remote, "$dir/$id", json) }
+}
+
+priv fn sprite_manage(root: toml.Value, host: SpriteHost, action: str, id: str, output: str, yes: bool, json: bool) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.FsSys, std.sys.Process, std.sys.Clock, std.sys.Signals, std.sys.Random, std.sys.Stdio, std.os.Libc } fails { Invalid, std.sys.IoError } {
     if action == "destroy" && !yes {
         if !std.sys.Stdio.is_tty(0) { fail Invalid { code: "sprite_refused", message: "refusing to destroy without confirmation; pass --yes to confirm non-interactively" } }
         let answer = init_answer("Destroy the Sprite for identity ${std.json.encode(host.identity)}? Its dependency caches, state and uncollected results are permanently lost. [y/N] ")? ?? ""
@@ -197,6 +225,7 @@ priv fn sprite_manage(host: SpriteHost, action: str, id: str, output: str, yes: 
         return sprite_destroy(host, json, watcher)?
     }
     if action == "status" {
+        let candidates = sprite_idle_candidates(host)
         let reply = try { sprite_reply(host, ["status", host.scope.clone(), "reconcile"])? } catch {
             Invalid { code, message, .. } => {
                 if code == "sprite_refused" { fail Invalid { code, message } }
@@ -207,6 +236,7 @@ priv fn sprite_manage(host: SpriteHost, action: str, id: str, output: str, yes: 
         let busy = (reply.get("busy") ?? .Null).as_bool()
         if field(reply, "status") != "ok" || busy.is_none() { fail Invalid { code: "sprite_transport", message: "invalid Sprite status reply" } }
         sprite_status_event(host, json, if busy == .Some(true) { "active" } else { "idle" }, sprite_status_text(host, reply), reply)?
+        if busy == .Some(false) { sprite_recover_keys(root, host, candidates, json) }
     } else if action == "logs" {
         sprite_logs(sprite_agent(host, ["logs", host.scope.clone(), id.clone()])?, id, json)?
     } else if action == "collect" {
@@ -215,9 +245,10 @@ priv fn sprite_manage(host: SpriteHost, action: str, id: str, output: str, yes: 
         let path = try { sprite_download(host, id, output)? } catch {
             Invalid { message, .. } => fail Invalid { code: "sprite_transport", message: "cannot collect run $id: $message" },
         }
-        sprite_collect_event(path, id, existing, json)?
+        if sprite_collect_event(path, id, existing, json)? { sprite_recover_keys(root, host, [id.clone()], json) }
     } else if action == "cancel" {
         sprite_cancel(host, id, json, false)?
+        sprite_recover_keys(root, host, [id.clone()], json)
     } else { fail Invalid { code: "usage", message: "unknown Sprite command $action" } }
     0
 }

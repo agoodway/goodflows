@@ -91,6 +91,7 @@ priv fn history_body(summary: Summary, plan: Plan, masks: Vec<str>, fingerprint:
     let doc = std.json.object()
     doc.push("schema_version", std.json.Value.from_u64(1))
     doc.push("workflow", history_name(summary.workflow, masks)?)
+    if summary.event.get_view("source") is .Some(source) { doc.push("source", source) }
     if summary.environment is .Some(env) { doc.push("environment", history_name(env, masks)?) }
     if summary.invocation is .Some(call) && call.parent is .Some(pair) {
         doc.push("parent_run_id", history_id(pair[0])?)

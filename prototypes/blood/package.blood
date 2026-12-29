@@ -2,5 +2,5 @@ Package {
     name: "goodflows"
     entry: "goodflows.main"
     deps: [Dep { name: "toml", source: .Blood }, Dep { name: "yaml", source: .Blood }, Dep { name: "mcp", source: .Blood }]
-    ffi: Ffi { symbols: ["getcwd"] }
+    ffi: Ffi { symbols: ["getcwd", "prctl"] }
 }

@@ -84,6 +84,7 @@ priv fn summarize(scope: Scope, project: Project, root_id: str, code: u8, droppe
     event.insert("success", .Bool(code == 0))
     event.insert("exit_code", std.json.Value.from_u64(code.to_u64()))
     event.insert("run_id", .Str(scope.id.clone()))
+    if !project.remote.source.is_null() { event.insert("source", project.remote.source.clone()) }
     if !scope.log_dir.is_empty() { event.insert("log_dir", .Str(scope.log_dir.clone())) }
     event.insert("started_at", .Str(scope.started_at.clone()))
     let execution = std.json.object()
@@ -109,8 +110,9 @@ priv fn summarize(scope: Scope, project: Project, root_id: str, code: u8, droppe
 
 priv fn execute(project: Project, workflow: str, path: str, json: bool, summary_only: bool, stream: bool, logs: LogOptions, worker: str) -> u8 needs { std.sys.Stdio, std.sys.Process, std.sys.Clock, std.sys.Signals, std.sys.Env, std.sys.Fs, std.sys.Random, std.os.Libc } fails { std.sys.IoError } {
     let masks = Vec.new<str>()
+    let forwarded: Option<RemoteCache> = .None
     let values = try {
-        if project.sprite_id.is_empty() { resolve_secrets(project.refs)? } else { agent_secrets(project.refs, mut masks)? }
+        if project.sprite_id.is_empty() { resolve_secrets(project.refs)? } else { agent_secrets(project, mut masks, mut forwarded)? }
     } catch {
         Invalid { code, message } => return error(json, code, message, "")?,
     }
@@ -129,6 +131,7 @@ priv fn execute(project: Project, workflow: str, path: str, json: bool, summary_
     live.worker = worker.clone()
     live.run_id = if worker.is_empty() { project.sprite_id.clone() } else { std.path.file_name(worker) ?? "" }
     let watcher = std.sys.Signals.open([.Int, .Term])?
+    if project.remote.shared && (project.sprite_id.is_empty() || forwarded.is_some()) { configure_cache(project.remote, mut live, forwarded) }
     let record = schedule(project, workflow, watcher, mut live)
     watcher.close()?
     let flushed = try std.sys.Stdio.write_out_no_sigpipe(live.queue)

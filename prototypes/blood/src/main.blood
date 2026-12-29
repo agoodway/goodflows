@@ -573,7 +573,7 @@ priv fn run(args: Vec<str>, worker: str = "") -> u8 needs { std.sys.Stdio, std.s
         try {
             let root = load_layers(full, mode, false, false, true)?.root
             let host = sprite_host(sprite_prefix(root)?, management.identity)?
-            return sprite_manage(host, management.action, management.id, management.output, management.yes, json)?
+            return sprite_manage(root, host, management.action, management.id, management.output, management.yes, json)?
         } catch {
             Invalid { code, message, .. } => return sprite_error(json, Invalid { code, message }, management.identity, management.id)?,
             _ => ?
@@ -696,6 +696,9 @@ priv fn run(args: Vec<str>, worker: str = "") -> u8 needs { std.sys.Stdio, std.s
             return 0
         }
         if !sprite.is_empty() {
+            if selection.reporting && publish_origin(plan.remote.origin).is_empty() {
+                return error(json, "reporting_unavailable", "--require-reporting needs a valid reporting origin", "")?
+            }
             let uuid = std.Uuid.v4() ?? return error(json, "runtime", "cannot generate Sprite run id", "")?
             let id = uuid.text()
             try {
@@ -730,10 +733,22 @@ priv fn run(args: Vec<str>, worker: str = "") -> u8 needs { std.sys.Stdio, std.s
     }
 }
 
+extern service SpriteProcess {
+    fn prctl(option: i32, a: u64, b: u64, c: u64, d: u64) -> i32 = "prctl"
+}
+
 pub fn main() -> u8 fails { std.sys.IoError } {
     provide { std.sys.Host, std.sys.FsSys, std.os.Libc } {
         let args = std.os.args()
         if args.len() > 1 && args[0] == "__sprite-agent" {
+            // PR_SET_DUMPABLE: keep the private frame out of core dumps and
+            // prevent same-user jobs from reading the agent's process memory.
+            let private: Vec<str> = ["submit", "serve", "worker", "exec-workflow"]
+            if std.os.target() is .Linux && private.contains(args[1]) {
+                provide { SpriteProcess } {
+                    if SpriteProcess.prctl(4, 0, 0, 0, 0) != 0 { std.sys.Stdio.eprintln("Cannot protect Sprite credentials"); return 1 }
+                }
+            }
             try { return sprite_dispatch(args)? } catch {
                 Invalid { message, .. } => { std.sys.Stdio.eprintln(std.text.escape_term_hazards(message)); return 1 },
                 _ => ?

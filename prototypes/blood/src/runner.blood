@@ -149,7 +149,6 @@ priv fn schedule(project: Project, workflow: str, watcher: std.sys.SignalWatcher
     let signal_fd = if std.sys.Signals.poll_fd(watcher) is .Some(fd) { fd.raw_fd() } else { -1i32 }
     let scopes = Vec.new<Scope>()
     let summaries = Vec.new<Summary>()
-    if project.remote.shared { configure_cache(project.remote, mut live) }
     if project.plans.get_view(workflow) is .Some(root) { activate(mut scopes, root, workflow, .None, mut live) }
     let signal: u8 = 0
     let pause: u64 = 0

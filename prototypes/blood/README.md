@@ -443,7 +443,8 @@ Jobs with `reports = ["test-timings"]` get a `GOODFLOWS_RUN_ID` and a
 in `[reporting]` also sends each invocation's graph, commands and results.
 History excludes output objects, logs and environment values. Blood checks
 timing fields and IDs but leaves detailed record types and event pairing to
-the server. It sends null Git metadata. Remote parent graph hashes use the
+the server. Local runs send null Git metadata. Sprite runs use the snapshot's
+commit, branch and dirty flag when Git can resolve `HEAD`. Remote parent graph hashes use the
 child workflow name instead of the recursive digest used for local comparisons.
 
 Uploads never change job exit codes. Retry a pending upload with
@@ -760,9 +761,42 @@ paths such as `.env`, `.git` and `.goodflows`. Use `sprite.pass_env` only
 for values you trust the remote jobs to read. Snapshots require UTF-8 paths,
 exclude submodules by rejecting the run, and allow up to 100,000 files and
 128 MiB of source data. `--detach`, `--failed` and `--dry-run` conflict
-with `--sprite`. The Blood worker disables local and remote job caches.
-It saves pending reports under `results/reports/` in the collected bundle.
-Blood does not publish them and rejects `--require-reporting`.
+with `--sprite`.
+
+### Cache jobs across Sprite runs
+
+Each run gets a fresh source tree. Declared job caches persist under
+`$GOODFLOWS_SPRITE_STATE_DIR/caches/goodflows-blood-v1/` until you destroy
+the Sprite. Set `local = false` to skip this store or `write = false` to
+restore without saving.
+
+With `[cache] remote = "goodflows"`, the controller requests a cache key
+that expires within 24 hours. It evaluates `scope` locally and falls back to
+the snapshot branch. Without a scope or with writes disabled it requests
+read-only access. Only the cache client receives the key. If the server
+refuses the request, the run continues with the local store if enabled.
+
+The controller revokes the key when the worker finishes. After a disconnect,
+run `sprite collect`, `sprite cancel` or `sprite status` from the original
+checkout with the same reporting credentials. A complete collection,
+acknowledged cancellation or idle status retries revocation.
+
+### Publish from the controller
+
+The reporting key stays on the controller. After collection, Blood checks
+each invocation against the selected workflow and the snapshot, then sends
+timing reports and opted-in history for called workflows before the root.
+`--require-reporting` needs `[reporting] history = true`, a project, URL and
+key before provisioning. If execution passes but any run record lacks an
+acknowledgement, the command exits 1. Without the flag, delivery failures
+leave the exit code alone.
+
+`sprite collect` never publishes. The original `results/reports/` in the
+bundle stays unchanged. For an attached run, retry the controller's local
+copy with `goodflows reports upload .goodflows/blood-reports/<run-id>`.
+Use the `run_dir` from `reporting_finished` for a custom spool directory.
+Automatic delivery needs the Blood worker's manifest format. The Rust
+runner override uses a different format.
 
 ## Compare with Rust
 
