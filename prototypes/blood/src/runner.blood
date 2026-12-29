@@ -134,9 +134,9 @@ priv fn advance(index: u64, mut state: Instance, job: Job, plan: Plan, base: Map
                 let reference = job.secrets.get(key) ?? ""
                 env.insert(key.clone(), live.values.get(reference) ?? "")
             }
-            if job.reports && !live.spool.is_empty() {
+            if job.reports && !live.spool.is_empty() && !live.unavailable.contains(live.run_id) {
                 let folder = "${live.spool}/${live.run_id}/${spool_base(job.name, job.partition)}/reports"
-                if cache_dir(folder, true) ?? false {
+                if cache_dir(folder, false) ?? false {
                     env.insert("GOODFLOWS_REPORT_DIR", folder)
                     env.insert("GOODFLOWS_RUN_ID", live.run_id.clone())
                 }
@@ -159,7 +159,7 @@ priv fn mark_failed(mut scopes: Vec<Scope>, s: u64) {
     for owner in lineage { scopes[owner].failed = true }
 }
 
-priv fn schedule_jobs(project: Project, workflow: str, watcher: std.sys.SignalWatcher, mut live: Live, requests: std.sync.Channel<CacheWork>, replies: std.sync.Channel<CacheWork>, stop: std.tasks.CancelToken) -> Record needs { std.tasks.Tasks, std.sys.Clock, std.sys.Signals, std.sys.Process, std.sys.Env, std.sys.Fs, std.sys.Stdio, std.sys.Random, std.os.Libc } {
+priv fn schedule_jobs(project: Project, workflow: str, watcher: std.sys.SignalWatcher, mut live: Live, requests: std.sync.Channel<CacheWork>, replies: std.sync.Channel<CacheWork>, uploads: std.sync.Channel<ChildUpload>, completed: std.sync.Channel<ChildUpload>, stop: std.tasks.CancelToken) -> Record needs { std.tasks.Tasks, std.sys.Clock, std.sys.Signals, std.sys.Process, std.sys.Env, std.sys.Fs, std.sys.Stdio, std.sys.Random, std.os.Libc } {
     let base = Map.new<str, str>()
     for pair in std.sys.Env.vars() {
         if !project.sprite_id.is_empty() && pair.0 == "GOODFLOWS_SPRITE_STATE_DIR" { base.insert(pair.0.clone(), pair.1.clone()) }
@@ -168,6 +168,8 @@ priv fn schedule_jobs(project: Project, workflow: str, watcher: std.sys.SignalWa
     if project.profile is .Some(name) { base.insert("GOODFLOWS_ENVIRONMENT", name.clone()) }
     let active = Vec.new<Running>()
     let transfers = Transfers {}
+    let queue = Vec.new<ChildUpload>()
+    let publishing = false
     let scopes = Vec.new<Scope>()
     let finished = Vec.new<(u64, std.json.Value)>()
     let locks = Vec.new<LogLock>()
@@ -200,6 +202,31 @@ priv fn schedule_jobs(project: Project, workflow: str, watcher: std.sys.SignalWa
             requested = false
         }
         let busy = false
+        if completed.try_recv() is .Ok(work) {
+            publishing = false
+            let s = work.scope
+            let result = work.result
+            if result.signal != 0 && signal == 0 { signal = 128 + result.signal }
+            for line in result.notices { live.queue.push_str("$line\n") }
+            result.notices = []
+            if signal != 0 && !result.history_attempted { scopes[s].exit = signal }
+            live.published.insert(scopes[s].id.clone(), move result)
+            if scopes[s].caller is .Some(pair) {
+                let (owner, index) = pair
+                if signal != 0 {
+                    scopes[owner].states[index].result.status = "cancelled"
+                    scopes[owner].states[index].result.error = .Some("workflow '${scopes[s].workflow}' was cancelled")
+                } else if scopes[s].exit != 0 {
+                    scopes[owner].states[index].result.status = "failed"
+                    scopes[owner].states[index].result.error = .Some("workflow '${scopes[s].workflow}' failed")
+                } else { scopes[owner].states[index].result.status = "passed" }
+            }
+        }
+        if !publishing && !queue.is_empty() {
+            let work = queue.pop() ?? continue
+            publishing = true
+            let _ = uploads.try_send(move work)
+        }
         if signal != 0 { stop.cancel() }
         while signal == 0 && replies.try_recv() is .Ok(work) {
             let id = work.id
@@ -383,11 +410,26 @@ priv fn schedule_jobs(project: Project, workflow: str, watcher: std.sys.SignalWa
             }
             scopes[s].ended = std.sys.Clock.now()
             scopes[s].exit = code
-            finished.push((s, requirements))
+            finished.push((s, requirements.clone()))
             if scopes[s].caller is .Some(pair) {
                 let (owner, index) = pair
                 let executed = for state in scopes[s].states { if state.result.executed { break true } } else { false }
                 scopes[owner].states[index].result.executed = executed
+                // A workflow call waits for its reports, without occupying a command slot.
+                if signal == 0 && project.sprite_id.is_empty() && !project.remote.project.is_empty() && !project.remote.token.is_empty() && !publish_origin(project.remote.origin).is_empty() && !scopes[s].stopped {
+                    let child = summarize(scopes[s], project, scopes[0].id, live.dropped)
+                    if !requirements.is_null() { child.event.insert("requirements", requirements) }
+                    let id = scopes[s].id.clone()
+                    let invalid = ""
+                    let notices = Vec.new<str>()
+                    let collected = try collect_run(project.remote, child, plan, live.masks, "${live.spool}/$id", id, false, mut invalid, live.json, mut notices)
+                    for line in notices { live.queue.push_str("$line\n") }
+                    if collected is .Ok(manifest) && !manifest.items.is_empty() {
+                        queue.push(ChildUpload { scope: s, manifest })
+                        continue
+                    }
+                    live.published.insert(id, ReportResult {})
+                }
                 if signal != 0 {
                     scopes[owner].states[index].result.status = "cancelled"
                     scopes[owner].states[index].result.error = .Some("cancelled by signal")

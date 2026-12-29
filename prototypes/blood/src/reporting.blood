@@ -19,7 +19,7 @@ priv fn reporting(root: toml.Value, dir: str, offline: bool = false) -> Reportin
     let reserved: Vec<str> = [url_key.clone(), token_key.clone(), "GOODFLOWS_API_KEY", "GOODFLOWS_CACHE_KEY", "SPRITES_TOKEN", "SPRITE_TOKEN", "OP_SERVICE_ACCOUNT_TOKEN"]
     if reserved.contains(project_key) { fail Invalid { message: "project_env must not name a credential or reporting variable" } }
     if url_key == token_key {
-        fail Invalid { message: "conflicting reporting variables" }
+        fail Invalid { message: "url_env and token_env must name different variables" }
     }
     for (field, key) in [("url_env", url_key.clone()), ("token_env", token_key.clone()), ("project_env", table.get_str("project_env") ?? "unused")] {
         if !valid_env_key(key) {
@@ -36,7 +36,7 @@ priv fn reporting(root: toml.Value, dir: str, offline: bool = false) -> Reportin
     let legacy_spool = ""
     if enabled {
         let base = table.get_str("spool_dir") ?? ".goodflows/reports"
-        if base.trim().is_empty() || base.contains("\0") { fail Invalid { message: "invalid spool_dir" } }
+        if base.trim().is_empty() || base.contains("\0") { fail Invalid { message: "spool_dir must not be empty or contain NUL" } }
         if offline || !project.is_empty() {
             spool = std.path.normalize(std.path.join(dir, base))
             let old = table.get_str("spool_dir") ?? ".goodflows"
@@ -66,14 +66,6 @@ priv fn freeze(path: str, body: str) needs { std.sys.Fs } fails { Invalid } {
         std.sys.IoError { .. } => { file.abort(); fail Invalid { message: "cannot write snapshot" } }
     }
     file.commit() ?? fail Invalid { message: "cannot commit snapshot" }
-}
-
-priv fn snapshot(dir: str, mut manifest: Manifest, history: bool, id: str, body: str, sprite: bool, mut writer: SpoolWriter) needs { std.sys.Fs } fails { Invalid } {
-    if body.len() > 33554432 || manifest.items.len() >= 1024 { fail Invalid { message: "report limit exceeded" } }
-    let item = Snapshot { history, id: id.clone(), digest: cache_hash(body) }
-    if sprite { freeze("$dir/${manifest.items.len()}.json", body)? }
-    else { spool_write(dir, mut writer, manifest, item, body)? }
-    manifest.items.push(move item)
 }
 
 priv fn check_timing(row: std.json.Value, event: str) fails { Invalid } {
@@ -111,8 +103,14 @@ priv fn timing(path: str, manifest: Manifest, job: Job, status: str, masks: Vec<
     let records = Vec.new<std.json.Value>()
     let id = ""
     let suite = ""
+    let truncated = false
+    let consumed = 0u64
     for line in text.lines() {
-        let row = std.json.Value.parse(line) ?? fail Invalid { message: "invalid timing JSON" }
+        consumed += line.len()+1
+        if line.trim().is_empty() { continue }
+        let parsed = try std.json.Value.parse(line)
+        if parsed.is_err() && consumed > text.len() && !text.ends_with("\n") { truncated = true; break }
+        let .Ok(row) = move parsed else { fail Invalid { message: "invalid timing JSON" } }
         let event = field(row, "event")
         check_timing(row, event)?
         if records.is_empty() {
@@ -120,6 +118,16 @@ priv fn timing(path: str, manifest: Manifest, job: Job, status: str, masks: Vec<
             suite = field(row, "suite_id")
             if !timing_id(id) || !timing_id(suite) { fail Invalid { message: "invalid timing identifier" } }
             if event != "suite_started" || field(row, "format") != "test-timings/1" { fail Invalid { message: "invalid timing header" } }
+            let filters = row.get_view("filters") ?? fail Invalid { message: "missing filters" }
+            for key in ["include", "exclude"] {
+                let bad = Invalid { code: "unsupported_filter", message: "invalid timing filter" }
+                let .List(entries) = filters.get_view(key) ?? fail bad else { fail bad }
+                if entries.len() > 256 { fail bad }
+                for k in 0..entries.len() {
+                    let tag = field(entries[k], "tag")
+                    if tag.is_empty() || tag.contains(" ") { fail bad }
+                }
+            }
             if job.partition is .Some(p) && row is .Object { keys, values } {
                 let header = std.json.object()
                 for i in 0..keys.len() {
@@ -138,7 +146,7 @@ priv fn timing(path: str, manifest: Manifest, job: Job, status: str, masks: Vec<
     if records.is_empty() { fail Invalid { message: "empty timing report" } }
     let report = std.json.object()
     for key in ["suite_id", "report_id", "partition", "partition_count"] { report.push(key.clone(), records[0].get(key) ?? .Null) }
-    report.push("truncated", .Bool(false))
+    report.push("truncated", .Bool(truncated))
     report.push("records", as_value(records))
     let doc = std.json.object()
     doc.push("format", .Str("test-timings/1"))
@@ -157,59 +165,80 @@ priv fn timing(path: str, manifest: Manifest, job: Job, status: str, masks: Vec<
     (id, body)
 }
 
-priv fn collect_run(remote: Reporting, summary: Summary, plan: Plan, masks: Vec<str>, dir: str, id: str, sprite: bool, mut invalid: str) -> Manifest needs { std.sys.Fs, std.sys.Stdio, std.os.Libc } fails { Invalid } {
+priv fn collect_run(remote: Reporting, summary: Summary, plan: Plan, masks: Vec<str>, dir: str, id: str, sprite: bool, mut invalid: str, json: bool, mut notices: Vec<str>) -> Manifest needs { std.sys.Fs, std.sys.Stdio, std.os.Libc } fails { Invalid } {
     let manifest = Manifest { project: remote.project.clone(), run_id: id.clone(), workflow: summary.workflow.clone(), environment: summary.environment.clone(), items: [] }
-    let writer = SpoolWriter {}
+    let writer = SpoolWriter { source: remote.source.clone() }
+    let history = remote.history && (sprite || (!remote.token.is_empty() && !publish_origin(remote.origin).is_empty()))
+    let reports = for job in plan.jobs { if job.reports { break true } } else { false }
+    if !reports && !history { return manifest }
+    if !cache_dir(dir, false)? { fail Invalid { message: "missing report directory" } }
     let results = summary.event.get("results") ?? .Null
+    let budget = CollectionBudget {}
     for i in 0..plan.jobs.len() {
-        let folder = "$dir/${spool_base(plan.jobs[i].name, plan.jobs[i].partition)}/reports"
-        if !plan.jobs[i].reports || !cache_dir(folder, false)? { continue }
-        let files = std.sys.Fs.list(folder) ?? fail Invalid { message: "cannot list reports" }
-        let status = field(results.at(i) ?? .Null, "status")
-        for file in files {
-            if !file.name.ends_with(".jsonl") { continue }
-            let parsed = try timing("$folder/${file.name}", manifest, plan.jobs[i], status, masks, remote.source)
-            if move parsed is .Ok(pair) { snapshot(dir, mut manifest, false, pair.0, pair.1, sprite, mut writer)? }
-            else { std.sys.Stdio.eprintln("Warning: skipped invalid or sensitive timing report") }
-        }
+        let job = plan.jobs[i]
+        if !job.reports { continue }
+        if i == 0 || job.name != plan.jobs[i-1].name { budget = CollectionBudget {} }
+        let result = results.at(i) ?? .Null
+        let entry = SpoolJob { name: job.name.clone(), partition: job.partition, status: field(result, "status"), executed: (result.get("executed") ?? .Null).as_bool() ?? false }
+        collect_instance(dir, job, mut entry, mut budget, mut manifest, masks, remote.source)?
+        writer.jobs.push(move entry)
     }
-    if remote.history {
-        let _ = cache_dir(dir, true)?
+    resolve_reports(dir, mut writer, mut manifest)?
+    if history {
         let body = try history_body(summary, plan, masks, remote)
-        if body is .Ok(text) { snapshot(dir, mut manifest, true, id, text, sprite, mut writer)? }
+        if body is .Ok(text) {
+            let item = Snapshot { history: true, id: id.clone(), digest: cache_hash(text) }
+            spool_write(dir, mut writer, manifest, item, text)?
+            manifest.items.push(move item)
+        }
         else if body is .Err(err) {
             invalid = if err.code == "invalid_record" { err.message.clone() } else { "body" }
             std.sys.Stdio.eprintln("Warning: cannot encode run history")
         }
     }
-    if !manifest.items.is_empty() {
-        if sprite { freeze("$dir/manifest.json", std.json.encode(manifest))? }
-        else { spool_finish(remote, dir, writer, manifest)? }
+    let finished = try spool_finish(remote, dir, writer, manifest)
+    for job in writer.jobs { notices.push(collection_notice(json, manifest, dir, job, summary.invocation.is_some())) }
+    if finished is .Err(err) {
+        notices.push(skipped_line(json, manifest, "spool_unavailable", manifest.items.len()))
+        fail err
     }
     manifest
 }
 
 priv struct ReportResult {
+    notices: Vec<str> = [],
+    signal: u8 = 0, reason: str = "", history_attempted: bool = false,
     status: str = "invalid", delivery: str = "error", http: u64 = 0,
     receipt: std.json.Value = .Null, terminal: bool = false, marker_failed: bool = false,
 }
 
-priv fn deliver(remote: Reporting, dir: str, mut manifest: Manifest, seconds: u64 = 30, worker: str = "") -> ReportResult needs { std.sys.Fs, std.sys.Clock, std.sys.Process } fails { Invalid } {
+priv fn deliver(remote: Reporting, dir: str, mut manifest: Manifest, seconds: u64, worker: str, json: bool, nested: bool = false) -> ReportResult needs { std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Signals } fails { Invalid } {
     let bad = Invalid { message: "report manifest mismatch" }
     let inputs = Vec.new<SpriteInput>()
     let source = std.json.Value.Null
-    let saved = spool_load(remote, dir, mut inputs, mut source)?
+    let saved = spool_load(remote, dir, mut inputs, mut source, manifest.run_id.is_empty())?
     if !manifest.run_id.is_empty() && std.json.encode(manifest) != std.json.encode(saved) { fail bad }
     manifest = move saved
-    if remote.project.is_empty() || remote.project != manifest.project || manifest.items.is_empty() || manifest.run_id != (std.path.file_name(dir) ?? "") { fail bad }
+    if remote.project.is_empty() || remote.project != manifest.project { fail bad }
     let outcome = ReportResult { status: "acknowledged", delivery: "disabled" }
     let deadline = std.sys.Clock.now() + seconds * 1000000000
     for i in 0..manifest.items.len() {
-        if !inputs.is_empty() { manifest.items[i].status = spool_status(dir, inputs[i], manifest.items[i])? }
+        if !inputs.is_empty() && manifest.items[i].status != "invalid" { manifest.items[i].status = spool_status(dir, inputs[i], manifest.items[i]) ?? "pending" }
         let item = manifest.items[i].clone()
         if item.history { outcome.delivery = item.status.clone() }
         if item.status == "acknowledged" { continue }
-        if item.status == "rejected" { outcome.status = "rejected"; continue }
+        if item.status == "rejected" || item.status == "invalid" {
+            outcome.status = item.status.clone()
+            let reason = if item.status == "rejected" { "rejected_by_server" } else if item.history { "invalid_record" } else { "invalid_snapshot" }
+            let code = 0u64
+            if item.status == "rejected" && !inputs.is_empty() {
+                let doc = std.json.Value.parse(spool_read("$dir/${inputs[i].rejected}", 65536)?) ?? fail bad
+                code = (doc.get("http_status") ?? .Null).as_u64() ?? 0
+            }
+            if item.history { outcome.reason = reason; outcome.http = code; outcome.history_attempted = true }
+            else if !inputs.is_empty() && !inputs[i].path.is_empty() { outcome.notices.push(timing_notice(json, manifest, inputs[i], item, code, "", false, false, reason, nested)) }
+            continue
+        }
         if std.sys.Clock.now() >= deadline { outcome.status = "pending"; continue }
         let path = if inputs.is_empty() { "$i.json" } else { inputs[i].path.clone() }
         let body = spool_read("$dir/$path", if item.history { 4194304u64 } else { 33554432u64 })?
@@ -222,17 +251,20 @@ priv fn deliver(remote: Reporting, dir: str, mut manifest: Manifest, seconds: u6
             let report = doc.get_view("report") ?? fail bad
             if input.partition is .Some(p) {
                 if field(report, "partition") != "${p.index}" || (report.get("partition_count") ?? fail bad).as_u64() != .Some(p.count) { fail bad }
-            } else if !(report.get("partition") ?? fail bad).is_null() || !(report.get("partition_count") ?? fail bad).is_null() { fail bad }
+            }
         }
         let marker = ""
         let http = 0u64
         let sent = publish(remote.origin, remote.project, remote.token, item.history, item.id, body, deadline, worker, mut marker, mut http)
+        if sent is .Cancelled(number) { outcome.signal = number; http = 0 }
         let status = match sent {
             .Acknowledged => "acknowledged",
             .Terminal => "rejected",
             _ => "pending",
         }
         if item.history {
+            outcome.history_attempted = true
+            if outcome.signal != 0 { outcome.reason = "cancelled" }
             outcome.http = http
             outcome.terminal = sent is .Terminal
             if sent is .Acknowledged { outcome.receipt = std.json.Value.parse(marker) ?? .Null }
@@ -243,19 +275,28 @@ priv fn deliver(remote: Reporting, dir: str, mut manifest: Manifest, seconds: u6
             }
         }
         if status != "acknowledged" { outcome.status = status.clone() }
+        let failed = false
         if status != "pending" {
             manifest.items[i].status = status.clone()
             let written = if inputs.is_empty() { try freeze("$dir/manifest.json", std.json.encode(manifest)) } else {
                 let target = if status == "acknowledged" { inputs[i].ack.clone() } else { inputs[i].rejected.clone() }
-                try freeze("$dir/$target", marker)
+                try {
+                    if !cache_dir(std.path.parent("$dir/$target") ?? "", true)? { fail bad.clone() }
+                    freeze("$dir/$target", marker)?
+                }
             }
             if written.is_err() {
+                failed = true
                 // A lost local marker does not undo the server's answer.
                 if item.history && sent is .Acknowledged { outcome.marker_failed = true }
                 manifest.items[i].status = "pending"
                 outcome.status = "pending"
             }
         }
+        if !item.history && !inputs.is_empty() && !remote.token.is_empty() && !publish_origin(remote.origin).is_empty() {
+            outcome.notices.push(timing_notice(json, manifest, inputs[i], manifest.items[i], http, marker, failed, sent is .Terminal, if outcome.signal != 0 { "cancelled" } else { "" }, nested))
+        }
+        if outcome.signal != 0 { break }
     }
     outcome
 }
@@ -283,7 +324,7 @@ priv fn history_notice(json: bool, workflow: str, id: str, nested: bool, result:
     event.push("workflow", .Str(workflow.clone()))
     event.push("run_id", .Str(id.clone()))
     let text = "run history for ${diagnostic_text(workflow)}"
-    if nested { text.push(" [${short_id(id)}]") }
+    if nested { event.push("invocation_id", .Str(id.clone())); text.push(" [${short_id(id)}]") }
     if !skipped.is_empty() {
         event.push("type", .Str("run_upload_skipped"))
         event.push("reason", .Str(skipped.clone()))
@@ -297,13 +338,7 @@ priv fn history_notice(json: bool, workflow: str, id: str, nested: bool, result:
         if (result.receipt.get("duplicate") ?? .Null).as_bool() == .Some(true) { text.push(" (already stored)") }
     } else {
         let code = if result.marker_failed { 0u64 } else { result.http }
-        let reason = match code {
-            0 => if result.marker_failed { "state_write_failed" } else { "transport_error" },
-            200 | 201 => "invalid_acknowledgement", 401 => "unauthorized", 403 => "forbidden",
-            404 => "project_not_found", 408 => "request_timeout", 409 => "conflict", 413 => "request_too_large",
-            422 => "rejected", 429 => "rate_limited", 503 => "service_unavailable",
-            _ => if code >= 500 { "server_error" } else if code >= 300 && code < 400 { "redirect" } else { "http_error" },
-        }
+        let reason = if result.marker_failed { "state_write_failed" } else if !result.reason.is_empty() { result.reason.clone() } else { upload_reason(code) }
         event.push("type", .Str("run_upload_pending"))
         event.push("reason", .Str(reason.clone()))
         event.push("http_status", if code == 0 { .Null } else { as_value(code) })
@@ -322,19 +357,39 @@ priv fn history_delivery(previous: str, history: str) -> str {
     "acknowledged"
 }
 
-priv fn report_runs(project: Project, record: Record, masks: Vec<str>, json: bool, worker: str) -> str needs { std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Stdio, std.os.Libc } {
+priv fn report_runs(project: Project, mut record: Record, live: Live) -> str needs { std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Stdio, std.os.Libc, std.sys.Signals } {
+    let json = live.json
     let remote = project.remote
-    if remote.project.is_empty() { report_status(json, "", "project_unset"); return if remote.history { "error" } else { "disabled" } }
+    if remote.project.is_empty() {
+        report_status(json, "", "project_unset")
+        if remote.history {
+            for summary in record.summaries { history_notice(json, summary.workflow, (summary.event.get("run_id") ?? .Null).as_str() ?? "", summary.invocation.is_some(), ReportResult {}, "project_unset", "") }
+        }
+        return if remote.history { "error" } else { "disabled" }
+    }
     let delivery = if remote.history { "acknowledged" } else { "disabled" }
-    for summary in record.summaries {
+    for n in 0..record.summaries.len() {
+        let summary = record.summaries[n]
         let .Some(plan) = project.plans.get_view(summary.workflow) else { continue }
         let id = (summary.event.get("run_id") ?? .Null).as_str() ?? ""
         let dir = "${remote.spool}/$id"
         let invalid = ""
-        let collected = try collect_run(remote, summary, plan, masks, dir, id, !project.sprite_id.is_empty(), mut invalid)
-        let .Ok(manifest) = move collected else {
+        if live.published.get_view(id) is .Some(prior) {
+            if remote.history {
+                delivery = history_delivery(delivery, prior.delivery)
+                history_notice(json, summary.workflow, id, true, prior, "", "")
+            }
+            report_status(json, dir, prior.status)
+            continue
+        }
+        let notices = Vec.new<str>()
+        let collected = try collect_run(remote, summary, plan, live.masks, dir, id, !project.sprite_id.is_empty(), mut invalid, json, mut notices)
+        for line in notices { report_line(false, .Null, line) }
+        let .Ok(manifest) = collected else {
             if remote.history && project.sprite_id.is_empty() { history_notice(json, summary.workflow, id, summary.invocation.is_some(), ReportResult {}, "spool_unavailable", "") }
-            report_status(json, dir, "invalid")
+            if notices.is_empty() {
+                skipped_notice(json, Manifest { project: remote.project.clone(), workflow: summary.workflow.clone(), run_id: id.clone(), environment: summary.environment.clone(), items: [] }, "spool_unavailable", 0)
+            }
             if remote.history && delivery != "rejected" { delivery = "error" }
             continue
         }
@@ -342,25 +397,89 @@ priv fn report_runs(project: Project, record: Record, masks: Vec<str>, json: boo
             ReportResult { status: "pending", delivery: "pending" }
         } else if remote.token.is_empty() || publish_origin(remote.origin).is_empty() {
             ReportResult { status: "pending", delivery: "error" }
-        } else { deliver(remote, dir, mut manifest, 30, worker) ?? ReportResult {} }
+        } else { deliver(remote, dir, mut manifest, 30, live.worker, json, summary.invocation.is_some()) ?? ReportResult {} }
+        for line in result.notices { report_line(false, .Null, line) }
+        let pending = 0u64
+        for item in manifest.items { if !item.history && item.status == "pending" { pending += 1 } }
+        if pending > 0 && project.sprite_id.is_empty() {
+            if summary.interrupted {
+                let inputs = Vec.new<SpriteInput>()
+                let source = std.json.Value.Null
+                if (try spool_load(remote, dir, mut inputs, mut source)).is_ok() {
+                    for i in 0..inputs.len() { if !manifest.items[i].history { report_line(false, .Null, timing_notice(json, manifest, inputs[i], manifest.items[i], 0, "", false, false, "cancelled")) } }
+                }
+            }
+            else if remote.token.is_empty() || remote.origin.is_empty() { skipped_notice(json, manifest, "credentials_unavailable", pending) }
+            else if publish_origin(remote.origin).is_empty() { skipped_notice(json, manifest, "invalid_url", pending) }
+        }
         if remote.history {
             if project.sprite_id.is_empty() {
                 let skipped = if !invalid.is_empty() { "invalid_record" } else if remote.token.is_empty() || remote.origin.is_empty() { "credentials_unavailable" }
                     else if publish_origin(remote.origin).is_empty() { "invalid_url" } else { "" }
                 history_notice(json, summary.workflow, id, summary.invocation.is_some(), result, skipped, invalid)
+            } else {
+                history_notice(json, summary.workflow, id, summary.invocation.is_some(), ReportResult { reason: "credentials_unavailable" }, "", "")
             }
             delivery = history_delivery(delivery, result.delivery)
         } else if manifest.items.is_empty() { continue }
         report_status(json, dir, result.status)
+        if result.signal != 0 {
+            record.exit_code = .Some(128 + result.signal)
+            record.summaries[n].event.insert("exit_code", as_value(128u64 + result.signal.to_u64()))
+            if !result.history_attempted {
+                record.summaries[n].interrupted = true
+                record.summaries[n].event.insert("outcome", .Str("cancelled"))
+                record.summaries[n].event.insert("success", .Bool(false))
+            }
+            break
+        }
     }
     delivery
 }
 
-priv fn retry_reports(remote: Reporting, dir: str, json: bool, recovered: Option<Manifest>, seconds: u64) -> u8 needs { std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Stdio } fails { std.sys.IoError } {
+priv fn retry_reports(remote: Reporting, dir: str, json: bool, recovered: Option<Manifest>, seconds: u64) -> u8 needs { std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Stdio, std.sys.Signals } fails { std.sys.IoError } {
     let parent = std.path.parent(dir) ?? ""
     if remote.spool.is_empty() || (parent != remote.spool && parent != remote.legacy_spool) || !(cache_dir(dir, false) ?? false) { return error(json, "upload_failed", "expected a report run directory for this project", "")? }
     let manifest = recovered ?? Manifest { project: "", run_id: "", workflow: "", environment: .None, items: [] }
-    let result = deliver(remote, dir, mut manifest, seconds) ?? ReportResult {}
-    report_status(json, dir, result.status, result.delivery)
+    let result = deliver(remote, dir, mut manifest, seconds, "", json) ?? ReportResult {}
+    for line in result.notices { report_line(false, .Null, line) }
+    let acknowledged = 0u64
+    let pending = 0u64
+    let rejected = 0u64
+    let invalid = 0u64
+    let record = std.json.Value.Null
+    for item in manifest.items {
+        if item.history {
+            record = .Str(item.status.clone())
+            if result.history_attempted { history_notice(json, manifest.workflow, manifest.run_id, false, result, "", "") }
+            continue
+        }
+        match item.status {
+            "acknowledged" => acknowledged += 1,
+            "rejected" => rejected += 1,
+            "invalid" => invalid += 1,
+            _ => pending += 1,
+        }
+    }
+    if pending > 0 && (remote.token.is_empty() || publish_origin(remote.origin).is_empty()) {
+        skipped_notice(json, manifest, if remote.token.is_empty() || remote.origin.is_empty() { "credentials_unavailable" } else { "invalid_url" }, pending)
+    }
+    let event = std.json.object()
+    event.push("schema_version", as_value(1u64))
+    event.push("type", .Str("reports_upload_summary"))
+    event.push("workflow", .Str(manifest.workflow.clone()))
+    event.push("run_id", .Str(manifest.run_id.clone()))
+    event.push("status", .Str(result.status.clone()))
+    event.push("delivery", .Str(result.delivery.clone()))
+    let text = "Reports: $acknowledged acknowledged, $pending pending, $rejected rejected, $invalid invalid"
+    if record.as_str() is .Some(status) { text.push("\nRun history: $status") }
+    event.push("run_record", record)
+    event.push("acknowledged", as_value(acknowledged))
+    event.push("pending", as_value(pending))
+    event.push("rejected", as_value(rejected))
+    event.push("invalid", as_value(invalid))
+    event.push("success", .Bool(result.status == "acknowledged"))
+    report_line(json, event.finish(), text)
+    if result.signal != 0 { return 128 + result.signal }
     if result.status == "acknowledged" { 0 } else { 1 }
 }

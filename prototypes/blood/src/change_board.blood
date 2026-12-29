@@ -91,8 +91,9 @@ priv fn board_move_line(row: std.json.Value) -> str fails { Invalid } {
     line
 }
 
-priv fn change_board(remote: Reporting, args: Vec<str>, json: bool) -> (str, u8) needs { std.sys.Fs, std.sys.FsSys, std.sys.Process, std.sys.Clock, std.sys.Signals, std.os.Libc } fails { Invalid } {
+priv fn change_board(remote: Reporting, args: Vec<str>, json: bool) -> (str, u8) needs { std.tasks.Tasks, std.sys.Fs, std.sys.FsSys, std.sys.Process, std.sys.Clock, std.sys.Signals, std.os.Libc } fails { Invalid } {
     let req = board_parse(args)?
+    change_credentials(remote, req.action)?
     let flags = req.flags
     let no_fetch = flags.contains("--no-fetch")
     if req.action == "validate" { return board_validate(remote, req.words, no_fetch, json)? }
@@ -115,7 +116,7 @@ priv fn change_board(remote: Reporting, args: Vec<str>, json: bool) -> (str, u8)
         let lines = Vec.new<str>()
         for i in 0..tags.len() {
             let row = tags.at(i) ?? fail cr_bad()
-            lines.push("${cr_text(row, "name")?}  ${cr_text(row, "color")?}")
+            lines.push("${change_cell(row, "name")}  ${change_cell(row, "color")}")
         }
         out = if lines.is_empty() { "The project has no tags" } else { std.text.join(lines, "\n") }
         event.push("type", .Str("change_tags"))
@@ -160,7 +161,7 @@ priv fn change_board(remote: Reporting, args: Vec<str>, json: bool) -> (str, u8)
             let state = req.words[1]
             let version = std.num.parse_u64(flags.get("--version") ?? "0") ?? 0
             if state == "ready_for_agent" && version == 0 {
-                version = change_synced(board_top()?, id) ?? 0
+                version = change_synced(board_top()?, id)?
                 if version == 0 { fail board_error("the local copy of $id is not synced on this branch; pull and read it or name the version you read with --version N") }
                 let row = board_data(project_request(remote, "changes/$id")?)?
                 let latest = cr_count(row, "version")?

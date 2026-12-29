@@ -1,6 +1,6 @@
 namespace goodflows
 
-priv fn upload_scenarios(remote: Reporting, number: u64, file: str, json: bool) -> str needs { std.sys.Fs, std.sys.Process, std.sys.Signals, std.sys.Clock, std.os.Libc } fails { Invalid } {
+priv fn upload_scenarios(remote: Reporting, number: u64, file: str, current: std.json.Value, json: bool) -> str needs { std.sys.Fs, std.sys.Process, std.sys.Signals, std.sys.Clock, std.os.Libc } fails { Invalid } {
     let path = "change-requests/$number"
     let shown = file.clone()
     if shown.is_empty() {
@@ -15,7 +15,7 @@ priv fn upload_scenarios(remote: Reporting, number: u64, file: str, json: bool) 
     body.push("content", .Str(move text))
     let approval = false
     if set.source == "intent" {
-        let row = project_request(remote, path)?.body.get("data") ?? fail cr_bad()
+        let row = if current.is_null() { project_request(remote, path)?.body.get("data") ?? fail cr_bad() } else { current.clone() }
         cr_match_number(row, "number", number)?
         approval = (row.get("change_id") ?? .Null).as_str().is_some()
         if approval { body.push("approval", .Str("change")) }
@@ -25,8 +25,15 @@ priv fn upload_scenarios(remote: Reporting, number: u64, file: str, json: bool) 
     let version = cr_count(stored, "version")?
     if !((stored.get("digest") ?? .Null).is_null()) && field(stored, "digest") != set.digest { fail Invalid { message: "stored scenario digest differs from local SHA-256" } }
     if !json {
-        let out = "${set.source} set v$version for #$number: ${set.ids.len()} scenarios, SHA-256 ${set.digest}"
-        if approval { out.push(cr_details(stored, ["change_approval"])?) }
+        let verb = if response.status == "200" { "Already stored:" } else { "Uploaded" }
+        let out = "$verb ${set.source} set of change request #$number as version $version (digest ${set.digest})"
+        let decision = stored.get("change_approval") ?? .Null
+        if approval && (decision.get("recorded") ?? .Null) == .Bool(false) {
+            let reason = cr_text(decision, "reason")?
+            out.push("\nChange approval not recorded ($reason); ")
+            if reason == "content_differs" { out.push("push the updated change and approve it by moving it to ready_for_agent with goodflows change move") }
+            else { out.push("review the set and approve it with goodflows cr scenarios approve") }
+        }
         return out
     }
     let event = std.json.object()
@@ -62,7 +69,10 @@ priv fn compare_scenarios(remote: Reporting, number: u64, flags: Map<str, str>, 
     if !to.is_empty() { path.push(if from.is_empty() { "?to=$to" } else { "&to=$to" }) }
     let comparison = project_request(remote, path)?.body.get("data") ?? fail cr_bad()
     cr_object(comparison)?
-    if !json { return "$source scenario changes for #$number:\n${cr_value(comparison)}" }
+    if !json {
+        let suffix = if baseline { " (the baseline)" } else { "" }
+        return "$source set of change request #$number: version ${cr_count(comparison, "to")?} against ${cr_count(comparison, "from")?}$suffix\n${cr_value(cr_array(comparison, "changes")?)}"
+    }
     let event = std.json.object()
     event.push("type", .Str("scenario_changes"))
     event.push("schema_version", std.json.Value.from_u64(1))

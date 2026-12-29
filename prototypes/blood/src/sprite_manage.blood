@@ -1,13 +1,14 @@
 namespace goodflows
 
-priv fn sprite_reply(host: SpriteHost, args: Vec<str>) -> std.json.Value needs { std.sys.Process } fails { Invalid } {
-    let text = sprite_agent(host, args)?
+priv fn sprite_reply(host: SpriteHost, args: Vec<str>, signal_fd: i32 = -1) -> std.json.Value needs { std.sys.Process, std.os.Libc } fails { Invalid } {
+    let text = sprite_agent(host, args, signal_fd)?
     let reply = std.json.Value.parse(text) ?? .Null
     if field(reply, "status").is_empty() { fail Invalid { code: "sprite_transport", message: "invalid Sprite ${args[0]} reply" } }
     reply
 }
 
 priv fn sprite_status_event(host: SpriteHost, json: bool, state: str, message: str, reply: std.json.Value = .Null) needs { std.sys.Stdio } fails { std.sys.IoError } {
+    if !json && !reply.is_null() { std.sys.Stdio.write_out("$message\n")?; return }
     let event = std.json.object()
     event.push("type", .Str("sprite_status"))
     event.push("identity", .Str(host.identity.clone()))
@@ -30,7 +31,7 @@ priv fn sprite_status_text(host: SpriteHost, reply: std.json.Value) -> str {
         let run = runs.at(i) ?? continue
         let workflow = (run.get("workflow") ?? .Null).as_str() ?? "default"
         let row = "${field(run, "run_id")}  ${field(run, "phase")}  $workflow"
-        text.push("\n  ${std.text.escape_term_hazards(row)}")
+        text.push("\n  ${diagnostic_text(row)}")
     }
     text
 }
@@ -91,16 +92,17 @@ priv fn sprite_delete_rejected(message: str) -> bool {
     status >= 400 && status < 500 && status != 408
 }
 
-priv fn sprite_abort_destroy(host: SpriteHost, token: str) needs { std.sys.Process, std.sys.Stdio } {
+priv fn sprite_abort_destroy(host: SpriteHost, token: str) needs { std.sys.Process, std.sys.Stdio, std.os.Libc } {
     let reply = sprite_reply(host, ["abort-destroy", host.scope.clone(), token.clone()]) ?? .Null
     if field(reply, "status") != "ok" || (reply.get("cleared") ?? .Null).as_bool() != .Some(true) {
         std.sys.Stdio.eprintln("Could not confirm removal of the destruction claim. Check `goodflows sprite status` before retrying.")
-    }
+    } else { std.sys.Stdio.eprintln("The destruction claim was removed; nothing was deleted.") }
 }
 
-priv fn sprite_destroy(host: SpriteHost, json: bool, watcher: std.sys.SignalWatcher) -> u8 needs { std.sys.Process, std.sys.Clock, std.sys.Signals, std.sys.Stdio } fails { Invalid, std.sys.IoError } {
-    let reply = try { sprite_reply(host, ["prepare-destroy", host.scope.clone()])? } catch {
+priv fn sprite_destroy(host: SpriteHost, json: bool, watcher: std.sys.SignalWatcher, signal_fd: i32) -> u8 needs { std.sys.Process, std.sys.Clock, std.sys.Signals, std.sys.Stdio, std.os.Libc } fails { Invalid, std.sys.IoError } {
+    let reply = try { sprite_reply(host, ["prepare-destroy", host.scope.clone()], signal_fd)? } catch {
         Invalid { code, message, .. } => {
+            if code == "interrupted" { fail Invalid { code, message: "Interrupted during ownership check; nothing was deleted. A lost claim can block runs until another destroy after 15 minutes" } }
             if code == "sprite_refused" { fail Invalid { code, message } }
             fail Invalid { code: "sprite_transport", message: "ownership check of ${host.name} did not complete ($message); nothing was deleted. A lost claim can block runs until another destroy after 15 minutes" }
         }
@@ -116,9 +118,9 @@ priv fn sprite_destroy(host: SpriteHost, json: bool, watcher: std.sys.SignalWatc
     if current.is_empty() || current != field(reply, "sprite_id") || current != host.id {
         fail Invalid { code: "sprite_refused", message: "refusing to destroy ${host.name}: the resource changed during the ownership check or has no stable resource id" }
     }
-    let claim = try { sprite_reply(host, ["check-destroy", host.scope.clone(), token.clone()])? } catch {
+    let claim = try { sprite_reply(host, ["check-destroy", host.scope.clone(), token.clone()], signal_fd)? } catch {
         Invalid { code, message, .. } => {
-            if code == "sprite_transport" { sprite_abort_destroy(host, token) }
+            if code == "sprite_transport" || code == "interrupted" { sprite_abort_destroy(host, token) }
             fail Invalid { code, message }
         }
     }
@@ -148,7 +150,7 @@ priv fn sprite_destroy(host: SpriteHost, json: bool, watcher: std.sys.SignalWatc
         let elapsed_ms = (std.sys.Clock.now() - poll) / 1000000
         let wait = if listings == 0 || elapsed_ms >= 60000 { 0u64 } else { std.num.min(2000u64, 60000 - elapsed_ms) }
         if (std.sys.Signals.wait(watcher, .Some(wait * 1000000)) ?? Option.Some(std.sys.Signal.Term)) is .Some(sig) {
-            std.sys.Stdio.eprintln("Interrupted after the delete call; deletion may be in progress. Check `goodflows sprite status`")
+            std.sys.Stdio.eprintln("Interrupted after the delete call; deletion may be in progress. The claim stays until reconciled. Check `goodflows sprite status`")
             return if sig is .Int { 130 } else { 143 }
         }
         listings += 1
@@ -219,16 +221,29 @@ priv fn sprite_manage(root: toml.Value, host: SpriteHost, action: str, id: str, 
         sprite_status_event(host, json, "absent", "No Sprite ${host.name} exists for identity ${host.identity}")?
         return if action == "status" { 0 } else { 1 }
     }
-    if action == "destroy" {
-        let watcher = std.sys.Signals.open([.Int, .Term])?
-        defer { let _ = try watcher.close() }
-        return sprite_destroy(host, json, watcher)?
+    let watcher = std.sys.Signals.open([.Int, .Term])?
+    defer { let _ = try watcher.close() }
+    let signal_fd = if std.sys.Signals.poll_fd(watcher) is .Some(fd) { fd.raw_fd() } else { -1i32 }
+    try {
+        if action == "destroy" { return sprite_destroy(host, json, watcher, signal_fd)? }
+        sprite_recover(root, host, action, id, output, json, signal_fd)?
+    } catch {
+        Invalid { code: "interrupted", message, .. } => {
+            let sig = std.sys.Signals.try_recv(watcher)?
+            if action == "cancel" { std.sys.Stdio.eprintln("Interrupted: the cancellation of run $id may or may not have been delivered (check `goodflows sprite status ${quote(host.identity)}`)") }
+            else { std.sys.Stdio.eprintln(message) }
+            if sig is .Some(.Int) { 130 } else { 143 }
+        },
+        _ => ?
     }
+}
+
+priv fn sprite_recover(root: toml.Value, host: SpriteHost, action: str, id: str, output: str, json: bool, signal_fd: i32) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.FsSys, std.sys.Process, std.sys.Clock, std.sys.Random, std.sys.Stdio, std.os.Libc } fails { Invalid, std.sys.IoError } {
     if action == "status" {
         let candidates = sprite_idle_candidates(host)
-        let reply = try { sprite_reply(host, ["status", host.scope.clone(), "reconcile"])? } catch {
+        let reply = try { sprite_reply(host, ["status", host.scope.clone(), "reconcile"], signal_fd)? } catch {
             Invalid { code, message, .. } => {
-                if code == "sprite_refused" { fail Invalid { code, message } }
+                if code == "sprite_refused" || code == "interrupted" { fail Invalid { code, message } }
                 sprite_status_event(host, json, "unreachable", "Sprite ${host.name} is unreachable or unowned: ${std.text.escape_term_hazards(message)}")?
                 return 3
             }
@@ -238,25 +253,36 @@ priv fn sprite_manage(root: toml.Value, host: SpriteHost, action: str, id: str, 
         sprite_status_event(host, json, if busy == .Some(true) { "active" } else { "idle" }, sprite_status_text(host, reply), reply)?
         if busy == .Some(false) { sprite_recover_keys(root, host, candidates, json) }
     } else if action == "logs" {
-        sprite_logs(sprite_agent(host, ["logs", host.scope.clone(), id.clone()])?, id, json)?
+        sprite_logs(sprite_agent(host, ["logs", host.scope.clone(), id.clone()], signal_fd)?, id, json)?
     } else if action == "collect" {
         let base = if output.is_empty() { ".goodflows/sprites/${host_scope_digest(host)}/$id" } else { output.clone() }
         let existing = std.sys.Fs.exists("$base/result") ?? false
-        let path = try { sprite_download(host, id, output)? } catch {
+        let path = try { sprite_download(host, id, output, signal_fd)? } catch {
+            Invalid { code: "interrupted", message, .. } => fail Invalid { code: "interrupted", message },
             Invalid { message, .. } => fail Invalid { code: "sprite_transport", message: "cannot collect run $id: $message" },
         }
         if sprite_collect_event(path, id, existing, json)? { sprite_recover_keys(root, host, [id.clone()], json) }
     } else if action == "cancel" {
-        sprite_cancel(host, id, json, false)?
+        sprite_cancel(host, id, json, false, signal_fd)?
         sprite_recover_keys(root, host, [id.clone()], json)
     } else { fail Invalid { code: "usage", message: "unknown Sprite command $action" } }
     0
 }
 
-priv fn sprite_cancel(host: SpriteHost, id: str, json: bool, brief: bool) needs { std.sys.Process, std.sys.Stdio } fails { Invalid, std.sys.IoError } {
-    let reply = sprite_reply(host, ["cancel", host.scope.clone(), id.clone()])?
+priv fn sprite_cancel(host: SpriteHost, id: str, json: bool, brief: bool, signal_fd: i32 = -1) needs { std.sys.Process, std.sys.Stdio, std.os.Libc } fails { Invalid, std.sys.IoError } {
+    let reply = try { sprite_reply(host, ["cancel", host.scope.clone(), id.clone()], signal_fd)? } catch {
+        Invalid { code: "interrupted", message, .. } => fail Invalid { code: "interrupted", message },
+        Invalid { .. } => .Null,
+    }
     let status = field(reply, "status")
     if field(reply, "run_id") != id || (status != "requested" && status != "already_terminal") {
+        if !brief {
+            let event = std.json.object()
+            event.push("type", .Str("sprite_cancel"))
+            event.push("run_id", .Str(id.clone()))
+            event.push("acknowledged", .Bool(false))
+            sprite_emit(json, event.finish(), "Cancellation of $id was not acknowledged")?
+        }
         fail Invalid { code: "sprite_transport", message: "cancellation of $id was not acknowledged; check `goodflows sprite status`" }
     }
     if brief { return }

@@ -90,7 +90,7 @@ priv fn board_check_one(remote: Reporting, top: str, id: str) -> std.json.Value 
     }
 }
 
-priv fn board_validate(remote: Reporting, words: Vec<str>, no_fetch: bool, json: bool) -> (str, u8) needs { std.sys.Fs, std.sys.FsSys, std.sys.Process, std.sys.Clock, std.sys.Signals, std.os.Libc } fails { Invalid } {
+priv fn board_validate(remote: Reporting, words: Vec<str>, no_fetch: bool, json: bool) -> (str, u8) needs { std.tasks.Tasks, std.sys.Fs, std.sys.FsSys, std.sys.Process, std.sys.Clock, std.sys.Signals, std.os.Libc } fails { Invalid } {
     let top = board_top()?
     let ids = words.clone()
     if ids.is_empty() {
@@ -101,14 +101,33 @@ priv fn board_validate(remote: Reporting, words: Vec<str>, no_fetch: bool, json:
         ids.sort()
     }
     try { board_specs_first(remote, no_fetch)? } catch {
-        Invalid { message, .. } => fail board_error("$message. Pass --local to check changes offline without the server"),
+        Invalid { message, .. } => fail board_error("could not validate changes: $message. Pass --local to check changes offline without the server"),
     }
     let files = Vec.new<std.json.Value>()
     let failed = 0u64
     let out = ""
-    for id in ids {
+    let results = Vec.new<std.json.Value>()
+    while results.len()+4 <= ids.len() {
+        let i = results.len()
+        let batch = scope {
+            let a = fork { try board_check_one(remote, top, ids[i]) }
+            let b = fork { try board_check_one(remote, top, ids[i+1]) }
+            let c = fork { try board_check_one(remote, top, ids[i+2]) }
+            let d = fork { try board_check_one(remote, top, ids[i+3]) }
+            [std.tasks.Task.join_ok(move a), std.tasks.Task.join_ok(move b), std.tasks.Task.join_ok(move c), std.tasks.Task.join_ok(move d)]
+        }
+        for answer in batch {
+            match answer {
+                .Ok(row) => results.push(row.clone()),
+                .Err(err) => fail board_error(err.message),
+            }
+        }
+    }
+    for i in results.len()..ids.len() { results.push(board_check_one(remote, top, ids[i])?) }
+    for i in 0..ids.len() {
+        let id = ids[i]
         let file = "goodflows/changes/$id"
-        let result = board_check_one(remote, top, id)?
+        let result = results[i]
         let row = std.json.object()
         row.push("file", .Str(file.clone()))
         row.push("kind", .Str("change"))

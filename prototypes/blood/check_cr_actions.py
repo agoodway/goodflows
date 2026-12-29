@@ -87,7 +87,7 @@ command='false'
               for state, entries in [('draft', []), ('open', [row])]]
     parent = dict(row, parent=6)
     assert cli('parent 6', *lookup, exchange('PUT', cr + '/parent', parent, {'number': 6})) == event(
-        'change_request', action='parent', change_request=parent)
+        'change_request', action='parent', change_request=dict(parent, url=None))
     assert '#7 open' in cli('parent --clear -n 7', exchange('DELETE', cr + '/parent', row), human=True)
     defect = dict(commit=head, ticket='X-7', severity='high')
     assert cli('defect --commit HEAD --ticket X-7 --severity high',

@@ -93,7 +93,10 @@ priv fn cache_event(mut live: Live, job: Job, report: CacheReport, kind: str, de
             e.insert("tier", as_value(report.tier))
         } else if kind == "cache_saved" { e.insert("tiers", as_value(report.saved)) }
         else if kind == "cache_warning" { e.insert("message", .Str(detail.clone())) }
-        else { e.insert("reason", .Str(detail.clone())) }
+        else {
+            e.insert("reason", .Str(detail.clone()))
+            if !report.saved.is_empty() { e.insert("tier", .Str("remote")) }
+        }
         live.queue.push_str("${std.json.encode(e)}\n")
     } else {
         let size = "${(bytes + 524288) / 1048576} MiB"
@@ -150,7 +153,9 @@ priv fn configure_target(settings: Reporting, mut live: Live, forwarded: Option<
         } else { std.sys.Stdio.eprintln("Warning: remote cache unavailable ($reason)") }
         return
     }
-    live.cache.scope = cache_scope(settings)
+    let (scope, warning) = resolve_cache_scope(settings, .None)
+    if !warning.is_empty() { cache_warning(mut live, warning) }
+    live.cache.scope = scope
     live.cache.token = token
     live.cache.disabled = false
 }
@@ -162,7 +167,14 @@ priv fn valid_cache_scope(scope: str) -> bool {
 }
 
 priv fn cache_scope(settings: Reporting, branch: Option<str> = .None) -> str needs { std.sys.Env, std.sys.Process, std.sys.Stdio } {
+    let (scope, warning) = resolve_cache_scope(settings, branch)
+    if !warning.is_empty() { std.sys.Stdio.eprintln("Warning: $warning") }
+    scope
+}
+
+priv fn resolve_cache_scope(settings: Reporting, branch: Option<str>) -> (str, str) needs { std.sys.Env, std.sys.Process } {
     let scope = ""
+    let warning = ""
     if !settings.cache_scope.is_empty() {
         let env = Map.new<str, str>()
         let denied: Vec<str> = if branch.is_some() { sprite_reserved(settings) } else { [settings.cache_key.clone(), settings.token_key.clone()] }
@@ -172,12 +184,12 @@ priv fn cache_scope(settings: Reporting, branch: Option<str> = .None) -> str nee
         let value = evaluate_scalar(settings.cache_scope, env, Map.new(), Map.new(), Map.new()) ?? .Bool(false)
         scope = value.as_str() ?? ""
         if (!value.is_str() && !value.is_null()) || !valid_cache_scope(scope) {
-            std.sys.Stdio.eprintln("Warning: invalid cache scope, using Git branch")
+            warning = "invalid cache scope (expected a string of at most 256 bytes without control characters); using Git branch"
             scope = ""
         }
     }
     if scope.is_empty() {
-        if branch is .Some(snapshot) { return if valid_cache_scope(snapshot) { snapshot.clone() } else { "" } }
+        if branch is .Some(snapshot) { return (if valid_cache_scope(snapshot) { snapshot.clone() } else { "" }, warning) }
         let git = std.sys.command("git")
         git.args = ["symbolic-ref", "--quiet", "--short", "HEAD"]
         git.env = .Some([])
@@ -189,38 +201,71 @@ priv fn cache_scope(settings: Reporting, branch: Option<str> = .None) -> str nee
             if valid_cache_scope(name.trim()) { scope = name.trim().clone() }
         }
     }
-    scope
+    (scope, warning)
+}
+
+priv fn merge_cache_state(mut cache: RemoteCache, prior: RemoteCache) {
+    // A late reply must not re-enable a target another worker rejected.
+    cache.checked_read = cache.checked_read || prior.checked_read
+    cache.checked_write = cache.checked_write || prior.checked_write
+    cache.parts_refused = cache.parts_refused || prior.parts_refused
+    cache.disabled = cache.disabled || prior.disabled
+    cache.read_only = cache.read_only || prior.read_only
+    cache.scope_dropped = cache.scope_dropped || prior.scope_dropped
+    cache.zstd_refused = cache.zstd_refused || prior.zstd_refused
 }
 
 priv fn complete_cache(mut state: Instance, job: Job, work: CacheWork, mut live: Live) needs { std.sys.Clock } {
-    // A late reply must not re-enable a target another worker rejected.
-    live.cache.disabled = live.cache.disabled || work.remote.disabled
-    live.cache.read_only = live.cache.read_only || work.remote.read_only
-    live.cache.scope_dropped = live.cache.scope_dropped || work.remote.scope_dropped
-    live.cache.zstd_refused = live.cache.zstd_refused || work.remote.zstd_refused
     let i = work.id.index
     let report = state.result.caches[i].clone()
-    for message in [work.warning.clone(), work.remote.warning.clone()] {
-        if !message.is_empty() { cache_event(mut live, job, report, "cache_warning", message, work.start) }
-    }
+    report_cache(mut report, job, work, mut live)
     if !work.save {
-        if work.entry is .Some(entry) {
-            report.result = entry.result.clone()
-            if !entry.tier.is_empty() { report.tier = .Some(entry.tier.clone()) }
-        }
-        cache_event(mut live, job, report, "cache_restored", report.result, work.start, work.bytes)
         state.entries[i] = work.entry.clone()
         state.hits.insert(report.name.clone(), report.result == "exact")
         if state.hits.len() == job.caches.len() {
             state.start += std.sys.Clock.now() - state.launched
             state.result.status = "ready"
         }
-    } else if !work.saved.is_empty() {
-        report.saved = work.saved.clone()
-        cache_event(mut live, job, report, "cache_saved", std.text.join(report.saved, ", "), work.start, work.bytes)
-    } else {
-        report.skipped = .Some(work.skipped.clone())
-        cache_event(mut live, job, report, "cache_save_skipped", work.skipped, work.start)
     }
     state.result.caches[i] = move report
+}
+
+priv fn report_cache(mut report: CacheReport, job: Job, work: CacheWork, mut live: Live) needs { std.sys.Clock } {
+    if !live.cache.disabled && work.remote.disabled {
+        if live.json {
+            let event = event_fields(live, "cache_remote_unavailable")
+            event.insert("reason", .Str(work.remote.unavailable.clone()))
+            live.queue.push_str("${std.json.encode(event)}\n")
+        } else { live.queue.push_str("Warning: remote cache unavailable (${work.remote.unavailable})\n") }
+    }
+    if !live.cache.scope_dropped && work.remote.scope_dropped {
+        cache_warning(mut live, "the cache key cannot read this run's scope; reading the default branch's caches only")
+    }
+    if !live.cache.parts_refused && work.remote.parts_refused {
+        cache_warning(mut live, "the cache server refused a multipart upload; uploading archives in one request")
+    }
+    if !live.cache.zstd_refused && work.remote.zstd_refused {
+        cache_warning(mut live, "the cache server does not accept Zstandard archives; skipping remote Zstandard saves for this run (set GOODFLOWS_CACHE_COMPRESSION=gzip for this server)")
+    }
+    if !live.cache.read_only && work.remote.read_only {
+        cache_warning(mut live, "the cache key is read-only; no further remote saves this run")
+    }
+    merge_cache_state(mut live.cache, work.remote)
+    if !work.warning.is_empty() && work.remote.unavailable.is_empty() { cache_event(mut live, job, report, "cache_warning", work.warning, work.start) }
+    if !work.save {
+        if work.entry is .Some(entry) {
+            report.result = entry.result.clone()
+            if !entry.tier.is_empty() { report.tier = .Some(entry.tier.clone()) }
+        }
+        cache_event(mut live, job, report, "cache_restored", report.result, work.start, work.bytes)
+    } else {
+        if !work.saved.is_empty() {
+            report.saved = work.saved.clone()
+            cache_event(mut live, job, report, "cache_saved", std.text.join(report.saved, ", "), work.start, work.bytes)
+        }
+        if work.skipped != "saved" {
+            report.skipped = .Some(work.skipped.clone())
+            cache_event(mut live, job, report, "cache_save_skipped", work.skipped, work.start)
+        }
+    }
 }

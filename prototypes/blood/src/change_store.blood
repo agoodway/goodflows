@@ -6,9 +6,13 @@ priv fn change_base(remote: Reporting, top: str, id: str, local: ChangeTree, row
         let version = cr_count(record, "version")?
         if rows.is_null() || version == 0 { return record }
         for i in 0..rows.len() { if cr_count(rows.at(i) ?? fail cr_bad(), "version")? == version { return record } }
-        fail Invalid { message: "version $version is no longer stored; use pull --force only to discard local edits" }
+        fail board_error("version $version is no longer stored; use goodflows change pull $id --force only to discard local edits")
     }
-    let versions = if rows.is_null() { cr_array(project_request(remote, "changes/$id/versions?limit=20")?.body, "data")? } else { rows.clone() }
+    let versions = if rows.is_null() {
+        let response = project_request(remote, "changes/$id/versions?limit=20", "GET", "", true)?
+        if response.status == "404" { fail missing_change(remote, id)? }
+        cr_array(response.body, "data")?
+    } else { rows.clone() }
     let numbers = Vec.new<u64>()
     for i in 0..versions.len() { numbers.push(cr_count(versions.at(i) ?? fail cr_bad(), "version")?) }
     numbers.sort()
@@ -17,7 +21,7 @@ priv fn change_base(remote: Reporting, top: str, id: str, local: ChangeTree, row
         let n = numbers[numbers.len()-1-i]
         if tree_matches(tree_version(change_version(remote, id, n)?)?, as_value(local.hashes)) { version = n; break }
     }
-    if version == 0 && !numbers.is_empty() { fail Invalid { message: "no sync record on this branch and no matching stored version for $id; preserve your edits before pulling with --force" } }
+    if version == 0 && !numbers.is_empty() { fail board_error("no sync record on this branch and no matching stored version for $id (${std.text.join(local.hashes.keys(), ", ")}); preserve your edits and run goodflows change pull $id --force") }
     let base = std.json.object()
     base.push("version", as_value(version))
     base.push("files", if version == 0 { std.json.object().finish() } else { as_value(local.hashes) })
@@ -56,13 +60,37 @@ priv fn change_upload(remote: Reporting, folder: str, tree: ChangeTree, pending:
         }
         if files.len() == i { fail cr_bad() }
     }
-    let request = std.json.object()
-    request.push("uploads", as_value(targets))
-    put_evidence(folder, as_value(files), request.finish())?
-    (project_request(remote, "changes/pushes/$push/commit", "POST", "", true)?, count, size)
+    let failures = Vec.new<str>()
+    for i in 0..files.len() {
+        let request = std.json.object()
+        let target: Vec<std.json.Value> = [targets[i].clone()]
+        let file: Vec<std.json.Value> = [files[i].clone()]
+        request.push("uploads", as_value(target))
+        try { put_evidence(folder, as_value(file), request.finish())? } catch {
+            Invalid { message, .. } => {
+                if message.contains("interrupted") { fail board_error(message) }
+                failures.push("${field(files[i], "path")}: $message")
+            },
+        }
+    }
+    if !failures.is_empty() { fail board_error("${std.text.join(failures, "; ")}; retry the command") }
+    let committed = project_request(remote, "changes/pushes/$push/commit", "POST", "", true)?
+    if committed.status == "404" { fail board_error("pending push expired or ended; retry the command") }
+    (committed, count, size)
 }
 
 priv fn change_store(remote: Reporting, args: Vec<str>, json: bool) -> (str,u8) needs { std.sys.Fs, std.sys.FsSys, std.sys.Clock, std.sys.Process, std.sys.Signals, std.sys.Random, std.sys.Env, std.os.Libc } fails { Invalid } {
+    try { return store_action(remote, args, json)? } catch {
+        Invalid { message, code, .. } => {
+            if code == "usage" { fail Invalid { code, message } }
+            if code == "interrupted" { return ("", 130) }
+            if code == "terminated" { return ("", 143) }
+            fail board_error("change ${args[0]} failed: $message")
+        },
+    }
+}
+
+priv fn store_action(remote: Reporting, args: Vec<str>, json: bool) -> (str,u8) needs { std.sys.Fs, std.sys.FsSys, std.sys.Clock, std.sys.Process, std.sys.Signals, std.sys.Random, std.sys.Env, std.os.Libc } fails { Invalid } {
     let action = args[0]
     let bad = Invalid { code: "usage", message: "expected change new ID --title TITLE | push ID | pull ID [--version N] [--force] | archive ID [--no-fetch]" }
     let id = ""
@@ -88,15 +116,17 @@ priv fn change_store(remote: Reporting, args: Vec<str>, json: bool) -> (str,u8) 
         else { fail bad }
     }
     if id.is_empty() || (action == "new" && title.is_empty()) { fail bad }
+    change_credentials(remote, action)?
     let top = board_top()?
     let locks = "$top/.goodflows/changes"
     let _ = cache_dir(locks, true)?
-    let busy = Invalid { message: "cannot lock $id; another change command may be running" }
-    if cache_stat("$locks/$id.lock")? is .Some(info) && !(info.kind is .File) { fail busy }
-    let lock = (std.sys.Fs.try_lock_path("$locks/$id.lock", .Exclusive) ?? fail busy) ?? fail busy
-    defer { lock.release() }
+    let lock = sync_lock(locks, id)?
+    defer sync_unlock(move lock, locks, id)
     if action == "archive" { return change_archive(remote, top, id, no_fetch, json)? }
-    if !archive_existing(top, id)?.is_empty() { fail Invalid { message: "$id is already archived" } }
+    if action != "push" {
+        let summary = archive_existing(top, id)?
+        if !summary.is_empty() { fail board_error("$id is already archived as $summary") }
+    }
     let dir = "goodflows/changes/$id"
     let exists = cache_dir("$top/$dir", false)?
     let event = std.json.object()
@@ -108,7 +138,9 @@ priv fn change_store(remote: Reporting, args: Vec<str>, json: bool) -> (str,u8) 
         let body = std.json.object()
         body.push("id", .Str(id.clone()))
         body.push("title", .Str(title.clone()))
-        let created = cr_object(project_request(remote, "changes", "POST", std.json.encode(body.finish()))?.body.get("data") ?? fail cr_bad())?
+        let response = project_request(remote, "changes", "POST", std.json.encode(body.finish()), true)?
+        if response.status == "409" { fail board_error("change_exists: run goodflows change pull $id") }
+        let created = cr_object(board_data(response)?)?
         let tree = empty_tree()
         if exists { freeze("$locks/$id.json", tree_record(top, id, 0, tree))? }
         else {
@@ -125,15 +157,24 @@ priv fn change_store(remote: Reporting, args: Vec<str>, json: bool) -> (str,u8) 
     let version = 0u64
     let wanted = empty_tree()
     if action == "push" {
+        if !exists { fail board_error("$dir/ does not exist") }
         let listing = tree_listing(local, id)?
+        let source = change_source(top, id)?
         base = change_base(remote, top, id, local, .Null)?
         let body = std.json.object()
         body.push("files", listing.get("files") ?? fail cr_bad())
         if !local.artifacts.is_empty() { body.push("artifacts", listing.get("artifacts") ?? fail cr_bad()) }
-        let source = change_source(top, id)?
         body.push("source", source)
         body.push("base_version", base.get("version") ?? fail cr_bad())
-        let reply = project_request(remote, "changes/$id/versions", "POST", std.json.encode(body.finish()), true)?
+        let payload = std.json.encode(body.finish())
+        let reply = board_request(remote, "changes/$id/versions", "POST", payload)?
+        if reply.status == "404" { fail missing_change(remote, id)? }
+        if reply.status == "202" {
+            let expiry = field(reply.body.get("data") ?? fail cr_bad(), "expires_at")
+            if (try std.time.parse_rfc3339(expiry)) is .Ok(time) && time.ns <= std.sys.Clock.wall().ns {
+                reply = board_request(remote, "changes/$id/versions", "POST", payload)?
+            }
+        }
         let stats = std.json.object()
         stats.push("count", as_value(local.artifacts.len()))
         let uploaded = 0u64
@@ -167,11 +208,30 @@ priv fn change_store(remote: Reporting, args: Vec<str>, json: bool) -> (str,u8) 
                 for j in 0..keys.len() { if keys[j] != "duplicate" && keys[j] != "replaced_version" { change.push(keys[j], values[j]) } }
             }
             event.push("change", change.finish())
-            return (if json { std.json.encode(event.finish()) } else { "$id version $version: $status" }, 0)
+            let report = event.finish()
+            if json { return (std.json.encode(report), 0) }
+            let out = "$id version $version: $status"
+            if status == "unchanged" { out.push("\nversion $version was pushed from ${change_provenance(stored)}\nthis push came from ${change_provenance(report)}") }
+            else if (stored.get("replaced_version") ?? .Null).is_number() { out.push("; replaced version ${change_cell(stored, "replaced_version")}") }
+            if !local.artifacts.is_empty() { out.push("\n$uploaded uploaded, ${local.artifacts.len()-uploaded} already stored") }
+            return (out, 0)
         }
         let errors = reply.body.get("errors") ?? .Null
-        if reply.status != "409" || field(errors, "error") != "version_conflict" { fail Invalid { message: "change push refused (HTTP ${reply.status}): ${std.text.escape_term_hazards(field(errors, "error"))}" } }
+        if field(errors, "error") == "uploads_missing" { fail board_error("missing uploads: ${change_cell(errors, "paths")}") }
+        if field(errors, "error") == "artifact_size_mismatch" {
+            for path in local.artifacts.keys_view() {
+                if (local.hashes.get(path) ?? "") == field(errors, "sha256") { fail board_error("$path: server reports size ${change_cell(errors, "size")}") }
+            }
+        }
+        if !local.artifacts.is_empty() {
+            if reply.status == "503" && reply.retry_after > 0 { fail board_error("object store is unavailable; run goodflows change push $id again") }
+            if reply.status == "503" || (reply.status == "422" && change_cell(errors, "body").contains("unknown field")) { fail board_error("server cannot store artifacts") }
+        }
+        if reply.status == "422" { fail board_error("request rejected (HTTP 422)${board_problems(board_refused(reply, listing), "")}") }
+        if field(errors, "error") == "change_archived" { fail board_error("stored change $id is archived") }
+        if reply.status != "409" || field(errors, "error") != "version_conflict" { fail board_error("change push refused (HTTP ${reply.status}): ${change_cell(errors, "error")} ${change_cell(errors, "state")} ${change_cell(errors, "detail")}") }
         version = cr_count(errors, "latest_version")?
+        if version > 0 && cr_count(base, "version")? > version { fail board_error("missing base version ${change_cell(base, "version")}; run goodflows change pull $id --force to replace local files") }
         wanted = tree_version(errors)?
         if version == 0 { base = std.json.object().finish() }
         event.push("latest_version", as_value(version))
@@ -182,7 +242,7 @@ priv fn change_store(remote: Reporting, args: Vec<str>, json: bool) -> (str,u8) 
         let rows = change_pages(remote, "changes/$id/versions")?
         let archived = field(latest, "state") == "done"
         for j in 0..rows.len() { if ((rows.at(j) ?? fail cr_bad()).get("archived") ?? .Null) == .Bool(true) { archived = true } }
-        if archived && (exists || pick == 0) { fail Invalid { message: "cannot reactivate archived change $id" } }
+        if archived && (exists || pick == 0) { fail board_error("cannot reactivate $id (${change_cell(latest, "state")}) with an archived version; move $dir/ out of the checkout and run goodflows change pull $id --version <N>") }
         let number = latest.get("version") ?? fail cr_bad()
         version = if number.is_null() { 0u64 } else { number.as_u64() ?? fail cr_bad() }
         if version == 0 {
@@ -199,7 +259,13 @@ priv fn change_store(remote: Reporting, args: Vec<str>, json: bool) -> (str,u8) 
         if !force && !local.hashes.is_empty() {
             base = change_base(remote, top, id, local, rows)?
             if tree_matches(local, base.get("files") ?? fail cr_bad()) { base = .Null }
-            else if version <= cr_count(base, "version")? { fail Invalid { message: "local edits and no newer version; push first or use --force to replace them" } }
+            else if version <= cr_count(base, "version")? {
+                let paths = Vec.new<str>()
+                let hashes = base.get("files") ?? fail cr_bad()
+                for path in local.hashes.keys_view() { if field(hashes, path) != (local.hashes.get(path) ?? "") { paths.push(path.clone()) } }
+                for path in wanted.hashes.keys_view() { if !local.hashes.contains(path) { paths.push(path.clone()) } }
+                fail board_error("local edits in ${std.text.join(paths, ", ")}; push first or use goodflows change pull $id --force to replace them")
+            }
         }
     }
     if version != 0 && !wanted.texts.contains("change.md") { fail cr_bad() }
@@ -207,7 +273,13 @@ priv fn change_store(remote: Reporting, args: Vec<str>, json: bool) -> (str,u8) 
         let n = cr_count(base, "version")?
         if n > version { fail Invalid { message: "stored version predates the merge base; nothing written" } }
         if n > 0 {
-            let original = tree_version(change_version(remote, id, n)?)?
+            let row = try { change_version(remote, id, n)? } catch {
+                Invalid { code, message, .. } => {
+                    if message.contains("HTTP 404") { fail board_error("missing base version $n; run goodflows change pull $id --force to replace local files") }
+                    fail Invalid { code, message }
+                },
+            }
+            let original = tree_version(row)?
             if !tree_matches(original, base.get("files") ?? fail cr_bad()) { fail Invalid { message: "stored version $n no longer matches the merge base; nothing written" } }
             let verified = std.json.object()
             verified.push("files", as_value(original.hashes))

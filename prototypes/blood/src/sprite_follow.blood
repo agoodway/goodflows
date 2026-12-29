@@ -40,6 +40,7 @@ priv fn sprite_line(mut state: SpriteStream, mut seen: u64, line: str, id: str, 
     if kind == "reporting_finished" || kind == "reporting_skipped" { return }
     if kind == "sprite_record" {
         state.record = event.get("record") ?? .Null
+        if (event.get("live") ?? .Null).as_bool() == .Some(false) { fail sprite_transport_error("Sprite worker is gone without a terminal result; check Sprite status") }
         if field(state.record, "run_id") != id || (state.record.get("terminal") ?? .Null).is_null() {
             fail sprite_transport_error("missing terminal record; check Sprite status")
         }
@@ -77,7 +78,7 @@ priv fn sprite_line(mut state: SpriteStream, mut seen: u64, line: str, id: str, 
     if !message.is_empty() { std.sys.Stdio.write_out("${std.text.escape_term_hazards(message)}\n")? }
 }
 
-priv fn sprite_follow(host: SpriteHost, id: str, watcher: std.sys.SignalWatcher, json: bool, brief: bool, stream: bool) -> SpriteStream needs { std.sys.Process, std.sys.Clock, std.sys.Signals, std.sys.Stdio } fails { Invalid, std.sys.IoError } {
+priv fn sprite_follow(host: SpriteHost, id: str, watcher: std.sys.SignalWatcher, json: bool, brief: bool, stream: bool) -> SpriteStream needs { std.sys.Process, std.sys.Clock, std.sys.Signals, std.sys.Stdio, std.os.Libc } fails { Invalid, std.sys.IoError } {
     let state = SpriteStream {}
     let budget = 300000000000u64
     let deadline = std.sys.Clock.now()+budget

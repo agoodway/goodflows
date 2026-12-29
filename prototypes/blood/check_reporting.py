@@ -183,24 +183,29 @@ command='exit 1'
     assert [c['kind'] for c in costs] == ['condition', 'command']
     assert all(c['cpu_user_ms'] >= 0 and c['cpu_system_ms'] >= 0 for c in costs)
     assert 'outputs' not in json.loads(requests[1][2])['results'][0]
-    server.offline = False
     retry = ('reports', 'upload', folder)
     snapshot = folder / 'test/pending/000.json'
     snapshot.write_bytes(requests[0][2] + b' ')
-    assert run(*retry, code=1)[0]['status'] == 'invalid' and len(requests) == 2
+    rejected = run(*retry, code=1)
+    # The private file was rejected at collection; the edited snapshot fails at replay.
+    assert rejected[0]['reason'] == 'invalid_snapshot' and rejected[-1]['invalid'] == 2
+    assert requests[2:] == [requests[1]], 'only the intact history record may be sent'
+    requests.pop()
+    server.offline = False
     snapshot.write_bytes(requests[0][2])
     for args in [('--budget=0',), ('--budget', '3601'), ('--budget=2', '--budget=1')]:
         assert run(*retry, *args, code=2)[0]['code'] == 'usage'
     assert len(requests) == 2
     server.slow = True
     start = time.monotonic()
-    timed_out = run('reports', 'upload', '--budget', '1', folder, code=1)[0]
+    timed_out = run('reports', 'upload', '--budget', '1', folder, code=1)[-1]
     assert timed_out['status'] == 'pending' and timed_out['delivery'] == 'error'
     assert time.monotonic() - start < 1.5, 'run record got a fresh budget after timing upload'
     assert requests[2:] == requests[:2]
     server.slow = False
-    assert run(*retry, '--budget=3600')[0]['status'] == 'acknowledged'
-    run(*retry)
+    for args in [('--budget=3600',), ()]:
+        saved = run(*retry, *args, code=1)[-1]
+        assert saved['invalid'] == saved['acknowledged'] == 1 and saved['run_record'] == 'acknowledged'
     assert requests[4:] == [requests[1]]
     del env['PROJECT']
     unset = run('run', '--env', 'ci')
@@ -246,13 +251,13 @@ command='exit 1'
         assert requests == [requests[0]] * attempts
         if status == 409:
             assert events[-2]['status'] == 'rejected'
-            saved = run('reports', 'upload', directory, code=1)[0]
+            saved = run('reports', 'upload', directory, code=1)[-1]
             assert saved['status'] == saved['delivery'] == 'rejected' and len(requests) == 1
         else:
             assert events[-2]['status'] == 'pending'
             server.wrong_id = False
             server.responses = [(200, None)]
-            saved = run('reports', 'upload', directory)[0]
+            saved = run('reports', 'upload', directory)[-1]
             assert saved['status'] == saved['delivery'] == 'acknowledged'
             assert requests == [requests[0]] * (attempts + 1)
 
@@ -274,10 +279,11 @@ command='exit 1'
     server.responses = [(0, None), (201, None), (401, None)]
     retry = ('reports', 'upload', exhausted[-2]['run_dir'])
     start = time.monotonic()
-    refused = run(*retry, code=1)[0]
+    refused = run(*retry, code=1)[-1]
     assert refused['status'] == 'pending' and refused['delivery'] == 'rejected'
     assert time.monotonic() - start >= .95 and requests[4:] == [requests[0], requests[0], requests[1]]
-    assert run(*retry)[0]['status'] == 'acknowledged' and requests[7:] == [requests[1]]
+    saved = run(*retry, code=1)[-1]
+    assert saved['run_record'] == 'acknowledged' and saved['invalid'] == 1 and requests[7:] == [requests[1]]
     requests.clear()
     server.responses = [(503, '20')]
     uid = run('run', '--jobs=plain', '--detach')[0]['run_id']

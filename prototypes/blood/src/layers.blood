@@ -152,6 +152,7 @@ priv fn check_layer(table: toml.Value, kind: str, prefix: str, source: str = "")
         let expected = match (kind, key) {
             ("root", "workflows" | "environments" | "reporting" | "sprite") => key.clone(),
             ("settings", "sprite_prefix") if prefix == "settings." => "string",
+            ("settings", "sprite_prefix") => fail Invalid { message: "$path: sprite_prefix is project-wide; set it in [settings]" },
             ("settings", "ticket_prefixes") if prefix == "settings." => "list",
             ("sprite", "setup" | "resume") => "string",
             ("sprite", "pass_env") => "list",
@@ -160,6 +161,7 @@ priv fn check_layer(table: toml.Value, kind: str, prefix: str, source: str = "")
             ("profile", "partitions") => "counts",
             ("counts", _) => "integer",
             ("reporting", "project" | "project_env" | "url_env" | "token_env" | "spool_dir") => "string",
+            ("reporting", "url" | "api_key" | "token") => fail Invalid { message: "$path must not be written inline" },
             ("reporting" | "settings", "history") => "boolean",
             ("settings", "history_runs" | "history_bytes") => "integer",
             ("settings", "history_dir") => "string",
@@ -183,6 +185,7 @@ priv fn check_layer(table: toml.Value, kind: str, prefix: str, source: str = "")
         match (expected, value) {
             ("integer", .Int(n)) if kind == "cache" && n <= 0 => fail Invalid { message: "$path must be positive" },
             ("string" | "condition", .Str(_)) | ("integer" | "partitions", .Int(_)) | ("boolean", .Bool(_)) => {},
+            ("boolean", _) if path == "reporting.history" => fail Invalid { message: "reporting.history must be a boolean" },
             ("condition", _) if !(value is .Table(_)) => fail Invalid { message: "$path did not match any variant of untagged enum Condition" },
             ("partitions", _) if !(value is .Table(_)) => fail Invalid { message: "$path: expected a partition count integer or a table" },
             ("integer", _) if kind == "counts" => {

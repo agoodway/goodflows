@@ -36,6 +36,7 @@ priv fn feature_dirs(args: Vec<str>) -> Vec<str> needs { std.sys.Fs, std.sys.Pro
 }
 
 priv fn read_feature(file: str, stem: str, mut errors: Vec<str>) -> std.json.Value needs { std.sys.Fs } fails { Invalid } {
+    if (try std.sys.Fs.stat(file)) is .Ok(info) && !(info.kind is .File) { fail Invalid { message: "could not read $file: not a regular file; fix or remove the file" } }
     let bytes = std.sys.Fs.read_regular_bounded(file, 16777216) ?? fail Invalid { message: "could not read $file: expected a readable regular file up to 16 MiB; fix or remove the file" }
     let text = std.text.from_utf8_slice(bytes) ?? fail Invalid { message: "$file is not UTF-8" }
     let fields = std.json.object().finish()

@@ -14,7 +14,8 @@ priv fn board_request(remote: Reporting, path: str, method: str = "GET", payload
     if !payload.is_empty() { config.push("header = \"Content-Type: application/json\"\ndata-raw = \"${curl_quote(payload)?}\"\n") }
     if config.len() > 1048576 { fail board_error("encoded request exceeds 1 MiB") }
     let retry = method == "POST" && (path == "changes/validate" || path.ends_with("/state"))
-    if retry { config.push("write-out = \"\\n%header{retry-after}%{http_code}\"\n") }
+    let inspect_delay = retry || (method == "POST" && path.ends_with("/versions"))
+    if inspect_delay { config.push("write-out = \"\\n%header{retry-after}%{http_code}\"\n") }
     let failed = board_error("project request failed; check server state before retrying a write")
     let watcher = std.sys.Signals.open([.Int, .Term]) ?? fail failed
     defer { let _ = try watcher.close() }
@@ -23,15 +24,20 @@ priv fn board_request(remote: Reporting, path: str, method: str = "GET", payload
     loop {
         let budget = CacheBudget { start: std.sys.Clock.now(), seconds: 30, signal_fd: fd }
         let result = try http_request(config, "", 16777216, budget)
-        if (std.sys.Signals.try_recv(watcher) ?? .None).is_some() { fail board_error("request interrupted") }
+        if (std.sys.Signals.try_recv(watcher) ?? .None) is .Some(sig) {
+            fail Invalid { code: if sig is .Int { "interrupted" } else { "terminated" }, message: "request interrupted" }
+        }
         let .Ok(reply) = move result else { fail failed }
-        if retry {
+        if reply.status == "507" && path.ends_with("/versions") { fail board_error("artifact storage is full; free space and retry") }
+        let retry_after = 0u64
+        if inspect_delay {
             let end = reply.body.len()
             let start = end
             while start > 0 && reply.body.view_of()[start-1] != 10 { start -= 1 }
             if start == 0 { fail failed }
             let delay: Option<u64> = try std.num.parse_u64(reply.body.to_str_range(start, end) ?? "")
-            if reply.status == "503" && attempts < 3 && delay is .Some(seconds) {
+            retry_after = delay ?? 0
+            if retry && reply.status == "503" && attempts < 3 && delay is .Some(seconds) {
                 attempts += 1
                 for _ in 0..std.num.min(seconds, 10u64)*10 {
                     if (std.sys.Signals.try_recv(watcher) ?? .None).is_some() { fail board_error("request interrupted") }
@@ -42,7 +48,7 @@ priv fn board_request(remote: Reporting, path: str, method: str = "GET", payload
             reply.body.truncate(start-1)
         }
         let body = std.json.decode_value_bytes(reply.body.view_of(), 128) ?? .Null
-        return ProjectResponse { status: reply.status.clone(), body }
+        return ProjectResponse { status: reply.status.clone(), body, retry_after }
     }
 }
 
@@ -125,7 +131,7 @@ priv fn board_upload(remote: Reporting, commit: str) -> std.json.Value needs { s
             }
         }
         if !valid { continue }
-        let bad = board_error("$path at $commit is not readable UTF-8 text or holds U+0000; nothing was sent")
+        let bad = board_error("$path at $commit is not readable UTF-8 text or holds U+0000; fix the file on the default branch; nothing was sent")
         let text = cr_git(top, ["cat-file", "blob", meta[2].clone()]) ?? fail bad
         if text.contains("\0") { fail bad }
         files.push(path, .Str(move text))

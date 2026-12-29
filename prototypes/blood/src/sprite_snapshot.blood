@@ -5,6 +5,57 @@ namespace goodflows
 priv const SNAPSHOT_LIMIT: u64 = 134_217_728
 priv struct SnapshotFile { start: u64, size: u64, executable: bool, link: Option<str> = .None }
 
+// Git and tar use raw bytes. Only the manifest and internal map keys escape
+// literal percent signs and bytes that cannot be represented in UTF-8.
+priv fn source_encode(raw: [u8]) -> str {
+    if (try std.text.from_utf8_slice(raw)) is .Ok(text) { return text.replace("%", "%25") }
+    let out = std.bytes.Bytes.new()
+    let i = 0u64
+    while i < raw.len() {
+        if raw[i] != 37 && (try std.bytes.decode_utf8_at(raw, i)) is .Ok(c) {
+            out.push_bytes(raw[i..i+c.len])
+            i += c.len
+        } else {
+            out.push_byte(37)
+            out.push_byte("0123456789ABCDEF".byte(raw[i].to_u64()/16))
+            out.push_byte("0123456789ABCDEF".byte(raw[i].to_u64()%16))
+            i += 1
+        }
+    }
+    out.to_str() ?? ""
+}
+
+priv fn source_decode(path: str) -> std.bytes.Bytes fails { Invalid } {
+    let bad = Invalid { message: "unsafe Sprite source path" }
+    if path.is_empty() || path.len() > 3*4095 || path.contains("\0") || path.contains("\\") { fail bad }
+    let raw = std.bytes.Bytes.new()
+    let i = 0u64
+    while i < path.len() {
+        if path.byte(i) != 37 { raw.push_byte(path.byte(i)); i += 1; continue }
+        if i+3 > path.len() || !std.text.is_ascii_hexdigit(path.byte(i+1)) || !std.text.is_ascii_hexdigit(path.byte(i+2)) { fail bad }
+        let byte: Vec<u8> = [0]
+        let _ = std.enc.hex_decode(path[i+1..i+3], mut byte) ?? fail bad
+        raw.push_byte(byte[0])
+        i += 3
+    }
+    if raw.len() > 4095 || source_encode(raw.view_of()) != path { fail bad }
+    let start = 0u64
+    for end in 0..raw.len()+1 {
+        if end < raw.len() && raw.byte(end) != 47 { continue }
+        if end == start || end-start > 255 { fail bad }
+        if end-start <= 2 && raw.byte(start) == 46 && raw.byte(end-1) == 46 { fail bad }
+        start = end+1
+    }
+    raw
+}
+
+priv fn source_read(path: std.path.OsPath, limit: u64) -> std.bytes.Bytes needs { std.sys.Fs } fails { Invalid } {
+    let bad = Invalid { message: "cannot read Sprite source or snapshot exceeds 128 MiB" }
+    let fd = std.sys.Fs.open_mode_os(path, .ReadNonBlockNoFollow, 0) ?? fail bad
+    defer std.sys.Fs.close_quiet(move fd)
+    std.sys.Fs.read_regular_bounded_fd(fd, limit) ?? fail bad
+}
+
 priv fn snapshot_git(dir: str, args: Vec<str>) -> str needs { std.sys.Process, std.sys.Env } fails { Invalid } {
     let cmd = std.sys.command("git")
     std.sys.in_dir(mut cmd, dir)
@@ -21,6 +72,7 @@ priv fn snapshot_git(dir: str, args: Vec<str>) -> str needs { std.sys.Process, s
     let bad = Invalid { message: "Sprite snapshot requires a Git working tree and a complete Git listing under 32 MiB" }
     let out = std.sys.run_bytes(cmd, 33554432) ?? fail bad
     if out.truncated || out.timed_out || !(out.status is .Code(0)) { fail bad }
+    if args.contains("-z") { return source_encode(out.stdout.view_of()) }
     std.text.from_utf8(out.stdout) ?? fail Invalid { message: "Sprite snapshot requires UTF-8 Git paths" }
 }
 
@@ -59,36 +111,71 @@ priv fn snapshot_sensitive(data: [u8], secrets: Vec<str>) -> bool {
     false
 }
 
-priv fn snapshot_files(root: str, local: str, secrets: Vec<str>, mut stage: std.bytes.Bytes) -> Map<str, SnapshotFile> needs { std.sys.Process, std.sys.Fs, std.sys.Env } fails { Invalid } {
+@derive(std.Json)
+priv struct SpriteExclusion { path: str, reason: str }
+
+priv fn snapshot_files(root: str, local: str, secrets: Vec<str>, mut stage: std.bytes.Bytes, mut excluded: Vec<SpriteExclusion>) -> Map<str, SnapshotFile> needs { std.sys.Process, std.sys.Fs, std.sys.Env } fails { Invalid } {
     let index = snapshot_git(root, ["ls-files", "-z", "--stage"])?
-    if index.starts_with("160000 ") || index.contains("\0160000 ") { fail Invalid { message: "Sprite snapshots do not support submodules" } }
+    for entry in std.text.split(index, "\0") {
+        if entry.starts_with("160000 ") {
+            let parts = std.text.splitn(entry, "\t", 2)
+            if parts.len() != 2 || snapshot_sensitive(parts[1], secrets) { fail Invalid { message: "Sprite snapshots do not support submodules" } }
+            let raw = source_decode(parts[1])?
+            if snapshot_sensitive(raw.view_of(), secrets) { fail Invalid { message: "Sprite snapshots do not support submodules" } }
+            fail Invalid { message: "submodule ${diagnostic_text(parts[1])} is not supported" }
+        }
+    }
     let listed = snapshot_git(root, ["ls-files", "-z", "--cached", "--others", "--exclude-standard"])?
     let files = Map.new<str, SnapshotFile>()
     let links = Vec.new<str>()
     let seen = Set.new<str>()
     for path in std.text.split(listed, "\0") {
-        if path.is_empty() || path == local || snapshot_excluded(path)? || !seen.insert(path.clone()) { continue }
+        if path.is_empty() || !seen.insert(path.clone()) { continue }
         if seen.len() > 100000 { fail Invalid { message: "Sprite snapshot exceeds 100000 files" } }
-        let source = "$root/$path"
-        if !cache_dir(std.path.parent(source) ?? fail Invalid { message: "invalid Sprite source path" }, false)? { continue }
-        let before = cache_stat(source)? ?? continue
+        let raw = source_decode(path)?
+        if snapshot_sensitive(raw.view_of(), secrets) || snapshot_sensitive(path, secrets) { continue }
+        if path == local.replace("%", "%25") || snapshot_excluded(path)? {
+            excluded.push(SpriteExclusion { path: path.clone(), reason: "private or generated path" })
+            continue
+        }
+        let source = std.path.OsPath.from_str(root).join(raw.view_of())
+        let bad = Invalid { message: "cannot inspect Sprite source" }
+        let missing = for i in 0..raw.len() {
+            if raw.byte(i) != 47 { continue }
+            let dir = std.path.OsPath.from_str(root).join(raw.view_range(0, i))
+            let parent = try { std.sys.Fs.stat_os(dir)? } catch {
+                std.sys.IoError { kind: .NotFound, .. } => break true,
+                _ => fail bad,
+            }
+            if !(parent.kind is .Dir) { fail Invalid { message: "not a directory or is a symlink in Sprite source" } }
+        } else { false }
+        if missing { continue }
+        let before = try { std.sys.Fs.stat_os(source)? } catch {
+            std.sys.IoError { kind: .NotFound, .. } => continue,
+            _ => fail bad,
+        }
         if before.kind is .Symlink { links.push(path.clone()); continue }
         if !(before.kind is .File) { fail Invalid { message: "Sprite snapshot contains a special file or nested repository" } }
-        let data = std.sys.Fs.read_regular_bounded_nofollow(source, SNAPSHOT_LIMIT-stage.len()) ?? fail Invalid { message: "cannot read Sprite source or snapshot exceeds 128 MiB" }
-        if data.len() != before.len || cache_stat(source)? != .Some(before) { fail Invalid { message: "file changed while copying Sprite snapshot" } }
-        if snapshot_sensitive(data.view_of(), secrets) { continue }
+        let data = source_read(source, SNAPSHOT_LIMIT-stage.len())?
+        if data.len() != before.len || (std.sys.Fs.stat_os(source) ?? fail bad) != before { fail Invalid { message: "file changed while copying Sprite snapshot" } }
+        if snapshot_sensitive(data.view_of(), secrets) {
+            excluded.push(SpriteExclusion { path: path.clone(), reason: "contains a controller or forwarded credential value" })
+            continue
+        }
         let mode = before.mode.to_u64()
         let executable = mode % 2 != 0 || mode / 8 % 2 != 0 || mode / 64 % 2 != 0
         files.insert(path.clone(), SnapshotFile { start: stage.len(), size: data.len(), executable })
         stage.push_bytes(data.view_of())
     }
     for path in links {
-        let source = "$root/$path"
-        let bad = Invalid { message: "Sprite symlink is unresolved, cyclic or does not target an eligible snapshot file" }
+        let bad = Invalid { message: "Sprite symlink is unresolved or cyclic, or does not target an eligible snapshot file" }
+        let name = source_decode(path)?.to_str() ?? fail bad
+        let source = "$root/$name"
         let before = cache_stat(source)? ?? fail bad
         let text = std.sys.Fs.read_link(source) ?? fail bad
         let target = std.sys.Fs.resolve(source) ?? fail bad
-        let file = files.get(snapshot_relative(root, target)?) ?? fail bad
+        let relative = snapshot_relative(root, target) ?? fail Invalid { message: "Sprite symlink points outside the source root" }
+        let file = files.get(relative.replace("%", "%25")) ?? fail bad
         if file.link.is_some() || cache_stat(source)? != .Some(before) { fail bad }
         file.link = .Some(text)
         files.insert(path.clone(), file)
@@ -98,8 +185,8 @@ priv fn snapshot_files(root: str, local: str, secrets: Vec<str>, mut stage: std.
 
 priv fn snapshot_workdir(base: str, root: str, name: str, dirs: Set<str>, mut used: Set<str>) -> std.json.Value needs { std.sys.Fs } fails { Invalid } {
     let resolved = std.sys.Fs.resolve(std.path.join(base, name)) ?? fail Invalid { message: "cannot resolve Sprite workdir" }
-    let rel = snapshot_relative(root, resolved)?
-    if !dirs.contains(rel) { fail Invalid { message: "workdir contains no snapshot files" } }
+    let rel = snapshot_relative(root, resolved) ?? fail Invalid { message: "Sprite workdir is outside the Git root" }
+    if !dirs.contains(rel.replace("%", "%25")) { fail Invalid { message: "workdir contains no snapshot files" } }
     let _ = used.insert(resolved)
     .Str(std.text.replace(rel, "%", "%25"))
 }
@@ -135,8 +222,9 @@ priv fn snapshot_hooks(root: str, document: toml.Value, used: Set<str>, files: M
             for dir in used.items() {
                 let path = std.path.normalize(std.path.join(dir, word))
                 let info = cache_stat(path)? ?? continue
-                if (info.kind is .File || info.kind is .Symlink) && !files.contains(snapshot_relative(root, path)?) {
-                    fail Invalid { message: "[sprite] $key uses a file not included in the snapshot" }
+                let relative = snapshot_relative(root, path) ?? fail Invalid { message: "[sprite] $key uses ${diagnostic_text(word)}, which is outside the source root" }
+                if (info.kind is .File || info.kind is .Symlink) && !files.contains(relative.replace("%", "%25")) {
+                    fail Invalid { message: "[sprite] $key uses a file that is not part of the snapshot" }
                 }
             }
         }
@@ -188,16 +276,18 @@ priv fn snapshot_provenance(root: str, files: Map<str, SnapshotFile>, stage: std
 }
 
 // GNU LongLink records carry names longer than the tar header's 100 bytes.
-priv fn snapshot_tar(mut out: std.bytes.Bytes, path: str, kind: u8, mode: u64, data: [u8]) fails { Invalid } {
-    let name = path.clone()
+priv fn snapshot_tar(mut out: std.bytes.Bytes, path: [u8], kind: u8, mode: u64, data: [u8]) fails { Invalid } {
     if path.len() > 100 {
-        snapshot_tar(mut out, "././@LongLink", 76, 420, "$path\0")?
-        name = "long-path"
+        let long = std.bytes.Bytes.new()
+        long.push_bytes(path)
+        long.push_byte(0)
+        snapshot_tar(mut out, "././@LongLink", 76, 420, long.view_of())?
     }
     let at = out.len()
     if at + 512 + tar_end(data.len()) + 1024 > SNAPSHOT_LIMIT { fail Invalid { message: "expanded Sprite archive exceeds 128 MiB" } }
     out.resize(at+512, 0)
-    out.copy_from_str(at, name, 0, name.len())
+    if path.len() > 100 { out.copy_from_str(at, "long-path", 0, 9) }
+    else { out.copy_from_slice(at, path, 0, path.len()) }
     tar_octal(mut out, at+100, 7, mode)
     tar_octal(mut out, at+108, 7, 0)
     tar_octal(mut out, at+116, 7, 0)
@@ -218,7 +308,7 @@ priv fn snapshot_config(file: SnapshotFile, stage: std.bytes.Bytes) -> toml.Valu
     toml.parse(text) ?? fail bad
 }
 
-priv fn sprite_snapshot(full: str, document: toml.Value, secrets: Vec<str>, dir: str, base_only: bool, links: std.json.Value) -> (std.json.Value, str) needs { std.sys.Fs, std.sys.FsSys, std.sys.Process, std.sys.Env, std.os.Libc } fails { Invalid } {
+priv fn sprite_snapshot(full: str, document: toml.Value, secrets: Vec<str>, dir: str, base_only: bool, links: std.json.Value, mut excluded: Vec<SpriteExclusion>) -> (std.json.Value, str) needs { std.sys.Fs, std.sys.FsSys, std.sys.Process, std.sys.Env, std.os.Libc } fails { Invalid } {
     let bad = Invalid { message: "invalid Sprite snapshot config or staging path" }
     if !full.starts_with("/") || !dir.starts_with("/") || cache_stat("$dir/source.tar")?.is_some() { fail bad }
     let base = std.sys.Fs.resolve(std.path.parent(full) ?? fail bad) ?? fail bad
@@ -226,12 +316,14 @@ priv fn sprite_snapshot(full: str, document: toml.Value, secrets: Vec<str>, dir:
     let top = snapshot_git(base, ["rev-parse", "--show-toplevel"])?
     if !top.starts_with("/") || !top.ends_with("\n") || top.len() <= 2 { fail bad }
     let root = top[0..top.len()-1].clone()
-    let config = snapshot_relative(root, "$base/$name")?
+    let config = snapshot_relative(root, "$base/$name")?.replace("%", "%25")
     let local = snapshot_relative(root, "$base/${layer_file(name, "local")}")?
-    let repo = snapshot_relative(root, "$base/${layer_file(name, "repo")}")?
+    let repo_path = snapshot_relative(root, "$base/${layer_file(name, "repo")}")?
+    let repo = repo_path.replace("%", "%25")
     let stage = std.bytes.Bytes.new()
-    let files = snapshot_files(root, local, secrets, mut stage)?
-    if !files.contains(config) || (!base_only && !files.contains(repo) && cache_stat("$root/$repo")?.is_some()) { fail Invalid { message: "config or repo layer is not part of the Sprite snapshot" } }
+    let files = snapshot_files(root, local, secrets, mut stage, mut excluded)?
+    if !files.contains(config) { fail Invalid { message: "${std.text.escape_term_hazards(config)} is not part of the snapshot" } }
+    if !base_only && !files.contains(repo) && cache_stat("$root/$repo_path")?.is_some() { fail Invalid { message: "${std.text.escape_term_hazards(repo)} is not part of the snapshot" } }
     let base_config = snapshot_config(files.get(config) ?? fail bad, stage)?
     let expected = toml.encode_json(document, false)
     if !base_only && (try files.get(repo)) is .Ok(file) {
@@ -252,10 +344,11 @@ priv fn sprite_snapshot(full: str, document: toml.Value, secrets: Vec<str>, dir:
         }
         let file = files.get(path) ?? fail bad
         let data = stage.view_range(file.start, file.start+file.size)
-        snapshot_tar(mut tar, path, 48, if file.executable { 493 } else { 420 }, data)?
+        let raw = source_decode(path)?
+        snapshot_tar(mut tar, raw.view_of(), 48, if file.executable { 493 } else { 420 }, data)?
         // Header::manifest_digest serializes ManifestEntry in declaration order.
         let row = std.json.object()
-        row.push("path", .Str(std.text.replace(path, "%", "%25")))
+        row.push("path", .Str(path.clone()))
         row.push("size", std.json.Value.from_u64(file.size))
         row.push("sha256", .Str(std.enc.hex_32(std.crypto.sha256(data))))
         row.push("executable", .Bool(file.executable))
@@ -265,7 +358,7 @@ priv fn sprite_snapshot(full: str, document: toml.Value, secrets: Vec<str>, dir:
     let workdirs = snapshot_workdirs(base, root, document, dirs, mut used)?
     snapshot_hooks(root, document, used, files)?
     let out = std.json.object()
-    out.push("config_path", .Str(std.text.replace(config, "%", "%25")))
+    out.push("config_path", .Str(config.clone()))
     out.push("workdirs", workdirs)
     out.push("provenance", snapshot_provenance(root, files, stage, links))
     let manifest = std.json.Value.List(rows)

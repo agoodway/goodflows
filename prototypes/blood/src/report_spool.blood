@@ -15,7 +15,10 @@ priv fn spool_input(name: str, partition: Option<Partition>, status: str, n: u64
 
 @derive(std.Json)
 priv struct SpoolReport { report_id: str, index: u64 }
-priv struct SpoolJob { name: str, partition: Option<Partition>, status: str, reports: Vec<SpoolReport> = [] }
+priv struct SpoolJob {
+    name: str, partition: Option<Partition>, status: str, reports: Vec<SpoolReport> = [],
+    executed: bool = true, outcome: str = "collected", rejected: Map<str, u64> = Map.new<str, u64>(),
+}
 priv struct SpoolWriter { jobs: Vec<SpoolJob> = [], source: std.json.Value = .Null, history: bool = false, dry: bool = false }
 
 priv fn spool_check(doc: std.json.Value, manifest: Manifest, item: Snapshot) fails { Invalid } {
@@ -29,7 +32,11 @@ priv fn spool_check(doc: std.json.Value, manifest: Manifest, item: Snapshot) fai
         for i in 0..rows.len() {
             let row = rows[i]
             submission_fields(row, ["name", "workflow", "partition", "child_run_id", "status", "exit_code", "duration_ms", "started", "executed", "command", "error", "blocked_ms", "queued_ms", "commands", "caches"])?
-            if !valid_name(field(row, "name")) || field(row, "status").is_empty() { fail bad }
+            if !valid_name(field(row, "name")) { fail bad }
+            match field(row, "status") {
+                "passed" | "failed" | "timed_out" | "cancelled" | "skipped" => {},
+                _ => fail bad,
+            }
         }
         return
     }
@@ -103,10 +110,10 @@ priv fn spool_finish(remote: Reporting, dir: str, writer: SpoolWriter, manifest:
         row.push("dir", .Str(path_component(job.name)))
         if job.partition.is_some() { row.push("partition", as_value(job.partition)); version = 2 }
         row.push("status", .Str(job.status.clone()))
-        row.push("executed", .Bool(true))
+        row.push("executed", .Bool(job.executed))
         let collection = std.json.object()
-        collection.push("outcome", .Str("collected"))
-        collection.push("rejected", std.json.object().finish())
+        collection.push("outcome", .Str(job.outcome.clone()))
+        collection.push("rejected", as_value(job.rejected))
         collection.push("reports", as_value(job.reports))
         row.push("collection", collection.finish())
         jobs.push(row.finish())
@@ -145,15 +152,16 @@ priv fn spool_read(path: str, limit: u64) -> str needs { std.sys.Fs } fails { In
     std.text.from_utf8_slice(bytes) ?? fail bad
 }
 
-priv fn spool_load(remote: Reporting, dir: str, mut inputs: Vec<SpriteInput>, mut source: std.json.Value) -> Manifest needs { std.sys.Fs } fails { Invalid } {
+priv fn spool_load(remote: Reporting, dir: str, mut inputs: Vec<SpriteInput>, mut source: std.json.Value, replay: bool = false) -> Manifest needs { std.sys.Fs } fails { Invalid } {
     let bad = Invalid { message: "invalid report manifest" }
     let raw = spool_read("$dir/manifest.json", 16777216)?
     if (std.path.parent(dir) ?? "") == remote.legacy_spool {
         return std.json.decode<Manifest>(raw) ?? fail bad
     }
     let doc = std.json.Value.parse(raw) ?? fail bad
-    let manifest = spool_manifest(doc, remote, mut inputs)?
     source = doc.get("source") ?? fail bad
+    if replay { return replay_manifest(doc, remote, dir, mut inputs)? }
+    let manifest = spool_manifest(doc, remote, mut inputs)?
     let file = "$dir/blood-digests.json"
     if cache_stat(file)?.is_some() {
         let digests = std.json.decode<Manifest>(spool_read(file, 1048576)?) ?? fail bad
@@ -169,6 +177,7 @@ priv fn spool_load(remote: Reporting, dir: str, mut inputs: Vec<SpriteInput>, mu
 }
 
 priv fn spool_status(dir: str, input: SpriteInput, item: Snapshot) -> str needs { std.sys.Fs } fails { Invalid } {
+    if item.status == "invalid" { return "invalid" }
     let bad = Invalid { message: "invalid report marker" }
     if !cache_dir(std.path.parent("$dir/${input.ack}") ?? fail bad, false)? { fail bad }
     let key = if item.history { "run_id" } else { "report_id" }

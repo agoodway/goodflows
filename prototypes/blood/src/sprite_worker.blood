@@ -31,8 +31,14 @@ priv fn worker_clear(path: str, id: str) needs { std.sys.Fs } {
 }
 
 priv fn agent_release(id: str) needs { std.sys.Env, std.sys.Fs, std.sys.Clock, std.os.Libc } {
-    if std.sys.Env.var("HOME") is .Some(home) { worker_clear("$home/.goodflows/control/hold-degraded", id) }
-    let _ = worker_task(id, true)
+    let ok = worker_task(id, true)
+    let home = std.sys.Env.var("HOME") ?? return
+    let run = "$home/.goodflows/runs/$id"
+    let cleared = "null"
+    if (try agent_record(run)) is .Ok(record) {
+        if (try agent_active("$home/.goodflows/callers/${record.scope_digest}")) is .Ok(active) { cleared = std.json.encode((active.as_str() ?? "") != id) }
+    }
+    let _ = append_log("$run/hold.jsonl", "{\"op\":\"release\",\"ok\":$ok,\"active_cleared\":$cleared,\"at_ms\":${agent_now()}}\n")
 }
 
 priv fn worker_renew(mut hold: SpriteHold) needs { std.sys.Env, std.sys.Fs, std.sys.Clock, std.os.Libc } fails { Invalid } {
@@ -72,14 +78,21 @@ priv fn worker_output(mut pipe: HookPipe, hold: SpriteHold, hook: str, masks: Ve
         pipe.remaining = 0
     } else { pipe.remaining -= data.len() }
     if !append_log("${hold.run}/hooks/$hook.${pipe.stream}", data.view_of()) { fail Invalid { message: "cannot write Sprite hook output" } }
-    let event = std.json.object()
-    event.push("schema_version", as_value(1u64))
-    event.push("type", .Str("sprite_hook_output"))
-    event.push("run_id", .Str(hold.id.clone()))
-    event.push("hook", .Str(hook.clone()))
-    event.push("stream", .Str(pipe.stream.clone()))
-    event.push("data", .Str(std.text.from_utf8_lossy(data.view_of())))
-    agent_event(hold.run, event.finish())?
+    let lines = ""
+    let start = 0u64
+    while start < data.len() {
+        let end = std.num.min(data.len(), std.bytes.find_byte(data.view_of(), start, data.len(), 10)+1)
+        let event = std.json.object()
+        event.push("schema_version", as_value(1u64))
+        event.push("type", .Str("sprite_hook_output"))
+        event.push("run_id", .Str(hold.id.clone()))
+        event.push("hook", .Str(hook.clone()))
+        event.push("stream", .Str(pipe.stream.clone()))
+        event.push("data", .Str(std.text.from_utf8_lossy(data.view_range(start, end))))
+        lines.push("${std.json.encode(event.finish())}\n")
+        start = end
+    }
+    agent_events(hold.run, lines)?
 }
 
 // Jobs may create their own process groups inside the detached worker's session.

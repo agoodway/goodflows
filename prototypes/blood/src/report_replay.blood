@@ -1,0 +1,169 @@
+namespace goodflows
+
+priv fn replay_settings(dir: str) -> Reporting needs { std.sys.Fs, std.sys.Env } fails { Invalid } {
+    let bad = Invalid { message: "invalid manifest" }
+    let doc = std.json.Value.parse(spool_read("$dir/manifest.json", 16777216)?) ?? fail bad
+    let version = (doc.get("version") ?? fail bad).as_u64() ?? fail bad
+    if version < 1 || version > 3 { fail Invalid { message: "unsupported manifest version $version" } }
+    if field(doc, "state") != "finalized" { fail Invalid { message: "run was not finalized" } }
+    if !log_id(field(doc, "workflow_run_id")) { fail Invalid { message: "workflow_run_id is not a lowercase canonical UUID" } }
+    let project = field(doc, "project")
+    if !valid_project(project) { fail Invalid { message: "project must be 1-64 bytes matching [a-z0-9][a-z0-9_-]*" } }
+    let url = field(doc, "url_env")
+    let token = field(doc, "token_env")
+    if url == token { fail Invalid { message: "url_env and token_env must name different variables" } }
+    for (key, name) in [("token_env", token.clone()), ("url_env", url.clone())] {
+        if !valid_env_key(name) {
+            if name.starts_with("GOODFLOWS_") { fail Invalid { message: "$key must not name a reserved goodflows variable" } }
+            fail Invalid { message: "$key must be an environment variable name" }
+        }
+    }
+    for key in ["workflow", "environment"] {
+        let value = doc.get(key) ?? fail bad
+        if key == "environment" && value.is_null() { continue }
+        let name = value.as_str() ?? fail bad
+        if !valid_name(name) { fail Invalid { message: name_problem(key, name) } }
+    }
+    let .List(jobs) = doc.get_view("jobs") ?? fail bad else { fail bad }
+    let counts = Map.new<str, u64>()
+    let seen = Set.new<str>()
+    let partitioned = false
+    for i in 0..jobs.len() {
+        let job = jobs[i]
+        let name = field(job, "name")
+        if !valid_name(name) { fail Invalid { message: name_problem("job", name) } }
+        let count = 0u64
+        let index = 0u64
+        if job.get_view("partition") is .Some(p) && !p.is_null() {
+            if p.len() != 2 { fail bad }
+            count = (p.get("count") ?? fail bad).as_u64() ?? fail bad
+            index = (p.get("index") ?? fail bad).as_u64() ?? fail bad
+            if count == 0 || count > 64 { fail Invalid { message: "partition count must be from 1 to 64" } }
+            if index == 0 || index > count { fail Invalid { message: "partition index must be from 1 to its count" } }
+            partitioned = true
+        }
+        let previous = counts.get(name) ?? count
+        if previous != count {
+            if previous == 0 || count == 0 { fail Invalid { message: "both partitioned and unpartitioned entries" } }
+            fail Invalid { message: "instances disagree on the partition count" }
+        }
+        counts.insert(name.clone(), count)
+        if !seen.insert("$index:$name") { fail Invalid { message: if count == 0 { "duplicate job name" } else { "duplicate partition index" } } }
+    }
+    let history = doc.get_view("run_record").is_some()
+    if version == 3 && !history { fail Invalid { message: "manifest version 3 requires a run record" } }
+    if version == 2 && !partitioned { fail Invalid { message: "manifest version 2 requires at least one job with partition entries" } }
+    if version == 1 && partitioned { fail Invalid { message: "manifest version 1 requires no partition entries" } }
+    let settings = reporting(toml.Value.Table([]), ".", true)?
+    settings.enabled = true
+    settings.project = project
+    settings.history = history
+    settings.spool = std.path.parent(dir) ?? fail bad
+    settings.origin = std.sys.Env.var(url) ?? ""
+    settings.token = std.sys.Env.var(token) ?? ""
+    settings.url_key = url
+    settings.token_key = token
+    settings
+}
+
+priv fn replay_digest(dir: str, manifest: Manifest, input: SpriteInput, item: Snapshot, source: std.json.Value) -> str needs { std.sys.Fs } fails { Invalid } {
+    let bad = Invalid { message: "invalid snapshot" }
+    let body = spool_read("$dir/${input.path}", if item.history { 4194304u64 } else { 33554432u64 })?
+    let doc = std.json.Value.parse(body) ?? fail bad
+    spool_check(doc, manifest, item)?
+    if !item.history {
+        if field(doc, "job") != input.job || field(doc, "job_status") != input.status || !sprite_same(doc.get("source") ?? fail bad, source) { fail bad }
+        // Only scheduled partitions override producer-supplied metadata.
+        if input.partition is .Some(p) {
+            let report = doc.get_view("report") ?? fail bad
+            if field(report, "partition") != "${p.index}" || (report.get("partition_count") ?? fail bad).as_u64() != .Some(p.count) { fail bad }
+        }
+    }
+    cache_hash(body)
+}
+
+priv fn replay_manifest(doc: std.json.Value, remote: Reporting, dir: str, mut inputs: Vec<SpriteInput>) -> Manifest needs { std.sys.Fs } fails { Invalid } {
+    let manifest = spool_manifest(doc, remote, mut inputs, true)?
+    let bad = Invalid { message: "invalid report digests" }
+    let source = doc.get("source") ?? fail bad
+    // The public manifest may list a subset of instances in any order. The
+    // digest binds the bytes (including job and partition), not the position.
+    let file = "$dir/blood-digests.json"
+    let frozen = cache_stat(file)?.is_some()
+    let known = Set.new<str>()
+    if frozen {
+        let saved = std.json.decode<Manifest>(spool_read(file, 1048576)?) ?? fail bad
+        if saved.project != manifest.project || saved.run_id != manifest.run_id || saved.workflow != manifest.workflow || saved.environment != manifest.environment { fail bad }
+        for item in saved.items {
+            if !remote_digest(item.digest) { fail bad }
+            known.insert("${item.history}:${item.id}:${item.digest}")
+        }
+    }
+    for i in 0..manifest.items.len() {
+        let item = manifest.items[i]
+        if item.status == "invalid" { continue }
+        if !item.history && (spool_status(dir, inputs[i], item) ?? "pending") != "pending" { continue }
+        let digest = replay_digest(dir, manifest, inputs[i], item, source) ?? ""
+        if digest.is_empty() || (frozen && !known.contains("${item.history}:${item.id}:$digest")) {
+            manifest.items[i].status = "invalid"
+        } else { manifest.items[i].digest = digest.clone() }
+    }
+    manifest
+}
+
+priv fn skipped_notice(json: bool, manifest: Manifest, reason: str, pending: u64) needs { std.sys.Stdio } {
+    report_line(false, .Null, skipped_line(json, manifest, reason, pending))
+}
+
+priv fn skipped_line(json: bool, manifest: Manifest, reason: str, pending: u64) -> str {
+    let event = std.json.object()
+    event.push("type", .Str("reporting_skipped"))
+    event.push("schema_version", as_value(1u64))
+    event.push("workflow", .Str(manifest.workflow.clone()))
+    event.push("run_id", .Str(manifest.run_id.clone()))
+    event.push("reason", .Str(reason.clone()))
+    event.push("pending", as_value(pending))
+    let text = "reporting skipped: ${reason.replace("_", " ")}"
+    if pending > 0 { text.push(" ($pending reports kept locally)") }
+    if json { std.json.encode(event.finish()) } else { text }
+}
+
+priv fn timing_notice(json: bool, manifest: Manifest, input: SpriteInput, item: Snapshot, http: u64, marker: str, failed: bool, terminal: bool, reason_override: str = "", nested: bool = false) -> str {
+    if input.job.is_empty() { return "" }
+    let event = std.json.object()
+    event.push("schema_version", as_value(1u64))
+    event.push("workflow", .Str(manifest.workflow.clone()))
+    event.push("run_id", .Str(manifest.run_id.clone()))
+    if nested { event.push("invocation_id", .Str(manifest.run_id.clone())) }
+    event.push("job", .Str(input.job.clone()))
+    event.push("report_id", .Str(item.id.clone()))
+    if input.partition.is_some() { event.push("partition", as_value(input.partition)) }
+    let text = "report ${label(input.job, input.partition)}/${std.text.escape_term_hazards(item.id)}"
+    if item.status == "acknowledged" {
+        let ack = std.json.Value.parse(marker) ?? .Null
+        event.push("type", .Str("report_uploaded"))
+        event.push("server_id", ack.get("id") ?? .Null)
+        event.push("duplicate", ack.get("duplicate") ?? .Null)
+        event.push("status", ack.get("status") ?? .Null)
+        text.push(" uploaded")
+        if (ack.get("duplicate") ?? .Null).as_bool() == .Some(true) { text.push(" (already stored)") }
+    } else {
+        let reason = if !reason_override.is_empty() { reason_override.clone() } else if failed { "state_write_failed" } else if marker == "mismatched_acknowledgement" { marker.clone() } else { upload_reason(http) }
+        event.push("type", .Str("report_upload_pending"))
+        event.push("reason", .Str(reason.clone()))
+        event.push("http_status", if failed || http == 0 { .Null } else { as_value(http) })
+        text.push(" pending: ${reason.replace("_", " ")}")
+        if !failed && http != 0 { text.push(" (HTTP $http)") }
+        if terminal { event.push("terminal", .Bool(true)); text.push(", not retried by reports upload") }
+    }
+    if json { std.json.encode(event.finish()) } else { text }
+}
+
+priv fn upload_reason(code: u64) -> str {
+    match code {
+        0 => "transport_error", 200 | 201 => "invalid_acknowledgement", 401 => "unauthorized", 403 => "forbidden",
+        404 => "project_not_found", 408 => "request_timeout", 409 => "conflict", 413 => "request_too_large",
+        422 => "rejected", 429 => "rate_limited", 503 => "service_unavailable",
+        _ => if code >= 500 { "server_error" } else if code >= 300 && code < 400 { "redirect" } else { "http_error" },
+    }
+}

@@ -50,8 +50,9 @@ see a restore from the local store instead of a hit in the working tree.
 
 ## Rust compatibility audit
 
-The Linux release build passed all 416 tests across 18 unchanged Rust
-integration suites. The audit runs the Rust tests against the Blood executable.
+The Linux release build passed 784 of the 785 unchanged Rust integration
+tests run against Blood. The audit covers all 23 suites. Another 36 Sprite
+tests remain unverified on Blood.
 
 | Suites | Passed |
 | --- | ---: |
@@ -64,10 +65,15 @@ integration suites. The audit runs the Rust tests against the Blood executable.
 | Output | 34/34 |
 | History and config show | 39/39 |
 | Schema, agents and process handling | 77/77 |
+| Change requests | 66/66 |
+| Remote cache | 48/48 |
+| Reporting | 108/108 |
+| Stored changes | 78/78 |
+| Sprite, selected release cases | 68/69 |
 
-This count excludes the Rust suites for change requests, remote caching,
-reporting, Sprites and stored changes. Blood has separate checks for those
-commands. Passing those checks doesn't establish Rust compatibility.
+`remote_run_snapshots_prepares_executes_and_collects` expects a forwarded
+secret in the output. Blood prints `[redacted]`. The other 36 cases rely on
+Rust debug controls for fault injection, release URLs or shorter timeouts.
 
 ## Read formats and install project skills offline
 
@@ -524,7 +530,9 @@ in `[reporting]` also sends each invocation's graph, commands and results.
 With `GITHUB_ACTIONS=true`, uploads include valid GitHub event, run, attempt,
 pull request and runner fields and a run URL when available. Local history
 omits this CI metadata. Sprite workers see only the GitHub variables you
-forward through `sprite.pass_env`. History excludes output objects, logs
+forward through `sprite.pass_env`. Workers leave public GitHub run metadata
+visible and mask other forwarded values of at least four bytes in output.
+History excludes output objects, logs
 and the job environment. Blood checks
 timing fields and IDs but leaves detailed record types and event pairing to
 the server. Blood captures the Git commit and tracked changes before jobs
@@ -535,14 +543,19 @@ Each local history upload emits `run_uploaded`, `run_upload_pending` or
 `run_upload_skipped`. A pending event with `terminal: true` means the server
 rejected the record and `reports upload` won't retry it. `execute_ms` covers
 the jobs. The root summary's `duration_ms` also includes reporting time.
+Unrelated jobs can run while a child workflow uploads reports. The caller
+waits for delivery to finish. Interrupting a timing upload cancels the run.
+Interrupting the final history upload preserves the completed job results.
 
 Blood makes up to three attempts per report for transient network errors,
 HTTP 429 and 5xx, and HTTP 408 for workflow runs only. It waits one second
 before the second attempt and two before the third, unless the server sends
 `Retry-After` in seconds. If the delay would use up the remaining budget,
 Blood leaves the report pending without waiting. Retry a pending upload with
-`goodflows reports upload .goodflows/reports/<run-id>` using the same
-config. Use `--budget 120` to allow two minutes for the timing reports and
+`goodflows reports upload .goodflows/reports/<run-id>`. Outside a checkout,
+Blood reads the reporting environment variable names from the manifest.
+It rejects invalid snapshots individually and sends the valid ones.
+Use `--budget 120` to allow two minutes for the timing reports and
 run record together. The default is 30 seconds, with a range of 1 to 3600.
 A custom `spool_dir` replaces `.goodflows/reports` in that path. Both CLIs
 read the manifest and delivery markers. Blood also saves `blood-digests.json`
@@ -977,8 +990,7 @@ key before provisioning. If execution passes but any run record lacks an
 acknowledgement, the command exits 1. Without the flag, delivery failures
 leave the exit code alone.
 
-`sprite collect` never publishes. The original `results/reports/` in the
-bundle stays unchanged. For an attached run, retry the controller's local
+`sprite collect` never publishes. For an attached run, retry the controller's local
 copy with `goodflows reports upload .goodflows/reports/<run-id>`.
 Use the `run_dir` from `reporting_finished` for a custom spool directory.
 
@@ -990,10 +1002,12 @@ to `artifacts`:
 goodflows reports upload "artifacts/result/results/reports/$RUN_ID"
 ```
 
-Use the original config and layer mode. Blood checks the bundle hashes,
+With the original config and layer mode, Blood checks the bundle hashes,
 the selected workflow and the reporting settings before copying Blood or
 Rust reports into its local retry directory. It skips reports the server
-already acknowledged there. Use the child run ID for a called workflow.
+already acknowledged there. Outside a checkout, retry only a trusted bundle.
+Blood writes acknowledgements alongside the collected snapshots in that case.
+Use the child run ID for a called workflow.
 
 ## Compare with Rust
 

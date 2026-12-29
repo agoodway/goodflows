@@ -470,13 +470,17 @@ priv fn plan_workflow(root: toml.Value, workflow: str, dir: str, limit: u64, fai
                     if requested.contains(pair.key) {
                         let step = if part.get_str("id") is .Some(id) { "step '${config_label(id)}': " } else { "" }
                         problems.push("job '${config_label(name)}': ${step}env must not set ${pair.key}: the job lists it in secrets")
-                    } else if pair.key == remote.token_key || pair.key == remote.project_key || pair.key == remote.cache_key { fail Invalid { message: "conflicting job environment '${pair.key}'" } }
+                    } else if pair.key == remote.token_key {
+                        fail Invalid { message: "job '${config_label(name)}': env must not set ${pair.key}: it is the reporting token_env" }
+                    } else if pair.key == remote.project_key || pair.key == remote.cache_key { fail Invalid { message: "conflicting job environment '${pair.key}'" } }
                 }
             }
         }
         let reports = false
         for item in row.get_array("reports") ?? [] {
-            if reports || !remote.enabled || !(item is .Str("test-timings")) { fail Invalid { message: "expected test-timings with [reporting]" } }
+            if !remote.enabled { fail Invalid { message: "job '$name': reports requires a top-level [reporting]" } }
+            if !(item is .Str("test-timings")) { fail Invalid { message: "job '$name': reports: unsupported format" } }
+            if reports { fail Invalid { message: "job '$name': reports: duplicate format" } }
             reports = true
         }
         let outputs = Map.new<str, str>()

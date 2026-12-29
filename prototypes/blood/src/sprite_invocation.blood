@@ -1,6 +1,6 @@
 namespace goodflows
 
-priv fn agent_secrets(project: Project, mut masks: Vec<str>, mut public_ci: Vec<str>, mut cache: Option<RemoteCache>) -> Map<str, str> needs { std.sys.Stdio } fails { Invalid } {
+priv fn agent_secrets(project: Project, mut masks: Vec<str>, mut cache: Option<RemoteCache>) -> Map<str, str> needs { std.sys.Stdio } fails { Invalid } {
     let bad = Invalid { code: "secret_unavailable", message: "missing or invalid secret forwarded by the Sprite controller" }
     let key = "GOODFLOWS_SPRITE_SECRETS"
     let raw = "{}"
@@ -28,7 +28,7 @@ priv fn agent_secrets(project: Project, mut masks: Vec<str>, mut public_ci: Vec<
                 let value = env.get(name) ?? ""
                 if value.len() < 4 { continue }
                 match name {
-                    "GITHUB_ACTIONS" | "GITHUB_EVENT_NAME" | "GITHUB_RUN_ID" | "GITHUB_RUN_ATTEMPT" | "GITHUB_REF" | "RUNNER_NAME" | "GITHUB_SERVER_URL" | "GITHUB_REPOSITORY" => public_ci.push(move value),
+                    "GITHUB_ACTIONS" | "GITHUB_EVENT_NAME" | "GITHUB_RUN_ID" | "GITHUB_RUN_ATTEMPT" | "GITHUB_REF" | "RUNNER_NAME" | "GITHUB_SERVER_URL" | "GITHUB_REPOSITORY" => continue,
                     _ => masks.push(move value),
                 }
             }

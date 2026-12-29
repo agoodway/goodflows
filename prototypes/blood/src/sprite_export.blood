@@ -167,7 +167,9 @@ priv fn export_item(mut stage: ExportStage, parent: str, name: str, rel: str, de
         return
     }
     if !(info.kind is .File) || info.nlink != 1 || rel == "results" || rel == "hooks" { return }
-    if stage.files.len() >= 10000 || info.len > stage.remaining || (rel == "header.json" && info.len > 67_108_864) { fail bad }
+    if stage.files.len() >= 10000 || info.len > stage.remaining || (rel == "header.json" && info.len > 67_108_864) {
+        fail Invalid { code: "collection_limit", message: "Sprite results exceed the collection limits" }
+    }
     let fd = std.sys.Fs.open(path, .ReadNonBlockNoFollow)?
     defer std.sys.Fs.close_quiet(move fd)
     let opened = std.sys.Fs.stat_fd(fd)?
@@ -213,7 +215,7 @@ priv fn agent_export(run: str) needs { std.sys.Fs, std.sys.Stdio } fails { Inval
         export_item(mut stage, root, name, name, 0)?
     }
     let manifest = std.json.encode(SpriteInventory { schema: 1, run_id: id, complete, phase: record.phase, remote_root: run.clone(), files: move stage.files })
-    let bad = Invalid { message: "Sprite export exceeds collection limits" }
+    let bad = Invalid { code: "collection_limit", message: "Sprite results exceed the collection limits" }
     if manifest.len() > 16_777_216 { fail bad }
     let prefix = std.bytes.Bytes.new()
     snapshot_tar(mut prefix, "bundle.json", 48, 384, manifest)?

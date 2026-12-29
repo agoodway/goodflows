@@ -168,7 +168,9 @@ command = 'echo visible-output; echo "$FORWARD" >&2'
         bundle = Path(next(e['bundle'] for e in events if e['type'] == 'sprite_collected'))
         assert (bundle / 'record.json').exists() and (bundle / 'results/logs').exists()
         manifest = json.loads((bundle / 'results/reports' / uid / 'manifest.json').read_text())
-        assert manifest['project'] == 'demo' and manifest['items'][0]['status'] == 'pending'
+        assert manifest['project'] == 'demo' and manifest['state'] == 'finalized'
+        assert manifest['run_record'] == {'schema_version': 1}
+        assert not (bundle / 'results/reports' / uid / 'run-record.ack.json').exists()
         assert env['FORWARD'] not in (root / 'argv.log').read_text()
         for file in bundle.rglob('*'):
             if file.is_file():
@@ -292,11 +294,12 @@ command = 'cp timings "$GOODFLOWS_REPORT_DIR/report.jsonl"'
         assert (local_spool / 'run-record.ack.json').is_file()
         assert json.loads((local_spool / 'manifest.json').read_bytes())['version'] == 3
         shutil.rmtree(local_spool)
-        original_report = (spool / '0.json').read_bytes()
-        (spool / '0.json').write_bytes(original_report + b' ')
+        snapshot = spool / 'test/pending/000.json'
+        original_report = snapshot.read_bytes()
+        snapshot.write_bytes(original_report + b' ')
         run('reports', 'upload', spool, code=1, **creds)
         assert len(requests) == count
-        (spool / '0.json').write_bytes(original_report)
+        snapshot.write_bytes(original_report)
         for _ in range(2):
             assert run('reports', 'upload', spool, **creds)[-1]['status'] == 'acknowledged'
         assert [p for _, p, *_ in requests[count:]] == ['test-reports', 'workflow-runs']

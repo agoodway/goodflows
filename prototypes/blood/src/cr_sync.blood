@@ -81,7 +81,7 @@ priv fn cr_sync_args(args: Vec<str>) -> CrArgs fails { Invalid } {
 }
 
 priv fn cr_title(text: str) -> str fails { Invalid } {
-    let missing = Invalid { message: "provide a claims file with a # heading or pass --title" }
+    let missing = Invalid { code: "runtime", message: "provide a claims file with a # heading or pass --title" }
     if text.is_empty() { fail missing }
     let (_, _, body) = front_range(text)?
     for line in text[body..].lines() {
@@ -110,9 +110,9 @@ priv fn cr_numbered(text: str, number: u64) -> str fails { Invalid } {
 }
 
 // Keep binary patches out of text decoding. pipefail prevents a partial diff from yielding a fingerprint.
-priv fn cr_patch_id(dir: str, base: str, head: str) -> str needs { std.sys.Process } {
+priv fn cr_patch_id(dir: str, base: str, head: str) -> str needs { std.sys.Process, std.sys.Env } {
     let cmd = std.sys.command("/bin/bash")
-    cmd.env = .Some(["GIT_NO_LAZY_FETCH=1", "GIT_TERMINAL_PROMPT=0"])
+    cmd.env = .Some(["GIT_NO_LAZY_FETCH=1", "GIT_TERMINAL_PROMPT=0", "PATH=${std.sys.Env.var("PATH") ?? "/usr/bin:/bin"}"])
     cmd.stderr = .Null
     cmd.timeout_ns = 30000000000
     std.sys.in_dir(mut cmd, dir)
@@ -166,7 +166,7 @@ priv fn strip_blobs(value: std.json.Value) -> std.json.Value {
     }
 }
 
-priv fn cr_report(remote: Reporting, row: std.json.Value, head: str, skip: bool) -> (std.json.Value, std.json.Value) needs { std.sys.Clock, std.sys.Process, std.sys.Signals, std.os.Libc } fails { Invalid } {
+priv fn cr_report(remote: Reporting, action: str, row: std.json.Value, head: str, skip: bool) -> (std.json.Value, std.json.Value) needs { std.sys.Clock, std.sys.Process, std.sys.Signals, std.os.Libc, std.sys.Env, std.sys.Stdio } fails { Invalid } {
     let dir = remote.dir
     let number = cr_count(row, "number")?
     let target = field(row, "target_branch")
@@ -175,11 +175,18 @@ priv fn cr_report(remote: Reporting, row: std.json.Value, head: str, skip: bool)
     let branch = facts.get("target") ?? fail cr_bad()
     let diff = facts.get("diff") ?? fail cr_bad()
     let patch = cr_patch_id(dir, field(branch, "merge_base"), head)
+    if patch.is_empty() && cr_array(diff, "files")?.len() > 0 {
+        std.sys.Stdio.eprintln("goodflows: warning: could not fingerprint the diff (git 2.41 or later computes it); reporting git facts without diff.patch_id, so this head's review answers do not carry on an identical diff")
+    }
     let blobs = true
     let reply = loop {
         let sent = if patch.is_empty() { facts.clone() } else { cr_with(facts, "diff", cr_with(diff, "patch_id", .Str(patch.clone()))?)? }
-        let response = project_request(remote, "change-requests/$number/git-facts", "POST", std.json.encode(sent))?
-        if response.status != "422" { break response }
+        let response = project_request(remote, "change-requests/$number/git-facts", "POST", std.json.encode(sent), true)?
+        if response.status.starts_with("2") { break response }
+        if response.status == "409" && field(response.body.get("errors") ?? .Null, "detail") == "Different Git facts are stored for this head and target" {
+            fail cr_failure(action, "Git facts for HEAD ${head[0..12]} against $target were already reported with a different merge base; make a new commit (or retarget) and report again")
+        }
+        if response.status != "422" { fail cr_http_failure(action, response) }
         let (strip, drop_patch) = legacy_fields(response.body, blobs, !patch.is_empty())?
         if strip {
             blobs = false
@@ -252,7 +259,7 @@ priv fn cr_dependencies(remote: Reporting, row: std.json.Value, head: str) -> (s
         payload.push("change_ids", as_value(ids))
         latest = project_request(remote, "change-requests/$number/dependencies", "PUT", std.json.encode(payload.finish()))?.body.get("data") ?? fail cr_bad()
         let _ = cr_match_number(latest, "number", number)?
-        if field(latest, "change_id") != id || field(latest, "head") != field(row, "head") { fail cr_bad() }
+        if field(latest, "change_id") != id || (!(latest.get("head") ?? .Null).is_null() && field(latest, "head") != field(row, "head")) { fail cr_bad() }
     }
     summary.push("file", .Str(file))
     summary.push("status", .Str(if same { "unchanged" } else { "updated" }))
@@ -276,7 +283,7 @@ priv fn cr_push(remote: Reporting, args: Vec<str>) needs { std.sys.Process, std.
     if !(out.status is .Code(0)) { fail failed }
 }
 
-priv fn cr_sync(remote: Reporting, args: Vec<str>, json: bool) -> str needs { std.sys.Process, std.sys.Fs, std.sys.FsSys, std.sys.Clock, std.sys.Signals, std.os.Libc, std.sys.Env } fails { Invalid } {
+priv fn cr_sync(remote: Reporting, args: Vec<str>, json: bool) -> str needs { std.sys.Process, std.sys.Fs, std.sys.FsSys, std.sys.Clock, std.sys.Signals, std.os.Libc, std.sys.Env, std.sys.Stdio } fails { Invalid } {
     let req = cr_sync_args(args)?
     let action = req.action
     let flags = req.flags
@@ -286,7 +293,6 @@ priv fn cr_sync(remote: Reporting, args: Vec<str>, json: bool) -> str needs { st
     let head = cr_commit(remote.dir, "HEAD")?
     let file = ""
     let text = ""
-    let claims_head = ""
     let named = 0u64
     if action != "push" {
         file = flags.get("--claims") ?? cr_path(remote.dir, false)?
@@ -296,8 +302,8 @@ priv fn cr_sync(remote: Reporting, args: Vec<str>, json: bool) -> str needs { st
             named = (fields.get("cr") ?? .Null).as_u64() ?? 0
             if named != 0 && number != 0 && named != number { fail Invalid { message: "claims name #$named, not #$number" } }
             if action == "claims" && named != 0 { number = named }
-            claims_head = field(fields, "head")
-            if action == "open" && claims_head != head { fail Invalid { message: "update claims for HEAD $head" } }
+            let claims_head = field(fields, "head")
+            if claims_head != head { fail cr_failure(action, "$file: head is $claims_head but HEAD is $head; update the claims before uploading") }
         }
     }
     let row = std.json.Value.Null
@@ -311,7 +317,9 @@ priv fn cr_sync(remote: Reporting, args: Vec<str>, json: bool) -> str needs { st
             payload.insert("source_branch", branch.clone())
             if (try flags.get("--change")) is .Ok(id) { payload.insert("change_id", id.clone()) }
             if (try flags.get("--target")) is .Ok(target) { payload.insert("target_branch", target.clone()) }
-            row = project_request(remote, "change-requests", "POST", std.json.encode(payload))?.body.get("data") ?? fail cr_bad()
+            let response = project_request(remote, "change-requests", "POST", std.json.encode(payload), true)?
+            if !response.status.starts_with("2") { fail cr_change_failure(action, response, flags.get("--change") ?? "", number) }
+            row = response.body.get("data") ?? fail cr_bad()
             created = true
         }
         number = cr_match_number(row, "number", named)?
@@ -319,10 +327,10 @@ priv fn cr_sync(remote: Reporting, args: Vec<str>, json: bool) -> str needs { st
     if action != "open" { row = project_request(remote, "change-requests/$number")?.body.get("data") ?? fail cr_bad() }
     let _ = cr_record(row, number, false)?
     if field(row, "source_branch") != branch { fail Invalid { message: "check out the change request's source branch before reporting Git facts" } }
-    if (flags.get("--change") ?? field(row, "change_id")) != field(row, "change_id") || (flags.get("--target") ?? field(row, "target_branch")) != field(row, "target_branch") {
-        fail Invalid { message: "change request #$number has a different target or linked change" }
+    if (try flags.get("--change")) is .Ok(id) && id != field(row, "change_id") {
+        fail cr_failure(action, "change request #$number links change ${field(row, "change_id")}, not $id")
     }
-    if !text.is_empty() && claims_head != head { fail Invalid { message: "update claims for HEAD $head" } }
+    if (flags.get("--target") ?? field(row, "target_branch")) != field(row, "target_branch") { fail cr_failure(action, "change request #$number has a different target") }
     if action == "push" { cr_push(remote, req.words)? }
     let event = std.json.object()
     event.push("schema_version", std.json.Value.from_u64(1))
@@ -331,7 +339,7 @@ priv fn cr_sync(remote: Reporting, args: Vec<str>, json: bool) -> str needs { st
     if action == "open" { event.push("created", .Bool(created)) }
     let report = action == "push" || !text.is_empty()
     if report {
-        let (facts, latest) = cr_report(remote, row, head, flags.contains("--no-fetch"))?
+        let (facts, latest) = cr_report(remote, action, row, head, flags.contains("--no-fetch"))?
         row = move latest
         event.push("git_facts", facts)
     }
@@ -364,10 +372,12 @@ priv fn cr_sync(remote: Reporting, args: Vec<str>, json: bool) -> str needs { st
         if action == "push" { return "Pushed and reported Git facts for #$number.\n${cr_record(row, number, true)?}" }
         let envelope = std.json.object()
         envelope.push("data", row)
-        return cr_view(action, number, if created { "created" } else { "existing" }, envelope.finish(), false)?
+        let shown = cr_view(action, number, if created { "created" } else { "existing" }, envelope.finish(), false)?
+        if !text.is_empty() { shown.push("\nClaims: uploaded from ${std.text.escape_term_hazards(file)}") }
+        return shown
     }
     let _ = cr_record(row, number, true)?
     if report { event.push("verdict", row.get("verdict") ?? .Null) }
-    event.push("change_request", row)
+    event.push("change_request", if row.get_view("url").is_none() { cr_with(row, "url", .Null)? } else { row.clone() })
     std.json.encode(event.finish())
 }

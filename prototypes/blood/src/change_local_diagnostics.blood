@@ -348,9 +348,16 @@ priv fn local_qa_errors(top: str, id: str, order: Vec<str>, merged: Map<str,str>
 }
 
 priv fn local_file_errors(dir: str, id: str, paths: Vec<str>, mut errors: Vec<std.json.Value>) needs { std.sys.Fs } {
-    let tree = empty_tree()
+    let refused = Set.new<str>()
+    for reverse in [false, true] {
+        let tree = empty_tree()
+        for i in 0..paths.len() {
+            let path = paths[if reverse { paths.len()-1-i } else { i }]
+            if path.starts_with("artifacts/") && (try tree_path(mut tree, path, true)).is_err() { let _ = refused.insert(path.clone()) }
+        }
+    }
     for path in paths {
-        if path.starts_with("artifacts/") && (try tree_path(mut tree, path, true)).is_err() {
+        if refused.contains(path) {
             errors.push(local_problem(path, "push refuses this artifact path; each segment must match [A-Za-z0-9][A-Za-z0-9._-]*, and a path must be at most 512 bytes with artifacts/. Rename or remove it"))
         }
     }

@@ -135,5 +135,7 @@ priv fn agent_worker(root: str, id: str, generation: str) -> u8 needs { std.sys.
     if phase == "preparation_failed" { reason = "Sprite hook exited $code" }
     agent_finish(run, phase, code, reason)?
     std.sys.Fs.remove("$caller/active.json")?
+    worker_clear("$root/control/hold-degraded", id)
+    std.sys.Fs.lock(lock, .Unlock)?
     code
 }

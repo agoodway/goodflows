@@ -9,11 +9,12 @@ priv fn empty_tree() -> ChangeTree {
 }
 
 priv fn tree_path(mut tree: ChangeTree, path: str, binary: bool) fails { Invalid } {
-    let bad = Invalid { message: "unsafe, unexpected or duplicate change path: ${std.text.escape_term_hazards(path)}" }
+    let bad = board_error("unsafe, unexpected or duplicate change path: ${std.text.escape_term_hazards(path)}")
     if tree.hashes.contains(path) { fail bad }
     if !binary && (path == "change.md" || path == "qa-scenarios.md" || path == "verification.md") { return }
     if binary {
-        if !path.starts_with("artifacts/") || path.len() > 512 { fail bad }
+        if !path.starts_with("artifacts/") { fail bad }
+        if path.len() > 512 { fail board_error("artifact path exceeds 512 bytes: ${std.text.escape_term_hazards(path)}") }
     } else if !path.starts_with("specs/") || !path.ends_with("/spec.md") || path.len() <= 14 { fail bad }
     let parts = std.text.split(path, "/")
     let prefix = ""
@@ -28,8 +29,9 @@ priv fn tree_path(mut tree: ChangeTree, path: str, binary: bool) fails { Invalid
         }
         prefix.push("/$part")
         let key = std.text.ascii_lower_str(prefix)
-        if (tree.spellings.get(key) ?? prefix.clone()) != prefix { fail bad }
-        tree.spellings.insert(key, prefix.clone())
+        if (try tree.spellings.get(key)) is .Ok(previous) {
+            if !"/$previous/".starts_with("$prefix/") { fail board_error("case collision: $previous and $path") }
+        } else { tree.spellings.insert(key, path.clone()) }
     }
 }
 
@@ -59,6 +61,14 @@ priv fn tree_read(top: str, id: str) -> ChangeTree needs { std.sys.Fs } fails { 
     let paths = Vec.new<str>()
     tree_walk(root, "", 0, mut paths)?
     paths.sort()
+    let invalid = Vec.new<str>()
+    let check = empty_tree()
+    for path in paths {
+        try { tree_path(mut check, path, path.starts_with("artifacts/"))? } catch {
+            Invalid { message, .. } => invalid.push(message),
+        }
+    }
+    if !invalid.is_empty() { fail board_error(std.text.join(invalid, "\n")) }
     let types = Map.new<str, str>()
     for path in paths {
         if !path.starts_with("artifacts/") {
@@ -83,14 +93,15 @@ priv fn tree_read(top: str, id: str) -> ChangeTree needs { std.sys.Fs } fails { 
 
 priv fn tree_version(row: std.json.Value) -> ChangeTree fails { Invalid } {
     let tree = empty_tree()
-    let files = cr_array(row, "files")?
+    let files = cr_array(row, "files") ?? fail board_error("stored version has no files list")
     for i in 0..files.len() {
         let file = files.at(i) ?? fail cr_bad()
-        let text = (file.get("text") ?? .Null).as_str() ?? fail Invalid { message: "stored version has no file text; use a private key" }
+        let text = (file.get("text") ?? .Null).as_str() ?? fail board_error("${change_cell(file, "path")} has no file text; use a private key")
+        if field(file, "path").starts_with("artifacts/") { fail board_error("${change_cell(file, "path")} must be listed as an artifact") }
         tree_text(mut tree, field(file, "path"), text)?
     }
     let artifacts = row.get("artifacts") ?? .Null
-    if !artifacts.is_null() && !artifacts.is_array() { fail cr_bad() }
+    if !artifacts.is_null() && !artifacts.is_array() { fail board_error("invalid artifacts list; run goodflows change versions ${change_cell(row, "change_id")}") }
     for i in 0..artifacts.len() {
         let file = artifacts.at(i) ?? fail cr_bad()
         let path = listed_artifact(mut tree, file)?
@@ -101,15 +112,19 @@ priv fn tree_version(row: std.json.Value) -> ChangeTree fails { Invalid } {
 }
 
 priv fn tree_listing(tree: ChangeTree, id: str) -> std.json.Value fails { Invalid } {
-    let meta = front_fields(tree.texts.get("change.md") ?? fail Invalid { message: "missing change.md for $id" })?
-    if field(meta, "format") != "goodflows-change/2" || field(meta, "id") != id || meta.get_view("status").is_some() {
-        fail Invalid { message: "expected goodflows-change/2 with id: $id and no status in change.md" }
-    }
     for path in tree.texts.keys_view() {
         for line in (tree.texts.get(path) ?? fail cr_bad()).lines() {
             if line.starts_with("<<<<<<< ") || line.starts_with(">>>>>>> ") || line == "=======" { fail Invalid { message: "resolve conflict markers in $path before uploading" } }
         }
     }
+    let text = tree.texts.get("change.md") ?? fail board_error("missing change.md for $id")
+    let meta = try { front_fields(text)? } catch {
+        Invalid { message, .. } => fail board_error("change.md: ${local_link_yaml_error(text, message)}"),
+    }
+    if field(meta, "format") != "goodflows-change/2" || field(meta, "id") != id || meta.get_view("status").is_some() {
+        fail board_error("change.md: drop status and set format: goodflows-change/2 with id: $id")
+    }
+    local_links(meta)?
     let body = std.json.object()
     body.push("files", as_value(tree.texts))
     if !tree.artifacts.is_empty() {
@@ -128,6 +143,8 @@ priv fn change_listing(top: str, id: str) -> std.json.Value needs { std.sys.Fs }
 
 priv fn change_source(top: str, id: str) -> std.json.Value needs { std.sys.Process } fails { Invalid } {
     let branch = cr_branch(top)
+    if branch.len() > 256 { fail board_error("branch exceeds 256 bytes") }
+    if run_control(branch) { fail board_error("branch contains control characters") }
     let head = cr_commit(top, "HEAD") ?? ""
     let dirty = head.is_empty() || !cr_git(top, ["status", "--porcelain=v1", "--untracked-files=all", "--ignored", "--", "goodflows/changes/$id/"])?.is_empty()
     let source = std.json.object()
@@ -140,7 +157,7 @@ priv fn change_source(top: str, id: str) -> std.json.Value needs { std.sys.Proce
 priv fn change_record(top: str, id: str) -> std.json.Value needs { std.sys.Fs } fails { Invalid } {
     let path = "$top/.goodflows/changes/$id.json"
     if !cache_dir("$top/.goodflows/changes", false)? || cache_stat(path)?.is_none() { return .Null }
-    let bad = Invalid { message: "invalid change sync record: $path" }
+    let bad = board_error("invalid change sync record: $path; delete it and pull again")
     let record = std.json.decode<std.json.Value>(read_markdown(path)?) ?? fail bad
     if field(record, "id") != id || !(record.get("files") ?? .Null).is_object() { fail bad }
     let _ = cr_count(record, "version") ?? fail bad
@@ -157,9 +174,8 @@ priv fn change_synced(top: str, id: str) -> u64 needs { std.sys.Fs, std.sys.Proc
     let record = change_record(top, id)?
     if record.is_null() { return 0 }
     let local = tree_read(top, id)?
-    if !tree_matches(local, record.get("files") ?? .Null) || !usable_sync(top, cr_branch(top), record, local) {
-        fail Invalid { message: "change $id is not in sync on this branch; pull or push it first" }
-    }
+    if !usable_sync(top, cr_branch(top), record, local) { return 0 }
+    if !tree_matches(local, record.get("files") ?? .Null) { fail board_error("change $id is ahead of its sync record; push it first") }
     cr_count(record, "version")?
 }
 

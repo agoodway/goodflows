@@ -1,5 +1,20 @@
 namespace goodflows
 
+priv fn change_credentials(remote: Reporting, action: str) fails { Invalid } {
+    if remote.project.is_empty() && !remote.project_key.is_empty() { fail board_error("change $action requires a project: set ${remote.project_key} (reporting project_env) or write [reporting] project = \"<slug>\"") }
+    let hint = if action == "validate" { " or pass --local to check offline" } else { "" }
+    if !remote.enabled || remote.origin.is_empty() || remote.token.is_empty() { fail board_error("change $action requires [reporting]; set ${remote.url_key} and ${remote.token_key}$hint") }
+}
+
+priv fn missing_change(remote: Reporting, id: str) -> Invalid needs { std.sys.Clock, std.sys.Process, std.sys.Signals, std.os.Libc } fails { Invalid } {
+    let current = project_request(remote, "changes/$id", "GET", "", true)?
+    if current.status == "404" {
+        let _ = change_pages(remote, "changes")?
+        return board_error("project has no change $id; run goodflows change new $id --title TITLE")
+    }
+    board_error("not found (HTTP 404)")
+}
+
 priv fn change_pages(remote: Reporting, path: str) -> std.json.Value needs { std.sys.Clock, std.sys.Process, std.sys.Signals, std.os.Libc } fails { Invalid } {
     let base = path.clone()
     base.push(if path.contains("?") { "&limit=200" } else { "?limit=200" })
@@ -7,7 +22,13 @@ priv fn change_pages(remote: Reporting, path: str) -> std.json.Value needs { std
     let seen = Set.new<str>()
     let rows = std.buf.new<std.json.Value>()
     loop {
-        let page = project_request(remote, next)?.body
+        let response = project_request(remote, next, "GET", "", true)?
+        if response.status == "404" && (path == "changes" || path.starts_with("changes?")) {
+            if (try project_request(remote, "change-requests?limit=1")).is_ok() { fail board_error("server does not store changes yet") }
+            fail board_error("not found (HTTP 404): ${std.text.escape_term_hazards(std.json.encode(response.body))}")
+        }
+        if response.status != "200" { fail board_error("cannot list changes (HTTP ${response.status})") }
+        let page = response.body
         let data = cr_array(page, "data")?
         for i in 0..data.len() { rows.push(data.at(i) ?? fail cr_bad()) }
         let cursor = page.get("next_cursor") ?? .Null
@@ -23,7 +44,11 @@ priv fn change_pages(remote: Reporting, path: str) -> std.json.Value needs { std
 priv fn change_version(remote: Reporting, id: str, version: u64) -> std.json.Value needs { std.sys.Clock, std.sys.Process, std.sys.Signals, std.os.Libc } fails { Invalid } {
     if !cr_change_id(id) { fail Invalid { code: "usage", message: "invalid change id" } }
     let path = if version == 0 { "changes/$id" } else { "changes/$id/versions/$version" }
-    let row = cr_object(project_request(remote, path)?.body.get("data") ?? fail cr_bad())?
+    let response = board_request(remote, path)?
+    if response.status == "403" { fail board_error("forbidden (HTTP 403)") }
+    if response.status == "404" { fail board_error("not found (HTTP 404)") }
+    if response.status.starts_with("3") { fail board_error("redirect not followed") }
+    let row = cr_object(board_data(response)?)?
     if (try row.get("change_id")).is_ok() && field(row, "change_id") != id { fail cr_bad() }
     if version != 0 && cr_count(row, "version")? != version { fail cr_bad() }
     row
@@ -33,7 +58,7 @@ priv fn listed_artifact(mut tree: ChangeTree, item: std.json.Value) -> str fails
     let path = field(item, "path")
     tree_path(mut tree, path, true)?
     let hash = field(item, "sha256")
-    if !remote_digest(hash) || cr_count(item, "size")? > 52428800 { fail Invalid { code: "runtime", message: "invalid artifact size (50 MiB limit) or SHA-256" } }
+    if !remote_digest(hash) || (cr_count(item, "size") ?? 52428801) > 52428800 { fail board_error("$path: invalid artifact size (50 MiB limit) or SHA-256") }
     tree.hashes.insert(path.clone(), hash)
     path
 }
@@ -43,7 +68,7 @@ priv fn change_download(remote: Reporting, id: str, version: u64, artifact: std.
     let path = listed_artifact(mut tree, artifact)?
     let size = cr_count(artifact, "size")?
     let origin = publish_origin(remote.origin)
-    let bad = Invalid { code: "runtime", message: "could not download $path; expected one redirect to HTTPS or loopback HTTP" }
+    let bad = board_error("redirect not followed for $path of version $version of stored change $id; check the object store settings")
     if !remote.enabled || origin.is_empty() || !valid_project(remote.project) || remote.token.is_empty() || !cr_change_id(id) || version == 0 { fail bad }
     let route = "$origin/api/v1/projects/${remote.project}/changes/$id/versions/$version/$path"
     // Curl resolves relative locations but does not follow them. Only the first request carries the key.
@@ -53,10 +78,12 @@ priv fn change_download(remote: Reporting, id: str, version: u64, artifact: std.
     let fd = if std.sys.Signals.poll_fd(watcher) is .Some(signal) { signal.raw_fd() } else { -1i32 }
     let budget = CacheBudget { start: std.sys.Clock.now(), seconds: 600, signal_fd: fd }
     let link = http_request(config, "", 65536, budget) ?? fail bad
-    if !link.status.starts_with("3") { fail bad }
+    if link.status == "403" { fail board_error("forbidden (HTTP 403)") }
+    if !link.status.starts_with("3") { fail board_error("HTTP ${link.status} without a redirect for $path of version $version of stored change $id; check ${remote.url_key} and the object store settings") }
     let request = object_config(link.body.to_str() ?? fail bad) ?? fail bad
     let mismatch = Invalid { code: "runtime", message: "downloaded $path does not match version $version of $id (expected $size bytes and the listed SHA-256), or the object store refused the download" }
     let reply = http_request(request, "", std.num.max(size, 1u64), budget) ?? fail mismatch
+    if reply.status.starts_with("3") { fail bad }
     if !reply.status.starts_with("2") || reply.body.len() != size || std.enc.hex_32(std.crypto.sha256(reply.body.view_of())) != field(artifact, "sha256") { fail mismatch }
     reply.body
 }
@@ -74,14 +101,14 @@ priv fn show_artifact(items: std.json.Value, file: str) -> std.json.Value fails 
     found
 }
 
-priv fn change_file_text(text: str) -> str {
+priv fn change_file_text(text: str, inline: bool = false) -> str {
     let out = ""
     let cr = false
     for c in std.text.chars(text) {
         if cr { out.push(if c == 10 { "\r" } else { "\\r" }) }
-        cr = c == 13
+        cr = c == 13 && !inline
         if cr { continue }
-        if (c < 32 && c != 9 && c != 10) || (c >= 127 && c <= 159) {
+        if (c < 32 && (inline || (c != 9 && c != 10))) || (c >= 127 && c <= 159) {
             out.push("\\u{")
             std.text.push_hex_u64(mut out, c.to_u64(), if c < 16 { 1 } else { 2 })
             out.push("}")
@@ -97,6 +124,8 @@ priv fn stored_show(remote: Reporting, id: str, version: u64, file: str, json: b
     if binary && std.sys.Stdio.is_tty(1) { fail Invalid { code: "runtime", message: "stdout is a terminal; redirect stdout to a file" } }
     let row = change_version(remote, id, version)?
     let number = row.get("version") ?? .Null
+    let artifacts = row.get("artifacts") ?? .Null
+    if !artifacts.is_null() && !artifacts.is_array() { fail board_error("invalid artifacts list; run goodflows change versions $id") }
     if file.is_empty() {
         if version != 0 {
             let latest = change_version(remote, id, 0)?
@@ -148,6 +177,7 @@ priv fn stored_show(remote: Reporting, id: str, version: u64, file: str, json: b
 }
 
 priv fn change_cell(row: std.json.Value, key: str) -> str {
+    if (row.get(key) ?? .Null).as_str() is .Some(text) { return change_file_text(text, true) }
     cr_value(row.get(key) ?? .Null)
 }
 
@@ -319,7 +349,30 @@ priv fn stored_remove(remote: Reporting, id: str) needs { std.sys.Clock, std.sys
         }
         if !names.is_empty() { fail Invalid { code: "runtime", message: "change requests ${std.text.join(names, ", ")} link stored change $id, so it was not deleted" } }
     }
+    if response.status == "404" { fail board_error("not found (HTTP 404)") }
     if !response.status.starts_with("2") { fail Invalid { code: "runtime", message: "change delete failed (HTTP ${response.status})" } }
+}
+
+priv fn sync_lock(dir: str, id: str) -> std.os.Fd needs { std.sys.Fs } fails { Invalid } {
+    let lock = "$dir/$id.lock"
+    let busy = board_error("another goodflows command is syncing change $id")
+    let fd = std.sys.Fs.open(lock, .ReadWriteCreateNoFollow) ?? fail busy
+    if (try std.sys.Fs.lock(fd, .ExclusiveNonBlocking)).is_err() {
+        std.sys.Fs.close_quiet(move fd)
+        fail busy
+    }
+    if (try std.sys.Fs.stat_fd(fd)) is .Ok(info) && info.kind is .File && (try std.sys.Fs.lstat(lock)) is .Ok(current) && current.file_id() == info.file_id() { return move fd }
+    std.sys.Fs.close_quiet(move fd)
+    fail busy
+}
+
+priv fn sync_unlock(move fd: std.os.Fd, dir: str, id: str) needs { std.sys.Fs } {
+    let lock = "$dir/$id.lock"
+    if (try std.sys.Fs.stat_fd(fd)) is .Ok(info) && (try std.sys.Fs.lstat(lock)) is .Ok(current) && current.file_id() == info.file_id() {
+        // Closing the descriptor releases the lock even if its file remains.
+        std.sys.Fs.remove(lock) ?? return std.sys.Fs.close_quiet(move fd)
+    }
+    std.sys.Fs.close_quiet(move fd)
 }
 
 priv fn stored_delete(remote: Reporting, id: str) needs { std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Signals, std.os.Libc } fails { Invalid } {
@@ -327,17 +380,9 @@ priv fn stored_delete(remote: Reporting, id: str) needs { std.sys.Fs, std.sys.Cl
     if top.is_empty() { stored_remove(remote, id)?; return }
     let dir = "$top/.goodflows/changes"
     let _ = cache_dir(dir, true)?
-    let lock = "$dir/$id.lock"
-    let busy = Invalid { message: "cannot lock change $id; check for another sync in progress" }
-    let fd = std.sys.Fs.open(lock, .ReadWriteCreateNoFollow) ?? fail busy
-    defer std.sys.Fs.close_quiet(move fd)
-    std.sys.Fs.lock(fd, .ExclusiveNonBlocking) ?? fail busy
-    let info = std.sys.Fs.stat_fd(fd) ?? fail busy
-    if ! (info.kind is .File) || (std.sys.Fs.lstat(lock) ?? fail busy).file_id() != info.file_id() { fail busy }
-    defer {
-        if (try std.sys.Fs.lstat(lock)) is .Ok(current) && current.file_id() == info.file_id() { let _ = try std.sys.Fs.remove(lock) }
-    }
-    if stored_archived(top, id, true)? { fail Invalid { message: "an archive summary names a stored version of $id; deleting it would leave the summary pointing at nothing" } }
+    let fd = sync_lock(dir, id)?
+    defer sync_unlock(move fd, dir, id)
+    if stored_archived(top, id, true)? { fail board_error("${archive_existing(top, id)?} names a stored version of $id; read it with goodflows change show $id --version <N>") }
     let path = "$dir/$id.json"
     let record = cache_stat(path)?
     if record is .Some(existing) && !(existing.kind is .File) { fail Invalid { message: "not a regular sync record: $path" } }
@@ -352,6 +397,16 @@ priv fn version_descending(a: std.json.Value, b: std.json.Value) -> std.Ordering
 }
 
 priv fn change_read(remote: Reporting, args: Vec<str>, json: bool) -> (str, u8) needs { std.sys.Fs, std.sys.FsSys, std.sys.Stdio, std.sys.Process, std.sys.Clock, std.sys.Signals, std.os.Libc } fails { Invalid } {
+    try { return read_action(remote, args, json)? } catch {
+        Invalid { message, code, .. } => {
+            if code == "usage" { fail Invalid { code, message } }
+            if message.starts_with("project request failed") { fail board_error("change ${args[0]} failed: could not reach the server") }
+            fail board_error("change ${args[0]} failed: $message")
+        },
+    }
+}
+
+priv fn read_action(remote: Reporting, args: Vec<str>, json: bool) -> (str, u8) needs { std.sys.Fs, std.sys.FsSys, std.sys.Stdio, std.sys.Process, std.sys.Clock, std.sys.Signals, std.os.Libc } fails { Invalid } {
     let bad = Invalid { code: "usage", message: "expected change list [--state STATES] [--assignee EMAIL] [--tag TAGS] [--priority PRIORITIES] [--sort updated|rank|priority], show ID [--version N] [--file PATH], versions ID, status [ID] or delete ID --yes" }
     if args.is_empty() { fail bad }
     let action = args[0]
@@ -386,6 +441,8 @@ priv fn change_read(remote: Reporting, args: Vec<str>, json: bool) -> (str, u8) 
         flags.insert(key.clone(), value)
     }
     if id.is_empty() && action != "list" && action != "status" { fail bad }
+    if action == "delete" && !flags.contains("--yes") { fail bad }
+    change_credentials(remote, action)?
     if action == "show" {
         let n = std.num.parse_u64(flags.get("--version") ?? "0") ?? fail bad
         if n == 0 && flags.contains("--version") { fail bad }
@@ -396,7 +453,6 @@ priv fn change_read(remote: Reporting, args: Vec<str>, json: bool) -> (str, u8) 
     event.push("schema_version", std.json.Value.from_u64(2))
     if action == "delete" || action == "versions" { event.push("id", .Str(id.clone())) }
     if action == "delete" {
-        if !flags.contains("--yes") { fail bad }
         stored_delete(remote, id)?
         event.push("deleted", .Bool(true))
         if !json { return ("Deleted stored change $id and every version", 0) }

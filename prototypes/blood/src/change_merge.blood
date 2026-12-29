@@ -15,7 +15,7 @@ priv fn merge_text(stage: str, version: u64, ours: str, base: str, theirs: str) 
 priv struct ChangeWrite { files: Vec<str>, deleted: Vec<str>, conflicts: Vec<str>, written: bool }
 
 priv fn install_change(remote: Reporting, top: str, id: str, local: ChangeTree, wanted: ChangeTree, version: u64, base: std.json.Value, existed: bool) -> ChangeWrite needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Signals, std.sys.Random, std.os.Libc } fails { Invalid } {
-    let bad = Invalid { message: "cannot install change $id" }
+    let bad = board_error("cannot install change $id; nothing was written")
     let parent = "$top/goodflows/changes"
     let dir = "$parent/$id"
     let _ = cache_dir(parent, true)?
@@ -54,11 +54,13 @@ priv fn install_change(remote: Reporting, top: str, id: str, local: ChangeTree, 
         result.files.push(path.clone())
         let dest = "$stage/new/$path"
         let _ = cache_dir(std.path.parent(dest) ?? fail bad, true)?
-        if path.starts_with("artifacts/") {
-            let bytes = if keep { evidence_bytes(dir, path)? } else { change_download(remote, id, version, wanted.artifacts.get(path) ?? fail bad)? }
+        if keep {
+            std.sys.Fs.link_os(std.path.OsPath.from_str("$dir/$path"), std.path.OsPath.from_str(dest)) ?? fail bad
+        } else if path.starts_with("artifacts/") {
+            let bytes = change_download(remote, id, version, wanted.artifacts.get(path) ?? fail bad)?
             std.sys.Fs.write_atomic(dest, bytes) ?? fail bad
         } else {
-            let text = if keep { local.texts.get(path) ?? fail bad } else { merged ?? (wanted.texts.get(path) ?? fail bad) }
+            let text = merged ?? (wanted.texts.get(path) ?? fail bad)
             freeze(dest, text)?
         }
     }

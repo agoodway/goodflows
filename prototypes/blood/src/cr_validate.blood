@@ -22,6 +22,9 @@ priv fn cr_discover() -> Vec<str> needs { std.sys.Process, std.sys.Fs } fails { 
         if entry.kind is .File && entry.name.ends_with(".md") && entry.name.len() > 14 && entry.name.byte(10) == '-' { paths.push("$changes/archive/${entry.name}") }
     }
     if paths.is_empty() { fail Invalid { message: "no change request files found; pass the files to check" } }
+    if (std.sys.Fs.resolve(".") ?? "") == top {
+        for i in 0..paths.len() { paths[i] = paths[i][top.len()+1..].clone() }
+    }
     paths.sort()
     paths
 }

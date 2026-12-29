@@ -1,15 +1,23 @@
 namespace goodflows
 
-priv fn webhook_input() -> str needs { std.sys.Stdio } fails { Invalid } {
+priv fn webhook_input() -> str needs { std.sys.Stdio, std.sys.Signals, std.os.Libc } fails { Invalid } {
     let bad = Invalid { code: "usage", message: "pipe one UTF-8 webhook URL (up to 64 KiB) on stdin | goodflows cr webhooks add" }
     if std.sys.Stdio.is_tty(0) { fail bad }
+    let watcher = std.sys.Signals.open([.Int, .Term]) ?? fail bad
+    defer { let _ = try watcher.close() }
     let bytes = std.bytes.Bytes.new()
     while bytes.len() <= 65536 {
+        if (std.sys.Signals.try_recv(watcher) ?? fail bad) is .Some(sig) {
+            fail Invalid { code: if sig is .Int { "sigint" } else { "sigterm" }, message: "interrupted reading webhook URL" }
+        }
+        let ready = std.os.term_poll(0, 1, 100)
+        if ready == 0 { continue }
+        if ready < 0 { fail bad }
         let remaining = 65537 - bytes.len()
         if (std.sys.Stdio.read_in_max(mut bytes, remaining) ?? fail bad) == 0 { break }
     }
-    if bytes.len() > 65536 { fail bad }
-    let text = bytes.to_str() ?? fail bad
+    if bytes.len() > 65536 { fail Invalid { code: "usage", message: "stdin is longer than 64 KiB; ${bad.message}" } }
+    let text = bytes.to_str() ?? fail Invalid { code: "usage", message: "stdin is not UTF-8; ${bad.message}" }
     let url = ""
     for line in text.lines() {
         if line.trim().is_empty() { continue }
@@ -65,7 +73,7 @@ priv fn cr_webhooks(remote: Reporting, action: str, number: u64, types: Vec<str>
     let out = ""
     if action == "list" {
         let path = if number == 0 { "webhooks" } else { "webhooks?change_request=$number" }
-        let rows = cr_array(project_request(remote, path)?.body, "data")?
+        let rows = cr_array(project_request(remote, path)?.body, "data") ?? fail cr_failure("webhooks list", "expected a list of webhooks; check that ${remote.url_key} points to the GoodFlows server")
         let hooks = Vec.new<std.json.Value>()
         for i in 0..rows.len() {
             let row = rows.at(i) ?? fail cr_bad()
@@ -82,8 +90,9 @@ priv fn cr_webhooks(remote: Reporting, action: str, number: u64, types: Vec<str>
         body.push("url", .Str(url.clone()))
         body.push("types", as_value(types))
         body.push("change_request", if number == 0 { .Null } else { as_value(number) })
-        let response = project_request(remote, "webhooks", "POST", std.json.encode(body.finish()))?.body
-        let row = response.get("data") ?? fail cr_bad()
+        let response = project_request(remote, "webhooks", "POST", std.json.encode(body.finish()), true)?
+        if !response.status.starts_with("2") { fail cr_http_failure("webhooks add", response, url) }
+        let row = response.body.get("data") ?? fail cr_bad()
         let hook = webhook_clean(row, url)
         out = webhook_line(hook)?
         event.push("type", .Str("webhook"))
@@ -94,7 +103,7 @@ priv fn cr_webhooks(remote: Reporting, action: str, number: u64, types: Vec<str>
 }
 
 priv fn reapply_supported(remote: Reporting) needs { std.sys.Clock, std.sys.Process, std.sys.Signals, std.os.Libc } fails { Invalid } {
-    let bad = Invalid { code: "runtime", message: "could not confirm POST .../review/reapply in /api/v1/openapi; nothing was sent; answer each item with goodflows cr answer" }
+    let bad = cr_failure("reapply", "the server does not support re-apply yet; nothing was sent; answer each item with goodflows cr answer")
     let spec = project_request(remote, "/api/v1/openapi")?.body
     let .Object { keys, values } = spec.get("paths") ?? fail bad else { fail bad }
     for i in 0..keys.len() {
@@ -143,7 +152,7 @@ priv fn cr_reapply(remote: Reporting, number: u64, words: Vec<str>, given: str, 
         let packet = project_request(remote, "$path/review")?.body.get("data") ?? fail cr_bad()
         if !(packet.get("number") ?? .Null).is_null() { cr_match_number(packet, "number", number)? }
         head = packet.get("head") ?? .Null
-        if !given.is_empty() && (head.as_str() ?? "") != given { fail Invalid { code: "runtime", message: "--head is not the review packet's head; nothing was re-applied" } }
+        if !given.is_empty() && (head.as_str() ?? "") != given { fail cr_failure("reapply", "--head $given is not the review packet's head ${cr_value(head)}; nothing was re-applied") }
         let items = cr_array(packet, "items")?
         for i in 0..items.len() {
             let row = items.at(i) ?? fail cr_bad()
@@ -186,7 +195,21 @@ priv fn cr_reapply(remote: Reporting, number: u64, words: Vec<str>, given: str, 
         let payload = std.json.object()
         payload.push("head", head)
         payload.push("item_ids", as_value(ids))
-        let response = project_request(remote, "$path/review/reapply", "POST", std.json.encode(payload.finish()))?
+        let response = project_request(remote, "$path/review/reapply", "POST", std.json.encode(payload.finish()), true)?
+        if !response.status.starts_with("2") {
+            let errors = response.body.get("errors") ?? .Null
+            let latest = field(errors, "head")
+            if response.status == "409" && !latest.is_empty() { fail cr_failure("reapply", "change request #$number moved to head $latest; nothing was re-applied; read goodflows cr review again") }
+            if response.status == "422" {
+                let refused = Vec.new<str>()
+                for i in 0..ids.len() {
+                    let messages = errors.get("item_ids[$i]") ?? continue
+                    for j in 0..messages.len() { refused.push("${ids[i]}: ${cr_value(messages.at(j) ?? .Null)}") }
+                }
+                if !refused.is_empty() { fail cr_failure("reapply", "nothing was re-applied; the server refused ${std.text.join(refused, "; ")}") }
+            }
+            fail cr_http_failure("reapply", response)
+        }
         let stored = cr_array(response.body, "data")?
         if stored.len() != ids.len() { fail cr_bad() }
         let count = if ids.len() == 1 { "1 answer" } else { "${ids.len()} answers" }
@@ -238,6 +261,7 @@ priv fn cr_actions(remote: Reporting, args: Vec<str>, json: bool) -> str needs {
         let arg = args[i]
         i += 1
         if !arg.starts_with("-") {
+            if action == "reapply" && words.contains(arg) { fail Invalid { code: "usage", message: "cr reapply names item $arg twice" } }
             if arg.trim().is_empty() || words.len() >= 200 || words.contains(arg) { fail bad }
             words.push(arg.clone())
             continue

@@ -21,7 +21,7 @@ exec "$HOME/.goodflows/runners/$d/goodflows" __sprite-agent "$@""#
 
 // Keep the private frame in a pipe. The shell only concatenates stdin with a
 // local archive and redirects large exports; variable arguments stay in argv.
-priv fn sprite_wire(args: Vec<str>, input: [u8], file: str, output: str) -> str needs { std.sys.Process } fails { Invalid } {
+priv fn sprite_wire(args: Vec<str>, input: [u8], file: str, output: str, signal_fd: i32 = -1) -> str needs { std.sys.Process, std.os.Libc } fails { Invalid } {
     let bad = sprite_transport_error("Sprite CLI call failed or timed out")
     let cmd = std.sys.command("/usr/bin/timeout")
     let seconds = if !file.is_empty() || args.contains("logs") { "900" } else { "120" }
@@ -35,29 +35,37 @@ if [ -n "$src" ]; then /bin/cat - "$src" | sprite "$@"; else exec sprite "$@"; f
     try {
         child.write_all(input)?
         child.close_stdin()
-        while child.read_within(mut body, 910000000000)? > 0 {
+        loop {
+            if signal_fd >= 0 && std.os.term_poll(signal_fd, 1, 0) > 0 { fail Invalid { code: "interrupted", message: "Sprite call interrupted" } }
+            let n = try { child.read_within(mut body, 100000000)? } catch {
+                std.sys.IoError { kind: .TimedOut, .. } => continue,
+                _ => fail bad,
+            }
+            if n == 0 { break }
             if body.len() > 67108864 { fail sprite_transport_error("Sprite response exceeded 64 MiB") }
         }
     } catch {
-        Invalid { message, .. } => { child.abort(); fail sprite_transport_error(message) },
+        Invalid { code, message, .. } => { child.abort(); fail Invalid { code, message } },
         _ => { child.abort(); fail bad },
     }
     let status = child.close_exit() ?? fail bad
+    if status is .Code(127) && args.len() > 0 && (args[0] == "org" || args[0] == "list") { fail host_refused("Sprite CLI (`sprite`) is not installed or not on PATH") }
     if status is .Code(97) { fail Invalid { code: "sprite_refused", message: "no GoodFlows runner is installed on this Sprite" } }
+    if status is .Code(98) && !output.is_empty() { fail sprite_transport_error("Sprite results exceed the collection limits") }
     if !(status is .Code(0)) { fail bad }
     body.to_str() ?? fail sprite_transport_error("invalid UTF-8 from Sprite CLI")
 }
 
-priv fn sprite_cli(args: Vec<str>, input: str = "", file: str = "", output: str = "") -> str needs { std.sys.Process } fails { Invalid } {
+priv fn sprite_cli(args: Vec<str>, input: str = "", file: str = "", output: str = "") -> str needs { std.sys.Process, std.os.Libc } fails { Invalid } {
     sprite_wire(args, input, file, output)?
 }
 
-priv fn sprite_exec(host: SpriteHost, args: Vec<str>, input: str = "", file: str = "", output: str = "") -> str needs { std.sys.Process } fails { Invalid } {
+priv fn sprite_exec(host: SpriteHost, args: Vec<str>, input: str = "", file: str = "", output: str = "") -> str needs { std.sys.Process, std.os.Libc } fails { Invalid } {
     sprite_cli(sprite_exec_args(host, args, !input.is_empty() || !file.is_empty()), input, file, output)?
 }
 
-priv fn sprite_agent(host: SpriteHost, args: Vec<str>, input: str = "", file: str = "", output: str = "") -> str needs { std.sys.Process } fails { Invalid } {
-    sprite_cli(sprite_agent_args(host, args, !input.is_empty() || !file.is_empty()), input, file, output)?
+priv fn sprite_agent(host: SpriteHost, args: Vec<str>, signal_fd: i32 = -1, output: str = "") -> str needs { std.sys.Process, std.os.Libc } fails { Invalid } {
+    sprite_wire(sprite_agent_args(host, args, false), "", "", output, signal_fd)?
 }
 
 priv fn sprite_base(host: SpriteHost, id: str, output: str) -> str needs { std.sys.Fs, std.sys.FsSys } fails { Invalid } {
@@ -68,12 +76,12 @@ priv fn sprite_base(host: SpriteHost, id: str, output: str) -> str needs { std.s
     base
 }
 
-priv fn sprite_download(host: SpriteHost, id: str, output: str) -> str needs { std.sys.Fs, std.sys.FsSys, std.sys.Process, std.sys.Clock, std.os.Libc, std.sys.Random } fails { Invalid } {
+priv fn sprite_download(host: SpriteHost, id: str, output: str, signal_fd: i32 = -1) -> str needs { std.sys.Fs, std.sys.FsSys, std.sys.Process, std.sys.Clock, std.os.Libc, std.sys.Random } fails { Invalid } {
     let base = sprite_base(host, id, output)?
     let dir = cache_stage(base)?
     defer { let _ = try std.sys.Fs.remove_tree(dir) }
     let archive = "$dir/export"
-    let _ = sprite_agent(host, ["export", host.scope.clone(), id.clone()], "", "", archive)?
+    let _ = sprite_agent(host, ["export", host.scope.clone(), id.clone()], signal_fd, archive)?
     sprite_collect(host, archive, base, id)?
 }
 

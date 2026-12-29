@@ -59,7 +59,7 @@ priv fn dispatch_cache(mut queue: Vec<CacheId>, mut active: Vec<CacheId>, save: 
         earlier.push(id)
         if blocked { pos += 1; continue }
         let state = owner.states[id.job]
-        let work = CacheWork { id, workflow: owner.workflow.clone(), project_id: live.cache_project.clone(), remote: live.cache.clone(), save }
+        let work = CacheWork { id, workflow: owner.workflow.clone(), invocation: owner.invocation.clone(), project_id: live.cache_project.clone(), remote: live.cache.clone(), save }
         if save {
             work.entry = state.entries[id.index].clone()
             let status = state.result.status
@@ -79,14 +79,27 @@ priv fn dispatch_cache(mut queue: Vec<CacheId>, mut active: Vec<CacheId>, save: 
 }
 
 priv struct CacheWork {
-    id: CacheId, workflow: str, project_id: str, remote: RemoteCache, save: bool,
+    id: CacheId, workflow: str, invocation: Option<Invocation>, project_id: str, remote: RemoteCache, save: bool,
     entry: Option<CacheEntry> = .None, values: str = "", unique: str = "",
     warning: str = "", skipped: str = "", saved: Vec<str> = [], bytes: u64 = 0, start: u64 = 0,
 }
 
-priv fn cache_worker(project: Project, host: CacheHost, requests: std.sync.Channel<CacheWork>, replies: std.sync.Channel<CacheWork>) needs { std.sys.Fs, std.sys.Clock, std.sys.Process, std.os.Libc } {
+// Pass the first lookup/reservation result to the next worker before it
+// starts. Object transfers themselves can overlap once the server accepts.
+priv fn release_probe(mut remote: RemoteCache, probe: std.sync.Channel<RemoteCache>) {
+    if remote.released { return }
+    let _ = probe.try_send(remote.clone())
+    remote.released = true
+}
+
+priv fn cache_worker(project: Project, host: CacheHost, requests: std.sync.Channel<CacheWork>, replies: std.sync.Channel<CacheWork>, probe: std.sync.Channel<RemoteCache>) needs { std.sys.Fs, std.sys.Clock, std.sys.Process, std.os.Libc } {
     loop {
+        let prior = probe.recv() ?? break
         let work = requests.recv() ?? break
+        merge_cache_state(mut work.remote, prior)
+        if work.remote.disabled || (if work.save { work.remote.checked_write || work.remote.zstd_refused || work.remote.read_only } else { work.remote.checked_read }) {
+            release_probe(mut work.remote, probe)
+        }
         let id = work.id
         work.start = std.sys.Clock.now()
         if project.plans.get_view(work.workflow) is .Some(plan) {
@@ -96,10 +109,10 @@ priv fn cache_worker(project: Project, host: CacheHost, requests: std.sync.Chann
                 check_budget(budget)?
                 if work.save {
                     if work.entry is .Some(entry) && work.skipped.is_empty() {
-                        work.skipped = save_cache(plan, cache, entry, host.home, mut work.remote, budget, mut work.bytes, mut work.saved)?
+                        work.skipped = save_cache(plan, cache, entry, host.home, mut work.remote, budget, mut work.bytes, mut work.saved, probe)?
                     }
                 } else if work.warning.is_empty() && (plan.local || !work.remote.disabled) {
-                    let entry = restore_cache(plan, cache.name, cache.paths, cache.files, work.values, work.unique, cache.fallback, budget, mut work.remote, host, work.project_id)?
+                    let entry = restore_cache(plan, cache.name, cache.paths, cache.files, work.values, work.unique, cache.fallback, budget, mut work.remote, host, work.project_id, probe)?
                     work.warning = entry.warning.clone()
                     work.bytes = entry.bytes
                     work.entry = .Some(move entry)
@@ -108,13 +121,27 @@ priv fn cache_worker(project: Project, host: CacheHost, requests: std.sync.Chann
                 Invalid { message, .. } => { work.warning = message.clone(); work.skipped = "error" },
             }
         }
-        let _ = replies.send(move work)
+        let _ = replies.try_send(work.clone())
+        release_probe(mut work.remote, probe)
+    }
+}
+
+priv struct ChildUpload { scope: u64, manifest: Manifest, result: ReportResult = ReportResult {} }
+
+priv fn report_worker(remote: Reporting, json: bool, worker: str, uploads: std.sync.Channel<ChildUpload>, completed: std.sync.Channel<ChildUpload>) needs { std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Signals } {
+    loop {
+        let work = uploads.recv() ?? break
+        let dir = "${remote.spool}/${work.manifest.run_id}"
+        work.result = deliver(remote, dir, mut work.manifest, 30, worker, json, true) ?? ReportResult {}
+        let _ = completed.try_send(move work)
     }
 }
 
 priv fn schedule(project: Project, workflow: str, watcher: std.sys.SignalWatcher, mut live: Live) -> Record needs { std.tasks.Tasks, std.sys.Clock, std.sys.Signals, std.sys.Process, std.sys.Env, std.sys.Fs, std.sys.Stdio, std.sys.Random, std.os.Libc } {
     let requests = std.sync.Channel.new<CacheWork>(4)
     let replies = std.sync.Channel.new<CacheWork>(4)
+    let probe = std.sync.Channel.new<RemoteCache>(1)
+    let _ = probe.try_send(live.cache.clone())
     let base = std.sys.Env.var("XDG_CACHE_HOME") ?? ""
     let home = std.sys.Env.var("HOME") ?? ""
     if home.starts_with("/") { home = std.path.normalize(home) }
@@ -124,20 +151,41 @@ priv fn schedule(project: Project, workflow: str, watcher: std.sys.SignalWatcher
     if !base.is_empty() { base = std.path.normalize(base) }
     let cpu = match std.os.host_arch() { .Some(.X86_64) => "x86_64", .Some(_) => "aarch64", .None => "" }
     let host = CacheHost { base, cpu, home }
+    let uploads = std.sync.Channel.new<ChildUpload>(1)
+    let completed = std.sync.Channel.new<ChildUpload>(1)
+    let json = live.json
+    let worker = live.worker.clone()
     let record = scope {
-        let first = fork { cache_worker(project, host, requests, replies) }
-        let second = fork { cache_worker(project, host, requests, replies) }
-        let third = fork { cache_worker(project, host, requests, replies) }
-        let fourth = fork { cache_worker(project, host, requests, replies) }
-        let result = schedule_jobs(project, workflow, watcher, mut live, requests, replies, std.tasks.scope_token())
+        let publisher = fork { report_worker(project.remote, json, worker, uploads, completed) }
+        let first = fork { cache_worker(project, host, requests, replies, probe) }
+        let second = fork { cache_worker(project, host, requests, replies, probe) }
+        let third = fork { cache_worker(project, host, requests, replies, probe) }
+        let fourth = fork { cache_worker(project, host, requests, replies, probe) }
+        let result = schedule_jobs(project, workflow, watcher, mut live, requests, replies, uploads, completed, std.tasks.scope_token())
+        uploads.close()
         requests.close()
+        probe.close()
+        std.tasks.Task.join_ok(move publisher)
         std.tasks.Task.join_ok(move first)
         std.tasks.Task.join_ok(move second)
         std.tasks.Task.join_ok(move third)
         std.tasks.Task.join_ok(move fourth)
         result
     }
+    std.sync.Channel.release(move uploads)
+    std.sync.Channel.release(move completed)
     std.sync.Channel.release(move requests)
+    std.sync.Channel.release(move probe)
+    // On a signal the scheduler stops consuming replies. Report completed
+    // tiers and cancellation without making a cancelled job runnable again.
+    while replies.try_recv() is .Ok(work) {
+        let .Some(plan) = project.plans.get_view(work.workflow) else { continue }
+        let job = plan.jobs[work.id.job]
+        live.workflow = work.workflow.clone()
+        live.invocation = work.invocation.clone()
+        let report = CacheReport { name: job.caches[work.id.index].name.clone() }
+        report_cache(mut report, job, work, mut live)
+    }
     std.sync.Channel.release(move replies)
     record
 }

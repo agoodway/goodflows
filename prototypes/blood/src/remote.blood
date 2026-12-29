@@ -2,7 +2,8 @@ namespace goodflows
 
 priv struct RemoteCache {
     origin: str, project: str, token: str, scope: str,
-    format: u64 = 2, part: u64 = 16777216, zstd_refused: bool = false, warning: str = "",
+    format: u64 = 2, part: u64 = 16777216, zstd_refused: bool = false, parts_refused: bool = false,
+    checked_read: bool = false, checked_write: bool = false, unavailable: str = "", released: bool = false,
     read_only: bool = false, scope_dropped: bool = false, disabled: bool = false
 }
 
@@ -103,10 +104,14 @@ priv fn cache_api(mut remote: RemoteCache, path: str, post: bool, body: str, bud
         Invalid { message } => {
             check_budget(budget)?
             remote.disabled = true
+            remote.unavailable = "server_unavailable"
             fail Invalid { message }
         }
     }
-    if reply.status == "401" || reply.status == "503" { remote.disabled = true }
+    if reply.status == "401" || reply.status == "503" {
+        remote.disabled = true
+        remote.unavailable = if reply.status == "401" { "unauthorized" } else { "server_unavailable" }
+    }
     reply
 }
 
@@ -115,8 +120,8 @@ priv fn cache_data(reply: HttpReply) -> std.json.Value fails { Invalid } {
     doc.get("data") ?? fail Invalid { message: "missing cache response data" }
 }
 
-priv fn fetch_cache(mut remote: RemoteCache, key: str, partial: str, file: str, budget: CacheBudget) -> str needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.os.Libc } fails { Invalid } {
-    if remote.disabled { return "" }
+priv fn lookup_cache(mut remote: RemoteCache, key: str, partial: str, budget: CacheBudget) -> Option<std.json.Value> needs { std.sys.Process, std.sys.Clock, std.os.Libc } fails { Invalid } {
+    if remote.disabled { return .None }
     if key.is_empty() && partial.is_empty() { fail Invalid { message: "missing cache identity" } }
     if !key.is_empty() && !remote_digest(key) { fail Invalid { message: "invalid cache key" } }
     if !partial.is_empty() && !remote_digest(partial) { fail Invalid { message: "invalid cache partial" } }
@@ -131,8 +136,10 @@ priv fn fetch_cache(mut remote: RemoteCache, key: str, partial: str, file: str, 
         remote.scope_dropped = true
         reply = cache_api(mut remote, path, false, "", budget)?
     }
-    if reply.status == "404" { return "" }
-    if reply.status == "403" { remote.disabled = true }
+    remote.checked_read = true
+    if reply.status == "404" { return .None }
+    if reply.status == "403" { remote.disabled = true; remote.unavailable = "forbidden" }
+    if remote.disabled { return .None }
     if reply.status != "200" { fail Invalid { message: "cache lookup failed (HTTP ${reply.status})" } }
     let data = cache_data(reply)?
     let found = field(data, "key")
@@ -142,6 +149,16 @@ priv fn fetch_cache(mut remote: RemoteCache, key: str, partial: str, file: str, 
     if !remote_digest(found) || !remote_digest(group) || (!key.is_empty() && key != found) || (!partial.is_empty() && partial != group) || size == 0 || size > ARCHIVE_LIMIT || !remote_digest(digest) {
         fail Invalid { message: "invalid cache lookup response" }
     }
+    .Some(move data)
+}
+
+priv fn fetch_cache(mut remote: RemoteCache, key: str, partial: str, file: str, budget: CacheBudget, probe: std.sync.Channel<RemoteCache>) -> str needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.os.Libc } fails { Invalid } {
+    let lookup = lookup_cache(mut remote, key, partial, budget)?
+    if !remote.scope_dropped && !remote.disabled { release_probe(mut remote, probe) }
+    let data = lookup ?? return ""
+    let found = field(data, "key")
+    let size = (data.get("size") ?? .Null).as_u64() ?? 0
+    let digest = field(data, "sha256")
     let config = object_config(field(data, "download_url"))?
     check_budget(budget)?
     let fd = std.sys.Fs.open_mode_os(std.path.OsPath.from_str(file), .CreateNew, 384) ?? fail Invalid { message: "cannot create cache download" }
@@ -228,7 +245,7 @@ priv fn upload_config(data: std.json.Value, size: u64, media_type: str, md5: str
             }
             if name == "content-type" {
                 let media = value[0..(std.text.find(value, ";") ?? value.len())]
-                if std.text.ascii_lower_str(std.text.trim(media)) != media_type { fail Invalid { message: "invalid object upload type" } }
+                if std.text.ascii_lower_str(std.text.trim(media)) != media_type { fail Invalid { message: "cache upload signed for another content type" } }
             }
             config.push("header = \"$name: ${curl_quote(value)?}\"\n")
         }
@@ -237,7 +254,7 @@ priv fn upload_config(data: std.json.Value, size: u64, media_type: str, md5: str
     config
 }
 
-priv fn upload_cache(mut remote: RemoteCache, name: str, entry: CacheEntry, file: str, budget: CacheBudget) -> str needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.os.Libc } fails { Invalid } {
+priv fn upload_cache(mut remote: RemoteCache, name: str, entry: CacheEntry, file: str, budget: CacheBudget, probe: std.sync.Channel<RemoteCache>) -> str needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.os.Libc } fails { Invalid } {
     let key = entry.key
     let partial = entry.partial
     if remote.disabled { return "unavailable" }
@@ -270,18 +287,20 @@ priv fn upload_cache(mut remote: RemoteCache, name: str, entry: CacheEntry, file
         let errors = (std.json.Value.parse_bytes(response.body.view_of()) ?? .Null).get("errors") ?? .Null
         if remote.format == 2 && errors.get_view("compression").is_some() {
             remote.zstd_refused = true
-            fail Invalid { message: "cache server rejected zstd; skipping remote saves this run (set GOODFLOWS_CACHE_COMPRESSION=gzip)" }
+            return "error"
         }
         if md5s.is_empty() || errors.get_view("parts").is_none() { break response }
-        remote.warning = "cache server rejected multipart; retrying as one upload"
+        remote.parts_refused = true
         let _ = doc.remove("parts")
         md5s.clear()
     }
-    if reply.status == "409" { return "exists" }
+    remote.checked_write = true
+    if reply.status == "409" { return "saved" }
     if reply.status == "403" { remote.read_only = true; return "read_only" }
     if reply.status == "413" { return "too_large" }
     if reply.status == "507" { return "quota" }
-    if reply.status != "201" { fail Invalid { message: "cache reservation failed (HTTP ${reply.status})" } }
+    if reply.status != "201" { fail Invalid { message: "the cache reservation failed (HTTP ${reply.status})" } }
+    release_probe(mut remote, probe)
     let data = cache_data(reply)?
     let id = field(data, "upload_id")
     if id.is_empty() { fail Invalid { message: "missing cache upload id" } }

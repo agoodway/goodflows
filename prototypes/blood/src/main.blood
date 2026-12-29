@@ -258,11 +258,12 @@ priv fn run(args: Vec<str>, worker: str = "") -> u8 needs { PrivateProcess, std.
             let key = std.text.join(words, " ")
             let text = command_help(key)
             match key {
+                "sprite destroy" => text.push("\nDestroy requires confirmation. Use --yes to skip the prompt. All Sprite data is lost permanently.\nOwnership checks prevent accidental deletion but do not isolate hostile jobs.\n"),
                 "" => text.push("\nBlood also supports migrate, completions, timings, logs, history stats, history logs and run --dry-run.\n"),
                 "run" => text.push("      --dry-run  Show the job plan without executing it\n"),
                 "init" => text.push("\nBlood also supports init --interactive to preview the config before writing.\n"),
                 "history" => text.push("\nBlood also supports local history [WORKFLOW], history stats and history logs.\n"),
-                "reports upload" => text.push("  -c, --config <CONFIG>  Read reporting settings from this file\n"),
+                "reports upload" => text.push("  -c, --config <CONFIG>  Authorize a collected Sprite bundle or legacy Blood spool only\n"),
                 "migrate" => { text = "Usage: $migrate_usage\nCopy .goodflows.toml and its overrides to visible names without replacing files.\n" },
                 "completions" => { text = "Usage: $shell_usage\n" },
                 "timings" => { text = "Usage: goodflows timings REPORT.jsonl... [--json]\n" },
@@ -404,11 +405,14 @@ priv fn run(args: Vec<str>, worker: str = "") -> u8 needs { PrivateProcess, std.
         if action.is_empty() && arg == "logs" { query.action = "local_logs"; action = "read"; continue }
         if action == "read" {
             if !arg.starts_with("-") {
-                if !query.id.is_empty() || !log_id(arg) { return error(json, "usage", "expected a single lowercase run UUID", "")? }
+                if !query.id.is_empty() || !log_id(arg) { return error(json, "usage", "expected one lowercase canonical UUID", "")? }
                 query.id = arg.clone()
                 continue
             }
             let pair = std.text.splitn(arg, "=", 2)
+            if pair[0] == "--no-history" || pair[0] == "--history" || pair[0] == "--env" || pair[0] == "--jobs" {
+                return error(json, "usage", "${pair[0]} cannot be used with history commands", "")?
+            }
             let value = if pair.len() == 2 { pair[1].clone() } else {
                 if i == args.len() || args[i].starts_with("--") { return error(json, "usage", "missing filter value", "")? }
                 i += 1
@@ -607,6 +611,9 @@ priv fn run(args: Vec<str>, worker: str = "") -> u8 needs { PrivateProcess, std.
     for name in selection.cli { if name.trim().is_empty() { return error(json, "usage", "expected a job name", "")? } }
     // These subcommands share the run flags' names, but accept just one filter.
     if action == "read" && query.action == "list" {
+        for (flag, n) in [("--ticket", links.tickets.len()), ("--thread-url", links.threads.len())] {
+            if n > 1 || (n == 1 && query.filters.contains(flag)) { return error(json, "usage", "$flag cannot be used with history commands", "")? }
+        }
         try {
             for ticket in links.tickets { add_filter(mut query, "--ticket", ticket)? }
             for url in links.threads { add_filter(mut query, "--thread-url", url)? }
@@ -627,8 +634,16 @@ priv fn run(args: Vec<str>, worker: str = "") -> u8 needs { PrivateProcess, std.
     let control = action == "status" || action == "wait" || action == "cancel"
     if raw_config.is_some() && action != "config" { return error(json, "usage", "this command requires a UTF-8 config path", "")? }
     if detach && (raw_logs.is_some() || history.raw.is_some()) { return error(json, "usage", "--detach requires UTF-8 log and history paths", "")? }
-    if !planning && !selection.jobs.is_empty() { return error(json, "usage", "--jobs cannot be used with $action", "")? }
+    if !planning && !selection.jobs.is_empty() {
+        let target = if action == "read" { "history commands" } else if action == "reports" { "reports upload" } else { action.clone() }
+        return error(json, "usage", "--jobs cannot be used with $target", "")?
+    }
     if action == "reports" {
+        let parent = std.path.parent(std.path.normalize(retry)) ?? ""
+        let portable = !parent.ends_with("/results/reports") && !parent.ends_with("/blood-reports")
+        for (flag, present) in [("--config", portable && !config.is_empty()), ("--env", profile.is_some()), ("--parallelism", limit != 0), ("--fail-fast", fail_fast.is_some()), ("--log-dir", run_logs)] {
+            if present { return error(json, "usage", "$flag cannot be used with reports upload", "")? }
+        }
         for (flag, present) in [("--history", history.enabled == .Some(true)), ("--no-history", history.enabled == .Some(false)), ("--history-dir", !history.dir.is_empty()), ("--history-runs", history.runs != 0), ("--history-bytes", history.bytes != 0), ("--log-runs", logs.keep != 0)] {
             if present { return error(json, "usage", "$flag cannot be used with reports upload", "")? }
         }
@@ -717,6 +732,7 @@ priv fn run(args: Vec<str>, worker: str = "") -> u8 needs { PrivateProcess, std.
     if action == "change" || action == "features" || action == "policy" {
         if cr_args.is_empty() { return error(json, "usage", usage, "")? }
         if (action == "change" && (cr_args[0] == "verified" || cr_args.contains("--local"))) || (action == "features" && cr_args[0] == "validate") {
+            if action == "change" && !config.is_empty() { return error(json, "usage", "--config cannot be used with change commands", "")? }
             let (text, code) = try {
                 if action == "change" { change_local(cr_args, json)? }
                 else { feature_command(reporting(toml.Value.Table([]), ".", true)?, cr_args, json)? }
@@ -740,7 +756,19 @@ priv fn run(args: Vec<str>, worker: str = "") -> u8 needs { PrivateProcess, std.
     }
     let management = SpriteCommand {}
     if action == "sprite" {
-        management = try { sprite_parse(cr_args)? } catch { Invalid { message, .. } => return error(json, "usage", message, "")? }
+        management = try { sprite_parse(cr_args)? } catch { Invalid { code, message, .. } => return error(json, code, message, "")? }
+    }
+    if action == "reports" {
+        let path = std.path.normalize(std.path.join(std.sys.cwd()?, retry))
+        let parent = std.path.parent(path) ?? ""
+        let bundle = parent.ends_with("/results/reports")
+        let checkout = !config.is_empty() || std.sys.Fs.exists("goodflows.toml")? || std.sys.Fs.exists(".goodflows.toml")?
+        if (!bundle || !checkout) && !parent.ends_with("/blood-reports") {
+            let remote = try { replay_settings(path)? } catch {
+                Invalid { message, .. } => return error(json, "upload_failed", message, "")?,
+            }
+            return retry_reports(remote, path, json, .None, budget ?? 30)?
+        }
     }
     let explicit: Option<str> = if config.is_empty() { .None } else { .Some(config.clone()) }
     if config.is_empty() {
@@ -751,6 +779,7 @@ priv fn run(args: Vec<str>, worker: str = "") -> u8 needs { PrivateProcess, std.
     if raw_config.is_none() && !std.sys.Fs.exists(config)? && (planning || explicit.is_none()) {
         let message = if explicit.is_some() { "cannot read $config" } else { "no config found (looked for goodflows.toml and .goodflows.toml)" }
         let hint = "create one with `goodflows init`, or pass --config PATH"
+        if action == "change" && cr_args[0] == "validate" { hint = "create one with `goodflows init`, or use --local for offline validation" }
         let bases: Vec<str> = [config.clone()]
         if explicit.is_none() { bases.push(".goodflows.toml") }
         for base in bases {
@@ -827,7 +856,9 @@ priv fn run(args: Vec<str>, worker: str = "") -> u8 needs { PrivateProcess, std.
                 _ => run_cr(remote, parse_cr(cr_args)?, json)?,
             }
         } catch {
-            Invalid { code, message, .. } => return error(json, code, message, "")?,
+            Invalid { code: "sigint", .. } => return 130,
+            Invalid { code: "sigterm", .. } => return 143,
+            Invalid { code, message, hint, .. } => return error(json, code, message, hint)?,
         }
         std.sys.Stdio.write_out("$text\n")?
         return code

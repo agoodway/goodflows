@@ -10,7 +10,7 @@ priv fn local_check(top: str, id: str, offline: bool, ready: bool, rerun: bool, 
     let dir = "$root/$id"
     if !cr_change_id(id) || id == "archive" || !cache_dir(dir, false)? { fail Invalid { message: "no such change directory" } }
     let archived = local_archived(root)?
-    if ready && offline && archived.contains(id) { fail Invalid { message: "$id is already archived" } }
+    if ready && offline && archived.contains(id) { fail board_error("$id is already archived as ${archive_existing(top, id)?}") }
     report.path = "change.md"
     let fields = front_fields(read_markdown("$dir/change.md")?)?
     let caps = local_caps(dir)?
@@ -200,14 +200,10 @@ priv fn local_land(top: str, id: str, destination: str, files: Map<str,str>, bef
 priv fn local_archive(top: str, id: str, json: bool) -> str needs { std.sys.Fs, std.sys.FsSys, std.sys.Process, std.sys.Clock, std.sys.Signals, std.sys.Random, std.os.Libc } fails { Invalid } {
     let locks = "$top/.goodflows/changes"
     let _ = cache_dir(locks, true)?
-    let busy = Invalid { message: "another goodflows command is running or lock unavailable" }
-    for path in ["$locks/.archive.lock", "$locks/$id.lock"] {
-        if cache_stat(path)? is .Some(info) && !(info.kind is .File) { fail busy }
-    }
-    let lock = (std.sys.Fs.try_lock_path("$locks/.archive.lock", .Exclusive) ?? fail busy) ?? fail busy
-    defer { lock.release() }
-    let sync = (std.sys.Fs.try_lock_path("$locks/$id.lock", .Exclusive) ?? fail busy) ?? fail busy
-    defer { sync.release() }
+    let sync = sync_lock(locks, id)?
+    defer sync_unlock(move sync, locks, id)
+    let lock = sync_lock(locks, ".archive")?
+    defer sync_unlock(move lock, locks, ".archive")
     let report = local_report { before: Map.new<str,str>() }
     let files = local_check(top, id, true, true, false, mut report)?
     let date = std.time.format_rfc3339(std.sys.Clock.wall())

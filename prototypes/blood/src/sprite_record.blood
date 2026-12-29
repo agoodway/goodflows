@@ -45,11 +45,15 @@ priv fn agent_lock(path: str, wait: bool = true) -> std.os.Fd needs { std.sys.Fs
 }
 
 priv fn agent_event(run: str, event: std.json.Value) needs { std.sys.Fs } fails { Invalid } {
+    agent_events(run, "${std.json.encode(event)}\n")?
+}
+
+priv fn agent_events(run: str, lines: str) needs { std.sys.Fs } fails { Invalid } {
     let bad = Invalid { message: "cannot persist Sprite event" }
     let fd = agent_lock("$run/events.jsonl")?
     defer std.sys.Fs.close_quiet(move fd)
     let end = (std.sys.Fs.stat_fd(fd) ?? fail bad).len
-    let _ = std.sys.Fs.write_at(fd, end, "${std.json.encode(event)}\n") ?? fail bad
+    let _ = std.sys.Fs.write_at(fd, end, lines) ?? fail bad
     std.sys.Fs.sync(fd, .Ordered) ?? fail bad
 }
 

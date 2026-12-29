@@ -460,11 +460,19 @@ priv fn history_calibration(report: std.json.Value, json: bool) -> str fails { I
 }
 
 priv fn history_view(action: str, body: std.json.Value, id: str, job: str, json: bool) -> str fails { Invalid } {
-    let data = body.get_view("data") ?? fail bad_history()
-    match action {
-        "list" | "stats" => stored_page(body, action == "stats", json)?,
-        "show" | "logs" => stored_run(data, id, action == "logs", job, json)?,
-        "calibration" => history_calibration(data, json)?,
-        _ => fail bad_history(),
+    try {
+        let data = body.get_view("data") ?? fail bad_history()
+        match action {
+            "list" | "stats" => stored_page(body, action == "stats", json)?,
+            "show" | "logs" => stored_run(data, id, action == "logs", job, json)?,
+            "calibration" => history_calibration(data, json)?,
+            _ => fail bad_history(),
+        }
+    } catch {
+        Invalid { .. } => fail Invalid { code: "runtime", message: match action {
+            "list" | "stats" => "history response is not a list of runs",
+            "show" | "logs" => "history response is not a stored run",
+            _ => "invalid history response from the server",
+        } },
     }
 }

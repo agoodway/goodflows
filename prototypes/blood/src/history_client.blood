@@ -3,7 +3,7 @@ namespace goodflows
 priv struct ReadQuery { action: str = "", id: str = "", filters: Map<str, str> }
 
 priv fn add_filter(mut q: ReadQuery, flag: str, input: str) fails { Invalid } {
-    if q.filters.contains(flag) { fail Invalid { message: "repeated $flag" } }
+    if q.filters.contains(flag) { fail Invalid { message: "$flag cannot be used multiple times" } }
     let bad = Invalid { message: "invalid value for $flag" }
     if input.trim().is_empty() { fail bad }
     let value = input.clone()
@@ -64,8 +64,17 @@ priv fn add_filter(mut q: ReadQuery, flag: str, input: str) fails { Invalid } {
 }
 
 priv fn history_get(remote: Reporting, query: ReadQuery, json: bool) -> str needs { std.sys.Clock, std.sys.Process, std.sys.Signals, std.os.Libc } fails { Invalid } {
+    if !remote.enabled {
+        fail Invalid { code: "runtime", message: "history commands require a top-level [reporting] block" }
+    }
     if query.action != "calibration" && remote.project.is_empty() && !remote.project_key.is_empty() {
         fail Invalid { code: "runtime", message: "history ${query.action} requires a project: set ${remote.project_key} (reporting project_env) or write [reporting] project = \"<slug>\"" }
+    }
+    if remote.origin.trim().is_empty() || remote.token.trim().is_empty() {
+        fail Invalid { code: "runtime", message: "history commands require ${remote.url_key} and ${remote.token_key}" }
+    }
+    if publish_origin(remote.origin).is_empty() {
+        fail Invalid { code: "runtime", message: "${remote.url_key} must be an origin-only https URL (loopback HTTP is allowed)" }
     }
     let filters = query.filters
     if (try filters.get("--from")) is .Ok(start) && (try filters.get("--to")) is .Ok(end) {
@@ -81,7 +90,17 @@ priv fn history_get(remote: Reporting, query: ReadQuery, json: bool) -> str need
         std.url.encode_form(mut path, value)
         separator = "&"
     }
-    let response = project_request(remote, path)?
+    let response = try { project_request(remote, path)? } catch {
+        Invalid { code, message, .. } => {
+            let detail = match message {
+                "project or resource not found (HTTP 404)" => "project not found (HTTP 404)",
+                "invalid JSON from reporting server" => "history response is not JSON",
+                "project request failed or exceeded 16 MiB; check server state before retrying a write" => "history request failed or response exceeds 16 MiB",
+                _ => message.clone(),
+            }
+            fail Invalid { code, message: detail }
+        }
+    }
     history_view(query.action, response.body, query.id, filters.get("--job") ?? "", json)?
 }
 
@@ -125,8 +144,13 @@ priv fn project_request(remote: Reporting, path: str, method: str = "GET", paylo
     if interrupted { fail Invalid { code: "runtime", message: "request interrupted" } }
     let .Ok(reply) = move result else { fail failed }
     if reply.status == "204" && method == "DELETE" { return ProjectResponse { status: "204", body: .Null } }
-    if (events && reply.status == "410") || (reply.status == "422" && path.ends_with("/git-facts")) || (inspect && (reply.status == "404" || reply.status == "409" || reply.status == "422" || reply.status == "503")) {
+    let cr_error = (path.starts_with("change-requests") || path.starts_with("merge-leases/")) && (reply.status == "401" || reply.status == "413")
+    if (events && reply.status == "410") || (reply.status == "422" && path.ends_with("/git-facts")) || (inspect && (cr_error || reply.status == "404" || reply.status == "409" || reply.status == "422" || reply.status == "503")) {
         let body = std.json.decode_value_bytes(reply.body.view_of(), 128) ?? .Null
+        if inspect {
+            let quoted = std.json.encode(remote.token)
+            if std.json.encode(body).contains(quoted[1..quoted.len()-1]) { body = .Null }
+        }
         return ProjectResponse { status: reply.status.clone(), body, retry_after: reply.retry_after }
     }
     let pending = method == "POST" && path.starts_with("changes/") && path.ends_with("/versions") && reply.status == "202"

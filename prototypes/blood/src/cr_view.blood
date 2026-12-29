@@ -94,7 +94,8 @@ priv fn cr_record(row: std.json.Value, number: u64, detail: bool) -> str fails {
     let n = cr_match_number(row, "number", number)?
     let out = "#$n ${cr_text(row, "state", true)?}  ${cr_text(row, "source_branch", true)?} -> ${cr_text(row, "target_branch", true)?}  ${cr_text(row, "title", true)?}"
     if detail {
-        out.push(cr_details(row, ["head", "change_id", "parent", "dependencies", "url", "merge"])?)
+        if !field(row, "url").is_empty() { out.push("\n  ${cr_text(row, "url")?}") }
+        out.push(cr_details(row, ["head", "change_id", "parent", "dependencies", "merge"])?)
         let verdict = row.get("verdict") ?? .Null
         if !verdict.is_null() { out.push("\n${cr_verdict(verdict)?}") }
         let history = row.get("history") ?? .Null
@@ -120,7 +121,7 @@ priv fn cr_answer(row: std.json.Value, item: str) -> str fails { Invalid } {
 priv fn cr_task(row: std.json.Value, number: u64, item: str) -> str fails { Invalid } {
     cr_object(row)?
     let id = cr_match_id(row, "id", item)?
-    let n = cr_match_number(row, "number", number)?
+    let n = if !item.is_empty() && row.get_view("number").is_none() { number } else { cr_match_number(row, "number", number)? }
     let out = "- [${cr_text(row, "state", true)?}] $id (change request #$n)"
     out.push(cr_details(row, ["kind", "item_id", "answer", "note", "head"])?)
     out
@@ -128,16 +129,19 @@ priv fn cr_task(row: std.json.Value, number: u64, item: str) -> str fails { Inva
 
 priv fn cr_packet(row: std.json.Value, number: u64) -> str fails { Invalid } {
     cr_object(row)?
-    let n = cr_match_number(row, "number", number)?
+    let n = if row.get_view("number").is_none() { number } else { cr_match_number(row, "number", number)? }
     let out = "Review: change request #$n\nVerdict: ${cr_text(row, "verdict", true)?} at head ${cr_text(row, "head")?}"
     out.push(cr_details(row, ["base", "policy_version", "passed"])?)
     for key in ["blocked", "pending"] {
+        if row.get_view(key).is_none() { continue }
         let reasons = cr_array(row, key)?
         if reasons.len() > 0 { out.push("\n$key (no answer clears these):${cr_reasons(reasons)?}") }
     }
     let items = cr_array(row, "items")?
     out.push("\nReview items: ${items.len()}")
     let ids = Vec.new<str>()
+    let untouched = 0u64
+    let skipped = 0u64
     for i in 0..items.len() {
         let entry = cr_object(items.at(i) ?? .Null)?
         let id = cr_match_id(entry, "id", "")?
@@ -160,6 +164,9 @@ priv fn cr_packet(row: std.json.Value, number: u64) -> str fails { Invalid } {
         let answer = entry.get("answer") ?? .Null
         if !answer.is_null() { out.push("\n  ${cr_answer(answer, (entry.get("id") ?? .Null).as_str() ?? "")?}") }
         let earlier = entry.get("earlier_answer") ?? .Null
+        if (earlier.get("reapplicable") ?? .Null).as_bool() ?? false {
+            if reapply_skip(earlier).is_empty() { untouched += 1 } else { skipped += 1 }
+        }
         if !earlier.is_null() { out.push(cr_details(entry, ["earlier_answer"])?) }
         let answers = cr_array(entry, "answers")?
         let choices = Vec.new<str>()
@@ -170,6 +177,11 @@ priv fn cr_packet(row: std.json.Value, number: u64) -> str fails { Invalid } {
         }
         out.push("\n  answers: ${std.text.join(choices, "; ")}")
     }
+    if untouched > 0 {
+        let count = if untouched == 1 { "1 item is" } else { "$untouched items are" }
+        out.push("\n$count untouched since their earlier answer (same paths, same content): `goodflows cr reapply -n $n --untouched --head ${cr_text(row, "head")?}`")
+    }
+    if skipped > 0 { out.push("\n$skipped more items have earlier answers to review individually.") }
     out
 }
 
@@ -196,7 +208,7 @@ priv fn cr_sets(sets: std.json.Value, source: str) -> std.json.Value fails { Inv
                 if !flag.is_null() && flag.as_bool().is_none() { fail cr_bad() }
             }
             if !current.is_null() && version == cr_count(current, "version")? {
-                if (row.get("digest") ?? .Null) != (current.get("digest") ?? .Null) { fail cr_bad() }
+                if current.get_view("digest").is_some() && (row.get("digest") ?? .Null) != (current.get("digest") ?? .Null) { fail cr_bad() }
                 found = true
             }
             if (row.get("accepted") ?? .Null).as_bool() ?? false {
@@ -234,7 +246,7 @@ priv fn cr_view(action: str, number: u64, item: str, body: std.json.Value, json:
             out = cr_record(data, number, true)?
             event.push("type", .Str("change_request"))
             event.push("action", .Str(action.clone()))
-            event.push("change_request", data)
+            event.push("change_request", if data.get_view("url").is_none() { cr_with(data, "url", .Null)? } else { data.clone() })
             if action == "claims" { out = "Reported Git facts and claims for #$number.\n$out" }
             if action == "open" {
                 let created = item == "created"
@@ -257,7 +269,7 @@ priv fn cr_view(action: str, number: u64, item: str, body: std.json.Value, json:
         "review" => {
             out = cr_packet(data, number)?
             event.push("type", .Str("review_packet"))
-            event.push("number", std.json.Value.from_u64(cr_count(data, "number")?))
+            event.push("number", std.json.Value.from_u64(number))
             event.push("packet", data)
         },
         "answer" => {
@@ -296,10 +308,12 @@ priv fn cr_view(action: str, number: u64, item: str, body: std.json.Value, json:
                 for i in 0..versions.len() {
                     let row = versions.at(i) ?? .Null
                     let version = cr_count(row, "version")?
-                    out.push("\n  v$version  ${cr_text(row, "digest", true)?}  ${cr_text(row, "inserted_at", true)?}")
-                    if version == cr_count(set.get("current") ?? .Null, "version")? { out.push("  current") }
-                    for flag in ["approved", "accepted"] { if (row.get(flag) ?? .Null).as_bool() ?? false { out.push("  $flag") } }
-                    if source == "diff" && version == cr_count(set, "baseline_version")? { out.push("  baseline") }
+                    out.push("\n  v$version  ${reapply_head(row.get("digest") ?? .Null)?}  ${cr_text(row, "inserted_at", true)?}")
+                    let tags = Vec.new<str>()
+                    if version == cr_count(set.get("current") ?? .Null, "version")? { tags.push("current") }
+                    for flag in ["approved", "accepted"] { if (row.get(flag) ?? .Null).as_bool() ?? false { tags.push(flag.clone()) } }
+                    if source == "diff" && version == cr_count(set, "baseline_version")? { tags.push("baseline") }
+                    if !tags.is_empty() { out.push("  ${std.text.join(tags, ", ")}") }
                 }
             }
             event.push("type", .Str("scenario_sets"))
@@ -310,7 +324,7 @@ priv fn cr_view(action: str, number: u64, item: str, body: std.json.Value, json:
         "approve" | "reject" => {
             if number == 0 { fail cr_bad() }
             cr_object(data)?
-            let digest = cr_match_id(data, "digest", item)?
+            let digest = if data.get_view("digest").is_none() { item.clone() } else { cr_match_id(data, "digest", item)? }
             if cr_text(data, "decision", true)? != action { fail cr_bad() }
             let repeated = (body.get("repeated") ?? .Bool(false)).as_bool() ?? fail cr_bad()
             out = "${if action == "approve" { "Approved" } else { "Rejected" }} intent set digest $digest of change request #$number"
@@ -318,7 +332,7 @@ priv fn cr_view(action: str, number: u64, item: str, body: std.json.Value, json:
             out.push(cr_details(data, ["note"])?)
             event.push("type", .Str("scenario_decision"))
             event.push("number", std.json.Value.from_u64(number))
-            event.push("digest", data.get("digest") ?? .Null)
+            event.push("digest", .Str(digest))
             event.push("decision", data)
             event.push("repeated", .Bool(repeated))
         },

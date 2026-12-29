@@ -239,7 +239,8 @@ decisions: []
             exchange('POST', f'{cr_path}/git-facts', dict(data=cr), body=facts, status=201),
             exchange('POST', f'{cr_path}/claims', dict(data=cr), body=claims, status=201)])['action'] == 'claims'
         file.write_text(claims.replace(head, base_sha))
-        cli('claims', 'cr.md', '-n', '7', plan=[info], ok=False)
+        stale = cli('claims', 'cr.md', '-n', '7', ok=False)
+        assert f'head is {base_sha} but HEAD is {head}' in stale['message']
 
         assert cli('status', '-n', '7', plan=[exchange('GET', cr_path, dict(data=cr))]) == event(
             'change_request', action='status', change_request=cr)
@@ -349,7 +350,10 @@ decisions: []
 
         for status in (302, 401, 403, 404, 422, 500):
             cli('status', '-n', '7', ok=False, plan=[exchange(
-                'GET', cr_path, dict(errors=dict(detail='private-body')), status=status)])
+                'GET', cr_path, dict(errors=dict(detail=f'private-body: Bearer {token}')), status=status)])
+        denied = cli('status', '-n', '7', ok=False, plan=[exchange(
+            'GET', cr_path, dict(errors=dict(detail='Unauthorized')), status=401)])
+        assert 'Unauthorized' in denied['message']
         cli('status', '-n', '7', ok=False, plan=[exchange(
             'GET', cr_path, dict(data='private-body'))])
         assert git('rev-parse', 'HEAD') == head

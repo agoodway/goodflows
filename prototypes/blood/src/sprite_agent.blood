@@ -37,7 +37,7 @@ priv fn agent_active(caller: str) -> std.json.Value needs { std.sys.Fs } fails {
 
 // Only the admission lock holder may repair a stale pointer. Inspect orphan
 // records too: the submitter can die between the two atomic writes.
-priv fn agent_reconcile(root: str, digest: str) -> std.json.Value needs { std.sys.Fs, std.sys.Clock } fails { Invalid, std.sys.IoError } {
+priv fn agent_reconcile(root: str, digest: str, starting: bool) -> std.json.Value needs { std.sys.Fs, std.sys.Clock } fails { Invalid, std.sys.IoError } {
     let caller = "$root/callers/$digest"
     let active = agent_active(caller)?
     let found = active.is_null()
@@ -50,7 +50,8 @@ priv fn agent_reconcile(root: str, digest: str) -> std.json.Value needs { std.sy
         if (active.as_str() ?? "") == item.name { found = true }
         if !export_terminal(record)? {
             if export_live(record) { return .Str(item.name.clone()) }
-            agent_finish(run, "interrupted", 1, "worker is no longer alive")?
+            let reason = if active.is_null() { "submission abandoned without an active pointer" } else if starting { "worker loss confirmed by supervisor startup reconciliation" } else { "worker is no longer alive" }
+            agent_finish(run, "interrupted", 1, reason)?
         }
     }
     if !found { return active }
@@ -82,7 +83,10 @@ priv fn agent_status(root: str, owner: std.json.Value, active: std.json.Value, b
     reply.push("owner", scope.finish())
     reply.push("status", .Str("ok"))
     reply.push("runs", .List(runs))
-    reply.push("prepared", agent_read("$root/prepared.json") ?? .Null)
+    let prepared = agent_read("$root/prepared.json") ?? .Null
+    let preparation = std.json.object()
+    for key in ["run_id", "setup_digest", "prepared_at_ms"] { preparation.push(key, prepared.get(key) ?? .Null) }
+    reply.push("prepared", if prepared.is_null() { .Null } else { preparation.finish() })
     reply.push("active_run_id", active)
     reply.push("busy", .Bool(busy || !active.is_null()))
     reply.push("reconciled", .Bool(reconciled))
@@ -92,7 +96,9 @@ priv fn agent_status(root: str, owner: std.json.Value, active: std.json.Value, b
     let pid = (service.get("pid") ?? .Null).as_u64() ?? 0
     let stat = agent_stat("$pid")
     let live = stat.len() >= 20 && stat[0] != "Z" && (service.get("start_ticks") ?? .Null).as_u64() == .Some(std.num.parse_u64(stat[19]) ?? 0)
-    reply.push("supervisor", if live { service } else { .Null })
+    let supervisor = std.json.object()
+    for key in ["protocol", "generation", "runner", "version"] { supervisor.push(key, service.get(key) ?? .Null) }
+    reply.push("supervisor", if live { supervisor.finish() } else { .Null })
     std.sys.Stdio.write_out("${std.json.encode(reply.finish())}\n")?
     0
 }
@@ -133,7 +139,7 @@ priv fn agent_submit(root: str, header: std.json.Value, private: str, lock: std.
     let caller = "$root/callers/$digest"
     let generation = agent_uuid()?
     try {
-        if cache_stat("$root/control/destroying")?.is_some() { return agent_reply("refused", "reason", .Str("destruction in progress"))? }
+        if cache_stat("$root/control/destroying")?.is_some() { return agent_reply("refused", "reason", .Str("destruction of this Sprite is in progress"))? }
         std.sys.Fs.create_dir_mode(run, 448)?
         let now = agent_now()
         let request = header.get("request") ?? .Null
@@ -149,6 +155,7 @@ priv fn agent_submit(root: str, header: std.json.Value, private: str, lock: std.
         agent_phase(run, "accepted")?
         agent_phase(run, "uploading")?
         agent_receive(run, header)?
+        freeze("$run/invocation.toml", field(header, "config_text"))?
     } catch {
         Invalid { message, .. } => {
             agent_finish(run, "transfer_failed", 1, message)?
@@ -206,7 +213,13 @@ priv fn sprite_dispatch(args: Vec<str>) -> u8 needs { std.tasks.Tasks, std.sys.S
             freeze("$run/cancel", "${agent_now()}")?
             return agent_reply("requested", "run_id", .Str(id))?
         }
-        if op == "export" { agent_export(run)?; return 0 }
+        if op == "export" {
+            try { agent_export(run)? } catch {
+                Invalid { code: "collection_limit", .. } => return 98,
+                _ => ?
+            }
+            return 0
+        }
         let skip = if args.len() == 4 { 0u64 } else if args.len() == 6 && args[4] == "--skip" { std.num.parse_u64(args[5]) ?? fail bad } else { fail bad }
         agent_logs(run, op == "follow", skip)?
         return 0
@@ -217,8 +230,9 @@ priv fn sprite_dispatch(args: Vec<str>) -> u8 needs { std.tasks.Tasks, std.sys.S
     let private = if op == "submit" { agent_private(header)? } else { "" }
     // Hold the gate through the Unix socket registration handshake. During
     // the caller-lock handoff no other native admission can reconcile the run.
-    let gate = agent_lock("$root/control/ensure.lock", op != "status") ?? {
+    let gate = agent_lock("$root/control/ensure.lock", op != "status" && op != "submit" && op != "ensure-supervisor") ?? {
         if op == "status" { return agent_status(root, owner, agent_active(caller)?, true, false)? }
+        if op == "ensure-supervisor" || op == "submit" { return agent_reply("caller_busy", "active_run_id", agent_active(caller)?)? }
         fail Invalid { message: "cannot serialize Sprite admission" }
     }
     defer std.sys.Fs.close_quiet(move gate)
@@ -228,12 +242,20 @@ priv fn sprite_dispatch(args: Vec<str>) -> u8 needs { std.tasks.Tasks, std.sys.S
     let lock = agent_lock("$caller/lock", false) ?? {
         let active = agent_active(caller)?
         if op == "status" { return agent_status(root, owner, active, true, false)? }
+        if op == "ensure-supervisor" && field(agent_read("$root/control/supervisor.json") ?? .Null, "runner") != std.sys.Process.self_path()? {
+            return agent_reply("runner_busy", "active_run_id", active)?
+        }
         return agent_reply("caller_busy", "active_run_id", active)?
     }
     defer std.sys.Fs.close_quiet(move lock)
     let reconcile = op != "status" || id == "reconcile"
-    let active = if reconcile { agent_reconcile(root, digest)? } else { agent_active(caller)? }
-    if op == "status" { return agent_status(root, owner, active, false, reconcile)? }
+    let starting = op == "ensure-supervisor" && !agent_active(caller)?.is_null() && supervisor_ready(root, std.sys.Process.self_path()?).is_null()
+    let active = if reconcile { agent_reconcile(root, digest, starting)? } else { agent_active(caller)? }
+    if op == "status" {
+        let destroying = "$root/control/destroying"
+        if reconcile && active.is_null() && cache_dir(destroying, false)? && std.sys.Fs.list(destroying)?.is_empty() { std.sys.Fs.remove_tree(destroying)? }
+        return agent_status(root, owner, active, false, reconcile)?
+    }
     if !active.is_null() { return agent_reply("caller_busy", "active_run_id", active)? }
     if op == "submit" { return agent_submit(root, header, private, lock)? }
     if op == "ensure-supervisor" {

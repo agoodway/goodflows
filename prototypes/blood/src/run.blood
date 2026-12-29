@@ -95,6 +95,30 @@ priv fn activate(mut scopes: Vec<Scope>, plan: Plan, workflow: str, caller: Opti
         states.push(Instance { result, hits: Map.new(), steps: Map.new(), needs_outputs: Map.new(), stdout: Channel { bytes: std.bytes.Bytes.new() }, stderr: Channel { bytes: std.bytes.Bytes.new() } })
     }
     let invocation: Option<Invocation> = if calls { .Some(Invocation { id: id.clone(), parent }) } else { .None }
+    if !live.spool.is_empty() {
+        let dir = "${live.spool}/$id"
+        let prepared = try {
+            let needed = live.spool_history
+            for job in plan.jobs {
+                if !job.reports { continue }
+                needed = true
+                for sub in ["reports", "pending", "acks"] {
+                    let _ = cache_dir("$dir/${spool_base(job.name, job.partition)}/$sub", true)?
+                }
+            }
+            if needed {
+                let _ = cache_dir(dir, true)?
+                if (try ignore_state(live.spool)).is_err() { std.sys.Stdio.eprintln("Warning: could not ignore report files") }
+                let header = std.json.object()
+                header.push("version", as_value(1u64))
+                header.push("state", .Str(if problem.is_empty() { "running" } else { "aborted" }))
+                header.push("workflow_run_id", .Str(id.clone()))
+                header.push("workflow", .Str(workflow.clone()))
+                freeze("$dir/manifest.json", std.json.encode(header.finish()))?
+            }
+        }
+        if prepared.is_err() { let _ = live.unavailable.insert(id.clone()) }
+    }
     scopes.push(Scope { workflow: workflow.clone(), id, invocation, caller, lineage, states, log_dir, remaining: plan.jobs.len(), start: std.sys.Clock.now(), started_at, limit: plan.limit, fail_fast: plan.fail_fast })
     select_scope(mut live, scopes, s)
     if live.json {
@@ -168,11 +192,10 @@ priv fn summarize(scope: Scope, project: Project, root_id: str, dropped: bool) -
 
 priv fn execute(mut project: Project, workflow: str, path: str, json: bool, summary_only: bool, stream: bool, logs: LogOptions, worker: str, config: Option<str> = .None) -> u8 needs { std.tasks.Tasks, std.sys.Stdio, std.sys.Process, std.sys.Clock, std.sys.Signals, std.sys.Env, std.sys.Fs, std.sys.Random, std.os.Libc } fails { std.sys.IoError } {
     let masks = Vec.new<str>()
-    let public_ci = Vec.new<str>()
     let forwarded: Option<RemoteCache> = .None
     let watcher = std.sys.Signals.open([.Int, .Term])?
     let values = try {
-        if project.sprite_id.is_empty() { read_secrets(project.refs, watcher)? } else { agent_secrets(project, mut masks, mut public_ci, mut forwarded)? }
+        if project.sprite_id.is_empty() { read_secrets(project.refs, watcher)? } else { agent_secrets(project, mut masks, mut forwarded)? }
     } catch {
         SecretInterrupted { number } => {
             watcher.close()?
@@ -196,16 +219,13 @@ priv fn execute(mut project: Project, workflow: str, path: str, json: bool, summ
     }
     project.remote.host = run_host()
     if project.remote.history { project.remote.ci = github_ci(masks) }
-    for value in public_ci { masks.push(value.clone()) }
     if !project.remote.links.is_null() && (try check_link_secrets(project.remote.links, masks)).is_err() {
         project.remote.links = .Null
         std.sys.Stdio.eprintln("Warning: omitted sensitive history links")
     }
     let cache = RemoteCache { origin: project.remote.origin.clone(), project: project.remote.project.clone(), token: "", scope: "", disabled: true }
     let live = Live { workflow: workflow.clone(), json, summary_only, stream, queue: std.bytes.Bytes.new(), values, masks, profile: project.profile.clone(), spool: project.remote.spool.clone(), cache, logs: logs.clone() }
-    if !live.spool.is_empty() && (cache_dir(live.spool, true) ?? false) {
-        if (try ignore_state(live.spool)).is_err() { std.sys.Stdio.eprintln("Warning: could not ignore report files") }
-    }
+    live.spool_history = project.remote.history && (!project.sprite_id.is_empty() || (!project.remote.token.is_empty() && !publish_origin(project.remote.origin).is_empty()))
     live.worker = worker.clone()
     live.run_id = if worker.is_empty() { project.sprite_id.clone() } else { std.path.file_name(worker) ?? "" }
     if project.remote.shared && (project.sprite_id.is_empty() || forwarded.is_some()) { configure_target(project.remote, mut live, forwarded) }
@@ -215,6 +235,10 @@ priv fn execute(mut project: Project, workflow: str, path: str, json: bool, summ
     watcher.close()?
     let flushed = try std.sys.Stdio.write_out_no_sigpipe(live.queue)
     if !live.setup_error.is_empty() { return error(json, "runtime", live.setup_error, "")? }
+    let root = record.summaries.len() - 1
+    let before = std.sys.Clock.now()
+    let delivery = if project.remote.enabled { report_runs(project, mut record, live) } else { "disabled" }
+    let elapsed = (std.sys.Clock.now() - before) / 1000000
     let keep_history = for summary in record.summaries {
         if project.plans.get_view(summary.workflow) is .Some(plan) && plan.history.enabled == .Some(true) { break true }
     } else { false }
@@ -227,11 +251,7 @@ priv fn execute(mut project: Project, workflow: str, path: str, json: bool, summ
             }
         }
     }
-    let root = record.summaries.len() - 1
-    let before = std.sys.Clock.now()
-    let delivery = if project.remote.enabled { report_runs(project, record, live.masks, json, worker) } else { "disabled" }
     if project.remote.enabled {
-        let elapsed = (std.sys.Clock.now() - before) / 1000000
         let jobs = (record.summaries[root].event.get("execute_ms") ?? .Null).as_u64() ?? 0
         record.summaries[root].event.insert("duration_ms", as_value(jobs + elapsed))
     }
@@ -247,7 +267,7 @@ priv fn execute(mut project: Project, workflow: str, path: str, json: bool, summ
     }
     if flushed is .Err(err) { fail err }
     if live.dropped { std.sys.Stdio.eprintln("Warning: slow reader, some live output was dropped") }
-    try { replay(move record, json, false, project.sprite_id.is_empty())? } catch {
+    try { replay(move record, json, false)? } catch {
         std.Malformed { .. } => error(json, "internal", "could not render run", "")?,
         _ => ?
     }

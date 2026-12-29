@@ -223,7 +223,7 @@ priv fn run_results(folder: str, fields: std.json.Value, ids: Vec<str>, mut file
 priv fn verify_document(folder: str) -> std.json.Value needs { std.sys.Fs } fails { Invalid } {
     let errors = Vec.new<str>()
     let doc = check_run_notes(folder, mut errors)?
-    if !errors.is_empty() { fail Invalid { message: errors[0].clone() } }
+    if !errors.is_empty() { fail Invalid { code: "runtime", message: errors[0].clone() } }
     doc
 }
 

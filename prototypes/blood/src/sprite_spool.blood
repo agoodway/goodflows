@@ -30,7 +30,7 @@ priv fn sprite_rust_manifest(doc: std.json.Value, project: Project, event: std.j
     manifest
 }
 
-priv fn spool_manifest(doc: std.json.Value, remote: Reporting, mut inputs: Vec<SpriteInput>) -> Manifest fails { Invalid } {
+priv fn spool_manifest(doc: std.json.Value, remote: Reporting, mut inputs: Vec<SpriteInput>, replay: bool = false) -> Manifest fails { Invalid } {
     let bad = Invalid { message: "invalid report manifest" }
     submission_fields(doc, ["version", "state", "workflow_run_id", "project", "workflow", "environment", "url_env", "token_env", "source", "jobs", "run_record"])?
     let id = field(doc, "workflow_run_id")
@@ -44,13 +44,15 @@ priv fn spool_manifest(doc: std.json.Value, remote: Reporting, mut inputs: Vec<S
     let version = 1u64
     let slots = Set.new<str>()
     let counts = Map.new<str, u64>()
-    let ids = Set.new<str>()
+    let ids = Map.new<str, u64>()
+    let rejected = 0u64
     for j in 0..jobs.len() {
         let job = jobs[j]
         submission_fields(job, ["name", "dir", "partition", "status", "executed", "collection"])?
         let name = field(job, "name")
         let executed = (job.get("executed") ?? fail bad).as_bool() ?? fail bad
-        if !valid_name(name) || field(job, "dir") != path_component(name) { fail bad }
+        let matches = field(job, "dir") == path_component(name)
+        if !valid_name(name) || (!matches && !replay) { fail bad }
         let partition = std.json.decode<Option<Partition>>(std.json.encode(job.get("partition") ?? .Null)) ?? fail bad
         let count = 0u64
         if partition is .Some(p) {
@@ -65,8 +67,15 @@ priv fn spool_manifest(doc: std.json.Value, remote: Reporting, mut inputs: Vec<S
         if collection.is_null() { continue }
         submission_fields(collection, ["outcome", "rejected", "reports"])?
         if field(collection, "outcome").is_empty() { fail bad }
-        let .Object { values, .. } = collection.get_view("rejected") ?? fail bad else { fail bad }
-        for k in 0..values.len() { if values[k].as_u64().is_none() { fail bad } }
+        let .Object { keys, values } = collection.get_view("rejected") ?? fail bad else { fail bad }
+        for k in 0..values.len() {
+            let files = values[k].as_u64() ?? fail bad
+            // A discard failure annotates a file counted under duplicate_report_id.
+            if replay && keys[k] != "snapshot_discard_failed" {
+                if files > 65536 - rejected { fail bad }
+                rejected += files
+            }
+        }
         let .List(reports) = collection.get_view("reports") ?? fail bad else { fail bad }
         if !executed && reports.len() != 0 { fail bad }
         let indexes = Set.new<u64>()
@@ -75,10 +84,25 @@ priv fn spool_manifest(doc: std.json.Value, remote: Reporting, mut inputs: Vec<S
             submission_fields(report, ["report_id", "index"])?
             let key = field(report, "report_id")
             let n = (report.get("index") ?? fail bad).as_u64() ?? fail bad
-            if n > 4294967295 || !indexes.insert(n) || !timing_id(key) || !ids.insert("$name/$key") || inputs.len() >= 1024 { fail bad }
+            if n > 4294967295 || inputs.len() >= 1024 { fail bad }
+            let valid_id = timing_id(key)
+            let invalid = !matches || !valid_id || !indexes.insert(n)
+            if valid_id {
+                let first = ids.get("$name/$key") ?? manifest.items.len()
+                if first < manifest.items.len() {
+                    manifest.items[first].status = "invalid"
+                    invalid = true
+                } else { ids.insert("$name/$key", manifest.items.len()) }
+            }
+            if invalid && !replay { fail bad }
             inputs.push(spool_input(name, partition, field(job, "status"), n))
-            manifest.items.push(Snapshot { history: false, id: key.clone(), digest: "" })
+            manifest.items.push(Snapshot { history: false, id: key.clone(), digest: "", status: if invalid { "invalid" } else { "pending" } })
         }
+    }
+    // Collection failures have no snapshot or job event to replay.
+    for i in 0..rejected {
+        inputs.push(SpriteInput { path: "", ack: "", rejected: "" })
+        manifest.items.push(Snapshot { history: false, id: "", digest: "", status: "invalid" })
     }
     if doc.get_view("run_record") is .Some(record) {
         submission_fields(record, ["schema_version"])?

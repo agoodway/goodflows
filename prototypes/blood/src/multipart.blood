@@ -44,6 +44,7 @@ priv fn transfer_parts(parts: Vec<CachePart>, fd: std.os.Fd, size: u64, budget: 
     let timeout = if single && budget.seconds == 600 { 600u64 } else { 30u64 }
     let buf = Vec.new<u8>()
     let pending = Vec.new<u64>()
+    let failure = "cache part transfer failed after three attempts"
     for i in 0..parts.len() { pending.push(i) }
     for attempt in 0..3u64 {
         for _ in 0..(attempt * 5) {
@@ -113,7 +114,13 @@ priv fn transfer_parts(parts: Vec<CachePart>, fd: std.os.Fd, size: u64, budget: 
                 if count != 0 { running.push(move task); continue }
                 let exit = task.child.close_exit() ?? std.sys.Exit.Unknown
                 release_part(part)
-                if !(exit is .Code(0)) || !accept_part(part, task.body, task.written, fd, size) { retry.push(task.index) }
+                if !(exit is .Code(0)) || !accept_part(part, task.body, task.written, fd, size) {
+                    if upload && exit is .Code(0) && task.body.len() >= 3 {
+                        let status = task.body.to_str_range(task.body.len()-3, task.body.len()) ?? ""
+                        failure = "cache part upload failed (HTTP $status)"
+                    }
+                    retry.push(task.index)
+                }
                 else if !upload && task.written+task.body.len() == size+4 { whole = true }
             }
             active = move running
@@ -123,7 +130,7 @@ priv fn transfer_parts(parts: Vec<CachePart>, fd: std.os.Fd, size: u64, budget: 
         if single { fail Invalid { message: "cache download failed" } }
         pending = move retry
     }
-    fail Invalid { message: "cache part transfer failed after three attempts" }
+    fail Invalid { message: failure }
 }
 
 priv fn download_parts(config: str, size: u64, part: u64, fd: std.os.Fd, budget: CacheBudget) needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.os.Libc } fails { Invalid } {
@@ -147,7 +154,7 @@ priv fn download_parts(config: str, size: u64, part: u64, fd: std.os.Fd, budget:
 }
 
 priv fn upload_parts(listed: std.json.Value, media: str, md5s: Vec<str>, size: u64, file: str, part: u64, budget: CacheBudget) needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.os.Libc } fails { Invalid } {
-    let bad = Invalid { message: "invalid multipart cache reservation" }
+    let bad = Invalid { message: "the cache server returned an invalid reservation for a multipart upload" }
     if !listed.is_array() || md5s.is_empty() || listed.len() != md5s.len() { fail bad }
     let stage = cache_stage(std.path.parent(file) ?? fail bad)?
     defer { let _ = try std.sys.Fs.remove_tree(stage) }

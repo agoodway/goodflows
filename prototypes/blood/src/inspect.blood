@@ -250,7 +250,9 @@ priv fn inspect_plan(project: Project, workflow: str, root: toml.Value, kind: st
         else { reporting.push("project_env", .Str(remote.project_key.clone())) }
         reporting.push("token_env", .Str(remote.token_key.clone()))
         reporting.push("url_env", .Str(remote.url_key.clone()))
-        reporting.push("history", .Bool(remote.history))
+        if remote.history { reporting.push("history", .Bool(true)) }
+        let selector = if remote.project_key.is_empty() { "project=${remote.project}" } else { "project_env=${remote.project_key}" }
+        text.push("\nReporting: $selector url_env=${remote.url_key} token_env=${remote.token_key}")
         reporting.push("spool_dir", .Str(remote.spool.clone()))
         event.insert("reporting", reporting.finish())
     }

@@ -1,7 +1,7 @@
 namespace goodflows
 
 priv fn archive_error(reason: str) -> Invalid {
-    Invalid { code: "runtime", message: "change archive failed: $reason" }
+    board_error(reason)
 }
 
 priv fn archive_latest(remote: Reporting, id: str) -> std.json.Value needs { std.sys.Clock, std.sys.Process, std.sys.Signals, std.os.Libc } fails { Invalid } {
@@ -30,7 +30,7 @@ priv fn archive_send(remote: Reporting, top: str, id: str, tree: ChangeTree) -> 
     let payload = std.json.encode(body.finish())
     let retries = 0u64
     loop {
-        let reply = project_request(remote, "changes/$id/versions", "POST", payload, true)?
+        let reply = board_request(remote, "changes/$id/versions", "POST", payload)?
         if reply.status == "503" && retries < 3 {
             retries += 1
             std.sys.Clock.sleep(std.time.millis(std.num.min(reply.retry_after, 10u64).to_i64()*1000))
@@ -43,7 +43,8 @@ priv fn archive_send(remote: Reporting, top: str, id: str, tree: ChangeTree) -> 
         if reply.status != "200" && reply.status != "201" {
             let errors = reply.body.get("errors") ?? .Null
             let reason = std.text.escape_term_hazards(field(errors, "error"))
-            fail archive_error("$id: $reason (HTTP ${reply.status}); checkout unchanged")
+            let details = if reply.status == "422" { board_refused(reply, listing) } else { errors.get("validation") ?? .Null }
+            fail archive_error("$id: $reason ${change_cell(errors, "state")} (HTTP ${reply.status}); checkout unchanged${board_problems(details, "")}")
         }
         let row = reply.body.get("data") ?? fail cr_bad()
         if (row.get("archived") ?? .Bool(true)) != .Bool(true) || (row.get_view("change_id").is_some() && field(row, "change_id") != id) { fail archive_error("server did not archive $id") }
@@ -67,7 +68,7 @@ priv fn archive_existing(top: str, id: str) -> str needs { std.sys.Fs } fails { 
         let name = item.name
         if name.len() < 12 || name.byte(10) != '-' { continue }
         if name[11..] != id && name[11..] != "$id.md" { continue }
-        if !found.is_empty() || !(item.kind is .File) || !name.ends_with(".md") { fail archive_error("$id is already archived") }
+        if !found.is_empty() || !(item.kind is .File) || !name.ends_with(".md") { fail archive_error("$id is already archived as $folder/$name") }
         found = "$folder/$name"
     }
     found
@@ -177,11 +178,8 @@ priv fn change_archive(remote: Reporting, top: str, id: str, no_fetch: bool, jso
     if !cr_change_id(id) || id == "archive" { fail archive_error("invalid change id") }
     let locks = "$top/.goodflows/changes"
     let _ = cache_dir(locks, true)?
-    let lock_path = "$locks/.archive.lock"
-    let busy = archive_error("another archive is running or the archive lock is unavailable")
-    if cache_stat(lock_path)? is .Some(info) && !(info.kind is .File) { fail busy }
-    let lock = (std.sys.Fs.try_lock_path(lock_path, .Exclusive) ?? fail busy) ?? fail busy
-    defer { lock.release() }
+    let lock = sync_lock(locks, ".archive")?
+    defer sync_unlock(move lock, locks, ".archive")
     let path = archive_existing(top, id)?
     let partial = !path.is_empty()
     if !cache_dir("$top/goodflows/changes/$id", false)? {
@@ -189,7 +187,7 @@ priv fn change_archive(remote: Reporting, top: str, id: str, no_fetch: bool, jso
         fail archive_error("goodflows/changes/$id does not exist")
     }
     let tree = tree_read(top, id)?
-    let record = change_record(top, id)?
+    let record = change_record(top, id) ?? .Null
     let report = local_report { before: Map.new<str,str>() }
     let files = Map.new<str,str>()
     let named = 0u64
@@ -204,7 +202,7 @@ priv fn change_archive(remote: Reporting, top: str, id: str, no_fetch: bool, jso
         for _ in std.text.chars(field(fields, "title")) { length += 1 }
         if field(fields, "format") != "goodflows-change-summary/1" || field(fields, "id") != id || field(fields, "project") != remote.project || length == 0 || length > 200 || text[start..].trim().is_empty() || !date.ends_with("Z") || (try std.time.parse_rfc3339(date)).is_err() || !path.ends_with("/${date[0..10]}-$id.md") { fail archive_error("invalid existing summary: $path") }
         for cap in local_strings(fields, "capabilities")? { local_cap(cap)? }
-        if (try fields.get("links")) is .Ok(links) { local_links(links)? }
+        local_links(fields)?
         named = cr_count(fields, "version")?
         // Recheck the marker after the network reads without rewriting it.
         report.before.insert(path.clone(), text.clone())
@@ -218,13 +216,16 @@ priv fn change_archive(remote: Reporting, top: str, id: str, no_fetch: bool, jso
         rerun = archive_matches(tree.hashes, wanted.hashes, partial)
     }
     if partial {
-        if !rerun || named != number { fail archive_error("$id already archived; local files or summary differ from the latest archived version") }
+        if !rerun || named != number { fail archive_error("$id already archived as $path; local files or summary differ from the latest archived version") }
         change = change_version(remote, id, 0)?
     }
     let state = field(change, "state")
     if state.is_empty() || state == "abandoned" { fail archive_error("cannot archive $id in state $state") }
     if !partial {
         if !rerun {
+            if state == "done" && number > 0 {
+                fail archive_error("$id is done and local change.md or related files differ; move goodflows/changes/$id/ out of the checkout and run goodflows change pull $id --version $number")
+            }
             if state != "in_progress" && state != "in_review" && !(state == "done" && number == 0) { fail archive_error("$id is $state; a new archive requires in_progress or in_review") }
             board_specs_first(remote, no_fetch)?
         }
@@ -243,7 +244,9 @@ priv fn change_archive(remote: Reporting, top: str, id: str, no_fetch: bool, jso
         files.insert(path.clone(), archive_summary(id, remote.project, change, number, stamp, caps, tree.texts.get("change.md") ?? fail cr_bad())?)
     }
     if archive_existing(top, id)? != (if partial { path.clone() } else { "" }) { fail archive_error("archive entry changed for $id") }
-    archive_land(top, id, files, report.before, tree.hashes, record)?
+    try { archive_land(top, id, files, report.before, tree.hashes, record)? } catch {
+        Invalid { message, .. } => fail archive_error("$message; the GoodFlows server holds archived version $number of $id; run goodflows change archive $id again to finish it"),
+    }
     if !json { return ("Archived change $id to $path${report.details}", 0) }
     let event = std.json.object()
     event.push("type", .Str("change_archive"))

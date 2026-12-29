@@ -21,6 +21,9 @@ priv fn sprite_parse(args: Vec<str>) -> SpriteCommand fails { Invalid } {
         if arg == "--" && cmd.identity.is_empty() && i+1 == args.len() { cmd.identity = args[i].clone(); break }
         if !arg.starts_with("-") && cmd.identity.is_empty() { cmd.identity = arg.clone(); continue }
         let parts = std.text.splitn(arg, "=", 2)
+        for flag in ["--env", "--parallelism", "-p", "--fail-fast", "--no-fail-fast", "--jobs", "--log-dir", "--log-runs", "--history", "--no-history", "--history-dir", "--history-runs", "--history-bytes"] {
+            if parts[0] == flag { fail Invalid { code: "runtime", message: "$flag cannot be used with sprite commands" } }
+        }
         let value = if parts.len() == 2 { parts[1].clone() } else {
             if i == args.len() || args[i].starts_with("-") { fail bad }
             i += 1
@@ -64,7 +67,10 @@ priv fn sprite_check_env(value: toml.Value, denied: Vec<str>) fails { Invalid } 
             if entry.key == "env" || entry.key == "secrets" {
                 if entry.value is .Table(vars) {
                     for item in vars {
-                        if denied.contains(item.key) { fail Invalid { message: "reserved Sprite environment name '${item.key}'" } }
+                        if denied.contains(item.key) {
+                            let context = if value.get_str("id") is .Some(id) { "step '${diagnostic_text(id)}'" } else { "Sprite" }
+                            fail Invalid { message: "$context ${entry.key} must not set ${item.key}" }
+                        }
                     }
                 }
             } else { sprite_check_env(entry.value, denied)? }
@@ -84,8 +90,9 @@ priv fn sprite_forward(root: toml.Value, plan: Project, names: Vec<str>, mut sen
     }
     let forwarded = Map.new<str, str>()
     for name in names {
-        if denied.contains(name) || name == plan.remote.project_key || !valid_env_key(name) { fail Invalid { message: "cannot forward '$name' to a Sprite" } }
-        let value = std.sys.Env.var(name) ?? fail Invalid { message: "sprite.pass_env variable '$name' is not set" }
+        if name == plan.remote.project_key { fail Invalid { code: "usage", message: "sprite.pass_env must not forward project_env variable $name" } }
+        if denied.contains(name) || !valid_env_key(name) { fail Invalid { message: "sprite.pass_env must not forward ${diagnostic_text(name)}" } }
+        let value = std.sys.Env.var(name) ?? fail Invalid { message: "sprite.pass_env variable $name is not set" }
         if value.len() >= 8 { sensitive.push(value.clone()) }
         forwarded.insert(name.clone(), move value)
     }
@@ -133,7 +140,8 @@ priv fn sprite_run(full: str, root: toml.Value, plan: Project, workflow: str, id
     std.sys.Fs.create_dir_mode(dir, 448)?
     defer { let _ = try std.sys.Fs.remove_tree(dir) }
     check_link_secrets(plan.remote.links, sensitive)?
-    let (snapshot, git_root) = sprite_snapshot(full, root, sensitive, dir, plan.mode == "base_only", plan.remote.links)?
+    let excluded = Vec.new<SpriteExclusion>()
+    let (snapshot, git_root) = sprite_snapshot(full, root, sensitive, dir, plan.mode == "base_only", plan.remote.links, mut excluded)?
     let config = root.clone()
     if !plan.remote.project_key.is_empty() && !plan.remote.project.is_empty() {
         let override = toml.parse("[reporting]\nproject = ${config_string(plan.remote.project)}") ?? fail Invalid { message: "invalid project" }
@@ -149,11 +157,12 @@ priv fn sprite_run(full: str, root: toml.Value, plan: Project, workflow: str, id
         info.push("type", .Str("sprite_snapshot"))
         let files = (snapshot.get("manifest") ?? .Null).len()
         info.push("files", as_value(files))
+        info.push("excluded", as_value(excluded))
         info.push("archive_bytes", snapshot.get("archive_bytes") ?? .Null)
         info.push("duration_ms", as_value((provision-started)/1000000))
         sprite_emit(json, info.finish(), "Snapshot: $files files")?
     }
-    let host = sprite_host(prefix, identity)?
+    let host = sprite_host(prefix, identity, true)?
     let base = sprite_base(host, id, "")?
     let receipt = Map.new<str, std.json.Value>()
     receipt.insert("schema", as_value(1u64))
@@ -225,13 +234,22 @@ priv fn sprite_run(full: str, root: toml.Value, plan: Project, workflow: str, id
         "accepted" | "existing" => {},
         "caller_busy" => fail Invalid { message: "Sprite is busy with run ${field(ack, "active_run_id")}" },
         "refused" => fail Invalid { message: "Sprite refused the run: ${field(ack, "reason")}" },
-        _ => fail sprite_transport_error("Sprite transfer failed: ${field(ack, "reason")}"),
+        _ => fail sprite_transport_error("Sprite source transfer failed: ${field(ack, "reason")}"),
     }
     let accepted = std.sys.Clock.now()
     let result = sprite_follow(host, id, watcher, json, brief, stream)?
     sprite_revoke(plan.remote, base, json)
     let collect = std.sys.Clock.now()
-    let path = sprite_download(host, id, "") ?? fail sprite_transport_error("required collection failed; retry with `goodflows sprite collect`")
+    let path = try { sprite_download(host, id, "")? } catch {
+        Invalid { message, .. } => {
+            let event = std.json.object()
+            event.push("type", .Str("sprite_collect_failed"))
+            event.push("run_id", .Str(id.clone()))
+            event.push("reason", .Str(message.clone()))
+            if !brief { sprite_emit(json, event.finish(), "Could not collect run $id: $message")? }
+            fail sprite_transport_error("required collection failed; retry with `goodflows sprite collect`")
+        },
+    }
     if path != "$base/result" { fail sprite_transport_error("required collection is incomplete") }
     if !brief {
         sprite_collect_event(path, id, false, json)?

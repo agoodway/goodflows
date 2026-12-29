@@ -53,7 +53,7 @@ priv fn cr_commit(dir: str, rev: str) -> str needs { std.sys.Process } fails { I
 priv fn cr_base(dir: str, target: str, skip: bool) -> str needs { std.sys.Process } fails { Invalid } {
     let _ = cr_git(dir, ["check-ref-format", "refs/heads/$target"])?
     if !skip {
-        let _ = cr_git(dir, ["fetch", "--no-tags", "--no-recurse-submodules", "origin", "refs/heads/$target:refs/remotes/origin/$target"]) ?? fail Invalid { code: "runtime", message: "cannot fetch target; fetch it manually and use --no-fetch" }
+        let _ = cr_git(dir, ["fetch", "--no-tags", "--no-recurse-submodules", "origin", "refs/heads/$target:refs/remotes/origin/$target"]) ?? fail Invalid { code: "runtime", message: "git fetch origin $target failed; fetch it manually and pass --no-fetch" }
     }
     cr_commit(dir, "refs/remotes/origin/$target") ?? cr_commit(dir, "refs/heads/$target")?
 }
@@ -75,7 +75,7 @@ priv fn branch_request(remote: Reporting, branch: str, closed: bool) -> std.json
             for i in 0..rows.len() {
                 let row = rows.at(i) ?? fail bad
                 if field(row, "source_branch") != branch || field(row, "state") != state || ((row.get("number") ?? .Null).as_u64() ?? 0) == 0 { fail bad }
-                if !found.is_null() { fail Invalid { code: "runtime", message: "multiple matching change requests; select one with -n" } }
+                if !found.is_null() { fail Invalid { code: "runtime", message: "multiple matching change requests (#${cr_count(found, "number")?}, #${cr_count(row, "number")?}); select one with -n" } }
                 found = move row
             }
             let cursor = page.get("next_cursor") ?? .Null
@@ -91,6 +91,43 @@ priv fn branch_request(remote: Reporting, branch: str, closed: bool) -> std.json
 }
 
 priv struct CrArgs { action: str, number: u64, words: Vec<str>, flags: Map<str, str> }
+
+priv fn cr_failure(action: str, reason: str) -> Invalid {
+    Invalid { code: "runtime", message: "cr $action failed: ${diagnostic_text(reason)}" }
+}
+
+priv fn cr_http_failure(action: str, reply: ProjectResponse, secret: str = "") -> Invalid {
+    let reason = match reply.status {
+        "401" => "unauthorized", "403" => "forbidden", "404" => "not found", "409" => "conflict", "422" => "request rejected", _ => "request failed",
+    }
+    let detail = std.json.encode(reply.body)
+    if !secret.is_empty() {
+        let quoted = std.json.encode(secret)
+        detail = detail.replace(quoted[1..quoted.len()-1], "<webhook URL>")
+    }
+    if detail.len() > 2048 {
+        let end = 2048u64
+        while !detail.is_char_boundary(end) { end -= 1 }
+        detail = "${detail[0..end]}…"
+    }
+    cr_failure(action, "$reason (HTTP ${reply.status}): $detail")
+}
+
+priv fn cr_change_failure(action: str, reply: ProjectResponse, id: str, number: u64) -> Invalid {
+    let errors = reply.body.get("errors") ?? .Null
+    let state = field(errors, "state")
+    let error = field(errors, "error")
+    if !id.is_empty() && reply.status == "409" && error == "change_not_approved" && !state.is_empty() {
+        let what = if action == "open" { "change $id is $state; no change request was opened" } else { "change request #$number links change $id, which is $state; it stays closed" }
+        let step = if state == "abandoned" { "goodflows change move $id backlog, then " } else { "" }
+        return cr_failure(action, "$what; approve the change first: ${step}goodflows change move $id ready_for_agent")
+    }
+    if action == "open" && !id.is_empty() {
+        if reply.status == "409" && error == "change_done" { return cr_failure(action, "change $id is done; no change request was opened; use a new id") }
+        if reply.status == "404" && error == "change_not_found" { return cr_failure(action, "the project has no stored change $id; no change request was opened; run goodflows change push $id") }
+    }
+    cr_http_failure(action, reply)
+}
 
 priv fn parse_cr(args: Vec<str>) -> CrArgs fails { Invalid } {
     let invalid = Invalid { code: "usage", message: cr_usage() }
@@ -201,24 +238,45 @@ priv fn parse_cr(args: Vec<str>) -> CrArgs fails { Invalid } {
     CrArgs { action, number, words, flags }
 }
 
+priv fn cr_key_hint(remote: Reporting) -> str needs { std.sys.Fs, std.sys.Env } {
+    let home = std.sys.Env.var("HOME") ?? return ""
+    if home.is_empty() { return "" }
+    let data = std.sys.Fs.read_regular_bounded_nofollow("$home/.env", 1048576) ?? return ""
+    let text = data.to_str() ?? return ""
+    for line in text.lines() {
+        let pair = std.text.split_once(line.trim(), "=") ?? continue
+        if pair.before != remote.token_key && pair.before != "export ${remote.token_key}" { continue }
+        let value = pair.after.trim().clone()
+        if value.len() >= 2 && ((value.starts_with("'") && value.ends_with("'")) || (value.starts_with("\"") && value.ends_with("\""))) {
+            value = value[1..value.len()-1].clone().replace("'\\''", "'")
+        }
+        if !value.is_empty() && value != remote.token { return "~/.env has a different ${remote.token_key}; run amp orb restart-processes or source ~/.env in your shell" }
+    }
+    ""
+}
+
 priv fn run_cr(remote: Reporting, req: CrArgs, json: bool) -> (str, u8) needs { std.sys.Fs, std.sys.FsSys, std.sys.Env, std.sys.Random, std.sys.Clock, std.sys.Process, std.sys.Signals, std.os.Libc } fails { Invalid } {
     let action = req.action
     let flags = req.flags
     let number = req.number
     let item = if req.words.is_empty() { "" } else { req.words[0].clone() }
     let dir = remote.dir
+    if remote.project.is_empty() && !remote.project_key.is_empty() {
+        fail Invalid { code: "runtime", message: "cr $action requires a project: set ${remote.project_key} (reporting project_env) or write [reporting] project = \"<slug>\"" }
+    }
+    if remote.origin.is_empty() || remote.token.is_empty() { fail cr_failure(action, "set ${remote.url_key} and ${remote.token_key}") }
     if action == "resolution" { return (cr_resolution(remote, item, flags.get("--commit") ?? fail cr_bad(), json)?, 0) }
     if action == "runs" { return (upload_run(remote, item, number, json)?, 0) }
     let payload = Map.new<str, str>()
+    let current = std.json.Value.Null
     if number == 0 && action != "list" && action != "heartbeat" && action != "release" {
         let branch = cr_git(dir, ["symbolic-ref", "--quiet", "--short", "HEAD"])?.trim().clone()
         let found = branch_request(remote, branch, action == "reopen")?
-        if !found.is_null() { number = cr_count(found, "number")? }
+        if !found.is_null() { number = cr_count(found, "number")?; current = move found }
         else { fail Invalid { code: "runtime", message: "no matching change request for $branch; specify -n NUMBER" } }
     }
     let path = "change-requests/$number"
     let method = "POST"
-    let current = std.json.Value.Null
     if (action == "answer" && !flags.contains("--head")) || (action == "merged" && !flags.contains("--target")) || (action == "acquire" && !flags.contains("--base")) {
         current = project_request(remote, path)?.body.get("data") ?? fail cr_bad()
         let _ = cr_match_number(current, "number", number)?
@@ -235,7 +293,7 @@ priv fn run_cr(remote: Reporting, req: CrArgs, json: bool) -> (str, u8) needs { 
                 separator = "&"
             }
         },
-        "upload" => return (upload_scenarios(remote, number, item, json)?, 0),
+        "upload" => return (upload_scenarios(remote, number, item, current, json)?, 0),
         "diff" => return (compare_scenarios(remote, number, flags, json)?, 0),
         "status" => method = "GET",
         "verdict" | "review" | "scenarios" => {
@@ -289,7 +347,8 @@ priv fn run_cr(remote: Reporting, req: CrArgs, json: bool) -> (str, u8) needs { 
             else {
                 let sets = project_request(remote, "change-requests/$number/scenario-sets")?.body.get("data") ?? fail cr_bad()
                 item = field((sets.get("intent") ?? .Null).get("current") ?? .Null, "digest")
-                if !remote_digest(item) { fail Invalid { message: "no current intent set to decide; review diff sets with cr review" } }
+                if item.is_empty() && !((sets.get("diff") ?? .Null).get("current") ?? .Null).is_null() { fail cr_failure("scenarios $action", "change request #$number has only a diff set; use goodflows cr review") }
+                if !remote_digest(item) { fail cr_failure("scenarios $action", "no current intent set to decide") }
             }
             payload.insert("digest", item.clone())
             if action == "reject" { payload.insert("note", flags.get("--note") ?? fail cr_bad()) }
@@ -314,7 +373,30 @@ priv fn run_cr(remote: Reporting, req: CrArgs, json: bool) -> (str, u8) needs { 
         },
         _ => fail cr_bad(),
     }
-    let response = project_request(remote, path, method, if payload.is_empty() { "" } else { std.json.encode(payload) })?
+    let response = project_request(remote, path, method, if payload.is_empty() { "" } else { std.json.encode(payload) }, true)?
+    if !response.status.starts_with("2") {
+        let errors = response.body.get("errors") ?? .Null
+        if response.status == "401" {
+            let denied = cr_http_failure(action, response)
+            denied.hint = cr_key_hint(remote)
+            fail denied
+        }
+        if action == "reopen" && field(errors, "error") == "change_not_approved" {
+            if current.is_null() {
+                current = project_request(remote, "change-requests/$number")?.body.get("data") ?? fail cr_bad()
+                cr_match_number(current, "number", number)?
+            }
+            fail cr_change_failure(action, response, field(current, "change_id"), number)
+        }
+        if action == "acquire" && field(errors, "error") == "slot_taken" {
+            let holder = errors.get("holder") ?? .Null
+            fail cr_failure("lease acquire", "another lease holds the merge slot; change request #${cr_value(holder.get("change_request") ?? .Null)} holds it until ${field(holder, "expires_at")}")
+        }
+        if action == "heartbeat" && field(errors, "error") == "needs_review" {
+            fail cr_failure("lease heartbeat", "the verdict of lease $item's change request needs review (needs_review), so the server released the lease; answer the review (goodflows cr review), then acquire again with goodflows cr lease acquire")
+        }
+        fail cr_http_failure(action, response)
+    }
     let body = response.body
     if action == "release" {
         if response.status != "204" { fail cr_bad() }
