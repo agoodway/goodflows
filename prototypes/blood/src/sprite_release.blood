@@ -1,0 +1,70 @@
+namespace goodflows
+
+priv struct SpriteRunner { path: str, digest: str, cached: bool = false }
+
+priv fn runner_file(path: str) -> SpriteRunner needs { std.sys.Fs } fails { Invalid } {
+    let bad = host_refused("expected a regular, nonempty Linux goodflows ${bundle_version()} runner")
+    let bytes = std.sys.Fs.read_regular_bounded_nofollow(path, 536870912) ?? fail bad
+    if bytes.len() == 0 { fail bad }
+    SpriteRunner { path: path.clone(), digest: std.enc.hex_32(std.crypto.sha256(bytes.view_of())) }
+}
+
+// The adjacent digest detects corruption, not a checkout supplying both files.
+priv fn runner_cache(root: str, relative: str) -> bool needs { std.sys.Fs, std.sys.Process, std.sys.Env } {
+    let dir = "$root/$relative"
+    if !(cache_dir(dir, true) ?? false) || !(snapshot_git(root, ["ls-files", "-z", "--", relative.clone()]) ?? return false).is_empty() { return false }
+    for path in [dir.clone(), "$dir/goodflows", "$dir/goodflows.sha256"] {
+        let info = (cache_stat(path) ?? return false) ?? continue
+        if path == dir {
+            if !(info.kind is .Dir) || info.mode % 64 != 0 { return false }
+        } else if !(info.kind is .File) || info.nlink != 1 || (info.mode.to_u32() & 18) != 0 { return false }
+        let cmd = std.sys.command("/usr/bin/test")
+        cmd.args = ["-O", path.clone()]
+        let result = std.sys.run_bytes(cmd, 1024) ?? return false
+        if !(result.status is .Code(0)) { return false }
+    }
+    true
+}
+
+priv fn runner_fetch(asset: str, limit: u64, budget: CacheBudget) -> std.bytes.Bytes needs { std.sys.Process, std.sys.Clock, std.os.Libc } fails { Invalid } {
+    let url = "https://github.com/agoodway/goodflows/releases/download/v${bundle_version()}/$asset"
+    let bad = host_refused("cannot download $asset from GitHub; set GOODFLOWS_SPRITE_RUNNER to a matching Linux executable")
+    // Only this credential-free request follows GitHub's release redirects.
+    let config = "url = \"$url\"\nlocation\nproto = \"=https\"\nproto-redir = \"=https\"\nmax-redirs = 5\nconnect-timeout = 30\n"
+    let reply = http_request(config, "", limit, budget, false, 300) ?? fail bad
+    if reply.status != "200" { fail bad }
+    reply.body
+}
+
+priv fn release_runner(root: str, arch: str, stage: str, signal_fd: i32) -> SpriteRunner needs { std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Clock, std.os.Libc } fails { Invalid } {
+    let name = "v${bundle_version()}-$arch"
+    let relative = ".goodflows/sprites/runners/$name"
+    let dir = "$root/$relative"
+    let trusted = runner_cache(root, relative)
+    if trusted && (try runner_file("$dir/goodflows")) is .Ok(runner) {
+        if (try std.sys.Fs.read_regular_bounded_nofollow("$dir/goodflows.sha256", 4096)) is .Ok(record) && (std.text.from_utf8_slice(record) ?? "").trim() == runner.digest {
+            return SpriteRunner { path: runner.path.clone(), digest: runner.digest.clone(), cached: true }
+        }
+    }
+    let asset = "goodflows-$name-unknown-linux-gnu.tar.gz"
+    let budget = CacheBudget { start: std.sys.Clock.now(), seconds: 300, signal_fd, worker: "" }
+    let gzip = runner_fetch(asset, 67108864, budget)?
+    let checksum = runner_fetch("$asset.sha256", 4096, budget)?.to_str() ?? ""
+    if checksum.trim() != "${std.enc.hex_32(std.crypto.sha256(gzip.view_of()))}  $asset" { fail host_refused("$asset does not match its published checksum") }
+    let bad = host_refused("invalid Linux runner archive $asset")
+    let decoded = std.compress.gzip.decompress(gzip.view_of(), 268435456) ?? fail bad
+    let tar = std.bytes.Bytes.from_vec(move decoded)
+    let at = 0u64
+    while at < tar.len() && tar.byte(at) != 0 {
+        let entry = tar_next(tar, mut at)?
+        if entry.name != "goodflows" || entry.directory || entry.start == entry.end { continue }
+        let data = tar.view_range(entry.start, entry.end)
+        let digest = std.enc.hex_32(std.crypto.sha256(data))
+        let path = "$stage/runner"
+        if trusted && (try std.sys.Fs.write_atomic("$dir/goodflows", data)) is .Ok(_) && (try freeze("$dir/goodflows.sha256", "$digest\n")) is .Ok(_) {
+            path = "$dir/goodflows"
+        } else { std.sys.Fs.write_atomic(path, data) ?? fail host_refused("cannot stage the verified Linux runner") }
+        return SpriteRunner { path, digest }
+    }
+    fail bad
+}

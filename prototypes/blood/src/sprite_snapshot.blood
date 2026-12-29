@@ -235,7 +235,7 @@ priv fn snapshot_config(file: SnapshotFile, stage: std.bytes.Bytes) -> toml.Valu
     toml.parse(text) ?? fail bad
 }
 
-priv fn sprite_snapshot(full: str, document: toml.Value, secrets: Vec<str>, dir: str, base_only: bool) -> std.json.Value needs { std.sys.Fs, std.sys.FsSys, std.sys.Process, std.sys.Env, std.os.Libc } fails { Invalid } {
+priv fn sprite_snapshot(full: str, document: toml.Value, secrets: Vec<str>, dir: str, base_only: bool) -> (std.json.Value, str) needs { std.sys.Fs, std.sys.FsSys, std.sys.Process, std.sys.Env, std.os.Libc } fails { Invalid } {
     let bad = Invalid { message: "invalid Sprite snapshot config or staging path" }
     if !full.starts_with("/") || !dir.starts_with("/") || cache_stat("$dir/source.tar")?.is_some() { fail bad }
     let base = std.sys.Fs.resolve(std.path.parent(full) ?? fail bad) ?? fail bad
@@ -293,5 +293,5 @@ priv fn sprite_snapshot(full: str, document: toml.Value, secrets: Vec<str>, dir:
     out.push("archive_sha256", .Str(std.enc.hex_32(std.crypto.sha256(gzip))))
     out.push("archive_bytes", std.json.Value.from_u64(gzip.len()))
     std.sys.Fs.write_atomic("$dir/source.tar", gzip) ?? fail Invalid { message: "cannot write Sprite archive" }
-    out.finish()
+    (out.finish(), root)
 }

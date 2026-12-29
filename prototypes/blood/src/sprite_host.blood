@@ -146,13 +146,46 @@ sync "$d""#
     host_verify(host)?
 }
 
-priv fn sprite_prepare(mut host: SpriteHost) needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock } fails { Invalid } {
-    let missing = host_refused("set GOODFLOWS_SPRITE_RUNNER to a trusted Linux goodflows ${bundle_version()} binary")
-    let path = std.sys.Env.var("GOODFLOWS_SPRITE_RUNNER") ?? (std.sys.Process.self_path() ?? fail missing)
-    if path.is_empty() { fail missing }
-    let bytes = std.sys.Fs.read_regular_bounded_nofollow(path, 536870912) ?? fail missing
-    if bytes.len() == 0 { fail missing }
-    let digest = std.enc.hex_32(std.crypto.sha256(bytes.view_of()))
+priv fn sprite_install(mut host: SpriteHost, arch: str, runner: SpriteRunner) -> bool needs { std.sys.Process } fails { Invalid } {
+    let digest = runner.digest
+    let id = "${bundle_version()}-${digest[0..16]}"
+    let check = r#"set -eu
+f="$HOME/.goodflows/runners/$1/goodflows"
+if [ -L "$f" ]; then echo conflict
+elif [ ! -e "$f" ]; then echo missing
+elif [ -f "$f" ] && [ "$(sha256sum "$f" | cut -d' ' -f1)" = "$2" ]; then echo present
+else echo conflict; fi"#
+    let existing = sprite_exec(host, ["sh", "-c", check, "check-runner", id.clone(), digest.clone()])?
+    if existing.trim() == "missing" {
+        host.runner = "current"
+        let status = sprite_reply(host, ["status", host.scope.clone(), "reconcile"]) ?? .Null
+        let active = field(status, "active_run_id")
+        if !active.is_empty() && ((status.get("busy") ?? .Null).as_bool() ?? false) { fail host_refused("Sprite ${host.name} is busy with run ${std.text.escape_term_hazards(active)}") }
+        let install = r#"set -eu
+umask 077
+d="$HOME/.goodflows/runners/$1"
+mkdir -p "$d"
+t=$(mktemp "$d/.goodflows.XXXXXXXX")
+trap 'rm -f "$t"' EXIT
+cat > "$t"
+test "$(sha256sum "$t" | cut -d' ' -f1)" = "$2"
+chmod 0755 "$t"
+ln -T "$t" "$d/goodflows" 2>/dev/null || { test ! -L "$d/goodflows" && test "$(sha256sum "$d/goodflows" | cut -d' ' -f1)" = "$2"; }"#
+        sprite_exec(host, ["sh", "-c", install, "install-runner", id.clone(), digest.clone()], "", runner.path)?
+    } else if existing.trim() == "conflict" { fail host_refused("the installed runner has different content; refusing to replace it") }
+    else if existing.trim() != "present" { fail sprite_transport_error("could not inspect the installed runner") }
+    host.runner = id
+    let reply = sprite_agent(host, ["hello"]) ?? (sprite_agent(host, ["hello"]) ?? return false)
+    let hello = std.json.decode<std.json.Value>(reply) ?? fail sprite_transport_error("invalid Sprite runner hello")
+    if field(hello, "version") != bundle_version() || ((hello.get("protocol") ?? .Null).as_u64() ?? 0) != 2 || field(hello, "arch") != arch {
+        fail host_refused("the installed runner does not match this goodflows (version ${bundle_version()}, protocol 2, architecture $arch)")
+    }
+    true
+}
+
+priv fn sprite_prepare(mut host: SpriteHost, root: str, stage: str, json: bool, brief: bool, signal_fd: i32) needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock, std.sys.Stdio, std.os.Libc } fails { Invalid, std.sys.IoError } {
+    let override = std.sys.Env.var_strict("GOODFLOWS_SPRITE_RUNNER") ?? fail host_refused("invalid GOODFLOWS_SPRITE_RUNNER")
+    let local: Option<SpriteRunner> = if override is .Some(path) { .Some(runner_file(path)?) } else { .None }
     if host.id.is_empty() { host_create(mut host)? }
     else {
         if sprite_lookup(host)? != host.id { fail host_refused("Sprite ${host.name} changed before provisioning") }
@@ -164,31 +197,25 @@ priv fn sprite_prepare(mut host: SpriteHost) needs { std.sys.Fs, std.sys.Env, st
         "aarch64" | "arm64" => "aarch64",
         _ => fail host_refused("unsupported Sprite architecture"),
     }
-    host.runner = "${bundle_version()}-${digest[0..16]}"
-    let check = r#"set -eu
-f="$HOME/.goodflows/runners/$1/goodflows"
-if [ -L "$f" ]; then echo conflict
-elif [ ! -e "$f" ]; then echo missing
-elif [ -f "$f" ] && [ "$(sha256sum "$f" | cut -d' ' -f1)" = "$2" ]; then echo present
-else echo conflict; fi"#
-    let existing = sprite_exec(host, ["sh", "-c", check, "check-runner", host.runner.clone(), digest.clone()])?
-    if existing.trim() == "missing" {
-        let install = r#"set -eu
-umask 077
-d="$HOME/.goodflows/runners/$1"
-mkdir -p "$d"
-t=$(mktemp "$d/.goodflows.XXXXXXXX")
-trap 'rm -f "$t"' EXIT
-cat > "$t"
-test "$(sha256sum "$t" | cut -d' ' -f1)" = "$2"
-chmod 0755 "$t"
-ln -T "$t" "$d/goodflows" 2>/dev/null || { test ! -L "$d/goodflows" && test "$(sha256sum "$d/goodflows" | cut -d' ' -f1)" = "$2"; }"#
-        sprite_exec(host, ["sh", "-c", install, "install-runner", host.runner.clone(), digest], "", path)?
-    } else if existing.trim() == "conflict" { fail host_refused("the installed runner has different content; refusing to replace it") }
-    else if existing.trim() != "present" { fail sprite_transport_error("could not inspect the installed runner") }
-    let hello = std.json.decode<std.json.Value>(sprite_agent(host, ["hello"])?) ?? fail sprite_transport_error("invalid Sprite runner hello")
-    if field(hello, "version") != bundle_version() || ((hello.get("protocol") ?? .Null).as_u64() ?? 0) != 2 || field(hello, "arch") != arch {
-        fail host_refused("the installed runner does not match this goodflows (version ${bundle_version()}, protocol 2, architecture $arch)")
+    let native = match std.os.host_arch() { .Some(.X86_64) => "x86_64", .Some(.Aarch64) => "aarch64", _ => "" }
+    if local.is_none() && std.os.target() is .Linux && native == arch {
+        local = .Some(runner_file(std.sys.Process.self_path() ?? fail host_refused("cannot locate this executable"))?)
+    }
+    let failed = sprite_transport_error("the installed Sprite runner did not answer its version check")
+    if !(local is .Some(candidate) && sprite_install(mut host, arch, candidate)?) {
+        if override.is_some() { fail failed }
+        if local.is_some() { let _ = sprite_exec(host, ["true"])? }
+        let release = release_runner(root, arch, stage, signal_fd)?
+        if local.is_some() && !brief {
+            let event = std.json.object()
+            event.push("type", .Str("sprite_runner_fallback"))
+            event.push("reason", .Str(failed.message.clone()))
+            event.push("release_version", .Str(bundle_version()))
+            event.push("release_runner", .Str("${bundle_version()}-${release.digest[0..16]}"))
+            event.push("cached", .Bool(release.cached))
+            sprite_emit(json, event.finish(), "Local runner did not respond. Using the published Linux $arch runner v${bundle_version()} (cached: ${release.cached}).")?
+        }
+        if !sprite_install(mut host, arch, release)? { fail failed }
     }
     let not_ready = sprite_transport_error("the GoodFlows supervisor is not ready")
     let ready = std.json.decode<std.json.Value>(sprite_agent(host, ["ensure-supervisor", host.scope.clone()])?) ?? fail not_ready

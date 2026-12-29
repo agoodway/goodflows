@@ -132,7 +132,7 @@ priv fn sprite_run(full: str, root: toml.Value, plan: Project, workflow: str, id
     let dir = "${std.sys.temp_dir()}/goodflows-sprite-$id"
     std.sys.Fs.create_dir_mode(dir, 448)?
     defer { let _ = try std.sys.Fs.remove_tree(dir) }
-    let snapshot = sprite_snapshot(full, root, sensitive, dir, plan.mode == "base_only")?
+    let (snapshot, git_root) = sprite_snapshot(full, root, sensitive, dir, plan.mode == "base_only")?
     let config = root.clone()
     if !plan.remote.project_key.is_empty() && !plan.remote.project.is_empty() {
         let override = toml.parse("[reporting]\nproject = ${config_string(plan.remote.project)}") ?? fail Invalid { message: "invalid project" }
@@ -171,7 +171,14 @@ priv fn sprite_run(full: str, root: toml.Value, plan: Project, workflow: str, id
     }
     let watcher = std.sys.Signals.open([.Int, .Term])?
     defer { let _ = try watcher.close() }
-    sprite_prepare(mut host)?
+    let signal_fd = if std.sys.Signals.poll_fd(watcher) is .Some(fd) { fd.raw_fd() } else { -1i32 }
+    try { sprite_prepare(mut host, git_root, dir, json, brief, signal_fd)? } catch {
+        Invalid { code, message, .. } => {
+            if std.sys.Signals.try_recv(watcher)? is .Some(sig) { return if sig is .Int { 130 } else { 143 } }
+            fail Invalid { code, message }
+        },
+        _ => ?
+    }
     let request = SpriteRequest {
         workflow: workflow.clone(), environment: plan.profile.clone(), jobs: selection.jobs.clone(), parallelism, fail_fast,
         logs: !logs.base.is_empty(), history: history.enabled, log_runs: if logs.keep == 0 { .None } else { .Some(logs.keep) },
