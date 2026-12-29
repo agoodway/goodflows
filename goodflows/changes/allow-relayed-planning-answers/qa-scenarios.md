@@ -33,6 +33,9 @@ scenarios:
       - capability: "change-skills"
         requirement: "Approvals stay messages the person types"
         implied: true
+      - capability: "change-skills"
+        requirement: "Only the person's typed approval makes the approving move"
+        implied: true
 ---
 
 # QA: allow-relayed-planning-answers

@@ -137,6 +137,12 @@ decisions:
     by: user
     why: "Accepted recommendation, answered by tbrewer in this thread's dialog on 2026-12-29: the person answers the dialog themselves, so it is their own answer, not a relay."
     rejected: [count dialog answers for merge yeses too, keep approval typed only]
+  - id: D23
+    question: Does the durable rule that only a typed approval makes the approving move change with D22?
+    answer: Yes. The change modifies it so the person's answer approving the change in a dialog the approving thread raised also makes the move, also when another thread shows the dialog through relay_dialogs, and a refused move waits for a new approval, typed or given in that thread's dialog. The rest of its text stays as it is.
+    by: user
+    why: "Accepted recommendation, answered by tbrewer in this thread's dialog on 2026-12-29: otherwise the durable spec contradicts D22."
+    rejected: [leave the durable requirement as it is]
 left_to_builder:
   - Wording and placement of each skill's new text, as long as each rule sits in the skill that acts on it and merges with edits other changes landed in the same skills.
   - How the receiving thread compares the quoted words with the message, as long as a changed, added or missing word fails the check and whitespace, quote style and Markdown emphasis do not.
