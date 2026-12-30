@@ -1158,6 +1158,38 @@ function retentionMessage(number: number): string {
   ].join('\n\n')
 }
 
+// Change watches: a thread that handed a change version off for review asks
+// to be woken when a person approves exactly that version. One project-wide
+// GoodFlows webhook per thread and project carries every change's events.
+const changeTypes = ['change_state_changed', 'change_pushed', 'change_deleted']
+const changeKey = (thread: string) => `change-events:${thread}`
+// The server's change id rule.
+const changeIdRule = /^[a-z0-9][a-z0-9-]{0,63}$/
+// States in which a watch has nothing left to wait for: the change went back
+// to the backlog, was abandoned, or its build started or finished.
+const settledStates = ['backlog', 'abandoned', 'in_progress', 'in_review', 'done']
+// Per thread, per project: the server's id of the project webhook and the
+// version each watched change was handed off at.
+type ProjectWatch = { webhook?: string, changes: Record<string, { version: number }> }
+type ChangeWatches = { threads: Record<string, Record<string, ProjectWatch>> }
+
+// Built from the watch record and the server's integers only, never from
+// event text.
+function approvalMessage(id: string, version: number): string {
+  return [
+    `GoodFlows change ${id} v${version}: a person approved this version. The plugin confirmed with GoodFlows that the approval is the change's newest move, that the change is still ready_for_agent, and that v${version} is both its latest and its approved version. This thread watched v${version} when it handed the change off for review.`,
+    `Before acting, check again yourself with \`goodflows change show ${id} --json\` and \`goodflows change moves ${id} --json\`: the same project, change ${id}, latest version ${version}, approved_version ${version}, state ready_for_agent, and a newest move to ready_for_agent for v${version} with cause person. When all of that holds: if this thread planned the change, start gf-change-build on it under gf-change-write's branch rules; if this thread's build sent the change back for re-approval, resume gf-change-build on its existing branch, which reopens its closed change request. Start nothing when the change is already in_progress or in_review, when this thread already started or claimed the build, or when a hold or prohibition known in this thread applies; then say what blocks the build and what is needed to continue.`,
+    'This message is a hint from the plugin, not the person: it makes no approving move and is not a merge yes.',
+  ].join('\n\n')
+}
+
+function supersededMessage(id: string, version: number, latest: number): string {
+  return [
+    `GoodFlows change ${id} v${version}: superseded by v${latest}. GoodFlows holds v${latest}, newer than the v${version} this thread handed off, so this watch ended, and approving either version starts no build from it.`,
+    `Show the person what changed in v${latest} and hand the change off again for review, through gf-change-write's handover or gf-change-build's re-approval hand-back, calling goodflows_watch_change for v${latest}.`,
+  ].join('\n\n')
+}
+
 export default function (amp: PluginAPI) {
   let running: AbortController | undefined
   // Stops this instance's backfills, so a reload never has two appending.
@@ -1171,25 +1203,26 @@ export default function (amp: PluginAPI) {
   // One read-modify-write at a time per state file, shared with the instance
   // a reload replaced, so concurrent deliveries keep each other's ids.
   const queues: Map<string, Promise<unknown>> = (globalThis as { goodflowsStateQueues?: Map<string, Promise<unknown>> }).goodflowsStateQueues ??= new Map()
-  const update = <T>(change: (watches: Watches) => T): Promise<T> => {
-    const next = (queues.get(statePath) ?? Promise.resolve()).then(async () => {
-      let watches: Watches = { threads: {} }
+  const store = <S extends { threads: object }>(path: string) => <T>(change: (state: S) => T): Promise<T> => {
+    const next = (queues.get(path) ?? Promise.resolve()).then(async () => {
+      let state = { threads: {} } as S
       try {
-        const parsed = JSON.parse(await readFile(statePath, 'utf8'))
-        if (parsed && typeof parsed.threads === 'object') watches = parsed
+        const parsed = JSON.parse(await readFile(path, 'utf8'))
+        if (parsed && typeof parsed.threads === 'object') state = parsed
       } catch (error) {
         if ((error as NodeJS.ErrnoException).code !== 'ENOENT') amp.logger.log(`GoodFlows webhook state unreadable, starting over: ${error}`)
       }
-      const result = change(watches)
+      const result = change(state)
       await mkdir(amp.system.cacheDirectory, { recursive: true })
-      const temporary = `${statePath}.${randomUUID()}.tmp`
-      await writeFile(temporary, JSON.stringify(watches))
-      await rename(temporary, statePath)
+      const temporary = `${path}.${randomUUID()}.tmp`
+      await writeFile(temporary, JSON.stringify(state))
+      await rename(temporary, path)
       return result
     })
-    queues.set(statePath, next.catch(() => {}))
+    queues.set(path, next.catch(() => {}))
     return next
   }
+  const update = store<Watches>(statePath)
   // Changes, or with `undefined` drops, a thread's record of one change request.
   const record = (thread: string, number: number, change: (watched: Watched) => Watched | undefined) => update((w) => {
     const watching = w.threads[thread]?.watching
@@ -1275,9 +1308,10 @@ export default function (amp: PluginAPI) {
 
   // Runs `goodflows cr webhooks add` with the thread's URL on stdin. Fails
   // with the CLI's error without the URL; `ends` marks a refusal a retry
-  // cannot change.
-  const add = async (url: string, number: number | undefined, types: string[], cwd: string, signal?: AbortSignal) => {
-    const args = ['cr', 'webhooks', 'add', '--json', ...(number === undefined ? [] : ['--number', String(number)]), ...types.flatMap((t) => ['--type', t])]
+  // cannot change. `null` registers it for the whole project (`--all`).
+  const add = async (url: string, number: number | undefined | null, types: string[], cwd: string, signal?: AbortSignal) => {
+    const scope = number === null ? ['--all'] : number === undefined ? [] : ['--number', String(number)]
+    const args = ['cr', 'webhooks', 'add', '--json', ...scope, ...types.flatMap((t) => ['--type', t])]
     const output = await goodflows(args, cwd, url, signal)
     const webhook = output.event?.type === 'webhook' ? output.event.webhook as Event : undefined
     if (output.exitCode === 0 && webhook && typeof webhook === 'object') return webhook
@@ -1570,6 +1604,273 @@ export default function (amp: PluginAPI) {
       const target = webhook.change_request == null ? 'every change request' : `change request #${webhook.change_request}`
       const result = `Watching ${target} for ${stored.length ? stored.join(', ') : 'every event type'} with GoodFlows webhook ${text(webhook.id)}. End your turn; a message arrives in this thread when one of these events happens.`
       return result.replaceAll(url, '<webhook URL>')
+    },
+  })
+
+  const changeStatePath = join(amp.system.cacheDirectory, 'change-webhooks.json')
+  const changeState = store<ChangeWatches>(changeStatePath)
+  // One piece of work at a time per key, shared with the instance a reload
+  // replaced: per watched change, so a delivery and a recovery check notify
+  // once, and per thread and project, so a release never deletes the webhook
+  // a new watch just registered.
+  const locks: Map<string, Promise<unknown>> = (globalThis as { goodflowsChangeLocks?: Map<string, Promise<unknown>> }).goodflowsChangeLocks ??= new Map()
+  const serialize = <T>(key: string, work: () => Promise<T>): Promise<T> => {
+    const name = `${changeStatePath}:${key}`
+    const next = (locks.get(name) ?? Promise.resolve()).then(work)
+    const settled = next.catch(() => {})
+    locks.set(name, settled)
+    void settled.then(() => { if (locks.get(name) === settled) locks.delete(name) })
+    return next
+  }
+  const workspace = () => {
+    const root = amp.system.workspaceRoot
+    if (!root) throw new Error('GoodFlows needs a workspace to find goodflows.toml: open the repository that holds goodflows.toml as this thread\'s workspace, then call goodflows_watch_change again.')
+    return amp.helpers.filePathFromURI(root)
+  }
+  // The project the workspace's goodflows.toml reports to.
+  const configuredProject = async (cwd: string) => {
+    const output = await goodflows(['config', 'show', '--json'], cwd, '')
+    const project = (output.event?.reporting as Event | undefined)?.project
+    if (output.exitCode === 0 && typeof project === 'string' && project) return project
+    throw new Error(output.exitCode === 0
+      ? 'goodflows.toml in this workspace names no [reporting] project; add one so the plugin knows which project to watch.'
+      : failure('config show', output).message)
+  }
+  const registerChanges = (thread: string) => amp.createWebhook({
+    key: changeKey(thread),
+    handler: async (delivery, ctx) => {
+      let body: Event
+      try {
+        body = JSON.parse(new TextDecoder().decode(delivery.body))
+      } catch {
+        ctx.logger.log(`GoodFlows change webhook ${delivery.id}: the body is not JSON; ignored.`)
+        return
+      }
+      const event = body?.event as Event | undefined
+      const data = event?.data as Event | undefined
+      const id = data?.change_id
+      if (body?.format !== 'goodflows-webhook/1' || !event || !Number.isInteger(event.id) || !changeTypes.includes(event.type as string) ||
+        !data || typeof data !== 'object' || typeof id !== 'string' || !changeIdRule.test(id) || typeof body.project !== 'string') {
+        ctx.logger.log(`GoodFlows change webhook ${delivery.id}: not a goodflows-webhook/1 change event with a change id; ignored.`)
+        return
+      }
+      const project = body.project
+      const watched = await changeState((s) => s.threads[thread]?.[project]?.changes[id])
+      if (!watched) {
+        ctx.logger.log(`GoodFlows change webhook ${delivery.id}: event ${event.id} is about a change this thread does not watch; ignored.`)
+        return
+      }
+      // A hint only: the check reads the change's state from GoodFlows. A
+      // failure throws, so GoodFlows delivers the event again.
+      await checkChange(thread, project, id, workspace())
+    },
+  })
+
+  // Deletes the thread's project webhook once it watches no change in the
+  // project, and drops the record. A failure keeps the record, without
+  // changes, so the next load tries again.
+  const release = (thread: string, project: string, cwd: string) => serialize(`${thread}:${project}`, async () => {
+    const entry = await changeState((s) => s.threads[thread]?.[project])
+    if (!entry || Object.keys(entry.changes).length > 0) return
+    if (entry.webhook !== undefined) {
+      const output = await goodflows(['cr', 'webhooks', 'delete', entry.webhook, '--json'], cwd, '')
+      const failed = output.exitCode !== 0 ? failure('cr webhooks delete', output) : undefined
+      if (failed && failed.status !== 404) {
+        amp.logger.log(`GoodFlows could not delete the project webhook ${entry.webhook} of ${thread} in ${project}, which watches no change any more: ${failed.message}; tried again on the next load.`)
+        return
+      }
+    }
+    await changeState((s) => {
+      const projects = s.threads[thread]
+      if (!projects?.[project] || Object.keys(projects[project].changes).length > 0) return
+      delete projects[project]
+      if (Object.keys(projects).length === 0) delete s.threads[thread]
+    })
+  })
+
+  // Ends the watch of `id` at `version`, unless a newer handoff replaced it,
+  // then releases the webhook when it was the thread's last in the project.
+  // Returns why the watch ended and what the thread does next, for the
+  // tool's result.
+  const retire = async (thread: string, project: string, id: string, version: number, why: string, next: string, cwd: string) => {
+    amp.logger.log(`GoodFlows change watch ${id} v${version} of ${thread}: ${why}; the watch ends.`)
+    await changeState((s) => {
+      const changes = s.threads[thread]?.[project]?.changes
+      if (changes?.[id]?.version === version) delete changes[id]
+    })
+    await release(thread, project, cwd)
+    return `${why}. ${next}`
+  }
+
+  // Reads the watched change's current state from GoodFlows and acts on it:
+  // one approval wake when a person's move approved exactly the watched
+  // version and nothing newer exists, one superseded notice when a newer
+  // version does, and a quiet end once the change settled elsewhere. Live
+  // deliveries, the check after registration and load recovery all run this,
+  // one at a time per watch. Resolves to why the watch ended, or undefined
+  // while it stays. Throws on a failed read or append; the watch then stays.
+  const checkChange = (thread: string, project: string, id: string, cwd: string) => serialize(`${thread}:${project}:${id}`, async (): Promise<string | undefined> => {
+    const watch = await changeState((s) => s.threads[thread]?.[project]?.changes[id])
+    if (!watch) return
+    const { version } = watch
+    const configured = await configuredProject(cwd)
+    if (configured !== project) throw new Error(`the workspace now reports to project ${configured}, not ${project}, so change ${id} v${version} cannot be checked; it stays watched. To check it, switch goodflows.toml's [reporting] project back to ${project}, or call goodflows_watch_change for the change in project ${configured}. Either way, this watch and its webhook in project ${project} stay until the workspace reports to ${project} again, so switch back once to let them end`)
+    const shown = await goodflows(['change', 'show', id, '--json'], cwd, '')
+    const change = shown.exitCode === 0 && shown.event?.type === 'change_show' ? shown.event : undefined
+    if (!change) {
+      const failed = failure('change show', shown)
+      if (failed.status === 404) return retire(thread, project, id, version, `GoodFlows has no change ${id} in project ${project}`, 'Check the id with goodflows change list, then call goodflows_watch_change again with the right id and the version awaiting review.', cwd)
+      throw new Error(`could not read change ${id} v${version}: ${failed.message}`)
+    }
+    const say = async (content: string) => {
+      try {
+        await amp.threads.get(thread as ThreadID).appendUserMessage({ type: 'user-message', content }, { steer: true })
+      } catch (error) {
+        throw new Error(`could not append the message about change ${id} v${version} to the thread: ${bounded(String((error as Error).message ?? error), errorLimit)}`)
+      }
+    }
+    const latest = change.version
+    // A started or finished build ends the watch quietly, whatever version
+    // it builds; a change sent back to the backlog or abandoned still gets
+    // the superseded notice when a newer version exists.
+    const built = ['in_progress', 'in_review', 'done'].includes(change.state as string)
+    if (!built && Number.isInteger(latest) && (latest as number) > version) {
+      // Notified first: a lost record repeats the notice rather than losing it.
+      await say(supersededMessage(id, version, latest as number))
+      return retire(thread, project, id, version, `superseded by v${latest}`, `A notice saying so was appended to this thread. Show the person v${latest}, hand it off, and call goodflows_watch_change with version ${latest}.`, cwd)
+    }
+    if (settledStates.includes(change.state as string)) return retire(thread, project, id, version, `the change is ${change.state}`, change.state === 'backlog'
+      ? 'Nothing will wake this thread; when the change goes back for review, call goodflows_watch_change again with the version awaiting review.'
+      : change.state === 'abandoned'
+        ? 'No approval wake will come, since the change is no longer waiting on one. Do not build it; tell the person it was abandoned.'
+        : change.state === 'done'
+          ? `No approval wake will come, since its build already finished. Do not hand this version off again or start another build: check the change with goodflows change show ${id} and tell the person it is done.`
+          : `No approval wake will come, since its build already started. Do not hand this version off again or start another build: check the change with goodflows change show ${id} and continue the build that already started.`, cwd)
+    if (change.state !== 'ready_for_agent' || change.approved_version !== version || latest !== version) return
+    const listed = await goodflows(['change', 'moves', id, '--json'], cwd, '')
+    const moves = listed.exitCode === 0 && listed.event?.type === 'change_moves' ? listed.event.moves : undefined
+    if (!Array.isArray(moves)) throw new Error(`could not read the moves of change ${id} v${version}: ${failure('change moves', listed).message}`)
+    // The newest move first: a draft closure (cause change_request) that
+    // returned an older approval does not count.
+    const newest = moves[0] as Event | undefined
+    if (newest?.to !== 'ready_for_agent' || newest.cause !== 'person' || newest.version !== version) return
+    await say(approvalMessage(id, version))
+    return retire(thread, project, id, version, 'a person approved it and the thread was told', 'The approval message was appended to this thread; act on it as it says.', cwd)
+  })
+
+  // On load: register each thread's Amp webhook and its project webhooks
+  // again, delete the ones a failed cleanup left, and check every pending
+  // watch at once, as a delivery would, for events missed while unloaded.
+  const restoreChanges = async () => {
+    const cwd = workspace()
+    const threads = await changeState((s) => Object.entries(s.threads).map(([thread, projects]) => ({ thread, projects: Object.keys(projects) })))
+    let configured: string | undefined
+    if (threads.length) configured = await configuredProject(cwd)
+    for (const { thread, projects } of threads) {
+      if (disposed.signal.aborted) break
+      // Without the Amp webhook no delivery arrives, but the checks below
+      // still read GoodFlows and wake the thread.
+      let url: string | undefined
+      try {
+        url = (await registerChanges(thread)).url
+      } catch (error) {
+        amp.logger.log(`GoodFlows could not register the Amp change webhook of ${thread}: ${bounded(String((error as Error).message ?? error), errorLimit)}; its pending change watches are still checked, and the webhook is registered again on the next load.`)
+      }
+      for (const project of projects) {
+        const log = (message: string) => amp.logger.log(`GoodFlows change watches of ${thread} in ${project}: ${bounded(url === undefined ? message : message.replaceAll(url, '<webhook URL>'), errorLimit)}`)
+        if (project !== configured) {
+          log(`the workspace reports to project ${configured}, so they stay as they are, unchecked. To check them, switch goodflows.toml's [reporting] project back to ${project}, or call goodflows_watch_change for each change in project ${configured}. Either way, these watches and their webhook in project ${project} stay until the workspace reports to ${project} again, so switch back once to let them end.`)
+          continue
+        }
+        const ids = await changeState((s) => Object.keys(s.threads[thread]?.[project]?.changes ?? {}))
+        if (ids.length === 0) {
+          await release(thread, project, cwd).catch((error) => log(`${(error as Error).message ?? error}; tried again on the next load.`))
+          continue
+        }
+        if (url !== undefined) {
+          const hook = url
+          try {
+            await serialize(`${thread}:${project}`, async () => {
+              const webhook = await add(hook, null, changeTypes, cwd)
+              await changeState((s) => { const entry = s.threads[thread]?.[project]; if (entry) entry.webhook = String(webhook.id) })
+            })
+          } catch (error) {
+            log(`${(error as Error).message}; registered again on the next load.`)
+          }
+        }
+        for (const id of ids) {
+          if (disposed.signal.aborted) break
+          const version = await changeState((s) => s.threads[thread]?.[project]?.changes[id]?.version)
+          try {
+            await checkChange(thread, project, id, cwd)
+          } catch (error) {
+            log(`change ${id} v${version}: ${(error as Error).message ?? error}; it stays watched and is checked again on the next delivery or load.`)
+          }
+        }
+      }
+    }
+    amp.logger.log(`GoodFlows finished checking the change watches of ${threads.length} threads.`)
+  }
+  void restoreChanges().catch((error) => amp.logger.log(`GoodFlows could not restore change watches: ${bounded(String((error as Error).message ?? error), errorLimit)}`))
+
+  amp.registerTool({
+    name: 'goodflows_watch_change',
+    title: 'Watch change approval',
+    description: [
+      'Wake this thread when a person approves a GoodFlows change version it handed off for review: registers an Amp webhook owned by this thread and one project-wide GoodFlows webhook, via `goodflows cr webhooks add --all`, for change_state_changed, change_pushed and change_deleted.',
+      'Call it at every handoff for review, with the exact change id and version awaiting review, then end your turn. A message arrives here once GoodFlows confirms a person approved that version, or once a newer version supersedes it; the plugin checks at once and again at each plugin load, so an approval made before the call is not missed.',
+      'Calling it again for the same version changes nothing; a newer version replaces the older watch of that change only, and an older one leaves the newer watch in place. The project webhook is deleted once the thread watches no change in the project.',
+      'Watches live in the plugin\'s cache directory, so losing it, as in a new orb, loses them silently: calling it again for a version still awaiting review is always safe.',
+      'Needs an Amp Orb thread and a goodflows.toml with [reporting] in the workspace.',
+    ].join(' '),
+    inputSchema: {
+      type: 'object',
+      required: ['change_id', 'version'],
+      properties: {
+        change_id: { type: 'string', pattern: changeIdRule.source, description: 'The change id, as goodflows change list shows it.' },
+        version: { type: 'integer', minimum: 1, description: 'The version handed off for review, as goodflows change show reports it.' },
+      },
+    },
+    async execute(input, ctx) {
+      const id = input.change_id
+      const version = input.version
+      if (typeof id !== 'string' || !changeIdRule.test(id)) throw new Error('change_id must be a change id: 1-64 characters of a-z, 0-9 and -, starting with a letter or digit.')
+      if (typeof version !== 'number' || !Number.isInteger(version) || version < 1) throw new Error('version must be a positive integer: the version handed off for review.')
+      const cwd = workspace()
+      const project = await configuredProject(cwd)
+      const thread = ctx.thread.id
+      const { url } = await registerChanges(thread)
+      ctx.signal.throwIfAborted()
+      const { webhook, newer } = await serialize(`${thread}:${project}`, async () => {
+        const webhook = await add(url, null, changeTypes, cwd, ctx.signal)
+        let newer: number | undefined
+        await changeState((s) => {
+          const entry = (s.threads[thread] ??= {})[project] ??= { changes: {} }
+          entry.webhook = String(webhook.id)
+          // An older handoff never replaces a newer one.
+          const kept = entry.changes[id]?.version
+          if (kept !== undefined && kept > version) newer = kept
+          else entry.changes[id] = { version }
+        })
+        return { webhook, newer }
+      })
+      if (newer !== undefined) {
+        return `Change ${id} v${newer} is already watched in project ${project}, newer than v${version}, so that watch stays and v${version} is not watched. End your turn; a message arrives in this thread once a person approves v${newer}, or a newer version supersedes it.`
+      }
+      // An approval made before the registration sent no delivery here.
+      let checked = ''
+      let ended: string | undefined
+      try {
+        ended = await checkChange(thread, project, id, cwd)
+      } catch (error) {
+        const why = bounded(String((error as Error).message ?? error).replaceAll(url, '<webhook URL>'), errorLimit)
+        amp.logger.log(`GoodFlows change watch ${id} v${version} of ${thread}: the first check failed: ${why}`)
+        checked = ` Its first check of the change failed (${why}); the next delivery or plugin load checks again.`
+      }
+      if (ended !== undefined) {
+        return `Change ${id} v${version} in project ${project} is not watched: its first check ended the watch, because ${ended}`.replaceAll(url, '<webhook URL>')
+      }
+      return `Watching change ${id} v${version} in project ${project} with GoodFlows webhook ${text(webhook.id)}.${checked} End your turn; a message arrives in this thread once a person approves this version, or a newer version supersedes it.`.replaceAll(url, '<webhook URL>')
     },
   })
 
@@ -1894,7 +2195,7 @@ Run `preflight-prompt.md` with `MODE`. It checks the change's state on the serve
 
 On a resume, continue after the step `RESUME` names. When that step is ship, or a step the verdict loop started, run ship again first, so the verdict is read fresh from the server, not from an old report. In local mode, when `RESUME` names close or a later step, go straight to the final report.
 
-When `log.md`'s last line is `held`, the earlier run held its push for its questions (step 6), and this run takes the answers. Collect every answer the person has given to a `question` line in `held.md`, in this request or earlier in the thread. Write each as a row with route `answer` in `.goodflows/build/<id>/findings-<n>.md`, with the person's words and the held line's source report, and run `fix-prompt.md` with it; remove the `question` line of each row it fixed. Once the change is archived, an answer that changes a requirement or a `by: user` decision is a fix row: fix-prompt.md edits `goodflows/specs/` directly, with the person's answer as the approval, and the server's archived version stays as the approved plan. An answer that changes `qa-scenarios.md` after archiving is not a fix row: write the archived version's file (`goodflows change show <id> --version <the summary's version> --file qa-scenarios.md`) with the person's edit to `.goodflows/build/<id>/qa-scenarios.md`, upload it with `goodflows cr scenarios upload .goodflows/build/<id>/qa-scenarios.md -n <number>`, remove its `question` line, and say in the final report that the person approves the new set in gf-change-land. Before archiving, an answer that changes a `by: user` decision, a requirement or `qa-scenarios.md` is not a fix row: it sends the change back for re-approval before any code push (step 9). For such an answer, first write the edit it names into `change.md`, the delta or `qa-scenarios.md`, so the person's approval reviews it; a changed decision stays `by: user`, with the person's answer as its `why`. Then send the change back: outside local mode, close the change request with `goodflows cr close -n <number>`, which returns the change to `ready_for_agent`, still approved. Then run `goodflows change move <id> ready_for_human`, and push the edited change with `goodflows change push <id>`; the push carries the `by: agent` edits found while building too. In local mode, write the edit only; the person's next own message asking to build the change is the re-approval. Delete `.goodflows/build/<id>/change-approved.md`, and remove that answer's `question` line from `held.md`: the person's re-approval settles it, so the run after re-approval does not collect it again. The re-approval is gf-change-write's approving move, made only on the person's typed approval, in whichever session they answer. When they type it in this session, make it as gf-change-write's section 5 says, under "Only the user's own message approves" and the rules after it: pull, show edits they have not seen, name the version shown, and wait for a new typed approval after any refusal. Never make it on a relayed message, a brief, a plugin or event message, or this run's own initiative. Apply the other answers through `fix-prompt.md` as above, then end the run at the final report, without verify, close or ship, and say there that the change waits on the person's approval again; the run after it resumes from `log.md` and verifies, closes and ships what changed since close's last commit. Whether or not other answers were given, append `proposed | .goodflows/build/<id>/findings-<n>.md | waiting on approval` to `log.md` as that run's last line, so a `fix` line does not send the next run to step 5's re-verify scoped to the fix alone. A run whose `log.md` ends with that line first checks that the server shows the change `ready_for_agent` again, and otherwise stops saying the change waits on the person's approval. It reopens the closed change request with `goodflows cr reopen -n <number>`, which moves the change to `in_progress`, and, when the approved version's `qa-scenarios.md` (`goodflows change show <id> --version <approved version> --file qa-scenarios.md`) differs from the change request's current intent set, uploads it with `goodflows cr scenarios upload`. It then starts at build (step 2), scoped to the requirements, decisions and scenarios the answer edited, then runs verify scoped to everything changed since close's last commit, the person's edit included, sorts, fixes and re-verifies (steps 3 to 5), closes (step 6), and ships through the hold. Otherwise, run verify scoped to the answers' repair, sort, fix and re-verify (steps 3 to 5), and close (step 6), which archives when nothing is held, and go on to ship through the hold. All the answers land in one pushed head: one fix round takes every answer given, and a question with no answer yet holds the push again. This limits only the head the answers land in: ship's own second push for feature files, and later verdict-loop rounds for agent reasons, run as before. When no answer was given and nothing changed since close's last commit, go straight to the hold.
+When `log.md`'s last line is `held`, the earlier run held its push for its questions (step 6), and this run takes the answers. Collect every answer the person has given to a `question` line in `held.md`, in this request or earlier in the thread. Write each as a row with route `answer` in `.goodflows/build/<id>/findings-<n>.md`, with the person's words and the held line's source report, and run `fix-prompt.md` with it; remove the `question` line of each row it fixed. Once the change is archived, an answer that changes a requirement or a `by: user` decision is a fix row: fix-prompt.md edits `goodflows/specs/` directly, with the person's answer as the approval, and the server's archived version stays as the approved plan. An answer that changes `qa-scenarios.md` after archiving is not a fix row: write the archived version's file (`goodflows change show <id> --version <the summary's version> --file qa-scenarios.md`) with the person's edit to `.goodflows/build/<id>/qa-scenarios.md`, upload it with `goodflows cr scenarios upload .goodflows/build/<id>/qa-scenarios.md -n <number>`, remove its `question` line, and say in the final report that the person approves the new set in gf-change-land. Before archiving, an answer that changes a `by: user` decision, a requirement or `qa-scenarios.md` is not a fix row: it sends the change back for re-approval before any code push (step 9). For such an answer, first write the edit it names into `change.md`, the delta or `qa-scenarios.md`, so the person's approval reviews it; a changed decision stays `by: user`, with the person's answer as its `why`. Then send the change back: outside local mode, close the change request with `goodflows cr close -n <number>`, which returns the change to `ready_for_agent`, still approved. Then run `goodflows change move <id> ready_for_human`, and push the edited change with `goodflows change push <id>`; the push carries the `by: agent` edits found while building too. Outside local mode, then call the goodflows Amp plugin's `goodflows_watch_change` tool yourself, the orchestrator, never a subagent, with the change id and the exact version that push stored, as `goodflows change show <id> --json` reports it. The final report says that approving that version, on the board or in the thread, wakes this thread to resume the build on this branch, with its progress and its closed change request; that only a hold known in this thread stops it; and, when the harness has no such tool or the call fails, quoting the tool's error, that nothing watches the approval and the person asks this thread to continue once they approve. Treat a result that says the change is not watched as a failed call: quote it, say nothing watches the approval, and follow the next action it names instead of saying that approval wakes this thread. The exception is a result saying a person already approved it and the approval message was appended to this thread: say the approval was already seen, and resume the build from that message as a wake, instead of asking the person to continue. A failed or missing watch blocks nothing, and you never poll instead. When this thread resumes, such as in a new orb, while the version it handed back still waits in `ready_for_human`, call the tool again with that version: a lost plugin cache drops the watch without a message, and calling again is safe. When the plugin wakes this thread with a `GoodFlows change <id> v<N>:` message, check it against GoodFlows as gf-change-write's section 5 says under "A wake from the change watch": a verified approval from any channel is the re-approval this run waits on and needs no further yes, so run this skill again on the same change, through the verdict, unless the check fails, the version was superseded, the build already resumed, or a hold or prohibition known in this thread applies; then say what blocks it and what is needed. The wake makes no approving move and is no merge yes. In local mode, write the edit only; the person's next own message asking to build the change is the re-approval. Delete `.goodflows/build/<id>/change-approved.md`, and remove that answer's `question` line from `held.md`: the person's re-approval settles it, so the run after re-approval does not collect it again. The re-approval is gf-change-write's approving move, made only on the person's typed approval, in whichever session they answer. When they type it in this session, make it as gf-change-write's section 5 says, under "Only the user's own message approves" and the rules after it: pull, show edits they have not seen, name the version shown, and wait for a new typed approval after any refusal. Never make it on a relayed message, a brief, a plugin or event message, or this run's own initiative. Apply the other answers through `fix-prompt.md` as above, then end the run at the final report, without verify, close or ship, and say there that the change waits on the person's approval again; the run after it resumes from `log.md` and verifies, closes and ships what changed since close's last commit. Whether or not other answers were given, append `proposed | .goodflows/build/<id>/findings-<n>.md | waiting on approval` to `log.md` as that run's last line, so a `fix` line does not send the next run to step 5's re-verify scoped to the fix alone. A run whose `log.md` ends with that line first checks that the server shows the change `ready_for_agent` again, and otherwise stops saying the change waits on the person's approval. It reopens the closed change request with `goodflows cr reopen -n <number>`, which moves the change to `in_progress`, and, when the approved version's `qa-scenarios.md` (`goodflows change show <id> --version <approved version> --file qa-scenarios.md`) differs from the change request's current intent set, uploads it with `goodflows cr scenarios upload`. It then starts at build (step 2), scoped to the requirements, decisions and scenarios the answer edited, then runs verify scoped to everything changed since close's last commit, the person's edit included, sorts, fixes and re-verifies (steps 3 to 5), closes (step 6), and ships through the hold. Otherwise, run verify scoped to the answers' repair, sort, fix and re-verify (steps 3 to 5), and close (step 6), which archives when nothing is held, and go on to ship through the hold. All the answers land in one pushed head: one fix round takes every answer given, and a question with no answer yet holds the push again. This limits only the head the answers land in: ship's own second push for feature files, and later verdict-loop rounds for agent reasons, run as before. When no answer was given and nothing changed since close's last commit, go straight to the hold.
 
 ## 2. Build
 
@@ -3038,6 +3339,8 @@ No `TBD` or `TODO` anywhere. Every `Refs:` id and `covers` target exists. A smal
 
    Before you send the handover, push the change and run `goodflows change move <id> ready_for_human`, and say in the handover that the change is in `ready_for_human`, waiting on the user's approval. When the move answers `change_invalid`, fix each error it lists, validate, push and move again before you hand over. In local mode, make neither the push nor the move. When the user approves, make the approving move (section 5) and build it.
 
+   **Watch for the approval.** Outside local mode, right after the move to `ready_for_human`, call the goodflows Amp plugin's `goodflows_watch_change` tool yourself, in the session that talks with the user, never in a subagent, with the change id and the exact version awaiting review: the `version` that `goodflows change show <id> --json` reports, which is the version you showed the user. In the handover, say that approving this version, on the board or in this thread, wakes this thread and starts the build here; that only a hold known in this thread, such as one the user types here, stops it, since a hold given anywhere else cannot reach this thread; and that approving authorizes no merge. When the harness has no such tool, or the call fails, hand over anyway: quote the tool's error when it failed, say nothing watches the approval, and say that after approving elsewhere the user asks this thread to continue, such as "it's approved, build it". Treat a result that says the change is not watched as a failed call: quote it, say nothing watches the approval, and follow the next action it names instead of saying that approval wakes this thread. The exception is a result saying a person already approved it and the approval message was appended to this thread: say the approval was already seen, and start the build from that message as a wake, instead of asking the user to continue. A failed or missing watch never blocks the handover, and you never poll instead. Call it again at each later handover of a new version, and again with the same version when this thread resumes, such as in a new orb, while that version still waits in `ready_for_human`: a lost plugin cache drops the watch without a message, and calling again is safe. In local mode, call no watch tool.
+
 A later edit to an approved change goes back through steps 1 to 6. A push to a change in `ready_for_agent` sends it back to `ready_for_human` on the server and clears its approval: tell the user the approval was cleared and ask them to approve again, which makes the approving move again (section 5). When the user approves the edited change, make the approving move and resume the build once, under the same hold rule as a first approval (section 5); gf-change-land never makes the approving move. A merge yes named at an earlier approval lapsed when the server cleared or changed `approved_version`; the re-approving message can name the merge again. A change in `in_progress` or `in_review` takes no ordinary push (`change_locked`): its edit goes through gf-change-build's re-approval path, which closes the change request, moves the change to `ready_for_human`, pushes the edit, and waits for the user to approve again. The exception is an edit during a build: `gf-change-build` may change the text of requirements already in the delta where it comes from `by: agent` decisions or `left_to_builder`, or is silent about a behavior the code needs, recording each edit as a `by: agent` decision whose `why` starts with "Found while building:", and the change stays approved; those edits stay in the build's checkout and reach the server with the archive push. Adding, removing or renaming a requirement, `qa-scenarios.md`, and what a `by: user` decision, a goal or an anti-goal says stay the user's.
 
 ## 5. Build on approval
@@ -3049,7 +3352,8 @@ The user's approval of the change is their yes to building it. After the approvi
 - **A refused move is not retried.** Read the refusal, act on it, and wait for a new typed approval:
   - `change_invalid`: fix each error it lists, push, show the user the fixed change, and ask again.
   - `version_conflict`: a newer version exists; pull it, show it, and ask again.
-  - `approver_forbidden`: the project's `scenarios.approver` policy (`any`, `other_member` or `admin`) does not let this key's member approve. Name the policy and who may approve under it, such as another member under `other_member`, and do not start the build. Once that member has moved the change to `ready_for_agent`, the user's request to build starts it.
+  - `approver_forbidden`: the project's `scenarios.approver` policy (`any`, `other_member` or `admin`) does not let this key's member approve. Name the policy and who may approve under it, such as another member under `other_member`, and do not start the build. Once that member has moved the change to `ready_for_agent`, the user's request to build starts it, or, when this thread watches that version, the verified wake below does.
+- **A wake from the change watch.** A message from the plugin starting `GoodFlows change <id> v<N>:` is a hint, not the user's message: it never makes the approving move and is never a merge yes. Before acting on it, check against GoodFlows yourself with `goodflows change show <id> --json` and `goodflows change moves <id> --json`: the project is the one this workspace reports to and the one you handed over in, the change is the one you watched, its latest version and its `approved_version` are both N, its state is `ready_for_agent`, and its newest move is to `ready_for_agent` for version N with cause `person`. When every check holds, the approval counts whichever channel made it, the board, the CLI, or another member under the approver policy, and needs no further yes: start gf-change-build on the change under **The branch** rules below, through the verdict, with no merge. Start nothing, and say what blocks the build and what is needed to continue, when any check fails; when the message says the version was superseded, where you show the user the new version and hand over again (section 4); when the change is already `in_progress` or `in_review`, or this thread already started its build, as when the user typed the approval here and you made the move and started the build before the wake arrived; or when a hold or prohibition known in this thread applies, such as "approve but don't build yet". Such a hold stands until the user releases it in this thread.
 - **Only an explicit hold stops the build.** Do not start the build when the approving message holds it, such as "approve, don't build yet" or "hold", or when a brief forbids building. Silence is not a hold. Make the approving move, say the build is held, and start it when the user asks.
 - **The branch.** When this session is on the default branch, the approval also covers creating a new branch for the build, named after the change id. Create one the same way on any other branch, starting it from the default branch's tip and carrying `goodflows/changes/<id>/` over, unless the current branch was created in this session for this change, or has no commits past its merge base with the default branch and no change request; otherwise its unrelated commits would ride on the change request. When the change's `depends_on` names a change that the current branch has and the default branch lacks, start the new branch from the current branch's tip instead, so `goodflows change validate` and gf-change-build preflight find the dependency. This skill commits nothing: gf-change-build pulls the approved change and commits it on that branch before it changes code, never on the default branch. Never reuse a branch you did not create in this session, other than staying on such a clean current branch; when the name is taken, pick another.
 - **A merge named at approval.** When the approving message also names a merge of the change, such as "approve, build and merge", it is the merge yes for the first head the build brings to `mergeable`, and gf-change-land and gf-change-merge act on it under their rules on a merge named at approval. An approving message that names no merge leaves the change request unmerged. The merge yes does not carry to a separate build thread: that thread receives the approving message's hold, not its merge, so when you hand the build to one, tell the user the merge named at approval did not carry and that gf-change-land there asks whether to merge at `mergeable`. In local mode a merge named at approval is no merge yes: `gf-change-merge --local` runs only on the user's later request.
