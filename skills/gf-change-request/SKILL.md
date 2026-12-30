@@ -87,6 +87,8 @@ The `#` heading is a conventional commit subject, `type: what changed`. Types ar
 
 Two or three sentences. Say what the user, operator, or system will do differently after merge. When the branch implements a goodflows change, name it here.
 
+Then compare that change's intent set, read as "Spec scenarios no one can see" says, with the `qa-scenarios.md` of the change's `approved_version`, never its archived version: `goodflows change show <id> --json` gives `approved_version`, and `goodflows change show <id> --version <approved version> --file qa-scenarios.md` prints that file. When the set has scenarios that file lacks, the build added them after approval: list each as added after approval, with its id, name and the requirement it covers, so the reviewer can reject one. In local mode, list none: a change written or archived in local mode has no approved version on the server.
+
 ### How it works
 
 Add the smallest picture that makes the point. One picture is enough. Add a second only when the first hides the point.

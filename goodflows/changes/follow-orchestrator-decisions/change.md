@@ -210,6 +210,12 @@ decisions:
     by: user
     why: "Answered in the builder's thread on 2026-12-30: 1, 3, 4, 5 yes, 2 no. The CLI already refuses it."
     rejected: [leave it unstated]
+  - id: D33
+    question: Does a recorded merge approval count after a merge the person named at approval has lapsed?
+    answer: Yes, when it counts otherwise. The person is asked only when no approval counts.
+    by: agent
+    why: "Found while building: add-covering-scenarios-during-build added a rule that asks the person again after such a lapse, which would leave an approved merge waiting."
+    rejected: [ask the person anyway]
 left_to_builder:
   - Layout and wording of the commands' text output, as long as it shows each question's id, state, risk and answer, and whether the orchestrator gave the answer, and says so when there are none.
   - Wording of the questions a builder posts, as long as each can be answered without the builder's local files, holds no secret, and, when it comes back after an answer was applied, says what that answer did not settle.

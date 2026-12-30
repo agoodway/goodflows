@@ -382,6 +382,14 @@ fn find_tag(state: &State, name: &str) -> Option<usize> {
         .position(|(n, _)| n.eq_ignore_ascii_case(name))
 }
 
+/// Whether `sent` only adds to `approved`, as a server at API 1.7.0 or
+/// later decides for an archive push, approximated here: every line of
+/// `approved` is still in `sent`, in order, and lines are only inserted.
+fn only_adds(approved: &str, sent: &str) -> bool {
+    let mut sent = sent.lines();
+    approved.lines().all(|line| sent.any(|s| s == line))
+}
+
 /// goodflows_web's validation of a change's files, reduced to one rule:
 /// a file holding `BROKEN` has an error on that file.
 fn validate_files(files: &Value) -> Value {
@@ -812,10 +820,16 @@ fn refused(state: &State, id: &str, body: &Value) -> Option<Reply> {
             .approved_version
             .and_then(|n| versions.iter().find(|v| v.number == n))
             .map(|v| v.files["qa-scenarios.md"].clone());
-        if approved.is_none() || approved.as_ref() != body["files"].get("qa-scenarios.md") {
+        let sent = body["files"].get("qa-scenarios.md").and_then(Value::as_str);
+        if !approved
+            .as_ref()
+            .and_then(Value::as_str)
+            .zip(sent)
+            .is_some_and(|(approved, sent)| only_adds(approved, sent))
+        {
             return Some(reply(
                 422,
-                json!({"errors": {"files.qa-scenarios.md": ["must equal the qa-scenarios.md of the approved version byte for byte; push the approved scenarios unchanged with the archive"]}}),
+                json!({"errors": {"files.qa-scenarios.md": ["must only add scenarios to the approved version's qa-scenarios.md: an approved scenario changed"]}}),
             ));
         }
         let validation = validate_files(&body["files"]);
@@ -1479,6 +1493,26 @@ fn push_refuses_stray_files_invalid_changes_and_a_reused_id_and_sends_nothing() 
     assert!(mock.requests().is_empty());
     std::fs::remove_file(dir.join("qa-scenarios.md")).unwrap();
     std::fs::rename(p.dir.join("qa.md"), dir.join("qa-scenarios.md")).unwrap();
+
+    // A file name with an LF prints escaped, so it cannot forge a line.
+    for symlink in [false, true] {
+        let name = dir.join("x\nError: spoofed");
+        if symlink {
+            std::os::unix::fs::symlink(p.dir.join("missing"), &name).unwrap();
+        } else {
+            std::fs::write(&name, "x\n").unwrap();
+        }
+        let output = run(&p, &mock, &["change", "push", "add-login"]);
+        assert_eq!(code(&output), 1, "{}", stderr(&output));
+        let err = stderr(&output);
+        assert!(err.contains("x\\nError: spoofed"), "{err}");
+        assert!(
+            !err.trim_end().contains('\n') && !err.contains("\nError: spoofed"),
+            "{err}"
+        );
+        assert!(mock.requests().is_empty());
+        std::fs::remove_file(&name).unwrap();
+    }
 
     // A warning alone does not stop it.
     let warned = change_md("add-login", "proposed").replace(
@@ -8542,6 +8576,86 @@ fn archive_pushes_the_archived_version_and_leaves_a_summary() {
     );
     success(&shown);
     assert!(stdout(&shown).contains("id: add-login"));
+}
+
+// add-covering-scenarios-during-build QA scenario 3: archive sends
+// `qa-scenarios.md` as it is on disk and leaves the only-adds check to the
+// server; a set that edits an approved scenario is refused and the
+// checkout stays as it was.
+#[test]
+fn archive_sends_a_set_that_only_adds_scenarios_and_leaves_the_check_to_the_server() {
+    let p = checkout();
+    let state = created(&["add-login", "add-retry"]);
+    let (mock, _objects) = stores(&state);
+
+    let dir = write_own_change(&p, "add-login");
+    start(&p, &state, &mock, "add-login");
+    let added = format!(
+        "{}\n### 2. Retry (Must)\n\nRetry.\n\n- Expect: signed in.\n",
+        std::fs::read_to_string(dir.join("qa-scenarios.md"))
+            .unwrap()
+            .replace(
+                "\n---\n\n# QA",
+                "\n  - id: 2\n    name: Retry\n    priority: must\n    covers:\n      - {capability: add-login, requirement: Sign in, implied: true}\n---\n\n# QA",
+            )
+    );
+    assert!(added.contains("  - id: 2\n"), "{added}");
+    std::fs::write(dir.join("qa-scenarios.md"), &added).unwrap();
+    success(&p.run(&["change", "verified", "add-login", "--base", "plan"]));
+    let output = run(
+        &p,
+        &mock,
+        &["--json", "change", "archive", "add-login", "--no-fetch"],
+    );
+    success(&output);
+    let version = event(&output)["version"].as_u64().unwrap();
+    assert_eq!(
+        last_body(&mock, "POST", "/changes/add-login/versions")["files"]["qa-scenarios.md"],
+        json!(added),
+        "sent as on disk"
+    );
+    assert!(!dir.exists());
+    assert_eq!(summaries(&p, "add-login").len(), 1);
+    let shown = run(
+        &p,
+        &mock,
+        &[
+            "change",
+            "show",
+            "add-login",
+            "--version",
+            &version.to_string(),
+            "--file",
+            "qa-scenarios.md",
+        ],
+    );
+    success(&shown);
+    assert!(stdout(&shown).contains("### 2. Retry (Must)"));
+
+    // An edit to the approved scenario: the server refuses it.
+    let dir = write_own_change(&p, "add-retry");
+    start(&p, &state, &mock, "add-retry");
+    let edited = std::fs::read_to_string(dir.join("qa-scenarios.md"))
+        .unwrap()
+        .replace("Sign in.\n", "Sign in twice.\n");
+    assert!(edited.contains("Sign in twice."), "{edited}");
+    std::fs::write(dir.join("qa-scenarios.md"), &edited).unwrap();
+    success(&p.run(&["change", "verified", "add-retry", "--base", "plan"]));
+    let before = read_dir(&dir);
+    let output = run(&p, &mock, &["change", "archive", "add-retry", "--no-fetch"]);
+    assert_eq!(code(&output), 1);
+    // A refusal without an error code names no empty reason, and the
+    // server's per-file problems follow on the same line.
+    assert!(
+        stderr(&output).contains(
+            "add-retry (HTTP 422); checkout unchanged; error: qa-scenarios.md: the server refused the change's files (HTTP 422): must only add scenarios"
+        ),
+        "{}",
+        stderr(&output)
+    );
+    assert!(!stderr(&output).contains("\\n"), "{}", stderr(&output));
+    assert_eq!(read_dir(&dir), before, "the checkout is unchanged");
+    assert!(summaries(&p, "add-retry").is_empty());
 }
 
 /// The summary's archived_at is whole UTC seconds of a pushed_at with

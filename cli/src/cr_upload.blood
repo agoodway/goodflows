@@ -54,8 +54,17 @@ priv fn upload_scenarios(remote: Reporting, number: u64, file: str, current: std
             let reason = cr_text(decision, "reason")?
             out.push("\nChange approval not recorded ($reason); ")
             if reason == "server_unsupported" { out.push("this server cannot record a change's approval of a set; the set still needs approval with goodflows cr scenarios approve") }
-            else if reason == "content_differs" { out.push("push the updated change and approve it by moving it to ready_for_agent with goodflows change move") }
+            else if reason == "content_differs" { out.push("when the set only adds scenarios, a person approves it with goodflows cr scenarios approve; when it edits the approved set, push the updated change and approve it by moving it to ready_for_agent with goodflows change move") }
             else { out.push("review the set and approve it with goodflows cr scenarios approve") }
+        }
+        let added = decision.get("added") ?? .Null
+        if approval && (decision.get("recorded") ?? .Null) == .Bool(true) && added.is_array() && added.len() > 0 {
+            out.push("\nScenarios added after approval: ")
+            for i in 0..added.len() {
+                let id = added.at(i) ?? .Null
+                if i > 0 { out.push(", ") }
+                out.push(std.text.escape_term_hazards(id.as_str() ?? std.json.encode(id)))
+            }
         }
         return out
     }
