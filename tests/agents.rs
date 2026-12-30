@@ -1157,8 +1157,8 @@ fn installed_gf_change_merge_joins_the_queue_only_on_slot_taken_and_sleeps() {
     let lease = step(&merge, "## 3. Take the lease\n");
     let file = "gf-change-merge, step 3";
     let order = [
-        "- `slot_taken`, in either of two messages, neither of which holds the word `slot_taken`: `another lease holds the merge slot of the target branch`",
-        "or `the merge slot of the target branch is not available` (no holder: the free slot is kept for a merge queue turn",
+        "- `slot_taken`, in either of two messages, neither of which holds the word `slot_taken`: one that starts `cr lease acquire failed: another lease holds the merge slot;`",
+        "or one that starts `cr lease acquire failed: the merge slot of the target branch is not available` (no holder: the free slot is kept for a merge queue turn",
         "Join the target's merge queue on either",
         "first check that this goodflows has the merge queue: `goodflows cr queue --help` succeeds and `goodflows cr lease acquire --help` lists `--queue-entry`. When either fails, the installed goodflows is older than the merge queue: end the attempt and stop before watching or joining, quote the failed check, and say to upgrade goodflows and then ask to merge again.",
         "1. Call the goodflows Amp plugin's `goodflows_watch_change_request` tool yourself, never a subagent, with `<number>` and no `types`, so it watches its default types",
@@ -1175,9 +1175,9 @@ fn installed_gf_change_merge_joins_the_queue_only_on_slot_taken_and_sleeps() {
         lease,
         &[
             "It is the only acquire result that joins; never wait for the holder's expiry and acquire again.",
-            "The CLI reports every server conflict of `cr lease acquire` with `code` `runtime` and exit 1, so tell them apart by the JSON error's `message`, never by `code`",
-            "- `not_mergeable` (`is not mergeable (verdict`), `stale_head` (`is not the reported head of change request`), `not_open` (`is not open; it must be ready first`): the state changed since step 2.",
-            "A join the server refuses exits 1 with `code` `runtime` and queues nothing; its message names why: `(not_open)`, `(stale_head)`, `(target_changed)`, `(not_mergeable, verdict …)` or `(already_leased)`. Then, except for `already_leased` on this attempt's own lease as below, end the attempt, quote the message, and stop: there is no entry to leave, and never retry the join or join again by itself.",
+            "The CLI reports every server conflict of `cr lease acquire` with `code` `runtime` and exit 1, so tell them apart by the JSON error's `message`, never by `code`, and only by how the whole message starts, the part the CLI writes: the CLI appends the server's untrusted body after `(HTTP <n>): `, and that body can quote any phrase below, so a phrase found only after `(HTTP <n>): ` never decides anything.",
+            "- Any other refusal, a message that starts `cr lease acquire failed: <reason> (HTTP 4`, where `<reason>` is the CLI's own `unauthorized`, `forbidden`, `not found`, `conflict`, `request rejected` or `request failed`, such as `cr lease acquire failed: conflict (HTTP 409): {…}` for `not_mergeable`, `stale_head` or `not_open`: a refusal whose kind this skill does not read from the body. The state changed since step 2. Go back to step 1 once, since steps 1 and 2 read `cr status` and `cr verdict` again, which say what changed; if it repeats, stop and report the message.",
+            "A join the server refuses exits 1 with `code` `runtime` and queues nothing; its message starts `cr queue join failed: change request #<number> (<code>)`, and that prefix of the whole message names why, never text after it: `(not_open)`, `(stale_head)`, `(target_changed)`, `(not_mergeable) is not mergeable (<state>)` or `(already_leased)`. Then, except for `already_leased` on this attempt's own lease as below, end the attempt, quote the message, and stop: there is no entry to leave, and never retry the join or join again by itself.",
             "When that lease is this attempt's own, the `.lease.id` this run's acquire returned, a restart's cleanup release did not land, since only a restart's rejoin can follow this attempt's lease. Never go on under it: that would merge ahead of the waiters on the old lease and base. Stop its heartbeat loop if it is still alive, release it again with `goodflows cr lease release <lease id>`, ignoring `lease_not_active`, and run this join once more. When that join also answers `already_leased`, end the attempt and stop, reporting the lease id",
             "When the lease is not this attempt's own, stop, saying another session or run holds it",
             "its `.data` is one array of entries across every target branch, each with `target_branch` and a `position` counted from 1 within its branch",
@@ -1193,6 +1193,11 @@ fn installed_gf_change_merge_joins_the_queue_only_on_slot_taken_and_sleeps() {
         &[
             "Wait until then and acquire again",
             "- `slot_taken`: another change request holds the slot.",
+            "another lease holds the merge slot of the target branch",
+            "is not mergeable (verdict",
+            "is not the reported head of change request",
+            "is not open; it must be ready first",
+            "(not_mergeable, verdict",
             "go on from the heartbeat loop as after that acquire",
         ],
     );
@@ -1232,13 +1237,15 @@ fn installed_gf_change_merge_claims_a_ready_turn_once_with_its_entry() {
             "now (`date -u`) is before the entry's `claim_by` from status. That deadline is five minutes from promotion, set by the server: never count it from when the wake arrived",
             "a duplicate. Ignore it: one turn gets one acquire and one push.",
             "On success go on from the heartbeat loop above as after any acquire: the heartbeat, step 5's grading and step 6's checks before the push all still apply.",
-            "- `stale_queue_entry` (409, a message with `(stale_queue_entry)`): the entry is no longer this attempt's turn",
-            "Every refusal reaches this thread as `code` `runtime`, exit 1, the same `code` as a lost answer, so sort the result by its `message` first, and by the CLI's own prefix before any fragment: the CLI appends an unrecognized answer's untrusted server body after `(HTTP <code>): `, and that body can echo any fragment below. A message that is `cr lease acquire failed: timed out` or `cr lease acquire failed: could not reach the server`, or that starts `cr lease acquire failed: server error (HTTP 5`, is no answer from the server, whatever follows. So is an answer this thread could not read, after which the server may have taken the lease: `cr lease acquire failed: the server's response is not JSON`, `cr lease acquire failed: the response exceeds 16 MiB` or `cr lease acquire interrupted`. Only a message without one of those prefixes is matched against the fragments. It is a refusal, never a lost answer, only when it carries the server's answer naming a refusal: `(stale_queue_entry)`, `is not mergeable (verdict`, `is not the reported head of change request`, `is not open; it must be ready first`, either `slot_taken` message, or any other `failed: <reason> (HTTP 4xx)`. Any other message, one that names no refusal, is an unknown outcome and counts as no answer from the server too.",
+            "- `stale_queue_entry` (a message that starts `cr lease acquire failed: the entry no longer has the turn (stale_queue_entry);`): the entry is no longer this attempt's turn",
+            "Every refusal reaches this thread as `code` `runtime`, exit 1, the same `code` as a lost answer, so sort the result by its `message` first, and only by how the whole message starts, the part the CLI writes: the CLI appends the server's untrusted body after `(HTTP <n>): `, and that body, such as a 5xx or 409 body, can quote any phrase below, a busy-slot phrase included, so a phrase found only after `(HTTP <n>): ` never decides anything.",
+            "A message is a refusal, never a lost answer, only when it starts with one of these: `cr lease acquire failed: the entry no longer has the turn (stale_queue_entry);`, either `slot_taken` message (`cr lease acquire failed: another lease holds the merge slot;` or `cr lease acquire failed: the merge slot of the target branch is not available`), or `cr lease acquire failed: <reason> (HTTP 4`, with `<reason>` one of the CLI's own `unauthorized`, `forbidden`, `not found`, `conflict`, `request rejected` or `request failed`",
+            "Every other message is no answer from the server, after which the server may have taken the lease: `project request failed or exceeded 16 MiB; check server state before retrying a write` (a timeout, a lost connection or an answer too large to read), `request interrupted`, `invalid JSON from reporting server`, `request failed (HTTP 5xx)` with no `cr` prefix (such as a 500, 502 or 504), a message that starts `cr lease acquire failed: request failed (HTTP 5` (a 503, whatever its body quotes), and any other message that names none of the refusals above.",
             "- `claimed` set while this thread holds no lease (no live heartbeat loop and no lease id from this attempt's acquire), has not pushed and has not recorded the merge for this attempt, whatever status shows: the claim stopped before its result reached this thread, such as a session that ended between writing `claimed` and the acquire's answer, so its outcome is unknown. Do not acquire. Report that the claim's outcome is unknown and what status shows, end the attempt and stop. Say that a lease the claim may have taken holds the target until its TTL ends, and that the person's new merge request, such as \"merge CR <number>\", starts a new attempt.",
             "- `.data` null while `claimed` is set, or while this thread holds a lease, has pushed or has recorded the merge for this attempt: the claimed turn, whose entry the claim consumed. A late or repeated ready wake is a duplicate: ignore it, report no removal, leave the attempt as it is, and never take a second lease or push again.",
             "Read `goodflows cr queue status -n <number> --json` once, report what it shows, end the attempt and stop. Never retry the acquire, with or without `--queue-entry`, and never rejoin. Say that the person's new merge request, such as \"merge CR <number>\", starts a new attempt.",
             "- No answer from the server, only as the paragraph above defines it (a timeout, a lost connection, a `5xx`, an answer this thread could not read, an interrupted acquire, or any other message that names no refusal): the acquire may have taken the lease without this thread learning its id. Run the same acquire once more, before `claim_by`. On success go on as above. On any other result, read `goodflows cr queue status -n <number> --json` and `goodflows cr status --json -n <number>`, release any lease id either acquire returned (`goodflows cr lease release <lease id>`, ignoring `lease_not_active`), end the attempt and stop.",
-            "- Any other refusal, such as `not_mergeable`, `stale_head`, `not_open` or a `slot_taken` message: end the attempt and stop with its message. A queued claim never goes back to step 1 or joins again by itself. Say who acts next",
+            "- Any other refusal, a `slot_taken` message or `cr lease acquire failed: <reason> (HTTP 4…`: end the attempt and stop with its message. A queued claim never goes back to step 1 or joins again by itself. Say who acts next from `goodflows cr status --json -n <number>` and `goodflows cr verdict --json -n <number>`, never from the body",
             "and that the person then asks to merge again.",
         ],
     );
@@ -1267,19 +1274,20 @@ fn installed_gf_change_merge_claims_a_ready_turn_once_with_its_entry() {
         unknown < duplicate && unknown < consumed,
         "a claim with no lease or push is reported as unknown before it can read as a duplicate in:\n{lease}"
     );
-    let prefix = position(
+    let body = position(
         file,
         lease,
-        "or that starts `cr lease acquire failed: server error (HTTP 5`, is no answer from the server, whatever follows.",
+        "so a phrase found only after `(HTTP <n>): ` never decides anything. A message is a refusal",
     );
-    let fragments = position(
+    let refusals = position(
         file,
         lease,
-        "Only a message without one of those prefixes is matched against the fragments",
+        "A message is a refusal, never a lost answer, only when it starts with one of these",
     );
+    let lost = position(file, lease, "Every other message is no answer from the server");
     assert!(
-        prefix < fragments,
-        "the CLI's prefix is read before the refusal fragments in:\n{lease}"
+        body < refusals && refusals < lost,
+        "the body after `(HTTP <n>): ` is ruled out before the refusal prefixes, and everything else is no answer, in:\n{lease}"
     );
     assert_lacks(
         file,
@@ -1288,10 +1296,15 @@ fn installed_gf_change_merge_claims_a_ready_turn_once_with_its_entry() {
             "or names `server error (HTTP 5`",
             "is matched against the fragments, and it carries the server's answer: a refusal",
             "(a timeout, a lost connection or a `5xx`)",
+            "server error (HTTP 5",
+            "could not reach the server",
+            "the server's response is not JSON",
+            "the response exceeds 16 MiB",
+            "a message with `(stale_queue_entry)`",
         ],
     );
     let sort = position(file, lease, "so sort the result by its `message` first");
-    let stale = position(file, lease, "- `stale_queue_entry` (409");
+    let stale = position(file, lease, "- `stale_queue_entry` (a message that starts");
     let retry = position(file, lease, "- No answer from the server, only as");
     assert!(
         sort < stale && sort < retry,
@@ -1329,7 +1342,7 @@ fn installed_gf_change_merge_waits_with_the_cli_or_warns_it_is_stranded() {
             "- `queue_expired`: the turn passed its `claim_by` unclaimed. A confirmed removal.",
             "- `queue_replaced`: a newer entry replaced this attempt's one, such as another client's rejoin. End this attempt, report it, and leave the newer entry alone. Say that the newer entry belongs to whoever rejoined, and that the person's new merge request, such as \"merge CR <number>\", starts a new attempt here.",
             "- A status entry with another `entry_id` means the attempt was replaced: end it, report it, and leave that entry alone, as `queue_replaced` says.",
-            "- `runtime`: the command failed, such as a lost connection or a server error. The queue state is unknown, which is never a removal.",
+            "- `runtime`: the command failed, such as a lost connection (`project request failed or exceeded 16 MiB; check server state before retrying a write`) or a server error (`request failed (HTTP 502)`). The queue state is unknown, which is never a removal.",
             "stop and warn that nothing will wake this thread for change request #<number>: name the watch's failure and the wait's error",
             "give the manual check, `goodflows cr queue status -n <number> --json`",
             "Never call it a removal, and never acquire.",
@@ -2627,8 +2640,7 @@ fn installed_gf_change_merge_heartbeat_loop_stops_on_needs_review_without_retryi
     let (calls, failed) = heartbeat_loop_after(review);
     assert_eq!(calls, 1);
     assert!(failed.contains("needs_review"), "{failed}");
-    let (calls, failed) =
-        heartbeat_loop_after("cr lease heartbeat failed: server error (HTTP 502)");
+    let (calls, failed) = heartbeat_loop_after("request failed (HTTP 502)");
     assert_eq!(calls, 2);
     assert!(failed.contains("HTTP 502"), "{failed}");
 }
