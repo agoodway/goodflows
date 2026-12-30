@@ -42,10 +42,10 @@ decisions:
     rejected: [Rewrite slot_taken under any status]
   - id: D5
     question: What does a watch store do when its file exists but cannot be read?
-    answer: The plugin handles it like invalid JSON. It warns which store needs re-registration without logging cache contents, starts that store empty, replaces whatever is at the path, including a directory, and keeps later registrations across reload.
+    answer: The plugin leaves the path and its contents as they are and never writes there. It warns which store cannot be read and with which error code, without logging cache contents, and fails every save to that store. The watch tool says the registration could not be saved and names the path to fix, so the owner can register again, and it creates no GoodFlows webhook for that registration. Until the path can be read, deliveries for that store fail without waking a thread, so GoodFlows sends them again, and a load does not register that store's watches again.
     by: agent
-    why: "Found while building: the plugin already warns and starts empty on a read error such as EACCES or EIO, and its next write replaces the file, but the requirement covered only invalid JSON, invalid containers and a missing file. A directory at the path failed every later write, because a rename cannot replace a directory."
-    rejected: [Fail the registration until the file can be read]
+    why: "Found while building: the requirement covered only invalid JSON, invalid containers and a missing file, and a directory at the path failed every later write, because a rename cannot replace a directory. Recovering by deleting whatever is at the path was not approved, so the plugin refuses to save instead of claiming a registration it cannot keep."
+    rejected: [Delete and replace whatever is at the path]
   - id: D6
     question: Does a needs_review code outside a 409 name the review refusal?
     answer: No. Only a 409 heartbeat failure gets the review message. Any other status that quotes needs_review prints as a normal server error.
