@@ -40,6 +40,7 @@ Preconditions: a goodflows_web with the add-orchestrator-decisions change (1.6.0
   - Scenario 4 (1): `$C session amp mode missing`.
   - Scenario 5 (2): after the build opened its change request `N` and before it holds, fill it: `for i in $(seq 200); do $C cli fill cr questions add "Filler $i" --risk ordinary -n $N >/dev/null; done` (about 15 s). The next `add` fails with `too_many_questions`.
   - Scenario 8 (5): write a policy whose `user_id` is `$($C user-id second)` and set it with `$C as admin`.
+  - Scenario 8 (7): record the approval while the change request is a draft, then set a policy with `merge = "none"` under `[orchestrator]` with `$C as admin`, and set the first policy again afterwards.
   - Scenario 8 (4): hold `main`'s lease with `$C session other`, then remove the entry with `cr queue leave`, as the merge queue recipes do.
 - **Policy.** Save the template from `$C cli schema schema show review-policy/1 --json` with `user_id` added, and set it with `$C as admin`.
 
