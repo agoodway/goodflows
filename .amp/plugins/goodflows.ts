@@ -981,7 +981,11 @@ export default function (amp: PluginAPI) {
       }
     }
     const latest = change.version
-    if (Number.isInteger(latest) && (latest as number) > version) {
+    // A started or finished build ends the watch quietly, whatever version
+    // it builds; a change sent back to the backlog or abandoned still gets
+    // the superseded notice when a newer version exists.
+    const built = ['in_progress', 'in_review', 'done'].includes(change.state as string)
+    if (!built && Number.isInteger(latest) && (latest as number) > version) {
       // Notified first: a lost record repeats the notice rather than losing it.
       await say(supersededMessage(id, version, latest as number))
       return retire(thread, project, id, version, `superseded by v${latest}`, `A notice saying so was appended to this thread. Show the person v${latest}, hand it off, and call goodflows_watch_change with version ${latest}.`, cwd)

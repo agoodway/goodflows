@@ -1415,7 +1415,7 @@ fn installed_gf_change_write_moves_to_ready_for_agent_only_on_a_typed_approval()
             "`version_conflict`: a newer version exists; pull it, show it, and ask again",
             "`approver_forbidden`: the project's `scenarios.approver` policy",
             "Name the policy and who may approve under it",
-            "do not start the build. Once that member has moved the change to `ready_for_agent`, the user's request to build starts it",
+            "do not start the build. Once that member has moved the change to `ready_for_agent`, the user's request to build starts it, or, when this thread watches that version, the verified wake below does",
             "Make the approving move, say the build is held, and start it when the user asks",
             "This skill commits nothing: gf-change-build pulls the approved change and commits it on that branch",
         ],

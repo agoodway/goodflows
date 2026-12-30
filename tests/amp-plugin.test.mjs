@@ -1830,6 +1830,40 @@ test('watch-change-approval scenario 4: a newer version yields one superseded no
   assert.equal(messagesOf(amp, 'T-1').length, 1)
   assert.equal(messagesOf(loaded, 'T-1').length, 0)
   assert.equal(projectHooks(s.world).length, 0)
+
+  // Beta v2 is approved and claimed before its push is delivered: the watch
+  // of v1 ends without a notice or a wake.
+  awaiting(s.world, 'beta', 1)
+  await watchChange(loaded, { change_id: 'beta', version: 1 }, 'T-1')
+  approve(s.world, 'beta', 2)
+  s.world.changes.beta.state = 'in_progress'
+  await deliverChange(loaded, 'T-1', changeDelivery('change_pushed', { change_id: 'beta', version: 2, archived: false, valid: true }))
+  assert.equal(messagesOf(loaded, 'T-1').length, 0)
+  assert.deepEqual(await changeCache(s), { threads: {} })
+  assert.equal(projectHooks(s.world).length, 0)
+})
+
+test('watch-change-approval: a watch of v3 recovered or delivered once the build of v4 is in review or done ends without a message', async (t) => {
+  for (const state of ['in_review', 'done']) {
+    for (const how of ['delivered', 'recovered']) {
+      const s = await watching(t)
+      awaiting(s.world, 'alpha', 3)
+      const amp = plugin(t, s.cache, s.cwd)
+      await watchChange(amp, { change_id: 'alpha', version: 3 }, 'T-1')
+      approve(s.world, 'alpha', 4)
+      s.world.changes.alpha.state = state
+      let after = amp
+      if (how === 'delivered') {
+        await deliverChange(amp, 'T-1', changeDelivery('change_pushed', { change_id: 'alpha', version: 4, archived: false, valid: true }))
+      } else {
+        amp.dispose()
+        after = await reloadChanges(t, s)
+      }
+      assert.equal(messagesOf(after, 'T-1').length, 0, `${state} ${how}: ${messagesOf(after, 'T-1').join('\n---\n')}`)
+      assert.deepEqual(await changeCache(s), { threads: {} }, `${state} ${how}`)
+      assert.equal(projectHooks(s.world).length, 0, `${state} ${how}`)
+    }
+  }
 })
 
 test('watch-change-approval: the tool needs a change id and a positive integer version, and fails without the URL', async (t) => {
@@ -1886,6 +1920,10 @@ test('watch-change-approval: a first check that ends the watch says it is not wa
     ['finished', () => { s.world.changes.finished = { state: 'done', version: 1, approved_version: 1, moves: [] } }, /the change is done.*Do not hand this version off again or start another build.*goodflows change show finished.*tell the person it is done/s],
     ['dropped', () => { s.world.changes.dropped = { state: 'abandoned', version: 1, approved_version: null, moves: [] } }, /the change is abandoned.*Do not build it/s],
     ['newer', () => { awaiting(s.world, 'newer', 2) }, /superseded by v2.*version 2/s],
+    ['claimed', () => { s.world.changes.claimed = { state: 'in_progress', version: 2, approved_version: 2, moves: [] } }, /the change is in_progress.*continue the build that already started/s],
+    // Only a started or finished build ends a superseded watch quietly.
+    ['revised', () => { s.world.changes.revised = { state: 'abandoned', version: 2, approved_version: null, moves: [] } }, /superseded by v2.*version 2/s],
+    ['sentback', () => { s.world.changes.sentback = { state: 'backlog', version: 2, approved_version: null, moves: [] } }, /superseded by v2.*version 2/s],
     ['early', () => { approve(s.world, 'early', 1) }, /a person approved it.*appended to this thread/s],
   ]
   for (const [id, setup, why] of cases) {
@@ -1898,8 +1936,8 @@ test('watch-change-approval: a first check that ends the watch says it is not wa
   }
   assert.deepEqual(await changeCache(s), { threads: {} })
   assert.equal(projectHooks(s.world).length, 0)
-  // Only the superseded notice and the approval wake were appended.
-  assert.deepEqual(messagesOf(amp, 'T-1').map((m) => /^GoodFlows change (\S+ v\d+):/.exec(m)?.[1]), ['newer v1', 'early v1'])
+  // Only the superseded notices and the approval wake were appended.
+  assert.deepEqual(messagesOf(amp, 'T-1').map((m) => /^GoodFlows change (\S+ v\d+):/.exec(m)?.[1]), ['newer v1', 'revised v1', 'sentback v1', 'early v1'])
 })
 
 test('watch-change-approval: a watch for an older version leaves the newer watch in place and says so', async (t) => {
