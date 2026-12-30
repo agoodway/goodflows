@@ -136,6 +136,7 @@ At `mergeable`, say so with the head and the target. When the person gave a merg
 
 - This session ran gf-change-build on the change.
 - The approval's `approved_by.user_id` is the policy's `orchestrator.user_id` now.
+- The policy's `orchestrator.merge` allows this merge now: it is `any`, or it is `two_way` and the change's approved version has `door` `two_way`. Read `approved_version` from `goodflows change show <id> --json`, also once the change is archived, and `.door` from `goodflows change show <id> --version <approved version> --json`.
 - No brief here forbids merging.
 - The person has not typed here that this change request is not to be merged, nor answered the question whether to merge it with anything but a yes. After either, only a merge yes they type merges it.
 - No merge attempt on this change request has ended without merging: `.goodflows/merge/<number>/attempt.json` has no `ended`, and no gf-change-merge run in this thread stopped short of the merge. Waiting in the merge queue is not an end. Once an attempt has ended, whatever ended it, only a merge yes the person types starts another.

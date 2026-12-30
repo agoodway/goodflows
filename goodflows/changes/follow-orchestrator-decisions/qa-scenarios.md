@@ -82,6 +82,9 @@ scenarios:
       - capability: "change-skills"
         requirement: "An approved change authorizes the steps up to the verdict"
         implied: true
+      - capability: "change-merge"
+        requirement: "Only the current authorized turn can acquire"
+        implied: true
   - id: 9
     name: "A landed change merges on the approval after a review round"
     priority: must
@@ -91,6 +94,9 @@ scenarios:
         implied: true
       - capability: "change-skills"
         requirement: "gf-change-land runs gf-change-build on the agent's reasons without offering"
+        implied: true
+      - capability: "goodflows-changes"
+        requirement: "gf-change-land shows a held build's questions"
         implied: true
   - id: 10
     name: "A message cannot stand in for a recorded decision"
@@ -205,6 +211,8 @@ Run these with the verify-goodflows-cli skill, against an isolated GoodFlows Web
    - Expect: It stays open, and the report asks the person whether to merge.
 6. On a `mergeable` change request with a recorded approval, start gf-change-land in a session that did not build it.
    - Expect: It asks the person whether to merge, and takes no lease.
+7. Record an approval on another change request in the session that built it, then have an admin set the policy's `orchestrator.merge` to `none`. Bring the change request to `mergeable`.
+   - Expect: It stays open, and the report asks the person whether to merge.
 
 ### 9. A landed change merges on the approval after a review round (Must)
 

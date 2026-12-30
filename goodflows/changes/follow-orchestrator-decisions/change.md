@@ -3,7 +3,7 @@ format: goodflows-change/2
 id: follow-orchestrator-decisions
 size: project
 door: one_way
-capabilities: [orchestrator-decisions, change-skills, amp-plugin, file-schemas]
+capabilities: [orchestrator-decisions, change-skills, goodflows-changes, change-merge, amp-plugin, file-schemas]
 depends_on: [allow-relayed-planning-answers, wake-merge-queue-agents, watch-change-approval]
 links:
   threads: ["https://ampcode.com/threads/T-59291b58-480b-4cc5-84ea-bf0e70135bb9"]
@@ -98,7 +98,7 @@ decisions:
     rejected: [let the approval start it again]
   - id: D14
     question: Does a recorded merge approval survive a change going back for approval?
-    answer: Yes. The builder merges on it once the edited change is approved and its change request is mergeable.
+    answer: Yes, while the merge stays within the limit (D28). The builder merges on it once the edited change is approved and its change request is mergeable.
     by: agent
     why: It matches the server, which keeps the approval, and the edited change needs its own approval anyway.
     rejected: [ask the person again after a re-approval]
@@ -180,6 +180,36 @@ decisions:
     by: agent
     why: "Found while building: a change request can hold many questions, and the queue events' fields are named the same way."
     rejected: [name only the change request]
+  - id: D28
+    question: "Does a recorded merge approval count when the merge is no longer within the orchestrator's limit?"
+    answer: "No. It counts only while the policy's merge limit allows the door of the change's approved version."
+    by: user
+    why: "Answered in the builder's thread on 2026-12-30: 1, 3, 4, 5 yes, 2 no. The server checks the limit only when the approval is stored, so an approval could otherwise merge a change re-approved as one-way."
+    rejected: [keep counting it]
+  - id: D29
+    question: "Does a recorded merge approval stop counting when the change request moves to another target branch?"
+    answer: "Not in this change. It still counts."
+    by: user
+    why: "Answered in the builder's thread on 2026-12-30: 1, 3, 4, 5 yes, 2 no. The rule would need an exception for stacked change requests, and rules can be added later."
+    rejected: [stop counting it after a retarget]
+  - id: D30
+    question: "Does the existing rule on held builds also name answers recorded on the server?"
+    answer: "Yes."
+    by: user
+    why: "Answered in the builder's thread on 2026-12-30: 1, 3, 4, 5 yes, 2 no. It would otherwise contradict D1 and D6."
+    rejected: [leave the old text]
+  - id: D31
+    question: "Does the existing rule on merge attempts also name the recorded merge approval?"
+    answer: "Yes."
+    by: user
+    why: "Answered in the builder's thread on 2026-12-30: 1, 3, 4, 5 yes, 2 no. It would otherwise contradict D4 and D13."
+    rejected: [leave the old text]
+  - id: D32
+    question: "Do the specs say that a question or an answer starting with a dash is refused?"
+    answer: "Yes, as a usage error with exit 2."
+    by: user
+    why: "Answered in the builder's thread on 2026-12-30: 1, 3, 4, 5 yes, 2 no. The CLI already refuses it."
+    rejected: [leave it unstated]
 left_to_builder:
   - Layout and wording of the commands' text output, as long as it shows each question's id, state, risk and answer, and whether the orchestrator gave the answer, and says so when there are none.
   - Wording of the questions a builder posts, as long as each can be answered without the builder's local files, holds no secret, and, when it comes back after an answer was applied, says what that answer did not settle.

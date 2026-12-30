@@ -3889,6 +3889,8 @@ fn a_recorded_merge_approval_is_a_merge_yes_only_where_it_counts() {
             "across new heads, waits, wakes and re-approvals of the change",
             "This session ran gf-change-build on the change.",
             "The approval's `approved_by.user_id` is the policy's `orchestrator.user_id` now.",
+            "The policy's `orchestrator.merge` allows this merge now: it is `any`, or it is `two_way` and the change's approved version has `door` `two_way`",
+            "Read `approved_version` from `goodflows change show <id> --json`, also once the change is archived, and `.door` from `goodflows change show <id> --version <approved version> --json`",
             "No brief here forbids merging.",
             "No merge attempt on this change request has ended without merging",
             "whatever ended it, only a merge yes the person types starts another",
