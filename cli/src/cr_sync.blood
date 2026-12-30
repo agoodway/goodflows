@@ -266,7 +266,22 @@ priv fn cr_dependencies(remote: Reporting, row: std.json.Value, head: str) -> (s
     (summary.finish(), latest)
 }
 
-priv fn cr_push(remote: Reporting, args: Vec<str>) needs { std.sys.Process, std.sys.Env } fails { Invalid } {
+// Git prints remote URLs as given, so drop each URL's userinfo to keep credentials out of the output.
+priv fn cr_strip_userinfo(text: str) -> str {
+    let clean = ""
+    let pos = 0u64
+    loop {
+        let at = std.text.find_from(text, "://", pos) ?? break
+        let start = at+3
+        let end = start
+        while end < text.len() && text.byte(end) != 64 && text.byte(end) != 47 && text.byte(end) > 32 && text.byte(end) != 39 && text.byte(end) != 34 { end += 1 }
+        clean = "$clean${text[pos..start]}"
+        pos = if end < text.len() && text.byte(end) == 64 { end+1 } else { start }
+    }
+    "$clean${text[pos..]}"
+}
+
+priv fn cr_push(remote: Reporting, args: Vec<str>, json: bool) needs { std.sys.Process, std.sys.Env, std.sys.Stdio } fails { Invalid } {
     let cmd = std.sys.command("git")
     cmd.args = ["push"]
     for word in args { cmd.args.push(word.clone()) }
@@ -275,12 +290,12 @@ priv fn cr_push(remote: Reporting, args: Vec<str>) needs { std.sys.Process, std.
         if pair.0 != remote.token_key && pair.0 != remote.cache_key && !pair.0.starts_with("GOODFLOWS_") && pair.0 != "GIT_TERMINAL_PROMPT" { env.push("${pair.0}=${pair.1}") }
     }
     cmd.env = .Some(env)
-    cmd.stderr = .Null
-    cmd.stdout = .Null
     std.sys.in_dir(mut cmd, remote.dir)
-    let failed = Invalid { code: "runtime", message: "git push failed; Git facts were not reported" }
-    let out = std.sys.run_bytes(cmd, 256) ?? fail failed
-    if !(out.status is .Code(0)) { fail failed }
+    let failed = "git push failed; Git facts were not reported"
+    let out = std.sys.run_bytes(cmd, 65536) ?? fail Invalid { code: "runtime", message: failed }
+    let said = cr_strip_userinfo("${std.text.from_utf8_lossy(out.stdout.view_of())}${std.text.from_utf8_lossy(out.stderr.view_of())}").trim().clone()
+    if !said.is_empty() { for line in std.text.split(said, "\n") { std.sys.Stdio.eprintln(std.text.escape_term_hazards(line)) } }
+    if !(out.status is .Code(0)) { fail Invalid { code: "runtime", message: if json && !said.is_empty() { "$failed\n$said" } else { failed } } }
 }
 
 priv fn cr_sync(remote: Reporting, args: Vec<str>, json: bool) -> str needs { std.sys.Process, std.sys.Fs, std.sys.FsSys, std.sys.Clock, std.sys.Signals, std.os.Libc, std.sys.Env, std.sys.Stdio } fails { Invalid } {
@@ -331,7 +346,7 @@ priv fn cr_sync(remote: Reporting, args: Vec<str>, json: bool) -> str needs { st
         fail cr_failure(action, "change request #$number links change ${field(row, "change_id")}, not $id")
     }
     if (flags.get("--target") ?? field(row, "target_branch")) != field(row, "target_branch") { fail cr_failure(action, "change request #$number has a different target") }
-    if action == "push" { cr_push(remote, req.words)? }
+    if action == "push" { cr_push(remote, req.words, json)? }
     let event = std.json.object()
     event.push("schema_version", std.json.Value.from_u64(1))
     event.push("type", .Str("change_request"))

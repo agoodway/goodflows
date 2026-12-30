@@ -3372,6 +3372,46 @@ fn push_sends_dependencies_only_when_they_changed() {
 }
 
 #[test]
+fn failed_push_shows_gits_reason_without_url_credentials() {
+    let p = checkout();
+    let remote = tempfile::tempdir().unwrap();
+    git(
+        &p,
+        &["init", "-q", "--bare", remote.path().to_str().unwrap()],
+    );
+    git(
+        &p,
+        &["remote", "add", "origin", remote.path().to_str().unwrap()],
+    );
+    let mock = server(vec![cr(7, "draft", None)]);
+    let push = ["cr", "push", "-n", "7", "--no-fetch"];
+
+    let output = run(&p, &mock, &push);
+    assert_eq!(output.status.code(), Some(1));
+    assert!(stderr(&output).contains("fatal: The current branch feat/login has no upstream branch.\n"));
+    assert!(stderr(&output).ends_with("\nError: git push failed; Git facts were not reported\n"));
+
+    git(&p, &["config", "core.hooksPath", ".git/hooks"]);
+    let hook = p.dir.join(".git/hooks/pre-push");
+    std::fs::write(
+        &hook,
+        "#!/bin/sh\necho 'denied by https://alice:s3cret@example.com/x.git' >&2\nexit 1\n",
+    )
+    .unwrap();
+    std::fs::set_permissions(&hook, std::os::unix::fs::PermissionsExt::from_mode(0o755)).unwrap();
+    let output = run(&p, &mock, &[&push[..], &["--json", "--", "origin", "HEAD"]].concat());
+    assert_eq!(output.status.code(), Some(1));
+    let event: Value = serde_json::from_str(stdout(&output).trim_end()).unwrap();
+    assert!(event["message"]
+        .as_str()
+        .unwrap()
+        .starts_with("git push failed; Git facts were not reported\ndenied by https://example.com/x.git\n"));
+    assert!(stderr(&output).starts_with("denied by https://example.com/x.git\n"));
+    assert!(!stdout(&output).contains("s3cret") && !stderr(&output).contains("s3cret"));
+    assert!(!mock.requests().iter().any(|r| r.method == "POST"));
+}
+
+#[test]
 fn stamp_records_what_the_branch_changed_and_archive_checks_it() {
     let p = checkout();
     let dir = p.dir.join("goodflows/changes/add-login");
