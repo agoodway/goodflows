@@ -9119,6 +9119,175 @@ fn validate_and_archive_local_count_a_dependency_archived_as_a_summary() {
     assert!(p.read(summary).contains("id: add-login"));
 }
 
+const FIVE_SCENARIOS: [(&str, &str); 5] = [
+    ("Wrong password", "- **THEN** sign-in is refused"),
+    ("Locked account", "- **THEN** the lock is named"),
+    ("Expired link", "- **THEN** a new link is sent"),
+    ("Second device", "- **THEN** both stay signed in"),
+    ("Empty form", "- **THEN** nothing is sent"),
+];
+
+/// A requirement block with `refs` (a whole line or nothing) and `scenarios`.
+fn requirement(name: &str, refs: &str, text: &str, scenarios: &[(&str, &str)]) -> String {
+    let mut block = format!("### Requirement: {name}\n{refs}{text}\n");
+    for (name, text) in scenarios {
+        block += &format!("\n#### Scenario: {name}\n{text}\n");
+    }
+    block
+}
+
+/// Validates `id` offline, which must pass, and returns its warnings.
+fn local_warnings(p: &Project, id: &str) -> Vec<Value> {
+    let output = p.run(&["--json", "change", "validate", id, "--local"]);
+    assert_eq!(code(&output), 0, "{}", stdout(&output));
+    event(&output)["files"][0]["warnings"]
+        .as_array()
+        .unwrap()
+        .clone()
+}
+
+/// Asserts the one warning is on the delta and names `name` and `count`.
+fn assert_scenario_warning(warnings: &[Value], name: &str, count: &str) {
+    assert_eq!(warnings.len(), 1, "{warnings:?}");
+    assert_eq!(warnings[0]["path"], "specs/auth/spec.md");
+    let message = warnings[0]["message"].as_str().unwrap();
+    assert!(message.contains(&format!("\"{name}\"")), "{message}");
+    assert!(
+        message.contains(&format!(" {count} scenarios")),
+        "{message}"
+    );
+}
+
+/// A checkout whose durable Sign in has the five scenarios, and add-login,
+/// which modifies it. Returns the project and the change's delta path.
+fn modified_sign_in() -> (Project, std::path::PathBuf) {
+    let p = checkout();
+    let durable = requirement("Sign in", "", "People SHALL sign in.", &FIVE_SCENARIOS);
+    write_files(
+        &p.dir,
+        &BTreeMap::from([(
+            "goodflows/specs/auth/spec.md".to_owned(),
+            format!("# auth\n\n## Requirements\n\n{durable}"),
+        )]),
+    );
+    let delta = write_change(&p, "add-login").join("specs/auth/spec.md");
+    (p, delta)
+}
+
+fn write_modified(delta: &Path, name: &str, scenarios: &[(&str, &str)]) {
+    let block = requirement(name, "Refs: G1\n", "People SHALL sign in fast.", scenarios);
+    std::fs::write(delta, format!("## MODIFIED Requirements\n\n{block}")).unwrap();
+}
+
+const THREE_NEW: [(&str, &str); 3] = [
+    ("New one", "- **THEN** one"),
+    ("New two", "- **THEN** two"),
+    ("New three", "- **THEN** three"),
+];
+
+// refine-over-specification-checks QA scenario 4
+#[test]
+fn local_validate_does_not_count_copied_scenarios() {
+    let (p, delta) = modified_sign_in();
+    write_modified(&delta, "Sign in", &FIVE_SCENARIOS);
+    assert_eq!(local_warnings(&p, "add-login"), Vec::<Value>::new());
+
+    // Other whitespace in a name and in a text. Three new scenarios below put
+    // a warning one miscounted copy away.
+    let mut scenarios = FIVE_SCENARIOS.to_vec();
+    scenarios[1].0 = "Locked  account";
+    scenarios[2].1 = "-  **THEN** a new link\n  is\tsent";
+    write_modified(&delta, "Sign in", &scenarios);
+    assert_eq!(local_warnings(&p, "add-login"), Vec::<Value>::new());
+
+    // Renamed in the same change, and modified under the new name.
+    let qa_path = p.dir.join("goodflows/changes/add-login/qa-scenarios.md");
+    std::fs::write(
+        &qa_path,
+        qa("add-login").replace("requirement: Sign in", "requirement: Log in"),
+    )
+    .unwrap();
+    let renamed = "\n## RENAMED Requirements\n- FROM: `### Requirement: Sign in`\n- TO: `### Requirement: Log in`\n";
+    let write_renamed = |scenarios: &[(&str, &str)]| {
+        write_modified(&delta, "Log in", scenarios);
+        let text = std::fs::read_to_string(&delta).unwrap();
+        std::fs::write(&delta, text + renamed).unwrap();
+    };
+    write_renamed(&scenarios);
+    assert_eq!(local_warnings(&p, "add-login"), Vec::<Value>::new());
+
+    scenarios.extend(THREE_NEW);
+    write_renamed(&scenarios);
+    assert_eq!(local_warnings(&p, "add-login"), Vec::<Value>::new());
+}
+
+// refine-over-specification-checks QA scenario 5
+#[test]
+fn local_validate_counts_added_and_rewritten_scenarios() {
+    let (p, delta) = modified_sign_in();
+    let mut kept = FIVE_SCENARIOS.to_vec();
+    kept.extend(THREE_NEW);
+
+    let mut edited = kept.clone();
+    edited[1].1 = "- **THEN** the lock is hidden";
+    write_modified(&delta, "Sign in", &edited);
+    assert_scenario_warning(&local_warnings(&p, "add-login"), "Sign in", "4");
+
+    let mut renamed = kept;
+    renamed[1].0 = "Blocked account";
+    write_modified(&delta, "Sign in", &renamed);
+    assert_scenario_warning(&local_warnings(&p, "add-login"), "Sign in", "4");
+
+    let block = requirement(
+        "Sign up",
+        "Refs: G1\n",
+        "People SHALL sign up.",
+        &FIVE_SCENARIOS[..4],
+    );
+    let dir = write_change(&p, "add-signup");
+    std::fs::write(
+        dir.join("specs/auth/spec.md"),
+        format!("## ADDED Requirements\n\n{block}"),
+    )
+    .unwrap();
+    std::fs::write(
+        dir.join("qa-scenarios.md"),
+        qa("add-signup").replace("requirement: Sign in", "requirement: Sign up"),
+    )
+    .unwrap();
+    assert_scenario_warning(&local_warnings(&p, "add-signup"), "Sign up", "4");
+}
+
+// refine-over-specification-checks QA scenario 6
+#[test]
+fn local_validate_does_not_count_scenarios_copied_from_a_dependency() {
+    let p = checkout();
+    let block = requirement(
+        "Sign in",
+        "Refs: G1\n",
+        "People SHALL sign in.",
+        &FIVE_SCENARIOS,
+    );
+    let first = write_change(&p, "add-login");
+    std::fs::write(
+        first.join("specs/auth/spec.md"),
+        format!("## ADDED Requirements\n\n{block}"),
+    )
+    .unwrap();
+    let second = write_change(&p, "speed-login");
+    let change = second.join("change.md");
+    let text = std::fs::read_to_string(&change)
+        .unwrap()
+        .replace("depends_on: []", "depends_on: [add-login]");
+    std::fs::write(&change, text).unwrap();
+    write_modified(
+        &second.join("specs/auth/spec.md"),
+        "Sign in",
+        &FIVE_SCENARIOS,
+    );
+    assert_eq!(local_warnings(&p, "speed-login"), Vec::<Value>::new());
+}
+
 #[test]
 fn an_unset_project_env_fails_before_any_request() {
     let p =

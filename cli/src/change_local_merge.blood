@@ -32,6 +32,21 @@ priv fn local_headings(text: str) -> Vec<local_heading> fails { Invalid } {
     result
 }
 
+// Each scenario's name and text without whitespace, to compare two versions of a requirement.
+priv fn local_scenarios(block: str) -> Vec<str> {
+    let result = Vec.new<str>()
+    let cuts = local_headings(block) ?? return result
+    for i in 0..cuts.len()-1 {
+        if cuts[i].depth != 4 || !cuts[i].title.starts_with("Scenario:") { continue }
+        let text = block[cuts[i].offset..cuts[i+1].offset]
+        let end = std.text.find_from(text, "\n", 0) ?? text.len()
+        let name = std.text.join(std.text.split_whitespace(cuts[i].title), "")
+        let body = std.text.join(std.text.split_whitespace(text[end..]), "")
+        result.push("$name\n$body")
+    }
+    result
+}
+
 priv fn local_requirement(title: str) -> str fails { Invalid } {
     if !title.starts_with("Requirement:") || title[12..].trim().is_empty() { fail Invalid { message: "expected ### Requirement: <name>" } }
     title[12..].trim().clone()

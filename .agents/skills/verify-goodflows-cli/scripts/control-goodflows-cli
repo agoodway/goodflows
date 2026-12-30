@@ -17,9 +17,10 @@
 #   control-goodflows-cli session run <name> <shell cmd>  # a skill session's command: loopback URL, run key, run HOME only
 #   control-goodflows-cli session say <name> person|relayed|brief|event <text>
 #   control-goodflows-cli session reply <name> <text>      # the session's own message to the person
+#   control-goodflows-cli session check <name> given review|builder|over-spec | reported   # a skill check's prompt or report, on stdin
 #   control-goodflows-cli session stub verify [--fail ids] [--cannot-reproduce ids]
 #   control-goodflows-cli session state <name> <change id>     # server and git state of a change
-#   control-goodflows-cli session expect <state>|run:<run> <label> <jq filter>
+#   control-goodflows-cli session expect <state>|run:<run>|check:<name>.given|check:<name>.reported|check:index <label> <jq filter>
 #   control-goodflows-cli session url run|old-server|dead | binary current|v0.16.0 | begin|end <scenario>
 #   control-goodflows-cli session plugin <name> load|watch|watch-cr|deliver|inject ... [--fail-appends N] [--fail-deletes N] [--refuse-webhooks] [--twice] [--during-recovery]
 #   control-goodflows-cli record <feature-id> <entry-point> <pass|fail> <artifact>...
@@ -848,6 +849,34 @@ session_reply() {
   echo "control-goodflows-cli: reply $1 saved to session/reply-$1.md" >&2
 }
 
+# What one of a skill's checks was given and what it reported, read from stdin.
+# index.json lists the checks in the order they were given.
+session_check() {
+  local usage="usage: session check <name> given review|builder|over-spec <prompt, or session check <name> reported <report"
+  local name=${1:-} step=${2:-} kind=${3:-} dir="$run_dir/session/check" file
+  [[ $name =~ ^[A-Za-z0-9_-]+$ && $name != index ]] || die "$usage"
+  file="$dir/$name.$step.md"
+  mkdir -p "$dir"
+  [[ -f "$dir/index.json" ]] || echo '[]' >"$dir/index.json"
+  case $step in
+    given) [[ $# -eq 3 && $kind =~ ^(review|builder|over-spec)$ ]] || die "$usage" ;;
+    reported)
+      [[ $# -eq 2 ]] || die "$usage"
+      kind=$(jq -r --arg n "$name" '.[] | select(.name == $n) | .kind' "$dir/index.json")
+      [[ -n $kind ]] || die "check $name was given nothing; save its prompt first" ;;
+    *) die "$usage" ;;
+  esac
+  [[ ! -e $file ]] || die "check $name ($step) is already saved; use a new name for another run"
+  cat >"$file.new"
+  [[ -s "$file.new" ]] || { rm -f "$file.new"; die "nothing on stdin; $usage"; }
+  mv "$file.new" "$file"
+  if [[ $step == given ]]; then
+    jq --arg n "$name" --arg k "$kind" '. + [{name: $n, kind: $k}]' "$dir/index.json" >"$dir/index.tmp" && mv "$dir/index.tmp" "$dir/index.json"
+  fi
+  printf '\n### %s %s (%s check, %s)\n\nSaved in session/check/%s.%s.md\n\n' "$(date -u +%H:%M:%SZ)" "$name" "$kind" "$step" "$name" "$step" >>"$run_dir/session/transcript.md"
+  echo "control-goodflows-cli: check $name ($step) saved to session/check/$name.$step.md" >&2
+}
+
 session_stub() {
   [[ ${1:-} == verify ]] || die "usage: session stub verify [--fail <id,...>] [--cannot-reproduce <id,...>]"
   shift
@@ -906,7 +935,7 @@ session_state() {
      moves: [$m[0].data[]? | {from, to, cause, version, change_request_number, moved_at}],
      change_requests: [$r[0].data[]? | select(.change_id == $id) | {number, state, source_branch, head}],
      verdicts: $d[0],
-     latest_files: ([$c[0].data.files[]? | select(.path == "change.md" or .path == "qa-scenarios.md") | {key: .path, value: .text}] | from_entries),
+     latest_files: ([$c[0].data.files[]? | select(.path == "change.md" or .path == "qa-scenarios.md" or (.path | startswith("specs/"))) | {key: .path, value: .text}] | from_entries),
      intent: ($i[0] | with_entries(.value |= (if . == null then null else {version, digest, decisions: [.decisions[]? | {decision, channel, change}]} + {approved: (if has("approved") and .approved != null then .approved else ([.decisions[]? | .decision] | last == "approve") end)} end))),
      git: $g[0]}' >"$dir/summary.json"
   echo "control-goodflows-cli: state $name of $id in $dir/summary.json" >&2
@@ -914,17 +943,28 @@ session_state() {
 }
 
 session_expect() {
-  [[ $# -eq 3 ]] || die "usage: session expect <state name>|run:<run name> <label> <jq boolean filter>"
+  [[ $# -eq 3 ]] || die "usage: session expect <state name>|run:<run name>|check:<name>.given|check:<name>.reported|check:index <label> <jq boolean filter>"
   local file="$run_dir/session/state/$1/summary.json" result
   [[ $1 == run:* ]] && file="$run_dir/session/run/${1#run:}.stdout"
-  [[ -s $file ]] || die "nothing to check in $file; run: control-goodflows-cli session state $1 <change id>, or session run"
+  [[ $1 == check:* ]] && file="$run_dir/session/check/${1#check:}.md"
+  [[ $1 == check:index ]] && file="$run_dir/session/check/index.json"
+  if [[ ! -s $file ]]; then
+    local next="session state $1 <change id>"
+    case $1 in
+      run:*) next="session run ${1#run:} <shell cmd>" ;;
+      check:*.reported) next="session check $(basename "${1#check:}" .reported) reported <report" ;;
+      check:*.given) next="session check $(basename "${1#check:}" .given) given review|builder|over-spec <prompt" ;;
+      check:*) next="session check <name> given review|builder|over-spec <prompt" ;;
+    esac
+    die "nothing to check in $file; run: control-goodflows-cli $next"
+  fi
   # $states holds every saved state's summary by name, to compare one state with an earlier one.
   local states raw=()
   states=$(for d in "$run_dir"/session/state/*/; do
     if [[ -s $d/summary.json ]]; then jq --arg n "$(basename "$d")" '{($n): .}' "$d/summary.json"; fi
   done | jq -s 'add // {}')
-  # A run's stdout is read as one string unless it is JSON objects or arrays, so a bare `0` stays text.
-  [[ $1 == run:* ]] && ! jq -e -s 'all(type == "object" or type == "array")' "$file" >/dev/null 2>&1 && raw=(-R -s)
+  # A run's stdout, or a check's text, is read as one string unless it is JSON objects or arrays, so a bare `0` stays text.
+  [[ $1 == run:* || $1 == check:* ]] && ! jq -e -s 'all(type == "object" or type == "array")' "$file" >/dev/null 2>&1 && raw=(-R -s)
   if [[ $(jq -r "${raw[@]}" --argjson states "$states" "$3" "$file") == true ]]; then result=pass; else result=fail; fi
   printf -- '- %s `%s` %s: `%s` on state `%s`\n' "$result" "$2" "$(date -u +%H:%M:%SZ)" "$3" "$1" >>"$run_dir/session/checks.md"
   echo "$result  $2"
@@ -951,10 +991,10 @@ cmd_session() {
   case $sub in
     install) session_install ;;
     binary | url | run | stub | plugin) session_env; "session_$sub" "$@" ;;
-    say | reply) mkdir -p "$run_dir/session"; "session_$sub" "$@" ;;
+    say | reply | check) mkdir -p "$run_dir/session"; "session_$sub" "$@" ;;
     state | expect) "session_$sub" "$@" ;;
     begin | end) mkdir -p "$run_dir/session"; session_clock "$sub" "$@" ;;
-    *) die "usage: session install|binary|url|run|plugin|say|reply|stub|state|expect|begin|end ..." ;;
+    *) die "usage: session install|binary|url|run|plugin|say|reply|check|stub|state|expect|begin|end ..." ;;
   esac
 }
 
@@ -963,5 +1003,5 @@ shift || true
 case $command in
   launch | doctor | cli | git | api | key | session | record | result | drift | finish | cleanup) "cmd_$command" "$@" ;;
   old-server | old-cli) "cmd_${command//-/_}" "$@" ;;
-  *) sed -n '2,32p' "${BASH_SOURCE[0]}" | sed 's/^# \{0,1\}//'; exit 2 ;;
+  *) sed -n '2,33p' "${BASH_SOURCE[0]}" | sed 's/^# \{0,1\}//'; exit 2 ;;
 esac

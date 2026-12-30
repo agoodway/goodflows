@@ -273,6 +273,11 @@ active change adds names that change to add to `depends_on`. Warnings, which exi
 over-specification: more than 8 requirements in a `small` change or 20 in
 a `project`, more than 3 scenarios on one requirement, a `by: agent`
 decision or a goal no requirement cites, and an empty `left_to_builder`.
+The offline checks count only the scenarios the change adds or rewrites:
+one that a MODIFIED requirement keeps with the same name and text, apart
+from whitespace, does not count. It is compared with the requirement as
+the change's active dependencies and its own renames leave it. Without
+`--local`, the server may count those too.
 
 `cr open --change <id>` needs the change in `ready_for_agent` or later:
 the server refuses an unapproved change with `change_not_approved`, a
@@ -3332,21 +3337,25 @@ No `TBD` or `TODO` anywhere. Every `Refs:` id and `covers` target exists. A smal
 
 ## 4. Check and hand over
 
-1. **Validate.** Run `goodflows change validate <id>`, which asks the server, and fix every error except `unknown field links` on a goodflows that does not accept `links` (see `### links`); in local mode run `goodflows change validate <id> --local`. When validate reports the server unreachable, stop as "Never fall back by yourself" says. Then run `goodflows cr validate goodflows/changes/<id>/qa-scenarios.md`. Push after every fix (section 3).
+Every goal, non-goal, anti-goal and `by: user` decision is an agreed line. No finding of any check removes an agreed line or changes what it says unless the user says so: ask in step 5's round. When two agreed lines say the same, keep both and name the overlap in the handover.
+
+1. **Validate.** Run `goodflows change validate <id>`, which asks the server, and fix every error except `unknown field links` on a goodflows that does not accept `links` (see `### links`); in local mode run `goodflows change validate <id> --local`. When validate reports the server unreachable, stop as "Never fall back by yourself" says. Then run `goodflows cr validate goodflows/changes/<id>/qa-scenarios.md`. Push after every fix (section 3). Validate's warnings are advice: never cut or shorten text only to silence one, and never hold the handover for one. This skill's own rules still apply where validate only warns: split a change over its size limit, and never leave `left_to_builder` empty.
 2. **Review and patch.** Run the review check from `review-check-prompt.md` in a fresh subagent first, so the other two checks read a change without mistakes; it reports mistakes in structure, consistency and claims about the code, one row per finding. Re-read a file before you edit it.
-   - `has_question: false`: apply the fix. Before fixing a claim about the code, search the code yourself to confirm it. Skip a fix whose text no longer matches, and say so.
-   - `has_question: true`: apply the `recommended` option and record it as a `by: agent` decision whose `why` says why it beat the alternatives. When the answer depends on what the user wants and nothing they said points one way, apply nothing and keep the finding for the user's round in step 5.
+   - `has_question: false`: apply the fix, unless it would remove or change an agreed line. Before fixing a claim about the code, search the code yourself to confirm it. Skip a fix whose text no longer matches, and say so.
+   - `has_question: true`: apply the `recommended` option and record it as a `by: agent` decision whose `why` says why it beat the alternatives. When the answer depends on what the user wants and nothing they said points one way, or the option would remove or change an agreed line, apply nothing and keep the finding for the user's round in step 5.
    - Drop a fix that would add a task, a file list, a function name, or exact wording of output that only people read.
    - Validate again.
-3. **Run the builder and over-spec checks at once**, each in a fresh subagent: the builder check from `builder-check-prompt.md` and the over-spec check from `over-spec-check-prompt.md`, both in this skill's directory. Fill in their placeholders. Each subagent sees only its prompt, never this conversation. Without a subagent tool, do each check yourself, one after the other, reading only the files. The builder check reads the review's decisions like any other line. Wait for both checks to return and sort their findings (step 4) before you end your turn or ask the user anything; a risk you notice while they run goes into step 5's round, so the user gets one round, not two.
+3. **Run the builder and over-spec checks at once.** First copy the change's directory to a temporary directory outside the repository; step 5 compares the change with that copy. Run each check in a fresh subagent: the builder check from `builder-check-prompt.md` and the over-spec check from `over-spec-check-prompt.md`, both in this skill's directory. Fill in their placeholders, with the first-pass scope for the over-spec check. Each subagent sees only its prompt, never this conversation. Without a subagent tool, do each check yourself, one after the other, reading only the files. The builder check reads the review's decisions like any other line. Wait for both checks to return and sort their findings (step 4) before you end your turn or ask the user anything; a risk you notice while they run goes into step 5's round, so the user gets one round, not two.
 4. **Sort the findings.**
    - Builder questions the conversation or the code already answers: write the answer into the change.
    - Minor builder questions, which a sensible builder could settle without changing what the user gets: settle them yourself, as a `by: agent` decision or a `left_to_builder` entry.
-   - Over-spec lines: move each to `left_to_builder` with any constraint that matters, or delete it. Keep a line the user asked for in so many words, and say so.
+   - Over-spec lines that are not agreed lines: move each to `left_to_builder` with any constraint that matters, or delete it. Keep a line the user asked for in so many words, and say so.
    - When the two checks pull against each other, such as the builder check asking about something an over-spec finding would cut, or the over-spec check cutting a line the review added, the builder check wins: keep or add the line, and tell the user. A wrong guess on behavior costs more than an extra line.
    - Theirs: only the user can answer, and the answer changes what gets built.
-5. **One round for the user.** Ask the theirs pile, with the review findings kept for the user, in one message, most important first, in the grill format. Write it so the user can answer without opening the change files: explain in plain words each id you mention, such as a decision, goal or non-goal id, a rule name, an item kind or another change's id, and keep each question to one short paragraph. When the pile is empty, say so. This is the only round of questions the checks produce for this version of the change; do not run them again. Apply the answers and validate again.
-6. **Hand over.** Lead with the three to five calls where a wrong guess would cost the most, such as `by: agent` decisions about a wire contract, stored data, security or a quality target, each with what you chose and the main alternative. List the remaining `by: agent` decisions and `left_to_builder` entries after them, and ask the user to approve the change. Write the whole handover the way step 5 says, so it makes sense without the change files. End it by saying that approving starts the build, and offer "Approve and build" as one suggested reply. Offer no reply that names a merge; a merge the user types in the approving message still counts (section 5). Apply what they answer, and push after each edit.
+5. **One round for the user.** Ask the theirs pile, with the review findings kept for the user, in one message, most important first, in the grill format. Write it so the user can answer without opening the change files: explain in plain words each id you mention, such as a decision, goal or non-goal id, a rule name, an item kind or another change's id, and keep each question to one short paragraph. When the pile is empty, say so. This is the only round of questions the checks produce. Apply the answers and validate again.
+
+   **Check the late additions once.** No check has read what you added since step 3 for excess, so after the answers are applied, or when there was nothing to ask, run `git --no-pager diff --no-index --word-diff <copy> goodflows/changes/<id>` (it exits 1 when the two differ). When it shows added or rewritten text, run the over-spec check once more, as step 3 does, with the second-pass scope and that diff. Apply its cuts without asking, but keep the behavior that the user or the builder check settled. When a finding needs the user's view, keep the line and name it in the handover. Validate again after the cuts. Do not run the builder check again. When the pass fails, or you cannot tell what was added, such as when the copy is gone, hand over anyway and say that the late additions were not checked.
+6. **Hand over.** Lead with the three to five calls where a wrong guess would cost the most, such as `by: agent` decisions about a wire contract, stored data, security or a quality target, each with what you chose and the main alternative. List the remaining `by: agent` decisions and `left_to_builder` entries after them, then each overlap between agreed lines, each finding the second over-spec pass left for the user, and each warning validate still gives, with why it stands. Ask the user to approve the change. Write the whole handover the way step 5 says, so it makes sense without the change files. End it by saying that approving starts the build, and offer "Approve and build" as one suggested reply. Offer no reply that names a merge; a merge the user types in the approving message still counts (section 5). Apply what they answer without running the review, builder or over-spec check again, and push after each edit.
 
    Before you send the handover, push the change and run `goodflows change move <id> ready_for_human`, and say in the handover that the change is in `ready_for_human`, waiting on the user's approval. When the move answers `change_invalid`, fix each error it lists, validate, push and move again before you hand over. In local mode, make neither the push nor the move. When the user approves, make the approving move (section 5) and build it.
 
@@ -3400,10 +3409,15 @@ Do not edit any file. If nothing important is left, say "nothing important left"
 "# },
         SkillFile { path: "gf-change-write/over-spec-check-prompt.md", body: r#"# Over-spec check prompt
 
-Give this prompt to a fresh subagent after the review check's fixes are applied and the change validates again, at the same time as the builder check. Replace `<CHANGE_DIR>` with the change's directory, such as `goodflows/changes/add-review-answer-reapply`. Send nothing else from the conversation.
+Give this prompt to a fresh subagent after the review check's fixes are applied and the change validates again, at the same time as the builder check, and once more for the text added since then (SKILL.md, section 4, step 5). Replace `<CHANGE_DIR>` with the change's directory, such as `goodflows/changes/add-review-answer-reapply`, and `<SCOPE>` with the text for the pass. Send nothing else from the conversation.
+
+- First pass: `Judge the whole change.`
+- Second pass, followed by the output of step 5's diff: `An earlier check already judged the rest of this change. Propose cuts only to the text the word diff below marks as added, {+like this+}, not to the rest of a line that holds it. Read the rest of the change to see what the added text repeats. When the older text is the one to cut, quote both and propose no cut.`
 
 ```text
-You review a change to this repository before anyone implements it. The change should hold every decision the implementer cannot make alone, and nothing else. Your job is the "nothing else": find the lines that do not earn their place.
+You review a change to this repository before anyone implements it. The change should hold every decision the implementer cannot make alone, and nothing else. Your job is the "nothing else": find the lines that do not earn their place. Judge a line by whether it decides something, not by its length.
+
+<SCOPE>
 
 Read every file in <CHANGE_DIR>: change.md (its front matter holds the goals, the decisions, each marked by: user or by: agent, and left_to_builder), the spec deltas under specs/, and qa-scenarios.md. Read the durable spec of each capability the change lists, in goodflows/specs/<capability>/spec.md, and the code the change touches as far as you need to judge a line.
 
@@ -3413,6 +3427,8 @@ Report two kinds of line:
 2. Restatements: a line that says again what another line in the change already says, such as a requirement that repeats a decision's reasoning, or a body paragraph that repeats the decisions.
 
 For each one, quote the line with its file, say which kind it is, and propose a fix: move it to left_to_builder, keeping any constraint that matters (write the entry), or delete it. Do not report a line that a MODIFIED requirement keeps unchanged from the durable spec, the name of a public command, flag, field or exit code that a decision records, or a limit, target or failure behavior (a size, a time, a retry, who may call something, the bar errors must meet). Those are decisions, not pins, even when they are exact numbers. When a line pins something a by: user decision asked for in so many words, say so instead of proposing a fix.
+
+The user agreed to every goal, non-goal, anti-goal and by: user decision. Never propose to move or delete one of these. When one says the same as another line, propose the cut for the other line; if the user agreed to both, quote both and report the overlap with no cut. Requirement text that states the behavior an agreed line calls for does not repeat that line; text that repeats its reasoning does.
 
 Do not report missing decisions or ambiguities; another reviewer covers those. Do not edit any file. If every line earns its place, say "nothing to cut".
 ```

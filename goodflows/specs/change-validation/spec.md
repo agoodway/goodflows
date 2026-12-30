@@ -13,3 +13,6 @@
 
 ### Requirement: change validate --local counts dependencies archived as summaries
 The offline `depends_on` check of `change validate --local` SHALL count a change as archived when `goodflows/changes/archive/` holds an entry for it named `YYYY-MM-DD-<change id>`, as a directory or with `.md`.
+
+### Requirement: The offline scenario warning counts only what the change adds or rewrites
+`goodflows change validate --local` SHALL warn about the number of scenarios on a requirement only when more than 3 of them are added or rewritten by the change. A scenario of a MODIFIED requirement SHALL NOT count when the requirement it modifies has a scenario with the same name and the same text, ignoring differences in whitespace. The requirement it modifies is the one in the durable spec with the deltas of the change's active dependencies and the change's own renames applied.

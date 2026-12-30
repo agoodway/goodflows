@@ -269,6 +269,11 @@ active change adds names that change to add to `depends_on`. Warnings, which exi
 over-specification: more than 8 requirements in a `small` change or 20 in
 a `project`, more than 3 scenarios on one requirement, a `by: agent`
 decision or a goal no requirement cites, and an empty `left_to_builder`.
+The offline checks count only the scenarios the change adds or rewrites:
+one that a MODIFIED requirement keeps with the same name and text, apart
+from whitespace, does not count. It is compared with the requirement as
+the change's active dependencies and its own renames leave it. Without
+`--local`, the server may count those too.
 
 `cr open --change <id>` needs the change in `ready_for_agent` or later:
 the server refuses an unapproved change with `change_not_approved`, a
