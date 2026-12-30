@@ -150,6 +150,36 @@ decisions:
     by: agent
     why: The approval is on the server, so the message carries nothing the builder must trust.
     rejected: [wait for the person]
+  - id: D23
+    question: Does an open posted question also stop a run that resumes because the change was approved again?
+    answer: No. The run builds the approved edit and holds its push on the open question.
+    by: agent
+    why: "Found while building: the change request is closed until that run reopens it, and the server refuses answers on a closed change request, so waiting for the answer first would leave both waiting."
+    rejected: [end without changing code]
+  - id: D24
+    question: When does a resumed held run read the recorded answers?
+    answer: Outside local mode, when the policy names an orchestrator or the run has already tied a held question to one on the server.
+    by: agent
+    why: "Found while building: a project that names no orchestrator keeps today's behavior (N3), and a question posted before the orchestrator was removed can still hold an answer."
+    rejected: [read them on every resume]
+  - id: D25
+    question: Where is a decision from a recorded answer written once the change is archived?
+    answer: In the fix report.
+    by: agent
+    why: "Found while building: an archived change is not reopened, so its change.md takes no new decision."
+    rejected: [edit the archived change]
+  - id: D26
+    question: When does the report say that a message makes the build read the recorded decisions?
+    answer: When nothing watches the change request and the policy names an orchestrator.
+    by: agent
+    why: "Found while building: a project that names no orchestrator keeps today's report (N3)."
+    rejected: [say it in every project]
+  - id: D27
+    question: Does the question_answered message name the question?
+    answer: Yes. It names data.question_id as untrusted data.
+    by: agent
+    why: "Found while building: a change request can hold many questions, and the queue events' fields are named the same way."
+    rejected: [name only the change request]
 left_to_builder:
   - Layout and wording of the commands' text output, as long as it shows each question's id, state, risk and answer, and whether the orchestrator gave the answer, and says so when there are none.
   - Wording of the questions a builder posts, as long as each can be answered without the builder's local files, holds no secret, and, when it comes back after an answer was applied, says what that answer did not settle.

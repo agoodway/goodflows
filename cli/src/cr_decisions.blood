@@ -1,0 +1,73 @@
+namespace goodflows
+
+// Usage errors of the decision commands name the argument at fault; the other cr commands print the usage.
+priv fn cr_invalid(command: str, reason: str) -> Invalid {
+    let message = if command == "questions" || command == "merge-approval" { "cr $command: ${diagnostic_text(reason)}" } else { cr_usage() }
+    Invalid { code: "usage", message }
+}
+
+priv fn decision_route(paths: std.json.Value, action: str) -> bool {
+    let (route, method) = match action {
+        "questions" => ("questions", "get"),
+        "questions add" => ("questions", "post"),
+        "questions answer" => ("questions/{question_id}/answer", "post"),
+        "merge-approval" => ("merge-approval", "get"),
+        _ => ("merge-approval", "post"),
+    }
+    let .Object { keys, values } = paths else { return false }
+    for i in 0..keys.len() {
+        if keys[i].ends_with("/change-requests/{number}/$route") && values[i].get_view(method).is_some() { return true }
+    }
+    false
+}
+
+// A missing route and a missing change request get the same 404.
+priv fn decision_failure(remote: Reporting, action: str, reply: ProjectResponse, number: u64, item: str) -> Invalid needs { std.sys.Clock, std.sys.Process, std.sys.Signals, std.os.Libc } {
+    if field(reply.body.get("errors") ?? .Null, "error") == "already_answered" {
+        return cr_failure(action, "question $item already has another answer, which stands (already_answered); read it with goodflows cr questions -n $number")
+    }
+    let failure = cr_http_failure(action, reply)
+    if reply.status != "404" { return failure }
+    let current = project_request(remote, "change-requests/$number", "GET", "", true) ?? return failure
+    if current.status == "404" { return cr_failure(action, "project ${remote.project} has no change request #$number (HTTP 404); find its number with goodflows cr list") }
+    if !current.status.starts_with("2") { return failure }
+    let spec = project_request(remote, "/api/v1/openapi", "GET", "", true) ?? return failure
+    if spec.status != "404" && !spec.status.starts_with("2") { return failure }
+    if !decision_route(spec.body.get("paths") ?? .Null, action) {
+        return cr_failure(action, "the GoodFlows server is older than this command needs: it has no route for it (HTTP 404); nothing was recorded; upgrade the server")
+    }
+    if action == "questions answer" { return cr_failure(action, "change request #$number has no question $item (HTTP 404); list its questions with goodflows cr questions -n $number") }
+    failure
+}
+
+// One line per value, so server text cannot pass for another question.
+priv fn decision_text(row: std.json.Value, key: str) -> str fails { Invalid } {
+    diagnostic_text((row.get(key) ?? .Null).as_str() ?? fail cr_bad())
+}
+
+priv fn decision_by(row: std.json.Value, by: str, at: str) -> str fails { Invalid } {
+    let who = row.get(by) ?? .Null
+    "user ${cr_value(who.get("user_id") ?? .Null)}, key ${cr_value(who.get("key_id") ?? .Null)}, at ${decision_text(row, at)?}"
+}
+
+priv fn cr_question(row: std.json.Value, id: str) -> str fails { Invalid } {
+    cr_object(row)?
+    cr_match_id(row, "id", id)?
+    let out = "- [${decision_text(row, "state")?}] ${decision_text(row, "id")?} (${decision_text(row, "risk")?}): ${decision_text(row, "question")?}"
+    if !(row.get("recommendation") ?? .Null).is_null() { out.push("\n  recommendation: ${decision_text(row, "recommendation")?}") }
+    let answer = row.get("answer") ?? .Null
+    if answer.is_null() { return out }
+    out.push("\n  answer: ${decision_text(answer, "answer")?}")
+    if !(answer.get("note") ?? .Null).is_null() { out.push("\n  note: ${decision_text(answer, "note")?}") }
+    let orchestrator = (answer.get("by_orchestrator") ?? .Null).as_bool() ?? fail cr_bad()
+    out.push("\n  answered by: ${if orchestrator { "the project's orchestrator, " } else { "" }}${decision_by(answer, "answered_by", "answered_at")?}")
+    out
+}
+
+priv fn cr_merge_approval(row: std.json.Value) -> str fails { Invalid } {
+    if row.is_null() { return "No merge approval." }
+    cr_object(row)?
+    let out = "Merge approved by the project's orchestrator, ${decision_by(row, "approved_by", "approved_at")?}"
+    if !(row.get("note") ?? .Null).is_null() { out.push("\n  note: ${decision_text(row, "note")?}") }
+    out
+}

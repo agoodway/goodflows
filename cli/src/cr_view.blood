@@ -295,6 +295,27 @@ priv fn cr_view(action: str, number: u64, item: str, body: std.json.Value, json:
             event.push("type", .Str("change_request_task"))
             event.push("task", data)
         },
+        "questions" => {
+            if number == 0 || !data.is_array() { fail cr_bad() }
+            out = if data.len() == 0 { "No questions." } else { "Questions:" }
+            for i in 0..data.len() { out.push("\n${cr_question(data.at(i) ?? .Null, "")?}") }
+            event.push("type", .Str("change_request_questions"))
+            event.push("number", std.json.Value.from_u64(number))
+            event.push("questions", data)
+        },
+        "questions add" | "questions answer" => {
+            out = cr_question(data, if action == "questions answer" { item } else { "" })?
+            event.push("type", .Str("change_request_question"))
+            event.push("number", std.json.Value.from_u64(number))
+            event.push("question", data)
+        },
+        "merge-approval" | "merge-approval record" => {
+            if data.is_null() && action == "merge-approval record" { fail cr_bad() }
+            out = cr_merge_approval(data)?
+            event.push("type", .Str("change_request_merge_approval"))
+            event.push("number", std.json.Value.from_u64(number))
+            event.push("merge_approval", data)
+        },
         "scenarios" => {
             if number == 0 { fail cr_bad() }
             let sets = cr_sets(data, item)?

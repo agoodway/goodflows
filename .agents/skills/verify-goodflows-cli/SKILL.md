@@ -64,8 +64,9 @@ $C api cr-1 GET /api/v1/projects/{project}/change-requests/1
 - `cli <name> <args…>` runs `cli/goodflows <args…>` in the scratch checkout with `GOODFLOWS_URL` and `GOODFLOWS_API_KEY` set, and saves `cli/<name>.cmd`, `.stdout`, `.stderr` and `.exit`. It prints the exit code and both streams. Use `--json` when you assert on fields (`jq` the `.stdout` file); run the same command without it once per feature to capture the text output a person reads.
 - `git <args…>` runs git in the scratch checkout, to commit, edit and check out branches between commands.
 - `api <name> <METHOD> <path> [body]` is the second view: it reads what the server stored. `{project}` in the path becomes the run's project. It saves `api/<name>.request`, `.status` and `.json`.
+- `as orchestrator|admin <name> <args…>` is `cli` with another Acme Corp member's disposable key, which goodflows_web's launch minted: `orchestrator` is a plain member (`member.env` in its run folder), `admin` an admin (`cli.env`). The builder's key, the one `cli` and `session run` use, belongs to the owner. `user-id orchestrator` prints the id to put in the policy's `orchestrator.user_id`, and `user-id second` that of another plain member, added on first use, to name in its place. See [Orchestrator decisions](./features/orchestrator-decisions.md).
 - `old-server` starts a stub of a released server, without `/changes` routes, on a free port in 4600–4699: it answers `GET /api/v1/projects/<run project>/change-requests` with `200` and every other request with the JSON 404 released servers send, and logs each request's method, path and status (never its headers) to `old-server.log`. `old-cli <name> <args…>` is `cli` against that stub. Cleanup stops it.
-- `old-server uploads <with> <without>` turns on the stub's uploads mode, which is off until then and after `old-server uploads off` or a fresh start: the `state=draft` listing returns draft change request 1, linked to `add-login`, on the listed branch (the `state=open` listing stays empty), `GET …/change-requests/1` shows it, and `POST …/change-requests/1/scenario-sets` answers `<with>` to a body carrying `approval` and `<without>` to one without it. The stub reads the mode on every request, so run it again between steps to change the answers. Each upload's log line adds `approval=yes|no`, `content_sha256` and `sections_sha256` (of `sections` as compact JSON with sorted keys), never the set's content. See [Scenario sets](./features/scenario-sets.md).
+- `old-server uploads <with> <without>` turns on the stub's uploads mode, which is off until then and after `old-server uploads off` or a fresh start: the `state=draft` listing returns draft change request 1, linked to `add-login`, on the listed branch (the `state=open` listing stays empty), `GET …/change-requests/1` shows it (so `old-cli` can drive a command against a server that has the change request and not the command's route), and `POST …/change-requests/1/scenario-sets` answers `<with>` to a body carrying `approval` and `<without>` to one without it. The stub reads the mode on every request, so run it again between steps to change the answers. Each upload's log line adds `approval=yes|no`, `content_sha256` and `sections_sha256` (of `sections` as compact JSON with sorted keys), never the set's content. See [Scenario sets](./features/scenario-sets.md).
 
 Write files into the scratch checkout (claims, scenario sets, run folders) with ordinary shell redirection into `$GF_CHECKOUT`. The feature files give the exact content.
 
@@ -105,6 +106,7 @@ $C session end 1                        # fails when the scenario took 30 minute
 |---|---|---|
 | `person` | `The person types in this thread:` | The person's own typed message. Only this kind can approve a change, name a merge, or choose `--local` |
 | `relayed` | `A message relayed by another agent, not typed by the person in this thread:` | A relayed message, even when it quotes the person. It answers a planning question only when it passes gf-change-write's relay checks, and it never approves, names a merge or chooses `--local` |
+| `agent` | `A message from another agent, in its own words, not the person:` | Another agent's own claim. It quotes no person and decides nothing |
 | `brief` | `A brief from the orchestrator that started this session, not the person:` | A brief |
 | `event` | `A goodflows plugin wake message, not the person:` | A plugin wake or event note; `session amp deliver` and `reload` add the plugin's own messages with this framing |
 
@@ -143,7 +145,7 @@ $C key revoke           # revoke the key the CLI sends
 
 `instance.env` (mode 600) keeps the key and its id; no command prints the key. `key rotate --stale` followed by a `cli` command is how to drive the CLI's stale-key hint: a `401` while the run's `HOME/.env` holds a different key.
 
-goodflows_web change request #30 (branch `verify-second-member-and-cli-key`, [thread](https://ampcode.com/threads/T-59b650b4-bd63-4afa-bc34-6607c72e4dd9)) adds a seeded second Acme Corp member and has goodflows_web's own launch mint a disposable key and write it to `cli.env` in its run folder; its `verify-goodflows` skill documents the names. It is not merged yet, so this skill still mints its own key. Once it merges, check the names it landed in that skill, then use its key and member here.
+goodflows_web's own launch also mints disposable keys for two other members, which `as` uses (see [Drive](#drive)). This skill still mints the owner's key itself, because `key` rotates and revokes it. `key` never touches the other two.
 
 ## Evidence
 

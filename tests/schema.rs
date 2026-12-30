@@ -376,6 +376,11 @@ lease_ttl = "10m"
 regrade_merge_result = true
 [review]
 carry = "identical_diff"
+[orchestrator]
+approve_changes = "two_way"
+merge = "two_way"
+answer_questions = "ordinary"
+answer_reviews = "ordinary"
 "#,
     )
     .unwrap();
@@ -426,7 +431,9 @@ carry = "identical_diff"
         assert!(builtin.contains(fact), "{fact}: {builtin}");
     }
     assert!(
-        rules.contains("scenarios, evidence, claims, paths, size, coverage, merge and review"),
+        rules.contains(
+            "scenarios, evidence, claims, paths, size, coverage, merge, review and orchestrator"
+        ),
         "{rules}"
     );
     let coverage_ignore = fields
@@ -491,6 +498,59 @@ fn the_policy_field_rules_refuse_review_carry_as_the_server_does() {
     ] {
         assert!(carry.contains(text), "{text}: {carry}");
     }
+}
+
+/// Scenario 12: the values are the ones goodflows_web's Document.policy_spec/0
+/// accepts, and the defaults its version 0 ones.
+#[test]
+fn the_policy_schema_describes_the_orchestrator_section() {
+    let p = Project::new("");
+    let event = show(&p, &["review-policy/1"]);
+    let fields = event["fields"].as_array().unwrap();
+    for (key, facts) in [
+        (
+            "user_id",
+            &[
+                "UUID",
+                "data.user.id from GET /api/v1/me",
+                "owner or admin",
+                "no default",
+                "leaving user_id out means the project has no orchestrator",
+            ][..],
+        ),
+        (
+            "approve_changes",
+            &["none, small_two_way, two_way or any", "defaults to two_way"],
+        ),
+        ("merge", &["none, two_way or any", "defaults to two_way"]),
+        (
+            "answer_questions",
+            &["none, ordinary or any", "defaults to ordinary"],
+        ),
+        (
+            "answer_reviews",
+            &["none, ordinary or any", "defaults to ordinary"],
+        ),
+    ] {
+        let rule = fields
+            .iter()
+            .filter_map(Value::as_str)
+            .find(|f| f.starts_with(&format!("orchestrator.{key}: ")))
+            .unwrap_or_else(|| panic!("no orchestrator.{key} field rule"));
+        for fact in facts {
+            assert!(rule.contains(fact), "{fact}: {rule}");
+        }
+    }
+    let printed: toml::Value = toml::from_str(template(&event)).unwrap();
+    let section = printed["orchestrator"].as_table().unwrap();
+    assert!(!section.contains_key("user_id"), "{section:?}");
+    // The member is added as a line under the section's header.
+    let named = template(&event).replace(
+        "[orchestrator]\n",
+        "[orchestrator]\nuser_id = \"0b8f2c52-6d1e-4c39-9a57-2f1f6f0f8d11\"\n",
+    );
+    let named: toml::Value = toml::from_str(&named).unwrap();
+    assert_eq!(named["orchestrator"].as_table().unwrap().len(), 5);
 }
 
 /// `skills install --json` in `p` with only `vars` in the environment.

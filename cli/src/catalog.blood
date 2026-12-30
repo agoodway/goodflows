@@ -609,32 +609,34 @@ Options:
 Usage: goodflows cr [OPTIONS] <COMMAND>
 
 Commands:
-  open       CREATE a change request from a claims (description) file whose cr is null, or with --title before the file exists
-  claims     UPDATE a change request's description: report Git facts for HEAD, then upload the claims file
-  push       Run git push, then report Git facts for the new head (upload its claims with cr claims)
-  status     Show a change request with its verdict and state history
-  path       Print the default claims file path for the current branch (needs no server)
-  validate   Check claims files, scenario sets and run folders as the commands that upload them read them, and list every problem
-  verdict    Show the verdict: pending, blocked, needs_review or mergeable, with one reason per rule that fired
-  wait       Wait until the verdict reaches one of the given states (exit 75 when the timeout passes first)
-  ready      Move a draft change request to open
-  draft      Move an open change request back to draft
-  close      Close a draft or open change request
-  reopen     Reopen a closed change request in the state it had (default: the one closed change request of the current branch)
-  scenarios  Upload, list, approve, reject and compare QA scenario sets
-  runs       Upload verify runs that graded a scenario set, with their evidence
-  review     Show the review packet: what the policy flagged for a person, with the answers each item allows
-  answer     Answer a review packet item from cr review: approve, reject, request_change or choose, at the current head
-  reapply    Re-apply earlier answers at the head: the items named, or with --untouched every item whose paths and content did not change
-  tasks      List the change request's tasks, or mark one done with cr tasks done <TASK_ID>
-  merged     Report that the change request was merged on the Git host (goodflows never merges)
-  retarget   Change the target branch on the server (no Git ref changes); then report Git facts again with cr claims
-  parent     Set or clear the parent change request of a stacked change
-  webhooks   Register, list and delete webhooks the server POSTs the change request's events to
-  lease      Acquire, renew or release the merge slot lease of the target branch
-  queue      Join, read, leave or wait for a turn in the merge queue of the target branch
-  defect     Record a defect found after a merge, by change request number or commit
-  help       Print this message or the help of the given subcommand(s)
+  open            CREATE a change request from a claims (description) file whose cr is null, or with --title before the file exists
+  claims          UPDATE a change request's description: report Git facts for HEAD, then upload the claims file
+  push            Run git push, then report Git facts for the new head (upload its claims with cr claims)
+  status          Show a change request with its verdict and state history
+  path            Print the default claims file path for the current branch (needs no server)
+  validate        Check claims files, scenario sets and run folders as the commands that upload them read them, and list every problem
+  verdict         Show the verdict: pending, blocked, needs_review or mergeable, with one reason per rule that fired
+  wait            Wait until the verdict reaches one of the given states (exit 75 when the timeout passes first)
+  ready           Move a draft change request to open
+  draft           Move an open change request back to draft
+  close           Close a draft or open change request
+  reopen          Reopen a closed change request in the state it had (default: the one closed change request of the current branch)
+  scenarios       Upload, list, approve, reject and compare QA scenario sets
+  runs            Upload verify runs that graded a scenario set, with their evidence
+  review          Show the review packet: what the policy flagged for a person, with the answers each item allows
+  answer          Answer a review packet item from cr review: approve, reject, request_change or choose, at the current head
+  reapply         Re-apply earlier answers at the head: the items named, or with --untouched every item whose paths and content did not change
+  tasks           List the change request's tasks, or mark one done with cr tasks done <TASK_ID>
+  questions       List a builder's questions with their answers, post one with add, or answer one
+  merge-approval  Show the merge approval of the project's orchestrator, or record it as the orchestrator
+  merged          Report that the change request was merged on the Git host (goodflows never merges)
+  retarget        Change the target branch on the server (no Git ref changes); then report Git facts again with cr claims
+  parent          Set or clear the parent change request of a stacked change
+  webhooks        Register, list and delete webhooks the server POSTs the change request's events to
+  lease           Acquire, renew or release the merge slot lease of the target branch
+  queue           Join, read, leave or wait for a turn in the merge queue of the target branch
+  defect          Record a defect found after a merge, by change request number or commit
+  help            Print this message or the help of the given subcommand(s)
 
 Options:
   -c, --config <CONFIG>  Config file (default: goodflows.toml, else .goodflows.toml, in the current directory)
@@ -1051,6 +1053,35 @@ Commands:
 Options:
   -n, --number <N>       The change request number (default: the one draft or open change request of the current branch)
       --state <STATE>    Only tasks in this state (default: open and stale; not with done) [possible values: open, stale, done]
+  -c, --config <CONFIG>  Config file (default: goodflows.toml, else .goodflows.toml, in the current directory)
+      --json             Print the result as a JSON event
+  -h, --help             Print help
+"#,
+        "cr questions" => r#"List a builder's questions with their answers, post one with add, or answer one
+
+Usage: goodflows cr questions [OPTIONS] [COMMAND]
+
+Commands:
+  add     Post a question; one the change request already has is returned as it is
+  answer  Record a question's one answer
+  help    Print this message or the help of the given subcommand(s)
+
+Options:
+  -n, --number <N>       The change request number (default: the one draft or open change request of the current branch)
+  -c, --config <CONFIG>  Config file (default: goodflows.toml, else .goodflows.toml, in the current directory)
+      --json             Print the result as a JSON event
+  -h, --help             Print help
+"#,
+        "cr merge-approval" => r#"Show the merge approval of the project's orchestrator, or record it as the orchestrator
+
+Usage: goodflows cr merge-approval [OPTIONS] [COMMAND]
+
+Commands:
+  record  Approve the merge; only the member the review policy names as orchestrator may
+  help    Print this message or the help of the given subcommand(s)
+
+Options:
+  -n, --number <N>       The change request number (default: the one draft or open change request of the current branch)
   -c, --config <CONFIG>  Config file (default: goodflows.toml, else .goodflows.toml, in the current directory)
       --json             Print the result as a JSON event
   -h, --help             Print help
@@ -1671,6 +1702,47 @@ Arguments:
 
 Options:
   -n, --number <N>       The change request number (default: the one draft or open change request of the current branch)
+  -c, --config <CONFIG>  Config file (default: goodflows.toml, else .goodflows.toml, in the current directory)
+      --json             Print the result as a JSON event
+  -h, --help             Print help
+"#,
+        "cr questions add" => r#"Post a question; one the change request already has is returned as it is
+
+Usage: goodflows cr questions add [OPTIONS] <QUESTION>
+
+Arguments:
+  <QUESTION>  The question; it cannot start with -
+
+Options:
+  -n, --number <N>       The change request number (default: the one draft or open change request of the current branch)
+      --recommendation <TEXT>  The answer you recommend
+      --risk <RISK>      How risky the decision is (default: the server's, risky) [possible values: ordinary, risky]
+  -c, --config <CONFIG>  Config file (default: goodflows.toml, else .goodflows.toml, in the current directory)
+      --json             Print the result as a JSON event
+  -h, --help             Print help
+"#,
+        "cr questions answer" => r#"Record a question's one answer
+
+Usage: goodflows cr questions answer [OPTIONS] <QUESTION_ID> <ANSWER>
+
+Arguments:
+  <QUESTION_ID>  The question id cr questions lists
+  <ANSWER>       The answer; it cannot start with -
+
+Options:
+  -n, --number <N>       The change request number (default: the one draft or open change request of the current branch)
+      --note <TEXT>      A note stored with the answer
+  -c, --config <CONFIG>  Config file (default: goodflows.toml, else .goodflows.toml, in the current directory)
+      --json             Print the result as a JSON event
+  -h, --help             Print help
+"#,
+        "cr merge-approval record" => r#"Approve the merge; only the member the review policy names as orchestrator may
+
+Usage: goodflows cr merge-approval record [OPTIONS]
+
+Options:
+  -n, --number <N>       The change request number (default: the one draft or open change request of the current branch)
+      --note <TEXT>      A note stored with the approval
   -c, --config <CONFIG>  Config file (default: goodflows.toml, else .goodflows.toml, in the current directory)
       --json             Print the result as a JSON event
   -h, --help             Print help

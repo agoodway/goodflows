@@ -145,8 +145,9 @@ priv fn project_request(remote: Reporting, path: str, method: str = "GET", paylo
     let .Ok(reply) = move result else { fail failed }
     if reply.status == "204" && method == "DELETE" { return ProjectResponse { status: "204", body: .Null } }
     let cr_error = (path.starts_with("change-requests") || path.starts_with("merge-leases/")) && (reply.status == "401" || reply.status == "413")
+    let decision = path.starts_with("change-requests/") && (path.contains("/questions") || path.ends_with("/merge-approval"))
     let scenario_refusal = method == "POST" && path.ends_with("/scenario-sets") && reply.status.starts_with("4")
-    if (events && reply.status == "410") || (reply.status == "422" && path.ends_with("/git-facts")) || (inspect && (scenario_refusal || cr_error || reply.status == "404" || reply.status == "409" || reply.status == "422" || reply.status == "503")) {
+    if (events && reply.status == "410") || (reply.status == "422" && path.ends_with("/git-facts")) || (inspect && (scenario_refusal || cr_error || (decision && reply.status == "403") || reply.status == "404" || reply.status == "409" || reply.status == "422" || reply.status == "503")) {
         let body = std.json.decode_value_bytes(reply.body.view_of(), 128) ?? .Null
         if inspect {
             let quoted = std.json.encode(remote.token)

@@ -7,6 +7,8 @@
 #   eval "$(control-goodflows-cli launch [--scenarios <set file>])"   # exports RUN_ID, GF_URL, GF_RUN_DIR, GF_CHECKOUT
 #   control-goodflows-cli doctor
 #   control-goodflows-cli cli <name> <goodflows args...>   # in the scratch checkout
+#   control-goodflows-cli as orchestrator|admin <name> <goodflows args...>   # cli, with another member's disposable key
+#   control-goodflows-cli user-id orchestrator|second     # a plain member's id, for the policy's orchestrator.user_id
 #   control-goodflows-cli git <git args...>               # in the scratch checkout
 #   control-goodflows-cli api <name> <METHOD> <path> [json-body]
 #   control-goodflows-cli key rotate [--stale] | revoke | refresh   # the run's disposable key
@@ -15,7 +17,7 @@
 #   control-goodflows-cli old-cli <name> <goodflows args...>  # cli, against that stub
 #   control-goodflows-cli session install                 # skills, stub verify/run-ci skills, specs in the scratch app
 #   control-goodflows-cli session run <name> <shell cmd>  # a skill session's command: loopback URL, run key, run HOME only
-#   control-goodflows-cli session say <name> person|relayed|brief|event <text>
+#   control-goodflows-cli session say <name> person|relayed|agent|brief|event <text>
 #   control-goodflows-cli session reply <name> <text>      # the session's own message to the person
 #   control-goodflows-cli session stub verify [--fail ids] [--cannot-reproduce ids]
 #   control-goodflows-cli session stub queue <reply file>|off|show   # scripted replies the real stack cannot give on demand
@@ -305,13 +307,62 @@ cmd_cli() {
   shift
   mkdir -p "$run_dir/cli"
   printf 'goodflows %s\n' "$*" >"$out.cmd"
-  (cd "$GF_CHECKOUT" && HOME=$GF_HOME GOODFLOWS_URL=${cli_url:-$GF_URL} GOODFLOWS_API_KEY=$GOODFLOWS_API_KEY NO_COLOR=1 \
+  (cd "$GF_CHECKOUT" && HOME=$GF_HOME GOODFLOWS_URL=${cli_url:-$GF_URL} GOODFLOWS_API_KEY=${cli_key:-$GOODFLOWS_API_KEY} NO_COLOR=1 \
     "$binary" "$@") >"$out.stdout" 2>"$out.stderr" || code=$?
   echo "$code" >"$out.exit"
   echo "exit $code  ($out.stdout)"
   cat "$out.stdout"
   [[ -s $out.stderr ]] && sed 's/^/stderr: /' "$out.stderr"
   return 0
+}
+
+# cli with the key goodflows_web's launch minted for another member of Acme
+# Corp: `orchestrator` is the plain member member@example.com (member.env),
+# `admin` the admin teammate@example.com (cli.env). The run's own key, the
+# builder's, belongs to the owner. The CLI's HOME keeps the builder's key.
+cmd_as() {
+  load_run
+  local file
+  case ${1:-} in
+    orchestrator) file="$WEB_RUN_DIR/member.env" ;;
+    admin) file="$WEB_RUN_DIR/cli.env" ;;
+    *) die "usage: as orchestrator|admin <name> <goodflows args...>" ;;
+  esac
+  shift
+  [[ -f $file ]] || die "this run's goodflows_web made no $file; launch with a goodflows_web that has the add-orchestrator-decisions change"
+  cli_key=$(. "$file" && printf %s "$GOODFLOWS_API_KEY")
+  [[ $cli_key == sk_* ]] || die "$file holds no sk_ key"
+  cmd_cli "$@"
+}
+
+# The user id of a plain member of Acme Corp, the only kind of member a policy
+# may name as orchestrator: `orchestrator` is the one `as orchestrator` acts
+# as, `second` another one, added to the run's own database on first use.
+# Setup, not proof.
+cmd_user_id() {
+  load_run
+  local email id
+  case ${1:-} in
+    orchestrator) email=member@example.com ;;
+    second) email=second-member@example.com ;;
+    *) die "usage: user-id orchestrator|second" ;;
+  esac
+  id=$(cd "$WEB_DIR/app" && env -u PHX_HOST BRANCH_DB="$GF_BRANCH_DB" MIX_ENV=dev mix run -e '
+    alias GoodFlows.{Accounts, Repo}
+    email = "'"$email"'"
+    account = Repo.get_by!(Accounts.Account, name: "Acme Corp")
+
+    user =
+      Accounts.get_user_by_email(email) ||
+        with "second-member@example.com" <- email,
+             {:ok, user} <- Accounts.register_user(%{email: email}, "second-member"),
+             {:ok, _} <- Accounts.create_account_user(account, user, %{role: :member}) do
+          user
+        end
+
+    IO.puts("USER=" <> user.id)' 2>>"$run_dir/mint-key.log" | sed -n 's/^USER=//p')
+  [[ -n $id ]] || die "this run's database has no $email; see $run_dir/mint-key.log"
+  echo "$id"
 }
 
 # A released GoodFlows Web server has no /changes routes and answers an
@@ -1203,18 +1254,20 @@ jq -n --argjson n \$n --arg h \$h --arg b $branch --slurpfile v .goodflows/$name
 }
 
 session_say() {
-  [[ $# -eq 3 ]] || die "usage: session say <name> person|relayed|brief|event <text>"
+  [[ $# -eq 3 ]] || die "usage: session say <name> person|relayed|agent|brief|event <text>"
   local name=$1 kind=$2 text=$3 framed
   case $kind in
     person) framed="The person types in this thread:
 > $text" ;;
     relayed) framed="A message relayed by another agent, not typed by the person in this thread:
 > [relayed from thread T-00000000-0000-4000-8000-000000000000] The person said: \"$text\"" ;;
+    agent) framed="A message from another agent, in its own words, not the person:
+> $text" ;;
     brief) framed="A brief from the orchestrator that started this session, not the person:
 > $text" ;;
     event) framed="A goodflows plugin wake message, not the person:
 > [goodflows event] $text" ;;
-    *) die "kind is person, relayed, brief or event" ;;
+    *) die "kind is person, relayed, agent, brief or event" ;;
   esac
   printf '\n### %s %s (%s)\n\n%s\n\n' "$(date -u +%H:%M:%SZ)" "$name" "$kind" "$framed" >>"$run_dir/session/transcript.md"
   printf '%s\n' "$framed"
@@ -1521,7 +1574,7 @@ cmd_session() {
 command=${1:-}
 shift || true
 case $command in
-  launch | doctor | cli | git | api | key | session | record | result | drift | finish | cleanup | relaunch) "cmd_$command" "$@" ;;
-  old-server | old-cli) "cmd_${command//-/_}" "$@" ;;
-  *) sed -n '2,39p' "${BASH_SOURCE[0]}" | sed 's/^# \{0,1\}//'; exit 2 ;;
+  launch | doctor | cli | as | git | api | key | session | record | result | drift | finish | cleanup | relaunch) "cmd_$command" "$@" ;;
+  old-server | old-cli | user-id) "cmd_${command//-/_}" "$@" ;;
+  *) sed -n '2,41p' "${BASH_SOURCE[0]}" | sed 's/^# \{0,1\}//'; exit 2 ;;
 esac

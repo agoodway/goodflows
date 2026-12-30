@@ -94,6 +94,10 @@ keeps the generic message.
 | `stale_head` | `cr lease resolution` | The change request moved to the head the message names after the lease was taken; nothing was recorded; acquire a lease at that head, merge again and report again |
 | `413` | `cr lease resolution` | The report is larger than the server accepts; nothing was recorded; merge the target into the branch by hand and push it with `goodflows cr push` |
 | `422` | `cr lease resolution` | The server refused the fields the message names; nothing was recorded; when it names `paths`, merge the target into the branch by hand and push it with `goodflows cr push`, otherwise upgrade goodflows and report again |
+| `orchestrator_forbidden` (`403`) | `cr questions answer`, `cr merge-approval record` | The review policy does not let the project's orchestrator make this decision, and nothing was stored; ask another member to decide |
+| `already_answered` | `cr questions answer` | The question has another answer, which stands; read it with `goodflows cr questions` |
+| `too_many_questions` | `cr questions add` | The change request holds the most questions it may, and this one was not stored; ask the person in the thread |
+| `not_orchestrator` (`403`) | `cr merge-approval record` | This key's member is not the project's orchestrator, and nothing was stored; the member the review policy names records it |
 | Different Git facts for the head | `cr open`, `cr claims`, `cr push` | That HEAD was reported against the target with another merge base; make a new commit, or retarget, and report again |
 | Different claims for the head | `cr open`, `cr claims` | Claims are fixed per head; commit the change, set the file's `head` to the new HEAD, and upload again |
 | The change request moved to another head | `cr answer` | Read `goodflows cr review` again and answer at the new head |
@@ -149,6 +153,24 @@ that same entry is `ready` before `claim_by`, and the next step is
 `goodflows cr lease acquire --queue-entry <entry_id>`, which the server
 refuses with `stale_queue_entry` once the turn is gone. No queue command
 acquires a lease.
+
+`cr questions -n <N>` prints one `change_request_questions` event with
+`number` and `questions`, oldest first. `cr questions add <QUESTION>` and
+`cr questions answer <QUESTION_ID> <ANSWER>` print one
+`change_request_question` event with `number` and `question`. A question
+has `id`, `question`, `recommendation`, `risk` (`ordinary` or `risky`; the
+server stores `risky` when `add` has no `--risk`), `state` (`open` or
+`answered`), `asked_by`, `inserted_at` and `answer`, which is null while
+open and otherwise holds `answer`, `note`, `by_orchestrator`,
+`answered_by` and `answered_at`. Posting a question the change request
+already has returns that one with exit `0`, answered or not.
+`cr merge-approval` prints one `change_request_merge_approval` event with
+`number` and `merge_approval`: null, or `approved_by`, `approved_at` and
+`note`. `cr merge-approval record` stores it as the project's orchestrator
+and prints the same event, also when one was already stored. When the
+change request exists and the server lacks these routes, each command
+exits `1` and says the GoodFlows server is older than it needs: upgrade
+the server.
 
 `events` without `--follow` fails the same way when the server deleted the
 events after `--after` (`410` with `latest_cursor`): resync from the

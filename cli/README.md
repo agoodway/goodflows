@@ -732,6 +732,9 @@ uses the server's current head. Rejection and change requests need a note.
 goodflows cr answer "$item" choose --option "$choice" --head "$head" -n 7
 goodflows cr tasks -n 7 --state open
 goodflows cr tasks done "$task" -n 7
+goodflows cr questions add "Keep the old flag?" --recommendation Yes --risk ordinary -n 7
+goodflows cr questions answer "$question" "Yes, keep it" -n 7
+goodflows cr merge-approval -n 7
 goodflows cr scenarios list -n 7 --source intent --json
 goodflows cr scenarios approve -n 7 --digest "$reviewed_digest"
 goodflows cr verdict -n 7

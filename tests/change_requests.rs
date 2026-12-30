@@ -5632,3 +5632,428 @@ fn lease_acquire_sends_queue_entry_only_when_given_and_never_retries_without_it(
     assert_eq!(stale.requests().len(), 1);
     assert_eq!(stale.requests()[0].json()["queue_entry"], "old");
 }
+
+/// ESC and two C1 controls, which text output prints escaped.
+const CONTROLS: &str = "\u{1b}\u{9b}\u{85}";
+
+fn question(id: &str, text: &str, risk: &str, answer: Value) -> Value {
+    json!({"id": id, "question": text, "recommendation": null, "risk": risk,
+           "state": if answer.is_null() { "open" } else { "answered" },
+           "asked_by": {"user_id": "u1", "key_id": "k1"},
+           "inserted_at": "2026-12-30T10:00:00Z", "answer": answer})
+}
+
+fn question_answer(by_orchestrator: bool) -> Value {
+    json!({"answer": "Yes, keep it", "note": "Until 2.0", "by_orchestrator": by_orchestrator,
+           "answered_by": {"user_id": "u2", "key_id": "k2"}, "answered_at": "2026-12-30T10:05:00Z"})
+}
+
+#[test]
+fn questions_lists_every_question_in_the_servers_order() {
+    let p = checkout();
+    let mut first = question("9b1f", "", "ordinary", question_answer(true));
+    first["question"] = json!(format!("Keep the\nold flag?{CONTROLS}"));
+    first["recommendation"] = json!(format!("Yes{CONTROLS}"));
+    first["answer"]["answer"] = json!(format!("Yes, keep it{CONTROLS}"));
+    first["answer"]["note"] = json!(format!("Until 2.0{CONTROLS}"));
+    let rows = json!([
+        first,
+        question("2c3d", "Drop the column?", "risky", Value::Null),
+        question("7e8f", "Rename it?", "ordinary", question_answer(false)),
+    ]);
+    for (data, expected) in [(json!([]), json!([])), (rows.clone(), rows.clone())] {
+        let mock = Mock::start(move |_, _| ok(json!({"data": data})));
+        let output = run(&p, &mock, &["cr", "questions", "-n", "7", "--json"]);
+        success(&output);
+        let event: Value = serde_json::from_str(&stdout(&output)).unwrap();
+        assert_eq!(
+            event,
+            json!({"type": "change_request_questions", "schema_version": 1, "number": 7,
+                   "questions": expected})
+        );
+        assert_eq!(calls(&mock), [format!("GET {QUEUE}/7/questions")]);
+    }
+
+    let mock = Mock::start(move |_, _| ok(json!({"data": rows})));
+    let output = run(&p, &mock, &["cr", "questions", "-n", "7"]);
+    success(&output);
+    let text = stdout(&output);
+    let entries: Vec<_> = text.split("\n- ").skip(1).collect();
+    assert_eq!(entries.len(), 3, "{text}");
+    for (entry, parts) in entries.iter().zip([
+        &[
+            "9b1f",
+            "answered",
+            "ordinary",
+            "Keep the\\nold flag?\\u{1b}\\u{9b}\\u{85}",
+            "recommendation: Yes\\u{1b}\\u{9b}\\u{85}",
+            "Yes, keep it\\u{1b}\\u{9b}\\u{85}",
+            "Until 2.0\\u{1b}\\u{9b}\\u{85}",
+        ][..],
+        &["2c3d", "open", "risky", "Drop the column?"],
+        &["7e8f", "answered", "ordinary", "Yes, keep it"],
+    ]) {
+        for part in parts {
+            assert!(entry.contains(part), "{part}: {entry}");
+        }
+    }
+    let by = "the project's orchestrator";
+    assert!(
+        entries[0].contains(by) && !entries[1].contains(by) && !entries[2].contains(by),
+        "{text}"
+    );
+    assert!(!text.contains(['\u{1b}', '\u{9b}', '\u{85}']), "{text:?}");
+
+    let mock = Mock::start(|_, _| ok(json!({"data": []})));
+    let output = run(&p, &mock, &["cr", "questions", "-n", "7"]);
+    assert_eq!(stdout(&output), "No questions.\n");
+}
+
+#[test]
+fn questions_add_and_answer_send_only_what_is_given_and_print_the_question() {
+    let p = checkout();
+    let open = question("9b1f", "Keep \"it\"?\nOr not?", "risky", Value::Null);
+    let answered = question("9b1f", "Keep it?", "ordinary", question_answer(true));
+    let text = "Keep \"it\"?\nOr not?";
+    for (args, path, body, data) in [
+        (
+            &["cr", "questions", "add", text, "-n", "7"][..],
+            "questions",
+            json!({"question": text}),
+            &open,
+        ),
+        (
+            &[
+                "cr",
+                "questions",
+                "-n",
+                "7",
+                "add",
+                text,
+                "--recommendation",
+                "Yes",
+                "--risk",
+                "ordinary",
+            ],
+            "questions",
+            json!({"question": text, "recommendation": "Yes", "risk": "ordinary"}),
+            &open,
+        ),
+        (
+            &["cr", "questions", "-n", "7", "answer", "9b1f", "Yes"],
+            "questions/9b1f/answer",
+            json!({"answer": "Yes"}),
+            &answered,
+        ),
+        (
+            &[
+                "cr",
+                "questions",
+                "answer",
+                "9b1f",
+                "Yes",
+                "--note",
+                "Until 2.0",
+                "-n",
+                "7",
+            ],
+            "questions/9b1f/answer",
+            json!({"answer": "Yes", "note": "Until 2.0"}),
+            &answered,
+        ),
+    ] {
+        // 200 is the question or answer the server already had.
+        for status in [201, 200] {
+            let reply = json!({"data": data}).to_string();
+            let mock = Mock::start(move |_, _| Reply::Status(status, vec![], reply.clone()));
+            let output = run(&p, &mock, &[args, &["--json"]].concat());
+            success(&output);
+            let event: Value = serde_json::from_str(&stdout(&output)).unwrap();
+            assert_eq!(
+                event,
+                json!({"type": "change_request_question", "schema_version": 1, "number": 7,
+                       "question": data})
+            );
+            assert_eq!(calls(&mock), [format!("POST {QUEUE}/7/{path}")], "{args:?}");
+            assert_eq!(mock.requests()[0].json(), body, "{args:?}");
+        }
+    }
+}
+
+#[test]
+fn merge_approval_reads_and_records_the_approval() {
+    let p = checkout();
+    let approval = json!({"approved_by": {"user_id": "u2", "key_id": "k2"},
+                          "approved_at": "2026-12-30T10:05:00Z",
+                          "note": format!("Low risk{CONTROLS}")});
+    for (args, call, body, status, data) in [
+        (&[][..], "GET", None, 200, Value::Null),
+        (&[], "GET", None, 200, approval.clone()),
+        (&["record"], "POST", Some(json!({})), 201, approval.clone()),
+        (
+            &["record", "--note", "Low risk"],
+            "POST",
+            Some(json!({"note": "Low risk"})),
+            200,
+            approval.clone(),
+        ),
+    ] {
+        for number_first in [true, false] {
+            let number = &["-n", "7"][..];
+            let command = &["cr", "merge-approval"][..];
+            let args = if number_first {
+                [command, number, args].concat()
+            } else {
+                [command, args, number].concat()
+            };
+            let reply = json!({"data": data}).to_string();
+            let mock = Mock::start(move |_, _| Reply::Status(status, vec![], reply.clone()));
+            let output = run(&p, &mock, &[&args[..], &["--json"]].concat());
+            success(&output);
+            let event: Value = serde_json::from_str(&stdout(&output)).unwrap();
+            assert_eq!(
+                event,
+                json!({"type": "change_request_merge_approval", "schema_version": 1, "number": 7,
+                       "merge_approval": data})
+            );
+            assert_eq!(calls(&mock), [format!("{call} {QUEUE}/7/merge-approval")]);
+            if let Some(body) = &body {
+                assert_eq!(&mock.requests()[0].json(), body, "{args:?}");
+            }
+            let text = stdout(&run(&p, &mock, &args));
+            if data.is_null() {
+                assert_eq!(text, "No merge approval.\n");
+            } else {
+                for part in [
+                    "u2",
+                    "2026-12-30T10:05:00Z",
+                    "Low risk\\u{1b}\\u{9b}\\u{85}",
+                ] {
+                    assert!(text.contains(part), "{part}: {text}");
+                }
+                assert!(!text.contains(['\u{1b}', '\u{9b}', '\u{85}']), "{text:?}");
+            }
+        }
+    }
+}
+
+#[test]
+fn decision_commands_without_a_number_use_the_current_branch_change_request() {
+    let p = checkout();
+    let mock = Mock::start(|r: &Request, _| {
+        if r.path.contains("source_branch=") {
+            let rows = if r.path.contains("state=draft") {
+                vec![cr(7, "draft", None)]
+            } else {
+                vec![]
+            };
+            return ok(json!({"data": rows, "next_cursor": null}));
+        }
+        let list = r.method == "GET" && r.path.ends_with("/questions");
+        ok(json!({"data": if list { json!([]) } else { Value::Null }}))
+    });
+    success(&run(&p, &mock, &["cr", "questions"]));
+    success(&run(&p, &mock, &["cr", "merge-approval"]));
+    let sent: Vec<_> = calls(&mock)
+        .into_iter()
+        .filter(|call| !call.contains("source_branch="))
+        .collect();
+    assert_eq!(
+        sent,
+        [
+            format!("GET {QUEUE}/7/questions"),
+            format!("GET {QUEUE}/7/merge-approval")
+        ]
+    );
+}
+
+#[test]
+fn decision_commands_refuse_bad_arguments_before_any_request() {
+    let p = checkout();
+    let mock = Mock::start(|r: &Request, _| panic!("unexpected {} {}", r.method, r.path));
+    for (args, reason) in [
+        (
+            &["questions", "add"][..],
+            "questions add takes one question in quotes; it got 0 of 1",
+        ),
+        (
+            &["questions", "add", "One?", "Two?"],
+            "questions add takes one question in quotes; Two? is one too many",
+        ),
+        (
+            &["questions", "add", "-One?"],
+            "-One? is not an option; a question or an answer cannot start with -",
+        ),
+        (
+            &["questions", "add", "One?", "--risk", "high"],
+            "--risk must be ordinary or risky, not high",
+        ),
+        (
+            &["questions", "add", "One?", "--risk="],
+            "--risk needs a value that is not empty",
+        ),
+        (
+            &["questions", "add", "One?", "--recommendation", "-1"],
+            "--recommendation needs a value that does not start with -",
+        ),
+        (
+            &["questions", "add", "One?", "--note", "x"],
+            "--note is not an option of cr questions add",
+        ),
+        (
+            &["questions", "answer", "9b1f"],
+            "questions answer takes a question id and one answer in quotes; it got 1 of 2",
+        ),
+        (
+            &["questions", "answer", "../9b1f", "Yes"],
+            "../9b1f is not a question id; list the ids with goodflows cr questions",
+        ),
+        (
+            &["questions", "answer", "9b1f", "Yes", "--risk", "risky"],
+            "--risk is not an option of cr questions answer",
+        ),
+        (
+            &["questions", "remove", "9b1f"],
+            "remove is not a subcommand; use add or answer",
+        ),
+        (
+            &["questions", "--note", "x"],
+            "--note is not an option of cr questions",
+        ),
+        (&["questions", "-n", "8"], "-n is given twice"),
+        (
+            &["merge-approval", "withdraw"],
+            "withdraw is not a subcommand; use record",
+        ),
+        (
+            &["merge-approval", "--note", "x"],
+            "--note is not an option of cr merge-approval",
+        ),
+        (
+            &["merge-approval", "record", "x"],
+            "merge-approval record takes no arguments; x is one too many",
+        ),
+    ] {
+        let output = run(
+            &p,
+            &mock,
+            &[&["cr"], args, &["-n", "7", "--json"]].concat(),
+        );
+        assert_eq!(output.status.code(), Some(2), "{args:?}");
+        let event = last_event(&output);
+        assert_eq!(event["code"], "usage", "{args:?}");
+        assert_eq!(event["message"], format!("cr {}: {reason}", args[0]));
+    }
+    let output = run(&p, &mock, &["cr", "questions", "-n", "x", "--json"]);
+    assert_eq!(
+        last_event(&output)["message"],
+        "cr questions: -n must be a change request number, not x"
+    );
+}
+
+const ANSWER: &[&str] = &["cr", "questions", "answer", "9b1f", "Yes", "-n", "7"];
+const DECISIONS: [&[&str]; 5] = [
+    &["cr", "questions", "-n", "7"],
+    &["cr", "questions", "add", "Keep it?", "-n", "7"],
+    ANSWER,
+    &["cr", "merge-approval", "-n", "7"],
+    &["cr", "merge-approval", "record", "-n", "7"],
+];
+
+fn failure_message(p: &Project, mock: &Mock, args: &[&str]) -> String {
+    let output = run(p, mock, &[args, &["--json"]].concat());
+    assert_eq!(output.status.code(), Some(1), "{args:?}");
+    let event = last_event(&output);
+    assert_eq!(event["code"], "runtime", "{event}");
+    event["message"].as_str().unwrap().to_owned()
+}
+
+#[test]
+fn refused_decisions_name_the_servers_code() {
+    let p = checkout();
+    for (args, status, code) in [
+        (ANSWER, 403, "orchestrator_forbidden"),
+        (ANSWER, 409, "already_answered"),
+        (DECISIONS[1], 409, "too_many_questions"),
+        (DECISIONS[4], 403, "not_orchestrator"),
+        (DECISIONS[4], 403, "orchestrator_forbidden"),
+    ] {
+        let body = json!({"errors": {"error": code, "detail": "Ask another member"}}).to_string();
+        let mock = Mock::start(move |_, _| Reply::Status(status, vec![], body.clone()));
+        let message = failure_message(&p, &mock, args);
+        assert!(
+            message.starts_with(&format!("cr {}", args[1])) && message.contains(code),
+            "{message}"
+        );
+        let next = if code == "already_answered" {
+            "goodflows cr questions -n 7"
+        } else {
+            "Ask another member"
+        };
+        assert!(message.contains(next), "{message}");
+        assert_eq!(mock.requests().len(), 1);
+    }
+}
+
+/// A server that answers 404 to every decision route, with or without
+/// change request 7 and with or without the routes in its API document.
+fn decisions_not_found(change_request: bool, document: Reply) -> Mock {
+    let document = std::sync::Mutex::new(document);
+    Mock::start(move |r: &Request, _| {
+        if r.path == "/api/v1/openapi" {
+            let Reply::Status(status, _, body) = &*document.lock().unwrap() else {
+                unreachable!()
+            };
+            return Reply::Status(*status, vec![], body.clone());
+        }
+        if change_request && r.method == "GET" && r.path == format!("{QUEUE}/7") {
+            return ok(json!({"data": cr(7, "open", None)}));
+        }
+        Reply::Status(
+            404,
+            vec![],
+            json!({"errors": {"detail": "Not Found"}}).to_string(),
+        )
+    })
+}
+
+fn decision_routes() -> Value {
+    let base = "/api/v1/projects/{project}/change-requests/{number}";
+    json!({"paths": {
+        format!("{base}/questions"): {"get": {}, "post": {}},
+        format!("{base}/questions/{{question_id}}/answer"): {"post": {}},
+        format!("{base}/merge-approval"): {"get": {}, "post": {}},
+    }})
+}
+
+#[test]
+fn a_missing_decision_route_reads_as_an_older_server_only_when_the_change_request_exists() {
+    let p = checkout();
+    let older = "server is older than this command needs";
+    let not_found = || Reply::Status(404, vec![], String::new());
+    for args in DECISIONS {
+        for document in [ok(json!({"paths": {}})), not_found()] {
+            let message = failure_message(&p, &decisions_not_found(true, document), args);
+            assert!(message.contains(older), "{args:?}: {message}");
+        }
+        for document in [ok(json!({"paths": {}})), ok(decision_routes())] {
+            let message = failure_message(&p, &decisions_not_found(false, document), args);
+            assert!(
+                message.contains("no change request #7") && !message.contains(older),
+                "{args:?}: {message}"
+            );
+        }
+    }
+    let message = failure_message(&p, &decisions_not_found(true, ok(decision_routes())), ANSWER);
+    assert!(
+        message.contains("no question 9b1f") && message.contains("goodflows cr questions -n 7"),
+        "{message}"
+    );
+    // A document that cannot be read now does not show an older server.
+    let broken = Reply::Status(500, vec![], String::new());
+    let message = failure_message(&p, &decisions_not_found(true, broken), ANSWER);
+    assert!(
+        message.contains("HTTP 404") && !message.contains(older),
+        "{message}"
+    );
+}

@@ -387,7 +387,8 @@ priv fn run(args: Vec<str>, worker: str = "") -> u8 needs { PrivateProcess, std.
         if (project && !cr_ticket) || action == "schema" || action == "agents" || action == "skills" {
             if !arg.starts_with("-") && action != "events" {
                 if cr_args.is_empty() { nested = arg.clone() }
-                else if (action == "cr" && (nested == "scenarios" || nested == "runs" || nested == "webhooks" || nested == "lease" || nested == "queue" || (nested == "tasks" && arg == "done"))) ||
+                else if (action == "cr" && (nested == "scenarios" || nested == "runs" || nested == "webhooks" || nested == "lease" || nested == "queue" || (nested == "tasks" && arg == "done") ||
+                    (nested == "questions" && (arg == "add" || arg == "answer")) || (nested == "merge-approval" && arg == "record"))) ||
                     (action == "change" && (nested == "tags" || nested == "specs")) { nested.push(" $arg") }
             }
             cr_args.push(arg.clone())
