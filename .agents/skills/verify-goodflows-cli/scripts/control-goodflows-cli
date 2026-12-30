@@ -21,7 +21,7 @@
 #   control-goodflows-cli session stub verify [--fail ids] [--cannot-reproduce ids]
 #   control-goodflows-cli session state <name> <change id>     # server and git state of a change
 #   control-goodflows-cli session expect <state>|run:<run>|check:<name>.given|check:<name>.reported|check:index <label> <jq filter>
-#   control-goodflows-cli session prove skill-<n>          # runs that recipe's session expect bullets as printed
+#   control-goodflows-cli session prove skill-<n>          # runs that recipe's session expect bullets as printed, not its by-hand proofs
 #   control-goodflows-cli session url run|old-server|dead | binary current|v0.16.0 | begin|end <scenario>
 #   control-goodflows-cli session plugin <name> load|watch|watch-cr|deliver|inject ... [--fail-appends N] [--fail-deletes N] [--refuse-webhooks] [--twice] [--during-recovery]
 #   control-goodflows-cli record <feature-id> <entry-point> <pass|fail> <artifact>...
@@ -960,31 +960,39 @@ session_expect() {
     die "nothing to check in $file; run: control-goodflows-cli $next"
   fi
   # $states holds every saved state's summary by name, to compare one state with an earlier one.
-  local states raw=()
+  local states raw=() runs=() out
   states=$(for d in "$run_dir"/session/state/*/; do
     if [[ -s $d/summary.json ]]; then jq --arg n "$(basename "$d")" '{($n): .}' "$d/summary.json"; fi
   done | jq -s 'add // {}')
+  # $ARGS.named["run:<name>"] holds each saved run's stdout as text, to compare a check with a run.
+  for out in "$run_dir"/session/run/*.stdout; do
+    [[ -f $out ]] && runs+=(--rawfile "run:$(basename "$out" .stdout)" "$out")
+  done
   # A run's stdout, or a check's text, is read as one string unless it is JSON objects or arrays, so a bare `0` stays text.
   [[ $1 == run:* || $1 == check:* ]] && ! jq -e -s 'all(type == "object" or type == "array")' "$file" >/dev/null 2>&1 && raw=(-R -s)
-  if [[ $(jq -r "${raw[@]}" --argjson states "$states" "$3" "$file") == true ]]; then result=pass; else result=fail; fi
+  if [[ $(jq -r "${raw[@]}" "${runs[@]}" --argjson states "$states" "$3" "$file") == true ]]; then result=pass; else result=fail; fi
   printf -- '- %s `%s` %s: `%s` on state `%s`\n' "$result" "$2" "$(date -u +%H:%M:%SZ)" "$3" "$1" >>"$run_dir/session/checks.md"
   echo "$result  $2"
   [[ $result == pass ]]
 }
 
 # Runs the `session expect` bullets of one recipe as printed, so nobody retypes a filter.
+# A recipe runs to the next `- **` or `## ` line; an expect in any other form stops it before any proof runs.
 session_prove() {
   [[ $# -eq 1 ]] || die "usage: session prove skill-<n>"
-  local recipes="$repo/.agents/skills/verify-goodflows-cli/features/skill-sessions.md" line found=0 failed=0
-  local bullet="^  - \`[\$]C session expect ([^ ]+) \"([^\"]+)\" '(.*)'\`\$"
+  local recipes="$repo/.agents/skills/verify-goodflows-cli/features/skill-sessions.md" line expects=() failed=0 by_hand=0
+  local bullet="^  - \`[\$]C session expect ([^ ]+) \"([^\"]+)\" '(.*)'\`\$" any='session[[:space:]]+expect[[:space:]]'
   while IFS= read -r line; do
-    [[ $line == *'session expect'* ]] || continue
-    [[ $line =~ $bullet ]] || die "$1 has a session expect that is not a bullet of its own; run its proofs one by one"
-    found=$((found + 1))
+    if [[ $line =~ $bullet ]]; then expects+=("$line")
+    elif [[ $line =~ $any ]]; then die "$1 has a session expect that is not a bullet of its own, so nothing was run; run its proofs one by one: ${line:0:120}"
+    elif [[ $line == '  - '* ]]; then by_hand=$((by_hand + 1)); fi
+  done < <(awk -v head="- **$1 (" '/^- \*\*/ || /^## / { on = index($0, head) == 1 } on' "$recipes")
+  ((${#expects[@]} > 0)) || die "$1 has no session expect bullets in $recipes"
+  for line in "${expects[@]}"; do
+    [[ $line =~ $bullet ]]
     (session_expect "${BASH_REMATCH[1]}" "${BASH_REMATCH[2]}" "${BASH_REMATCH[3]}") || failed=$((failed + 1))
-  done < <(awk -v head="- **$1 (" 'index($0, head) == 1 { on = 1; print; next } !/^  / { on = 0 } on' "$recipes")
-  ((found > 0)) || die "$1 has no session expect bullets in $recipes"
-  echo "$1: $((found - failed)) of $found proofs passed"
+  done
+  echo "$1: $((${#expects[@]} - failed)) of ${#expects[@]} session expect proofs passed; by-hand proofs not run: $by_hand"
   ((failed == 0))
 }
 

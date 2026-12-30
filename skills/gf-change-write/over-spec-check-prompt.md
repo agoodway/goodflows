@@ -1,6 +1,6 @@
 # Over-spec check prompt
 
-Give this prompt to a fresh subagent after the review check's fixes are applied and the change validates again, at the same time as the builder check, and once more for the text added since then (SKILL.md, section 4, step 5). Replace `<CHANGE_DIR>` with the change's directory, such as `goodflows/changes/add-review-answer-reapply`, and `<SCOPE>` with the text for the pass. Send nothing else from the conversation.
+Give this prompt to a fresh subagent after the review check's fixes are applied and the change validates again, at the same time as the builder check, and once more for the text added since then (SKILL.md, section 4, step 5). Replace `<CHANGE_DIR>` with the change's directory, such as `goodflows/changes/add-review-answer-reapply`, and `<SCOPE>` with the text for the pass. Send nothing else from the conversation. For the second pass, send only the path of the file that holds the filled-in prompt, with the instruction to read and follow it.
 
 - First pass: `Judge the whole change.`
 - Second pass, followed by the output of step 5's diff exactly as printed: `An earlier check already judged the rest of this change. Propose cuts only to the text the word diff below marks as added, {+like this+}, not to the rest of a line that holds it. Read the rest of the change to see what the added text repeats. When the older text is the one to cut, quote both and propose no cut.`
