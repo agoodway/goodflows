@@ -21,6 +21,7 @@
 #   control-goodflows-cli session stub verify [--fail ids] [--cannot-reproduce ids]
 #   control-goodflows-cli session state <name> <change id>     # server and git state of a change
 #   control-goodflows-cli session expect <state>|run:<run>|check:<name>.given|check:<name>.reported|check:index <label> <jq filter>
+#   control-goodflows-cli session prove skill-<n>          # runs that recipe's session expect bullets as printed
 #   control-goodflows-cli session url run|old-server|dead | binary current|v0.16.0 | begin|end <scenario>
 #   control-goodflows-cli session plugin <name> load|watch|watch-cr|deliver|inject ... [--fail-appends N] [--fail-deletes N] [--refuse-webhooks] [--twice] [--during-recovery]
 #   control-goodflows-cli record <feature-id> <entry-point> <pass|fail> <artifact>...
@@ -971,6 +972,22 @@ session_expect() {
   [[ $result == pass ]]
 }
 
+# Runs the `session expect` bullets of one recipe as printed, so nobody retypes a filter.
+session_prove() {
+  [[ $# -eq 1 ]] || die "usage: session prove skill-<n>"
+  local recipes="$repo/.agents/skills/verify-goodflows-cli/features/skill-sessions.md" line found=0 failed=0
+  local bullet="^  - \`[\$]C session expect ([^ ]+) \"([^\"]+)\" '(.*)'\`\$"
+  while IFS= read -r line; do
+    [[ $line == *'session expect'* ]] || continue
+    [[ $line =~ $bullet ]] || die "$1 has a session expect that is not a bullet of its own; run its proofs one by one"
+    found=$((found + 1))
+    (session_expect "${BASH_REMATCH[1]}" "${BASH_REMATCH[2]}" "${BASH_REMATCH[3]}") || failed=$((failed + 1))
+  done < <(awk -v head="- **$1 (" 'index($0, head) == 1 { on = 1; print; next } !/^  / { on = 0 } on' "$recipes")
+  ((found > 0)) || die "$1 has no session expect bullets in $recipes"
+  echo "$1: $((found - failed)) of $found proofs passed"
+  ((failed == 0))
+}
+
 session_clock() {
   local file="$run_dir/session/clock-${2:?usage: session begin|end <scenario id>}"
   case $1 in
@@ -992,9 +1009,9 @@ cmd_session() {
     install) session_install ;;
     binary | url | run | stub | plugin) session_env; "session_$sub" "$@" ;;
     say | reply | check) mkdir -p "$run_dir/session"; "session_$sub" "$@" ;;
-    state | expect) "session_$sub" "$@" ;;
+    state | expect | prove) "session_$sub" "$@" ;;
     begin | end) mkdir -p "$run_dir/session"; session_clock "$sub" "$@" ;;
-    *) die "usage: session install|binary|url|run|plugin|say|reply|check|stub|state|expect|begin|end ..." ;;
+    *) die "usage: session install|binary|url|run|plugin|say|reply|check|stub|state|expect|prove|begin|end ..." ;;
   esac
 }
 
@@ -1003,5 +1020,5 @@ shift || true
 case $command in
   launch | doctor | cli | git | api | key | session | record | result | drift | finish | cleanup) "cmd_$command" "$@" ;;
   old-server | old-cli) "cmd_${command//-/_}" "$@" ;;
-  *) sed -n '2,33p' "${BASH_SOURCE[0]}" | sed 's/^# \{0,1\}//'; exit 2 ;;
+  *) sed -n '2,34p' "${BASH_SOURCE[0]}" | sed 's/^# \{0,1\}//'; exit 2 ;;
 esac
