@@ -1737,7 +1737,7 @@ fn installed_gf_change_write_keeps_the_change_on_the_server_and_hands_over_in_re
         &[
             "format: goodflows-change/2",
             "`specs` stays `uncommitted`: never pin it to a commit",
-            "after the approving move nothing edits `qa-scenarios.md` except through re-approval",
+            "after the approving move the build may add covering scenarios as gf-change-build's \"Who owns the spec\" allows, and every other edit to `qa-scenarios.md` goes through re-approval",
         ],
     );
     assert_holds(
@@ -2009,7 +2009,7 @@ fn installed_gf_change_land_and_gf_change_request_read_the_approved_version() {
         &[
             "`goodflows change show <id> --version <approved version> --file qa-scenarios.md`",
             "When the current version is already approved and step 3 finds its approval recorded with channel `change`, the change approval approved the set: say so, and do not ask the person to approve it",
-            "When they differ, say the set differs from the approved version, show the diff, and recommend nothing",
+            "When they differ, say the set differs from the approved version and show the diff",
             "When a cited artifact differs from the artifact in the change's approved version",
         ],
     );
@@ -3721,6 +3721,228 @@ fn installed_gf_change_build_watches_a_revision_it_hands_back_and_resumes_on_a_v
             "a verified approval from any channel is the re-approval this run waits on and needs no further yes, so run this skill again on the same change",
             "unless the check fails, the version was superseded, the build already resumed, or a hold or prohibition known in this thread applies",
             "The wake makes no approving move and is no merge yes",
+        ],
+    );
+}
+
+/// Scenario 4 of add-covering-scenarios-during-build: before archiving,
+/// gf-change-build may append covering scenarios without re-approval,
+/// records each, and ship uploads the set whenever it differs; every other
+/// edit to `qa-scenarios.md`, and any addition after archiving, stays the
+/// person's.
+#[test]
+fn installed_gf_change_build_adds_covering_scenarios_without_re_approval() {
+    let p = Project::new("");
+    success(&install(&p, &[], &[]));
+    let read = |file: &str| p.read(&format!(".agents/skills/gf-change-build/{file}"));
+    let skill = read("SKILL.md");
+    let owns = section(&skill, "## Who owns the spec\n");
+    assert_lacks(
+        "gf-change-build, Who owns the spec",
+        owns,
+        &["any change to `qa-scenarios.md` needs a person to approve the intent set again"],
+    );
+    assert_holds(
+        "gf-change-build, Who owns the spec",
+        owns,
+        &[
+            "Before the change is archived, the builder may add a scenario to `qa-scenarios.md` without re-approval",
+            "an id the approved set does not have",
+            "any priority, `must`, `should` or `could`",
+            "a non-empty `covers` naming only requirements under the `## ADDED Requirements` or `## MODIFIED Requirements` heading of a delta in the change's approved version",
+            "an entry with `scenario` names a `#### Scenario:` of that requirement in that delta",
+            "it cites no artifact",
+            "appended after the approved scenarios: in the front matter's `scenarios` list, and in the body right after the last approved scenario's section, inside `## Scenarios`",
+            "Every approved scenario, its front matter entry, the intro and every other front matter key stay as approved",
+            "Record each added scenario in the build report with the requirement it covers",
+            "When the build would also edit an approved scenario, it adds none of its scenarios and holds the edit and the additions as questions",
+            "any other edit to `qa-scenarios.md`, such as editing, removing or reordering an approved scenario or changing its intro or front matter, and any addition once the change is archived",
+        ],
+    );
+    assert_holds(
+        "gf-change-build, step 7",
+        section(&skill, "## 7. Ship\n"),
+        &["uploads the intent set whenever it differs from the change request's current one"],
+    );
+    assert_holds(
+        "gf-change-build, step 9",
+        section(&skill, "## 9. Final report\n"),
+        &["the change stays approved, and item 2 says the intent set waits on the person in gf-change-land"],
+    );
+    let build = read("build-prompt.md");
+    assert_lacks(
+        "build-prompt.md",
+        &build,
+        &["Do not edit qa-scenarios.md, add"],
+    );
+    assert_holds(
+        "build-prompt.md",
+        &build,
+        &["record each in your report with the requirement it covers"],
+    );
+    let ship = read("ship-prompt.md");
+    assert_lacks(
+        "ship-prompt.md",
+        &ship,
+        &["When goodflows cr scenarios list shows no intent set, upload"],
+    );
+    assert_holds(
+        "ship-prompt.md",
+        &ship,
+        &[
+            "whenever goodflows cr scenarios list shows no intent set, or its current version's digest differs from the SHA-256 of that file",
+            "except when the current version's digest is the SHA-256 of .goodflows/build/<CHANGE_ID>/qa-scenarios.md",
+            "When recorded is false, the change stays approved",
+        ],
+    );
+    assert_holds(
+        "fix-prompt.md",
+        &read("fix-prompt.md"),
+        &[
+            "an edit to qa-scenarios.md other than adding a covering scenario before archiving",
+            "When any row would also need an edit to an approved scenario, add no scenario in this round: list that edit and each addition as unfixed questions",
+        ],
+    );
+    assert_holds(
+        "verify-prompt.md",
+        &read("verify-prompt.md"),
+        &["Each scenario qa-scenarios.md has that the approved version's lacks must meet the rule for added scenarios in \"Who owns the spec\""],
+    );
+    let write = installed_skill("gf-change-write/SKILL.md");
+    assert_lacks(
+        "gf-change-write",
+        &write,
+        &["after the approving move nothing edits `qa-scenarios.md` except through re-approval"],
+    );
+    assert_holds(
+        "gf-change-write",
+        &write,
+        &["after the approving move the build may add covering scenarios as gf-change-build's \"Who owns the spec\" allows, and every other edit to `qa-scenarios.md` goes through re-approval"],
+    );
+}
+
+/// Scenario 5 of add-covering-scenarios-during-build: an archive refused on
+/// `qa-scenarios.md` after scenarios were added puts back the approved file,
+/// holds each addition, and the person's answers decide the path.
+#[test]
+fn installed_gf_change_build_restores_the_approved_set_when_the_archive_refuses_additions() {
+    let p = Project::new("");
+    success(&install(&p, &[], &[]));
+    let read = |file: &str| p.read(&format!(".agents/skills/gf-change-build/{file}"));
+    let skill = read("SKILL.md");
+    assert_holds(
+        "gf-change-build",
+        &skill,
+        &[
+            "Do not read the server's version before adding a scenario",
+            "When the archive push is refused on `qa-scenarios.md` after the build added scenarios",
+            "add each added scenario to `held.md` as a `question` line with the scenario text it recommends",
+            "it holds the push until the person answers",
+            "An answer that accepts an added scenario changes `qa-scenarios.md` before archiving, so it sends the change back for re-approval",
+            "When the person declines every added scenario, remove their lines with no fix row; close then archives with the approved file and the change stays approved",
+        ],
+    );
+    let close = read("close-prompt.md");
+    assert_lacks(
+        "close-prompt.md",
+        &close,
+        &["the server needs it equal to the approved version byte for byte"],
+    );
+    assert_holds(
+        "close-prompt.md",
+        &close,
+        &[
+            "When the archive push is refused on qa-scenarios.md and the file differs from the approved version's only by scenarios the build added",
+            "write the approved version's qa-scenarios.md back byte for byte",
+            "return each added scenario under QUESTIONS with the scenario text it recommends",
+            "ARCHIVED: <the goodflows/changes/archive/... path (the summary .md in full mode, the directory in local mode), or no: open findings, or no: added scenarios held, or no: already archived>",
+        ],
+    );
+}
+
+/// Scenario 6 of add-covering-scenarios-during-build: a merge named at
+/// approval holds through a recorded change approval with additions, and
+/// lapses when the server recorded none on a set with additions.
+#[test]
+fn a_merge_named_at_approval_survives_a_recorded_change_approval_with_additions() {
+    let land = installed_skill("gf-change-land/SKILL.md");
+    assert_holds(
+        "gf-change-land, rules",
+        step(&land, "## Rules\n"),
+        &[
+            "An approval of the intent set that the server records as the change approval (channel `change`) keeps the yes too, whether or not it lists added scenarios",
+            "When the build added scenarios and the server recorded no change approval on the uploaded set, the yes lapses, and at `mergeable` ask the person again whether to merge",
+        ],
+    );
+}
+
+/// Scenario 7 of add-covering-scenarios-during-build: gf-change-land and
+/// gf-change-request list each scenario added after approval, against the
+/// change's approved version, and gf-change-land recommends approving an
+/// archived change's set that only adds them.
+#[test]
+fn installed_gf_change_land_and_gf_change_request_list_added_scenarios() {
+    let land = installed_skill("gf-change-land/SKILL.md");
+    let round = step(&land, "## 4. Present one round\n");
+    assert_lacks(
+        "gf-change-land, step 4",
+        round,
+        &["(`approved_version`, or, once the change is archived, the version its summary names)"],
+    );
+    assert_holds(
+        "gf-change-land, step 4",
+        round,
+        &[
+            "`approved_version`, also once the change is archived, never the archived version",
+            "list each scenario the set has and the approved version's `qa-scenarios.md` lacks as added after approval, with its id, name and the requirement it covers, whether or not the change approval approved the set",
+            "recommend approving it and name who may approve under the project's `scenarios.approver`",
+            "Before archiving, or for any other difference, recommend nothing",
+        ],
+    );
+    let request = installed_skill("gf-change-request/SKILL.md");
+    assert_holds(
+        "gf-change-request",
+        &request,
+        &[
+            "list each as added after approval, with its id, name and the requirement it covers",
+            "the `qa-scenarios.md` of the change's `approved_version`, never its archived version",
+            "In local mode, list none",
+        ],
+    );
+}
+
+/// Scenario 8 of add-covering-scenarios-during-build: the agents guide
+/// describes an intent set that only adds covering scenarios.
+#[test]
+fn agents_guide_describes_scenarios_added_after_approval() {
+    let output = Project::new("").run(&["agents"]);
+    success(&output);
+    let guide = stdout(&output);
+    let start = guide
+        .find("## Goodflows changes: `goodflows-change/2`")
+        .unwrap();
+    let end = start + guide[start..].find("\n## Read a failure").unwrap();
+    let changes = guide[start..end]
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ");
+    assert_holds(
+        "the agents guide's change section",
+        &changes,
+        &[
+            "server at API 1.7.0 or later under `scenarios.approver` `any`, an intent set that only adds scenarios covering the change's added or modified requirements keeps the change approval",
+            "`change_approval.added` lists them",
+            "`other_member` or `admin` the set then needs a person's approval",
+            "The archive push accepts such a set under every policy",
+            "a server older than API 1.7.0 refuses it, and the build restores the approved file",
+        ],
+    );
+    assert_lacks(
+        "the agents guide's change section",
+        &changes,
+        &[
+            "editing `qa-scenarios.md` (every added or modified requirement needs a Must scenario there)",
+            "a `qa-scenarios.md` that is not the approved version's byte for byte",
         ],
     );
 }

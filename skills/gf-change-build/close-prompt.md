@@ -13,19 +13,21 @@ The mode is <MODE>: full or local. When <CHANGE_DIR> is under goodflows/changes/
    - open lists each line of <HELD> as one string, or is open: [] when <HELD> does not exist or is empty;
    - the body is a short summary of what each verifier checked, from <VERIFY_REPORTS>, and every check reported not_verified with its reason.
    Write the body through the gs-unslop skill when it is installed. Editing these does not change the recorded hashes; goodflows change verified keeps them on a later run.
-4. When open is empty, run goodflows change archive <CHANGE_ID> in full mode: it pushes the change as its archived version to the server, merges the deltas into goodflows/specs/, writes the summary goodflows/changes/archive/<date>-<CHANGE_ID>.md and deletes goodflows/changes/<CHANGE_ID>/. In local mode run goodflows change archive <CHANGE_ID> --local, which keeps the whole directory as goodflows/changes/archive/<date>-<CHANGE_ID>/. Never edit qa-scenarios.md to make the archive push pass: the server needs it equal to the approved version byte for byte. When it refuses, report its error as a blocker; do not edit verification.md hashes by hand. When open is not empty, do not archive.
+4. When open is empty, run goodflows change archive <CHANGE_ID> in full mode: it pushes the change as its archived version to the server, merges the deltas into goodflows/specs/, writes the summary goodflows/changes/archive/<date>-<CHANGE_ID>.md and deletes goodflows/changes/<CHANGE_ID>/. In local mode run goodflows change archive <CHANGE_ID> --local, which keeps the whole directory as goodflows/changes/archive/<date>-<CHANGE_ID>/. The server accepts a qa-scenarios.md that equals the approved version's or, at API 1.7.0 or later, only adds covering scenarios to it. When the archive push is refused on qa-scenarios.md and the file differs from the approved version's only by scenarios the build added (read that file with goodflows change show <CHANGE_ID> --version <approved version> --file qa-scenarios.md, the approved version being approved_version in goodflows change show <CHANGE_ID> --json), write the approved version's qa-scenarios.md back byte for byte, do not archive, go on to step 5, and return each added scenario under QUESTIONS with the scenario text it recommends: its front matter entry and its section, as the build report that added it records them. Never edit qa-scenarios.md in any other way to make the archive push pass. Any other refusal is a blocker: report its error; do not edit verification.md hashes by hand. When open is not empty, do not archive.
 5. Commit everything the build changed, the change directory or its summary and goodflows/specs/ included, and never another change's untracked goodflows/changes/<other id>/, with a conventional commit whose subject names the change, such as "feat: add login (add-login)", and write its body through the gs-unslop skill when it is installed. Leave out .goodflows/, .verify/ and anything .gitignore covers. Add no AI attribution.
 
 Write what you ran and its results to <REPORT>, ending with the same block you return. Then end with exactly this block:
 
 STATUS: done|failed|blocked
 REPORT: <REPORT>
-ARCHIVED: <the goodflows/changes/archive/... path (the summary .md in full mode, the directory in local mode), or no: open findings, or no: already archived>
+ARCHIVED: <the goodflows/changes/archive/... path (the summary .md in full mode, the directory in local mode), or no: open findings, or no: added scenarios held, or no: already archived>
 COMMIT: <sha> <subject, or none>
 ROWS:
 <id> | <severity> | <subject> | <file:line> | <what failed> | <the fix> | code
+QUESTIONS:
+- scenario <n> | <REPORT> | The archive push refused qa-scenarios.md with scenario <n> added; add it back, which sends the change back for re-approval, or leave it out? | Recommend: <add it as written: the scenario text, or leave it out>
 BLOCKERS:
 - <evidence, or none>
 ```
 
-`failed` means the gate or validate produced rows (number them `close-1`, `close-2` and so on, with the file path as the subject when no requirement applies); nothing is committed, and the rows go through fix and re-verify before close runs again. With no rows, write `ROWS: none`.
+`failed` means the gate or validate produced rows (number them `close-1`, `close-2` and so on, with the file path as the subject when no requirement applies); nothing is committed, and the rows go through fix and re-verify before close runs again. With no rows, write `ROWS: none`, and with no questions, `QUESTIONS: none`.

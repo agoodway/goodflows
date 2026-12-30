@@ -43,8 +43,9 @@ priv fn archive_send(remote: Reporting, top: str, id: str, tree: ChangeTree) -> 
         if reply.status != "200" && reply.status != "201" {
             let errors = reply.body.get("errors") ?? .Null
             let reason = std.text.escape_term_hazards(field(errors, "error"))
+            let named = if reason.is_empty() { "" } else { ": $reason ${change_cell(errors, "state")}" }
             let details = if reply.status == "422" { board_refused(reply, listing) } else { errors.get("validation") ?? .Null }
-            fail archive_error("$id: $reason ${change_cell(errors, "state")} (HTTP ${reply.status}); checkout unchanged${board_problems(details, "")}")
+            fail archive_error("$id$named (HTTP ${reply.status}); checkout unchanged${std.text.replace(board_problems(details, ""), "\n  ", "; ")}")
         }
         let row = reply.body.get("data") ?? fail cr_bad()
         if (row.get("archived") ?? .Bool(true)) != .Bool(true) || (row.get_view("change_id").is_some() && field(row, "change_id") != id) { fail archive_error("server did not archive $id") }

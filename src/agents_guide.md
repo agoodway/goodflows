@@ -281,7 +281,13 @@ with `change_not_approved` the same way.
 change sends `approval: "change"`, which asks the server to credit the
 change's approval to the set: when the file is, byte for byte, the
 `qa-scenarios.md` of the version the approving move named, the set is
-approved with no second step. A diff set, or an upload to a change
+approved with no second step. On a server at API 1.7.0 or later under
+`scenarios.approver` `any`, an intent set that only adds scenarios
+covering the change's added or modified requirements keeps the change
+approval too, and `change_approval.added` lists them; the text output
+names each added id on a second line. Under `other_member` or `admin`
+the set then needs a person's approval, and the answer is
+`content_differs`. A diff set, or an upload to a change
 request with no linked change, never sends it. With `approval` sent, the
 `scenario_set` event carries `change_approval` as the server answers it
 (null when the answer has none). When the server answers `400` or `422`
@@ -293,8 +299,10 @@ its refusal is the command's error. Any other refusal is the command's
 error with no second upload. `change_approval` with `recorded` false
 means the server stored the set but did not approve it. The upload still
 exits `0`, and the text output names the `reason` with a next step:
-`content_differs` (the file is not that version's `qa-scenarios.md`;
-upload that file, or push the change and approve it again),
+`content_differs` (the file is not that version's `qa-scenarios.md`
+and does not only add scenarios to it, or the policy credits only that
+file; a set that only adds scenarios needs `goodflows cr scenarios
+approve`, and an edited set needs the change pushed and approved again),
 `no_approved_change_version` (approve the change first),
 `digest_rejected` (upload a revised set), `approver_forbidden`
 (`scenarios.approver` no longer allows the change's approver) or
@@ -315,11 +323,19 @@ the text of requirements already in the delta where that text comes from
 `by: agent` decisions or `left_to_builder`, or says nothing about a
 behavior the code needs, without changing a goal or anti-goal; it records
 each edit as a `by: agent` decision whose `why` starts with "Found while
-building:", and the change stays approved. Adding, removing or renaming a
-requirement, editing `qa-scenarios.md` (every added or modified
-requirement needs a Must scenario there), or changing what a `by: user`
-decision, a goal or an anti-goal says goes back to the user, who approves
-the change again.
+building:", and the change stays approved. Before the change is
+archived, the builder may also append scenarios to `qa-scenarios.md`,
+each with a new id, any priority and a `covers` naming only ADDED or
+MODIFIED requirements of the approved version's deltas, citing no
+artifact, with every approved scenario, the intro and the front matter
+left as approved; the change stays approved. The archive push accepts
+such a set under every policy, while a server older than API 1.7.0
+refuses it, and the build restores the approved file and holds the
+added scenarios for the user. Adding, removing or renaming a
+requirement, any other edit to `qa-scenarios.md` (every added or
+modified requirement needs a Must scenario there), any addition after
+archiving, or changing what a `by: user` decision, a goal or an
+anti-goal says goes back to the user, who approves the change again.
 
 `goodflows change verified <id> [--base <rev>]` runs once the code has been
 verified against the change. It writes
@@ -353,7 +369,8 @@ request. The push is sent again on a `503` as a move is. A refusal exits
 `1`, names the reason and changes nothing: `version_conflict` (run
 archive again), `archive_not_allowed` with the change's state,
 `change_invalid` with each error and its file, or a `qa-scenarios.md`
-that is not the approved version's byte for byte. Only after the server
+that does not only add scenarios to the approved version's, as the
+server decides; archive makes no such check itself. Only after the server
 stores the archived version does archive change the checkout. It applies
 RENAMED, REMOVED, MODIFIED and then ADDED requirements to
 `goodflows/specs/`, drops the `Refs:` lines, writes the summary
