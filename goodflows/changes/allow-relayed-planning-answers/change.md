@@ -143,6 +143,12 @@ decisions:
     by: user
     why: "Accepted recommendation, answered by tbrewer in this thread's dialog on 2026-12-29: otherwise the durable spec contradicts D22."
     rejected: [leave the durable requirement as it is]
+  - id: D24
+    question: Does the durable local-mode requirement change with D22?
+    answer: Yes. The change modifies it so the person's answer approving the change in a dialog the thread raised, also shown through relay_dialogs, counts as the local-mode approval and re-approval. Choosing --local itself stays typed, and the rest of its text stays as it is.
+    by: user
+    why: "Accepted recommendation, answered by tbrewer in this thread's dialog on 2026-12-29: gf-change-build's local mode already counts a dialog answer, so the durable spec must say so."
+    rejected: [keep local-mode approval typed]
 left_to_builder:
   - Wording and placement of each skill's new text, as long as each rule sits in the skill that acts on it and merges with edits other changes landed in the same skills.
   - How the receiving thread compares the quoted words with the message, as long as a changed, added or missing word fails the check and whitespace, quote style and Markdown emphasis do not.
