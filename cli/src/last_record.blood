@@ -1,0 +1,90 @@
+namespace goodflows
+
+@derive(std.Json)
+priv struct LastEnforcement {
+    diagnostic: bool = false,
+    config_mode: str = "layered",
+    cli_required: Vec<str> = [],
+    require_reporting: bool = false,
+    require_complete: bool = false,
+}
+
+// Validate before either retrying or publishing a migrated record. Record
+// itself keeps enforcement untyped because detached runs also use it.
+priv fn valid_last_record(record: Record, rust: bool) -> bool {
+    if record.summaries.is_empty() { return false }
+    for summary in record.summaries {
+        if summary.invocation is .Some(call) && call.parent is .Some(pair) && pair.len() != 2 { return false }
+    }
+    if record.enforcement is .Some(flags) {
+        if !flags.is_object() { return false }
+        let policy = std.json.decode<LastEnforcement>(std.json.encode(last_enforcement(record, rust))) ?? return false
+        return policy.config_mode == "layered" || policy.config_mode == "base_only" || policy.config_mode == "reject_overrides"
+    }
+    true
+}
+
+// Native records keep the retry policy partly in the root summary. Rust
+// reads it from enforcement alone, even when execution says otherwise.
+priv fn last_enforcement(record: Record, rust: bool) -> std.json.Value {
+    let flags = record.enforcement ?? .Null
+    if rust { return flags.clone() }
+    let root = record.summaries[record.summaries.len()-1]
+    let execution = root.event.get("execution") ?? .Null
+    let sources = (root.event.get("requirements") ?? .Null).get("sources") ?? .Null
+    let policy = std.json.object()
+    policy.push("diagnostic", flags.get("diagnostic") ?? .Bool(field(execution, "scope") == "diagnostic"))
+    policy.push("config_mode", flags.get("config_mode") ?? (execution.get("config_mode") ?? .Str("layered")))
+    policy.push("cli_required", flags.get("cli_required") ?? (sources.get("cli") ?? .List(std.buf.new<std.json.Value>())))
+    policy.push("require_reporting", flags.get("require_reporting") ?? .Bool(false))
+    policy.push("require_complete", flags.get("require_complete") ?? .Bool(false))
+    policy.finish()
+}
+
+// Rust derives log paths from log_dir at replay time.
+priv fn stored_results(results: std.json.Value) -> std.json.Value {
+    let .List(rows) = results else { return results.clone() }
+    let stored = std.buf.new<std.json.Value>()
+    for j in 0..rows.len() {
+        let row = rows[j]
+        let .Object { keys, values } = row else { stored.push(row.clone()); continue }
+        let result = std.json.object()
+        for i in 0..keys.len() {
+            if keys[i] != "stdout_log" && keys[i] != "stderr_log" { result.push(keys[i], values[i]) }
+        }
+        stored.push(result.finish())
+    }
+    .List(stored)
+}
+
+priv fn rust_record(record: Record) -> str {
+    let doc = std.json.object()
+    doc.push("schema_version", std.json.Value.from_u64(1))
+    doc.push("config", as_value(record.config))
+    doc.push("exit_code", as_value(record.exit_code))
+    // Pre-enforcement records must not start checking configured requirements.
+    if record.enforcement.is_some() { doc.push("enforcement", last_enforcement(record, false)) }
+    let summaries = std.buf.new<std.json.Value>()
+    for summary in record.summaries {
+        let row = std.json.object()
+        row.push("workflow", .Str(summary.workflow.clone()))
+        if summary.environment is .Some(env) { row.push("environment", .Str(env.clone())) }
+        if summary.invocation is .Some(call) {
+            let invocation = std.json.object()
+            invocation.push("id", .Str(call.id.clone()))
+            if call.parent is .Some(pair) { invocation.push("parent", as_value(pair)) }
+            row.push("invocation", invocation.finish())
+        }
+        row.push("interrupted", .Bool(summary.interrupted))
+        let event = std.json.object()
+        for key in summary.event.keys() {
+            let .Some(value) = summary.event.get_view(key) else { continue }
+            if key == "results" && summary.event.contains("log_dir") { event.push(key, stored_results(value)) }
+            else { event.push(key, value) }
+        }
+        row.push("event", event.finish())
+        summaries.push(row.finish())
+    }
+    doc.push("summaries", .List(move summaries))
+    std.json.encode(doc.finish())
+}

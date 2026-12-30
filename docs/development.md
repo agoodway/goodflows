@@ -1,27 +1,34 @@
 # Developing goodflows
 
-## Checks
+## Build the CLI
 
-Run these from the repository root before you open a pull request:
+The only CLI implementation is [Blood](../cli/src/). With Clang, Python 3, curl, shasum and tar available, run these commands from the repository root:
 
 ```bash
-cargo fmt --check
-cargo clippy --locked --all-targets -- -D warnings
-cargo nextest run --locked
-node --test tests/amp-plugin.test.mjs
+bash scripts/install-blood.sh "$HOME/.local/share/blood"
+export PATH="$HOME/.local/share/blood:$PATH"
+bash scripts/build.sh
+./cli/goodflows --version
 ```
 
-The tests run with [cargo-nextest](https://nexte.st) (`curl -LsSf https://get.nexte.st/latest/linux | tar zxf - -C ~/.cargo/bin`); this crate has no doctests, so nextest covers the whole suite. The Node test needs Node.js 22.18 or newer. Run `cargo build` first, because the test runs `target/debug/goodflows`. CI on this repository also runs `./target/release/goodflows`, which executes this repository's own `goodflows.toml`. Its `test` job runs nextest through the in-repo [nextest reporter](../reporters/nextest/README.md), which converts the JUnit file `.config/nextest.toml` enables into a `test-timings/1` report, and goodflows uploads it when `GOODFLOWS_URL` and `GOODFLOWS_API_KEY` are set.
+The installer verifies the pinned compiler and installs its standard library alongside it. The build checks the embedded resources, fetches dependencies and compiles `cli/goodflows` with the lockfile frozen. After changing resources such as the [bundled skills](../skills/) or the Amp plugin, run `python3 cli/refresh_bundle.py` and include the regenerated `cli/src/bundle.blood` with your changes. Rebuild before testing.
+
+## Checks
+
+Run `./cli/goodflows` from the repository root before opening a change request. The [default workflow](../goodflows.toml) checks the bundle and runs Blood lint, then runs the contract tests and the Amp plugin tests in parallel. It uploads run history when `GOODFLOWS_URL` and `GOODFLOWS_API_KEY` are set.
+
+- `./cli/goodflows --jobs test` runs lint and `cli/sprite-test/run.sh all`. The runner needs `jq`, Rust 1.88 or newer and Cargo. It uses [tests/contracts/Cargo.toml](../tests/contracts/Cargo.toml) for test dependencies and runs the suites in `tests/*.rs` against Blood. The [nextest reporter](../reporters/nextest/README.md) is a separate Rust project.
+- `./cli/goodflows --jobs plugin` runs lint and the plugin tests. Use Node.js 22.18 or newer.
 
 When the README and `docs/` say nothing about a behavior, the code defines it and the tests in [`tests/`](../tests/) pin it.
 
 ## Cursor cloud agents
 
-[`.cursor/environment.json`](../.cursor/environment.json) defines the cloud agent environment for this repository. The image installs Rust 1.88.0 with rustfmt and clippy, Elixir 1.18.6 on Erlang/OTP 27.3.4.19, and Node.js 24.22.2. When an environment build runs, [`.cursor/install.sh`](../.cursor/install.sh) fetches the Cargo, Mix, and Jest fixture dependencies.
+[`.cursor/environment.json`](../.cursor/environment.json) defines the cloud agent environment for this repository. [`.cursor/install.sh`](../.cursor/install.sh) installs Blood after checkout using the version and checksums in [`scripts/install-blood.sh`](../scripts/install-blood.sh).
 
-To change a toolchain, edit its version and checksum in [`.cursor/Dockerfile`](../.cursor/Dockerfile). Keep them in line with these files:
+For toolchains installed in the image, edit the versions and checksums in [`.cursor/Dockerfile`](../.cursor/Dockerfile). Keep them in line with these files:
 
-- `Cargo.toml` (`rust-version`)
+- `tests/contracts/Cargo.toml` and `reporters/nextest/Cargo.toml` (`rust-version`)
 - `scripts/sprite-setup.sh`
 - `reporters/exunit/mix.exs`
 - `.github/workflows/ci.yml`

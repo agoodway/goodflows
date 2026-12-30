@@ -1,0 +1,185 @@
+namespace goodflows
+
+priv fn history_name(name: str, masks: Vec<str>) -> std.json.Value fails { Invalid } {
+    if !valid_name(name) || mask_text(name, masks) != name {
+        fail Invalid { message: "invalid or sensitive run history name" }
+    }
+    .Str(name.clone())
+}
+
+priv fn history_text(text: str, masks: Vec<str>, upload: bool) -> std.json.Value {
+    if !upload { return .Str(text.clone()) }
+    let safe = mask_text(text, masks).replace("\0", "�")
+    if safe.len() <= 1024 { return .Str(move safe) }
+    .Str(safe[0..std.text.floor_char_boundary(safe, 1024)].clone())
+}
+
+priv fn history_condition(condition: Condition, masks: Vec<str>, upload: bool) -> std.json.Value {
+    let obj = std.json.object()
+    match condition {
+        .Always => return .Null,
+        .Shell(script) => {
+            obj.push("kind", .Str("shell"))
+            obj.push("text", history_text(script, masks, upload))
+        },
+        .Expression(expr) => {
+            obj.push("kind", .Str("expression"))
+            obj.push("text", history_text(expr, masks, upload))
+        }
+    }
+    obj.finish()
+}
+
+// Hash the full graph in history.rs field order, but send only masked, bounded text.
+priv fn history_graph(plan: Plan, masks: Vec<str>, upload: bool, hashes: Map<str, str>) -> std.json.Value fails { Invalid } {
+    let jobs = Vec.new<std.json.Value>()
+    for job in plan.jobs {
+        if job.partition is .Some(p) && p.index != 1 { continue }
+        let row = std.json.object()
+        row.push("name", history_name(job.name, masks)?)
+        if job.units.len() == 1 && job.target.is_none() {
+            row.push("command", history_text(job.units[0].command, masks, upload))
+        } else { row.push("command", .Null) }
+        let deps = Vec.new<str>()
+        for index in job.deps {
+            let dep = plan.jobs[index]
+            if dep.partition is .Some(p) && p.index != 1 { continue }
+            deps.push(dep.name.clone())
+        }
+        if upload && job.units.len() > 1025 { fail Invalid { code: "invalid_record", message: "graph.jobs[${jobs.len()}].steps" } }
+        if upload && (deps.len() > 1024 || jobs.len() >= 1024 || job.timeout > 9007199254740991) {
+            fail Invalid { message: "run graph exceeds history limits" }
+        }
+        row.push("depends_on", as_value(deps))
+        if job.partition is .Some(p) {
+            let parts = std.json.object()
+            parts.push("count", std.json.Value.from_u64(p.count))
+            parts.push("strategy", .Str("index"))
+            row.push("partitions", parts.finish())
+        } else { row.push("partitions", .Null) }
+        if job.timeout > 0 { row.push("timeout_secs", std.json.Value.from_u64(job.timeout)) }
+        else { row.push("timeout_secs", .Null) }
+        row.push("shell", .Bool(job.units[0].shell ?? true))
+        row.push("condition", history_condition(job.units[0].condition, masks, upload))
+        let steps = Vec.new<std.json.Value>()
+        for i in 1..job.units.len() {
+            let part = job.units[i]
+            let step = std.json.object()
+            step.push("id", history_name(part.id, masks)?)
+            step.push("command", history_text(part.command, masks, upload))
+            step.push("shell", as_value(part.shell))
+            step.push("condition", history_condition(part.condition, masks, upload))
+            steps.push(step.finish())
+        }
+        row.push("steps", as_value(steps))
+        if job.target is .Some(target) {
+            let call = std.json.object()
+            call.push("workflow", history_name(target, masks)?)
+            call.push("graph_sha256", .Str(hashes.get(target) ?? fail Invalid { message: "missing called workflow graph" }))
+            row.push("call", call.finish())
+        }
+        jobs.push(row.finish())
+    }
+    let graph = std.json.object()
+    graph.push("jobs", as_value(jobs))
+    graph.finish()
+}
+
+priv fn history_id(id: str) -> std.json.Value fails { Invalid } {
+    let uuid = std.Uuid.parse(id) ?? fail Invalid { message: "missing UUID for run history" }
+    .Str(uuid.text())
+}
+
+priv fn run_host() -> std.json.Value needs { std.sys.Fs, std.sys.Env, std.os.Libc } {
+    let host = std.json.object()
+    let arch = std.os.host_arch() ?? return .Null
+    let os = if std.os.target() is .MacOs { "macos" } else if std.os.target() is .Windows { "windows" } else { "linux" }
+    host.push("os", .Str(os.clone()))
+    host.push("arch", .Str(if arch is .X86_64 { "x86_64" } else { "aarch64" }))
+    host.push("logical_cpus", std.json.Value.from_u64(std.os.cpu_count()))
+    if os == "linux" {
+        let total = 0u64
+        let available: Option<u64> = .None
+        for line in (std.sys.Fs.read_text("/proc/meminfo") ?? "").lines() {
+            let parts = std.text.splitn(line, ":", 2)
+            if parts.len() != 2 || (parts[0] != "MemTotal" && parts[0] != "MemAvailable") { continue }
+            let text = std.text.strip_suffix(parts[1], " kB") ?? continue
+            let kb = std.num.parse_u64(text.trim()) ?? continue
+            if kb > 8796093022207 { continue }
+            if parts[0] == "MemTotal" { total = kb * 1024 } else { available = .Some(kb * 1024) }
+        }
+        if total > 0 && available is .Some(free) && free <= total {
+            host.push("mem_total_bytes", std.json.Value.from_u64(total))
+            host.push("mem_available_bytes", std.json.Value.from_u64(free))
+        }
+    }
+    host.finish()
+}
+
+priv fn history_body(summary: Summary, plan: Plan, masks: Vec<str>, remote: Reporting, local: bool = false) -> str fails { Invalid } {
+    let doc = std.json.object()
+    doc.push("schema_version", std.json.Value.from_u64(1))
+    doc.push("workflow", history_name(summary.workflow, masks)?)
+    if !plan.requested.is_empty() { doc.push("requested_jobs", as_value(plan.requested)) }
+    if !remote.source.is_null() {
+        let source = std.json.object()
+        for key in ["commit", "dirty", "branch"] {
+            if key == "branch" && local && plan.sprite_cache.is_empty() { continue }
+            if remote.source.get_view(key) is .Some(value) && !value.is_null() { source.push(key, value) }
+        }
+        if !field(remote.source, "commit").is_empty() { doc.push("source", source.finish()) }
+    }
+    if summary.environment is .Some(env) { doc.push("environment", history_name(env, masks)?) }
+    if summary.invocation is .Some(call) && call.parent is .Some(pair) {
+        doc.push("parent_run_id", history_id(pair[0])?)
+        doc.push("caller_job", history_name(pair[1], masks)?)
+    }
+    doc.push("run_id", history_id((summary.event.get("run_id") ?? std.json.Value.Null).as_str() ?? "")?)
+    let start = (summary.event.get("started_at") ?? std.json.Value.Null).as_str() ?? ""
+    if start.len() < 20 || !start.ends_with("Z") { fail Invalid { message: "expected UTC run start" } }
+    doc.push("started_at", .Str("${start[0..19]}Z"))
+    doc.push("duration_ms", summary.event.get("execute_ms") ?? fail Invalid { message: "missing execution time" })
+    for key in ["outcome", "graph_sha256", "parallelism", "max_in_flight", "execution"] {
+        let .Some(value) = summary.event.get_view(key) else { fail Invalid { message: "missing history field $key" } }
+        doc.push(key, value)
+    }
+    if summary.event.get_view("requirements") is .Some(req) { doc.push("requirements", req) }
+    if plan.limit > 9007199254740991 { fail Invalid { message: "parallelism exceeds history limit" } }
+    if remote.host.is_null() { fail Invalid { message: "unknown host architecture" } }
+    doc.push("host", remote.host)
+    if !remote.links.is_null() { doc.push("links", remote.links) }
+    if !local && !remote.ci.is_null() { doc.push("ci", remote.ci) }
+    let .Some(results) = summary.event.get_view("results") else { fail Invalid { message: "missing run history results" } }
+    let rows = Vec.new<std.json.Value>()
+    for i in 0..results.len() {
+        let .Some(result) = results.at_view(i) else { fail Invalid { message: "invalid run history result" } }
+        let row = std.json.object()
+        if result.get_view("child_run_id").is_some() { row.push("child_run_id", history_id(field(result, "child_run_id"))?) }
+        for key in ["name", "workflow", "partition", "status", "exit_code", "duration_ms", "started", "executed"] {
+            if result.get_view(key) is .Some(value) { row.push(key, value) }
+        }
+        for key in ["command", "error"] {
+            if (result.get(key) ?? std.json.Value.Null).as_str() is .Some(text) {
+                if key == "error" {
+                    if (summary.event.get("log_dir") ?? .Null).as_str() is .Some(dir) && text.contains("$dir/") {
+                        let parts = std.text.split_once(text, "$dir/") ?? fail Invalid { message: "invalid log path" }
+                        let clean = "${parts.before}<log>"
+                        if (try std.text.split_once(parts.after, ": ")) is .Ok(pair) { clean.push(": ${pair.after}") }
+                        text = move clean
+                    }
+                    if plan.dir.len() > 1 { text = text.replace(plan.dir, "<workdir>") }
+                }
+                row.push(key, history_text(text, masks, true))
+            } else { row.push(key, .Null) }
+        }
+        for key in ["blocked_ms", "queued_ms"] { row.push(key, result.get(key) ?? std.json.Value.from_u64(0)) }
+        if result.get_view("commands") is .Some(commands) { row.push("commands", commands) }
+        if local && result.get_view("caches") is .Some(caches) { row.push("caches", caches) }
+        rows.push(row.finish())
+    }
+    doc.push("results", as_value(rows))
+    if !local { doc.push("graph", history_graph(plan, masks, true, remote.hashes)?) }
+    let body = std.json.encode(doc.finish())
+    if body.len() > 4194304 { fail Invalid { message: "run history exceeds 4 MiB" } }
+    body
+}

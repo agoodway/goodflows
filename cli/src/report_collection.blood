@@ -1,0 +1,115 @@
+namespace goodflows
+
+@derive(Copy)
+priv struct CollectionBudget { entries: u64 = 4096, reports: u64 = 256, bytes: u64 = 268435456 }
+
+priv fn reject_report(mut job: SpoolJob, reason: str) {
+    let n = job.rejected.get(reason) ?? 0
+    job.rejected.insert(reason.clone(), n+1)
+}
+
+priv fn collect_instance(dir: str, job: Job, mut entry: SpoolJob, mut budget: CollectionBudget, mut manifest: Manifest, masks: Vec<str>, source: std.json.Value) needs { std.sys.Fs } fails { Invalid } {
+    if !entry.executed { entry.outcome = "not_executed"; return }
+    let base = "$dir/${spool_base(job.name, job.partition)}"
+    let folder = "$base/reports"
+    if !(cache_dir(folder, false) ?? false) {
+        entry.outcome = "missing_directory"
+        if cache_stat(folder)?.is_some() { reject_report(mut entry, "not_directory") }
+        return
+    }
+    let names = Vec.new<str>()
+    let files = std.sys.Fs.list(folder) ?? fail Invalid { message: "cannot list reports" }
+    for file in files {
+        if file.name.ends_with(".jsonl") { names.push(file.name.clone()) }
+    }
+    names.sort()
+    for name in names {
+        if budget.entries == 0 { reject_report(mut entry, "entry_limit"); continue }
+        budget.entries -= 1
+        let path = "$folder/$name"
+        let .Some(info) = cache_stat(path)? else { reject_report(mut entry, "unreadable_file"); continue }
+        if info.kind is .Symlink { reject_report(mut entry, "symlink"); continue }
+        if !(info.kind is .File) { reject_report(mut entry, "not_regular_file"); continue }
+        if info.len > 33554432 { reject_report(mut entry, "request_too_large"); continue }
+        if budget.reports == 0 { reject_report(mut entry, "report_limit"); continue }
+        if info.len > budget.bytes { reject_report(mut entry, "source_limit"); continue }
+        budget.bytes -= info.len
+        budget.reports -= 1
+        let parsed = try timing(path, manifest, job, entry.status, masks, source)
+        if parsed is .Err(err) {
+            reject_report(mut entry, if err.code == "unsupported_filter" { err.code.clone() } else { "malformed_record" })
+            continue
+        }
+        let .Ok((id, body)) = move parsed else { continue }
+        let index = entry.reports.len()
+        let input = spool_input(job.name, job.partition, entry.status, index)
+        let target = "$dir/${input.path}"
+        if manifest.items.len() >= 1024 || body.len() > 33554432 || !(cache_dir(std.path.parent(target) ?? "", false) ?? false) || cache_stat(target)?.is_some() || (try freeze(target, body)).is_err() {
+            reject_report(mut entry, "snapshot_write_failed")
+            continue
+        }
+        manifest.items.push(Snapshot { history: false, id: id.clone(), digest: cache_hash(body) })
+        entry.reports.push(SpoolReport { report_id: id, index })
+    }
+    if entry.reports.is_empty() && entry.rejected.is_empty() { entry.outcome = "no_reports" }
+}
+
+// A producer ID identifies a report across all partitions of one job.
+priv fn resolve_reports(dir: str, mut writer: SpoolWriter, mut manifest: Manifest) needs { std.sys.Fs } fails { Invalid } {
+    let seen = Set.new<(str, str)>()
+    let duplicates = Set.new<(str, str)>()
+    for job in writer.jobs {
+        for report in job.reports {
+            let key = (job.name.clone(), report.report_id.clone())
+            if !seen.insert(key.clone()) { let _ = duplicates.insert(key) }
+        }
+    }
+    if duplicates.is_empty() { return }
+    let kept = Vec.new<Snapshot>()
+    let n = 0u64
+    for j in 0..writer.jobs.len() {
+        let job = writer.jobs[j].clone()
+        let valid = Vec.new<SpoolReport>()
+        for report in job.reports {
+            if duplicates.contains((job.name.clone(), report.report_id.clone())) {
+                reject_report(mut writer.jobs[j], "duplicate_report_id")
+                let input = spool_input(job.name, job.partition, job.status, report.index)
+                if cache_dir("$dir/${spool_base(job.name, job.partition)}/pending", false)? && (try std.sys.Fs.remove("$dir/${input.path}")).is_err() { reject_report(mut writer.jobs[j], "snapshot_discard_failed") }
+            } else { kept.push(manifest.items[n].clone()); valid.push(report.clone()) }
+            n += 1
+        }
+        writer.jobs[j].reports = move valid
+    }
+    manifest.items = move kept
+}
+
+priv fn report_line(json: bool, event: std.json.Value, text: str) needs { std.sys.Stdio } {
+    let line = if json { std.json.encode(event) } else { text.clone() }
+    if (try std.sys.Stdio.write_out_no_sigpipe("$line\n")).is_err() { std.sys.Stdio.eprintln("Warning: could not write report event") }
+}
+
+priv fn collection_notice(json: bool, manifest: Manifest, dir: str, job: SpoolJob, nested: bool) -> str {
+    let ids = Vec.new<str>()
+    for report in job.reports { ids.push(report.report_id.clone()) }
+    let event = std.json.object()
+    event.push("type", .Str("reports_collected"))
+    event.push("schema_version", as_value(1u64))
+    event.push("workflow", .Str(manifest.workflow.clone()))
+    event.push("run_id", .Str(manifest.run_id.clone()))
+    if nested { event.push("invocation_id", .Str(manifest.run_id.clone())) }
+    event.push("run_dir", .Str(dir.clone()))
+    event.push("job", .Str(job.name.clone()))
+    if job.partition.is_some() { event.push("partition", as_value(job.partition)) }
+    event.push("outcome", .Str(job.outcome.clone()))
+    event.push("reports", as_value(ids.len()))
+    event.push("report_ids", as_value(ids))
+    event.push("rejected", as_value(job.rejected))
+    let text = "reports ${label(job.name, job.partition)}: ${ids.len()} collected (${job.outcome.replace("_", " ")})"
+    let codes = job.rejected.keys()
+    codes.sort()
+    let reasons = Vec.new<str>()
+    for code in codes { reasons.push("$code=${job.rejected.get(code) ?? 0}") }
+    if !reasons.is_empty() { text.push("  rejected: ${std.text.join(reasons, ", ")}") }
+    if !ids.is_empty() { text.push("\n  saved in ${diagnostic_text(dir)}") }
+    if json { std.json.encode(event.finish()) } else { text }
+}

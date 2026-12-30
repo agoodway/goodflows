@@ -1,0 +1,274 @@
+namespace goodflows
+
+priv fn log_path(dir: str, number: u64, name: str, index: u64) -> str {
+    let safe = ""
+    for c in std.text.chars(name) {
+        if safe.len() == 60 { break }
+        if c < 128 && (std.text.is_ascii_alnum(c.to_u8()) || c == 45) { std.text.push_char(mut safe, c) }
+        else { safe.push("_") }
+    }
+    let pad = if number < 10 { "00" } else if number < 100 { "0" } else { "" }
+    let stem = std.path.join(dir, "$pad$number-$safe")
+    if index > 0 {
+        let zero = if index < 10 { "0" } else { "" }
+        stem.push(".p$zero$index")
+    }
+    stem
+}
+
+// Rust stores only the directory. Its file numbers count distinct selected jobs.
+priv fn replay_logs(dir: str, results: std.json.Value) -> std.json.Value {
+    let rows = Vec.new<std.json.Value>()
+    let number = 0u64
+    let previous = ""
+    for i in 0..results.len() {
+        let row = results.at(i) ?? .Null
+        let name = field(row, "name")
+        if i == 0 || name != previous { number += 1; previous = name.clone() }
+        if !((row.get("started") ?? .Null).as_bool() ?? false) || !(row.get("workflow") ?? .Null).is_null() {
+            rows.push(move row)
+            continue
+        }
+        let part = row.get("partition") ?? .Null
+        let stem = log_path(dir, number, name, (part.get("index") ?? .Null).as_u64() ?? 0)
+        let obj = std.json.object()
+        if row is .Object { keys, values } {
+            for j in 0..keys.len() {
+                if keys[j] != "stdout_log" && keys[j] != "stderr_log" { obj.push(keys[j].clone(), values[j].clone()) }
+            }
+        }
+        obj.push("stdout_log", .Str("$stem.stdout.log"))
+        obj.push("stderr_log", .Str("$stem.stderr.log"))
+        rows.push(obj.finish())
+    }
+    as_value(rows)
+}
+
+priv fn log_id(id: str) -> bool {
+    let uuid = std.Uuid.parse(id) ?? return false
+    uuid.text() == id
+}
+
+priv fn path_component(name: str) -> str {
+    let component = ""
+    let digits = "0123456789ABCDEF"
+    for i in 0..name.len() {
+        let b = name.byte(i)
+        if std.text.is_ascii_digit(b) || std.text.is_ascii_lower(b) || b == 45 || b == 95 { component.push(name[i..i+1]) }
+        else {
+            let hi = b.to_u64() / 16
+            let lo = b.to_u64() % 16
+            component.push("%${digits[hi..hi+1]}${digits[lo..lo+1]}")
+        }
+    }
+    component
+}
+
+priv fn run_stem(start: str, id: str) -> str {
+    if start.len() < 19 { return "" }
+    let stamp = start[0..19].clone().replace("-", "").replace(":", "")
+    "${stamp}Z-$id"
+}
+
+priv fn is_run_stem(name: str) -> bool {
+    if name.len() != 53 || name.byte(8) != 84 || name.byte(15) != 90 || name.byte(16) != 45 { return false }
+    for i in 0..15 { if i != 8 && !std.text.is_ascii_digit(name.byte(i)) { return false } }
+    log_id(name[17..53])
+}
+
+@derive(std.Json)
+priv struct LogStream { job: str, partition: Option<u64>, stream: str, text: str }
+@derive(std.Json)
+priv struct LogReport { type: str = "local_logs", schema_version: u64 = 1, run_id: str, workflow: str, logs: Vec<LogStream> }
+
+// Search backwards in blocks, ignoring a final newline. Never scan a whole
+// multi-gigabyte file to find the last few lines, even for unterminated output.
+priv fn log_text(path: str, tail: u64, mut budget: u64) -> str needs { std.sys.Fs } fails { Invalid } {
+    let missing = Invalid { code: "missing_logs", message: "missing or unsafe log file $path" }
+    let large = Invalid { code: "logs_too_large", message: "log output exceeds 8 MiB; narrow --job, --stream or --tail" }
+    let info = cache_stat(path)? ?? fail missing
+    if !(info.kind is .File) || info.nlink != 1 { fail missing }
+    let fd = std.sys.Fs.open(path, .ReadNonBlockNoFollow) ?? fail missing
+    defer std.sys.Fs.close_quiet(move fd)
+    if (std.sys.Fs.stat_fd(fd) ?? fail missing) != info { fail missing }
+    let start = info.len
+    let lines = tail
+    while start > 0 && lines > 0 {
+        let count = std.num.min(start, 16384u64)
+        start -= count
+        let block = std.bytes.Bytes.new()
+        if (std.sys.Fs.read_at(fd, start, count, mut block) ?? fail missing) != count { fail missing }
+        let data = block.view_of()
+        let i = count
+        while i > 0 {
+            i -= 1
+            if data[i] == 10 && start + i + 1 < info.len {
+                lines -= 1
+                if lines == 0 { start += i + 1; break }
+            }
+        }
+        if info.len - start > budget { fail large }
+    }
+    if tail == 0 { start = 0 }
+    let count = info.len - start
+    if count > budget { fail large }
+    budget -= count
+    let bytes = std.bytes.Bytes.new()
+    if (std.sys.Fs.read_at(fd, start, count, mut bytes) ?? fail missing) != count { fail missing }
+    std.text.from_utf8_lossy(bytes.view_of())
+}
+
+priv fn read_logs(base: str, query: ReadQuery, json: bool, anchored: bool = false) -> str needs { std.sys.Fs } fails { Invalid } {
+    let anchor = if anchored { base.clone() } else { "" }
+    let id = query.id
+    let workflow = query.filters.get("--workflow") ?? "default"
+    let job = query.filters.get("--job") ?? ""
+    let stream = query.filters.get("--stream") ?? "both"
+    let tail = std.num.parse_u64(query.filters.get("--tail") ?? "0") ?? 0
+    let missing = Invalid { code: "missing_logs", message: "logs missing or pruned for run $id" }
+    let groups: Vec<str> = [std.path.join(base, path_component(workflow))]
+    if workflow == "default" { groups.push(base.clone()) }
+    let dir = ""
+    for group in groups {
+        if !cache_dir(group, false, anchor)? { continue }
+        for entry in std.sys.Fs.list(group) ?? fail missing {
+            if entry.kind is .Dir && is_run_stem(entry.name) && entry.name.ends_with(id) {
+                if !dir.is_empty() { fail missing }
+                dir = std.path.join(group, entry.name)
+            }
+        }
+    }
+    if dir.is_empty() {
+        dir = "$base/blood-${cache_hash(workflow)}/$id"
+        if !cache_dir(dir, false, anchor)? { fail missing }
+        let marker = std.sys.Fs.read_regular_bounded_nofollow("$dir/.blood-complete", 36) ?? fail missing
+        if (std.text.from_utf8_slice(marker) ?? "") != id { fail missing }
+    }
+    let guard: Option<std.os.Fd> = if dir.ends_with("/$id") { .None } else { .Some(local_lock("$dir/.goodflows.lock", .SharedNonBlocking) ?? fail missing) }
+    defer { if move guard is .Some(fd) { std.sys.Fs.close_quiet(move fd) } }
+    let names = Vec.new<str>()
+    if guard is .Some(fd) {
+        let size = std.sys.Fs.size(fd) ?? fail missing
+        if size > 1048576 { fail missing }
+        if size > 0 {
+            let data = std.bytes.Bytes.new()
+            if (std.sys.Fs.read_at(fd, 0, size, mut data) ?? fail missing) != size { fail missing }
+            names = std.json.decode_bytes<Vec<str>>(data.view_of()) ?? fail missing
+        }
+    }
+    let leaves = Vec.new<str>()
+    for entry in std.sys.Fs.list(dir) ?? fail missing {
+        if entry.name.ends_with(".stdout.log") || entry.name.ends_with(".stderr.log") {
+            if leaves.len() >= 8192 { fail Invalid { message: "too many log files" } }
+            leaves.push(entry.name[0..entry.name.len()-11].clone())
+        }
+    }
+    leaves.sort()
+    let report = LogReport { run_id: id.clone(), workflow: workflow.clone(), logs: [] }
+    let budget = 8388608u64
+    for i in 0..leaves.len() {
+        let leaf = leaves[i]
+        if i > 0 && leaf == leaves[i-1] { continue }
+        let pair = std.text.split_once(leaf, "-") ?? continue
+        let number = std.num.parse_u64(pair.before) ?? continue
+        let parts = std.text.splitn(pair.after, ".p", 2)
+        let index = if parts.len() == 2 { std.num.parse_u64(parts[1]) ?? continue } else { 0u64 }
+        let name = parts[0].clone()
+        if number == 0 || index > 64 || !valid_name(name) { continue }
+        // Reconstruct only canonical Blood paths. Neither directory listings nor
+        // job metadata can supply a path to open.
+        let stem = log_path(dir, number, name, index)
+        if stem != "$dir/$leaf" { continue }
+        if name.contains("_") || name.len() == 60 {
+            let meta = "$stem.job"
+            if !names.is_empty() {
+                if number > names.len() { fail missing }
+                name = names[number-1].clone()
+                if !valid_name(name) || log_path(dir, number, name, index) != stem { fail missing }
+            } else if cache_stat(meta)? is .Some(info) {
+                if !(info.kind is .File) || info.nlink != 1 { fail missing }
+                let bytes = std.sys.Fs.read_regular_bounded_nofollow(meta, 64) ?? fail missing
+                name = std.text.from_utf8_slice(bytes) ?? fail missing
+                if !valid_name(name) || log_path(dir, number, name, index) != stem { fail missing }
+            } else if !job.is_empty() { continue }
+        }
+        if !job.is_empty() && name != job { continue }
+        for kind in ["stdout", "stderr"] {
+            if stream != "both" && stream != kind { continue }
+            let text = log_text("$stem.$kind.log", tail, mut budget)?
+            let partition: Option<u64> = if index == 0 { .None } else { .Some(index) }
+            report.logs.push(LogStream { job: name.clone(), partition, stream: kind.clone(), text })
+        }
+    }
+    if report.logs.is_empty() {
+        if !job.is_empty() { fail Invalid { code: "missing_logs", message: "no retained logs with an exact job name match for run $id" } }
+        fail missing
+    }
+    if json { return std.json.encode(report) }
+    let out = ""
+    for row in report.logs {
+        if !out.is_empty() { out.push("\n") }
+        out.push("[${std.text.escape_term_hazards(row.job)}")
+        if row.partition is .Some(index) { out.push(" partition $index") }
+        out.push(" ${row.stream}]")
+        for line in row.text.lines() { out.push("\n${std.text.escape_term_hazards(line)}") }
+    }
+    out
+}
+
+priv struct LogLock { scope: u64, fd: std.os.Fd }
+
+priv fn start_logs(group: str, stem: str, jobs: Vec<Job> = [], anchor: str = "") -> std.os.Fd needs { std.sys.Fs } fails { Invalid } {
+    let dir = std.path.join(group, stem)
+    let stage = std.path.join(group, ".$stem.tmp")
+    let bad = Invalid { message: "failed to create log directory $dir" }
+    if !is_run_stem(stem) { fail bad }
+    let _ = cache_dir(group, true, anchor) ?? fail bad
+    std.sys.Fs.create_dir_mode(stage, 448) ?? fail bad
+    errdefer { let _ = try std.sys.Fs.remove_tree(stage) }
+    let fd = std.sys.Fs.open_mode_os(std.path.OsPath.from_str("$stage/.goodflows.lock"), .CreateNew, 384) ?? fail bad
+    errdefer std.sys.Fs.close_quiet(move fd)
+    std.sys.Fs.lock(fd, .ExclusiveNonBlocking) ?? fail bad
+    // The lock lives as long as the logs. Its index preserves names that
+    // sanitize to the same filename without adding files to Rust's layout.
+    let names = Vec.new<str>()
+    let ambiguous = false
+    for job in jobs {
+        if !names.is_empty() && names[names.len()-1] == job.name { continue }
+        names.push(job.name.clone())
+        if job.name.len() >= 60 || log_path("", names.len(), job.name, 0).contains("_") { ambiguous = true }
+    }
+    if ambiguous { std.sys.Fs.write_all(fd, std.json.encode(names)) ?? fail bad }
+    if cache_stat(dir)?.is_some() { fail bad }
+    std.sys.Fs.rename(stage, dir) ?? fail bad
+    move fd
+}
+
+priv fn prune_log(path: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let lock = "$path/.goodflows.lock"
+    let fd = try { std.sys.Fs.open(lock, .ReadNonBlockNoFollow)? } catch {
+        std.sys.IoError { kind: .NotFound, .. } => { std.sys.Fs.remove_tree(path)?; return },
+        _ => ?
+    }
+    defer std.sys.Fs.close_quiet(move fd)
+    let info = std.sys.Fs.stat_fd(fd)?
+    if !(info.kind is .File) { fail std.sys.IoError { kind: .Invalid, path: lock } }
+    std.sys.Fs.lock(fd, .ExclusiveNonBlocking)?
+    if std.sys.Fs.lstat(lock)?.file_id() == info.file_id() { std.sys.Fs.remove_tree(path)? }
+}
+
+priv fn prune_logs(group: str, stem: str, keep: u64) -> bool needs { std.sys.Fs } {
+    let older = Vec.new<str>()
+    for item in std.sys.Fs.list(group) ?? return false {
+        if item.kind is .Dir && item.name != stem && is_run_stem(item.name) { older.push(item.name.clone()) }
+    }
+    older.sort()
+    let ok = true
+    for i in 0..older.len() {
+        if older.len() - i < keep { break }
+        if (try prune_log(std.path.join(group, older[i]))) is .Err(err) {
+            if !(err.kind is .NotFound) && !(err.kind is .WouldBlock) { ok = false }
+        }
+    }
+    ok
+}

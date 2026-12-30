@@ -1,0 +1,179 @@
+namespace goodflows
+
+priv fn use_parts(size: u64, part: u64) -> bool {
+    size >= 4 * part && (size + part - 1) / part <= 10000
+}
+
+priv struct CachePart { config: str, file: str, start: u64, end: u64 }
+priv struct PartRequest { index: u64, child: std.sys.PipeChild, body: std.bytes.Bytes, limit: u64, written: u64 = 0 }
+
+priv fn write_part(fd: std.os.Fd, offset: u64, bytes: [u8]) -> bool needs { std.os.Libc } {
+    let at = 0u64
+    while at < bytes.len() {
+        let n = fd.pwrite_non_append(bytes[at..], offset+at) ?? return false
+        if n == 0 { return false }
+        at += n
+    }
+    true
+}
+
+// Only the first range can be answered with a complete object. Check the
+// exact trailer at the expected offset, never search the binary body for it.
+priv fn accept_part(part: CachePart, body: std.bytes.Bytes, written: u64, fd: std.os.Fd, size: u64) -> bool needs { std.os.Libc } {
+    if body.len() < 3 { return false }
+    let status = body.to_str_range(body.len()-3, body.len()) ?? return false
+    if !part.file.is_empty() { return status.starts_with("2") }
+    let whole = status == "200" && part.start == 0
+    if !whole && part.start == 0 && part.end == size { return false }
+    let len = if whole { size } else { part.end-part.start }
+    let expected = if whole { "\n200" } else { "\nbytes ${part.start}-${part.end-1}/${size}206" }
+    if written > len || written+body.len() != len+expected.len() || (body.to_str_range(len-written, body.len()) ?? "") != expected { return false }
+    write_part(fd, part.start+written, body.view_range(0, len-written))
+}
+
+// The staging directory also cleans up any outstanding parts on cancellation.
+priv fn release_part(part: CachePart) needs { std.sys.Fs } {
+    if !part.file.is_empty() { std.sys.Fs.remove(part.file) ?? return }
+}
+
+// Keep the cache deadline and cancellation shared across all curl processes.
+// A retry starts a fresh request for only the failed slice.
+priv fn transfer_parts(parts: Vec<CachePart>, fd: std.os.Fd, size: u64, budget: CacheBudget, download: str = "") -> bool needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.os.Libc } fails { Invalid } {
+    let upload = download.is_empty()
+    let single = !upload && parts[0].start == 0 && parts[0].end == size
+    let timeout = if single && budget.seconds == 600 { 600u64 } else { 30u64 }
+    let buf = Vec.new<u8>()
+    let pending = Vec.new<u64>()
+    let failure = "cache part transfer failed after three attempts"
+    for i in 0..parts.len() { pending.push(i) }
+    for attempt in 0..3u64 {
+        for _ in 0..(attempt * 5) {
+            check_budget(budget)?
+            std.sys.Clock.sleep(std.time.millis(50))
+        }
+        let retry = Vec.new<u64>()
+        let active = Vec.new<PartRequest>()
+        let next = 0u64
+        let whole = false
+        loop {
+            let checked = try check_budget(budget)
+            if checked.is_err() || (active.is_empty() && next == pending.len()) {
+                for task in move active { task.child.abort() }
+                if checked is .Err(error) { fail error }
+                break
+            }
+            while next < pending.len() && active.len() < 8 {
+                let index = pending[next]
+                next += 1
+                let part = parts[index]
+                let limit = if upload { 1048576u64 } else if part.start == 0 { size } else { part.end-part.start }
+                let trailer = if upload { "%{http_code}" } else { "\n%header{content-range}%{http_code}" }
+                if upload {
+                    let staged = try read_archive_slice(fd, part.start, part.end-part.start, mut buf, budget)
+                    if staged.is_err() || (try std.sys.Fs.write_atomic(part.file, buf.view_of())).is_err() {
+                        for task in move active { task.child.abort() }
+                        if staged is .Err(error) { fail error }
+                        fail Invalid { message: "cannot stage cache part" }
+                    }
+                }
+                let child = http_start("$download${part.config}", part.file, limit, timeout, trailer) ?? {
+                    release_part(part)
+                    retry.push(index)
+                    continue
+                }
+                active.push(PartRequest { index, child: move child, body: std.bytes.Bytes.new(), limit })
+            }
+            let running = Vec.new<PartRequest>()
+            let busy = false
+            for task in move active {
+                let part = parts[task.index]
+                let count = try { task.child.read_within(mut task.body, 0)? } catch {
+                    std.sys.IoError { kind: .TimedOut, .. } => { running.push(move task); continue },
+                    std.sys.IoError { .. } => {
+                        retry.push(task.index)
+                        task.child.abort()
+                        release_part(part)
+                        continue
+                    },
+                }
+                busy = true
+                if task.written+task.body.len() > task.limit+128 {
+                    retry.push(task.index); task.child.abort()
+                    release_part(part)
+                    continue
+                }
+                // Retain only the possible curl trailer, even if the server
+                // ignored Range and the first response is the entire archive.
+                if !upload && task.body.len() > 128 {
+                    let n = task.body.len()-128
+                    if !write_part(fd, part.start+task.written, task.body.view_range(0, n)) { retry.push(task.index); task.child.abort(); continue }
+                    task.written += n
+                    task.body.copy_within(0, n, 128)
+                    task.body.truncate(128)
+                }
+                if count != 0 { running.push(move task); continue }
+                let exit = task.child.close_exit() ?? std.sys.Exit.Unknown
+                release_part(part)
+                if !(exit is .Code(0)) || !accept_part(part, task.body, task.written, fd, size) {
+                    if upload && exit is .Code(0) && task.body.len() >= 3 {
+                        let status = task.body.to_str_range(task.body.len()-3, task.body.len()) ?? ""
+                        failure = "cache part upload failed (HTTP $status)"
+                    }
+                    retry.push(task.index)
+                }
+                else if !upload && task.written+task.body.len() == size+4 { whole = true }
+            }
+            active = move running
+            if !busy { std.sys.Clock.sleep(std.time.millis(1)) }
+        }
+        if retry.is_empty() { return whole }
+        if single { fail Invalid { message: "cache download failed" } }
+        pending = move retry
+    }
+    fail Invalid { message: failure }
+}
+
+priv fn download_parts(config: str, size: u64, part: u64, fd: std.os.Fd, budget: CacheBudget) needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.os.Libc } fails { Invalid } {
+    let parts = Vec.new<CachePart>()
+    if !use_parts(size, part) {
+        parts.push(CachePart { config: "", file: "", start: 0, end: size })
+        let _ = transfer_parts(parts, fd, size, budget, config)?
+        return
+    }
+    let start = 0u64
+    while start < size {
+        let end = std.num.min(start+part, size)
+        parts.push(CachePart { config: "range = \"$start-${end-1}\"\n", file: "", start, end })
+        if start == 0 {
+            if transfer_parts(parts, fd, size, budget, config)? { return }
+            parts.clear()
+        }
+        start = end
+    }
+    let _ = transfer_parts(parts, fd, size, budget, config)?
+}
+
+priv fn upload_parts(listed: std.json.Value, media: str, md5s: Vec<str>, size: u64, file: str, part: u64, budget: CacheBudget) needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.os.Libc } fails { Invalid } {
+    let bad = Invalid { message: "the cache server returned an invalid reservation for a multipart upload" }
+    if !listed.is_array() || md5s.is_empty() || listed.len() != md5s.len() { fail bad }
+    let stage = cache_stage(std.path.parent(file) ?? fail bad)?
+    defer { let _ = try std.sys.Fs.remove_tree(stage) }
+    let origin = ""
+    let parts = Vec.new<CachePart>()
+    for i in 0..md5s.len() {
+        let row = listed.at_view(i) ?? fail bad
+        if (row.get("number") ?? .Null).as_u64() != .Some(i+1) { fail bad }
+        let url = std.url.parse(field(row, "url")) ?? fail bad
+        if i == 0 { origin = url.origin() }
+        if origin != url.origin() { fail bad }
+        let start = i * part
+        let end = std.num.min(start+part, size)
+        let config = upload_config(row, end-start, media, md5s[i])?
+        parts.push(CachePart { config, file: "$stage/$i", start, end })
+    }
+    let fd = std.sys.Fs.open(file, .ReadNonBlockNoFollow) ?? fail bad
+    defer std.sys.Fs.close_quiet(move fd)
+    let info = std.sys.Fs.stat_fd(fd) ?? fail bad
+    if !(info.kind is .File) || info.len != size { fail bad }
+    let _ = transfer_parts(parts, fd, size, budget)?
+}

@@ -1,0 +1,321 @@
+namespace goodflows
+
+priv struct RemoteCache {
+    origin: str, project: str, token: str, scope: str,
+    format: u64 = 2, part: u64 = 16777216, zstd_refused: bool = false, parts_refused: bool = false,
+    checked_read: bool = false, checked_write: bool = false, unavailable: str = "", released: bool = false,
+    read_only: bool = false, scope_dropped: bool = false, disabled: bool = false
+}
+
+priv struct HttpReply { status: str, body: std.bytes.Bytes, retry_after: u64 = 1 }
+
+priv fn remote_digest(s: str) -> bool {
+    if s.len() != 64 { return false }
+    for i in 0..s.len() {
+        if !std.text.is_ascii_hexdigit(s.byte(i)) || std.text.is_ascii_upper(s.byte(i)) { return false }
+    }
+    true
+}
+
+priv fn curl_quote(value: str) -> str fails { Invalid } {
+    for i in 0..value.len() {
+        if value.byte(i) < 32 || value.byte(i) == 127 { fail Invalid { message: "invalid cache request" } }
+    }
+    value.replace("\\", "\\\\").replace("\"", "\\\"")
+}
+
+// Keep the original signed path and query, but check the literal authority as
+// well as the parsed origin so curl cannot interpret it as another host.
+priv fn object_config(url: str) -> str fails { Invalid } {
+    let parsed = std.url.parse(url) ?? fail Invalid { message: "invalid cache object URL" }
+    let start = std.text.find(url, "://") ?? fail Invalid { message: "invalid cache object URL" }
+    let end = std.text.find_from(url, "/", start + 3) ?? fail Invalid { message: "invalid cache object URL" }
+    let base = publish_origin(url[0..end])
+    if base.is_empty() || base != parsed.origin() || url.contains("\\") || url.contains("#") {
+        fail Invalid { message: "invalid cache object URL" }
+    }
+    "url = \"${curl_quote(url)?}\"\n"
+}
+
+// Only stdin carries the URL and headers. No curlrc, inherited environment,
+// proxies or redirects. Poll even during a stalled transfer for cancellation.
+priv fn http_start(config: str, upload: str, limit: u64, timeout: u64, trailer: str) -> std.sys.PipeChild needs { std.sys.Process } fails { Invalid } {
+    if config.len() > 1048576 { fail Invalid { message: "cache request too large" } }
+    let cmd = std.sys.command("/usr/bin/curl")
+    cmd.env = .Some([])
+    cmd.stderr = .Null
+    cmd.timeout_ns = (timeout+2)*1000000000
+    cmd.args = ["--disable", "--silent", "--globoff", "--path-as-is", "--noproxy", "*", "--max-redirs", "0",
+        "--connect-timeout", "5", "--max-time", "$timeout", "--max-filesize", "$limit", "--write-out", trailer.clone(), "--config", "-"]
+    if !upload.is_empty() {
+        cmd.args.push("--upload-file")
+        cmd.args.push(upload.clone())
+    }
+    let child = std.sys.spawn_stdin(cmd) ?? fail Invalid { message: "cannot start cache request" }
+    if (try child.write_all(config)).is_err() { child.abort(); fail Invalid { message: "cannot send cache request" } }
+    child.close_stdin()
+    move child
+}
+
+priv fn http_request(config: str, upload: str, limit: u64, budget: CacheBudget, commit: bool = false, request_timeout: u64 = 30) -> HttpReply needs { std.sys.Process, std.sys.Clock, std.os.Libc } fails { Invalid } {
+    check_budget(budget)?
+    let timeout = if budget.seconds == 600 { 600u64 } else { request_timeout }
+    let trailer = if commit { "\n%header{retry-after}%{http_code}" } else { "%{http_code}" }
+    let start = std.sys.Clock.now()
+    let child = http_start(config, upload, limit, timeout, trailer)?
+    let body = std.bytes.Bytes.new()
+    try {
+        loop {
+            check_budget(budget)?
+            if std.sys.Clock.now() - start >= (timeout+2)*1000000000 { fail Invalid { message: "cache request timed out" } }
+            let n = try { child.read_within(mut body, 100000000)? } catch {
+                std.sys.IoError { kind: .TimedOut, .. } => continue,
+                _ => fail Invalid { message: "cannot read cache response" }
+            }
+            if body.len() > limit + 3 { fail Invalid { message: "cache response too large" } }
+            if n == 0 { break }
+        }
+    } catch {
+        Invalid { message } => { child.abort(); fail Invalid { message } },
+    }
+    let exit = child.close_exit() ?? fail Invalid { message: "cache request failed" }
+    if !(exit is .Code(0)) || body.len() < 3 { fail Invalid { message: "cache request failed" } }
+    let end = body.len() - 3
+    let status = body.to_str_range(end, body.len()) ?? fail Invalid { message: "invalid cache status" }
+    let retry_after = 1u64
+    if commit {
+        let split = end
+        while split > 0 && body.view_of()[split-1] != 10 { split -= 1 }
+        if split == 0 { fail Invalid { message: "invalid commit response" } }
+        retry_after = std.num.min(10u64, std.num.parse_u64(body.to_str_range(split, end) ?? "") ?? 1)
+        end = split-1
+    }
+    body.truncate(end)
+    HttpReply { status, body, retry_after }
+}
+
+priv fn cache_api(mut remote: RemoteCache, path: str, post: bool, body: str, budget: CacheBudget, timeout: u64 = 30) -> HttpReply needs { std.sys.Process, std.sys.Clock, std.os.Libc } fails { Invalid } {
+    let base = publish_origin(remote.origin)
+    if base.is_empty() || !valid_project(remote.project) || remote.token.is_empty() { fail Invalid { message: "invalid cache target" } }
+    let config = "url = \"${curl_quote(base)?}/api/v1/projects/${remote.project}/caches/$path\"\nheader = \"Accept: application/json\"\nheader = \"Authorization: Bearer ${curl_quote(remote.token)?}\"\n"
+    if post { config.push("request = POST\n") }
+    if !body.is_empty() { config.push("header = \"Content-Type: application/json\"\ndata-raw = \"${curl_quote(body)?}\"\n") }
+    let reply = try { http_request(config, "", 1048576, budget, false, timeout)? } catch {
+        Invalid { message } => {
+            check_budget(budget)?
+            remote.disabled = true
+            remote.unavailable = "server_unavailable"
+            fail Invalid { message }
+        }
+    }
+    if reply.status == "401" || reply.status == "503" {
+        remote.disabled = true
+        remote.unavailable = if reply.status == "401" { "unauthorized" } else { "server_unavailable" }
+    }
+    reply
+}
+
+priv fn cache_data(reply: HttpReply) -> std.json.Value fails { Invalid } {
+    let doc = std.json.Value.parse_bytes(reply.body.view_of()) ?? fail Invalid { message: "invalid cache response" }
+    doc.get("data") ?? fail Invalid { message: "missing cache response data" }
+}
+
+priv fn lookup_cache(mut remote: RemoteCache, key: str, partial: str, budget: CacheBudget) -> Option<std.json.Value> needs { std.sys.Process, std.sys.Clock, std.os.Libc } fails { Invalid } {
+    if remote.disabled { return .None }
+    if key.is_empty() && partial.is_empty() { fail Invalid { message: "missing cache identity" } }
+    if !key.is_empty() && !remote_digest(key) { fail Invalid { message: "invalid cache key" } }
+    if !partial.is_empty() && !remote_digest(partial) { fail Invalid { message: "invalid cache partial" } }
+    let path = if key.is_empty() { "entries?partial=$partial" } else { "entries/$key" }
+    let scoped = path.clone()
+    if !remote.scope_dropped && !remote.scope.is_empty() {
+        scoped.push(if key.is_empty() { "&scope=" } else { "?scope=" })
+        std.url.encode_component(mut scoped, remote.scope)
+    }
+    let reply = cache_api(mut remote, scoped, false, "", budget)?
+    if reply.status == "403" && scoped != path {
+        remote.scope_dropped = true
+        reply = cache_api(mut remote, path, false, "", budget)?
+    }
+    remote.checked_read = true
+    if reply.status == "404" { return .None }
+    if reply.status == "403" { remote.disabled = true; remote.unavailable = "forbidden" }
+    if remote.disabled { return .None }
+    if reply.status != "200" { fail Invalid { message: "cache lookup failed (HTTP ${reply.status})" } }
+    let data = cache_data(reply)?
+    let found = field(data, "key")
+    let group = field(data, "partial")
+    let size = (data.get("size") ?? .Null).as_u64() ?? 0
+    let digest = field(data, "sha256")
+    if !remote_digest(found) || !remote_digest(group) || (!key.is_empty() && key != found) || (!partial.is_empty() && partial != group) || size == 0 || size > ARCHIVE_LIMIT || !remote_digest(digest) {
+        fail Invalid { message: "invalid cache lookup response" }
+    }
+    .Some(move data)
+}
+
+priv fn fetch_cache(mut remote: RemoteCache, key: str, partial: str, file: str, budget: CacheBudget, probe: std.sync.Channel<RemoteCache>) -> str needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.os.Libc } fails { Invalid } {
+    let lookup = lookup_cache(mut remote, key, partial, budget)?
+    if !remote.scope_dropped && !remote.disabled { release_probe(mut remote, probe) }
+    let data = lookup ?? return ""
+    let found = field(data, "key")
+    let size = (data.get("size") ?? .Null).as_u64() ?? 0
+    let digest = field(data, "sha256")
+    let config = object_config(field(data, "download_url"))?
+    check_budget(budget)?
+    let fd = std.sys.Fs.open_mode_os(std.path.OsPath.from_str(file), .CreateNew, 384) ?? fail Invalid { message: "cannot create cache download" }
+    errdefer { let _ = try std.sys.Fs.remove(file) }
+    let result = try download_parts(config, size, remote.part, fd, budget)
+    std.sys.Fs.close(move fd) ?? fail Invalid { message: "cannot close cache download" }
+    if result is .Err(error) { fail error }
+    let info = std.sys.Fs.lstat(file) ?? fail Invalid { message: "missing cache download" }
+    if info.len != size || archive_sha(file, budget)? != digest {
+        fail Invalid { message: "cache download failed size or sha256 check" }
+    }
+    check_budget(budget)?
+    found
+}
+
+priv fn read_archive_slice(fd: std.os.Fd, start: u64, len: u64, mut buf: Vec<u8>, budget: CacheBudget) needs { std.sys.Clock, std.os.Libc } fails { Invalid } {
+    buf.resize_u8(len, 0)
+    let at = 0u64
+    while at < len {
+        check_budget(budget)?
+        let end = std.num.min(at + 1048576, len)
+        let chunk = buf.slice_mut(at, end)
+        let n = fd.pread(mut chunk, start+at) ?? 0
+        if n == 0 { fail Invalid { message: "cannot read cache archive" } }
+        at += n
+    }
+}
+
+priv fn archive_sha(file: str, budget: CacheBudget) -> str needs { std.sys.Fs, std.sys.Clock, std.os.Libc } fails { Invalid } {
+    let md5s = Vec.new<str>()
+    archive_digests(file, 0, mut md5s, budget)?
+}
+
+// MD5 is one-shot in Blood. Keep at most one configured part (16 MiB)
+// for multipart reservations, otherwise hash in 1 MiB chunks.
+priv fn archive_digests(file: str, part: u64, mut md5s: Vec<str>, budget: CacheBudget) -> str needs { std.sys.Fs, std.sys.Clock, std.os.Libc } fails { Invalid } {
+    let bad = Invalid { message: "cannot read cache archive" }
+    let fd = std.sys.Fs.open(file, .ReadNonBlockNoFollow) ?? fail bad
+    defer std.sys.Fs.close_quiet(move fd)
+    let info = std.sys.Fs.stat_fd(fd) ?? fail bad
+    if !(info.kind is .File) || info.len > ARCHIVE_LIMIT { fail bad }
+    let hash = std.crypto.Sha256.new()
+    let buf = Vec.new<u8>()
+    let chunk = if part == 0 { 1048576u64 } else { part }
+    let start = 0u64
+    while start < info.len {
+        let len = std.num.min(chunk, info.len-start)
+        read_archive_slice(fd, start, len, mut buf, budget)?
+        hash.update(buf.view_of())
+        if part != 0 {
+            check_budget(budget)?
+            let encoded = [0u8; 24]
+            let _ = std.enc.base64_encode_into(std.crypto.md5(buf.view_of()), .Standard, mut encoded)
+            md5s.push(std.text.from_utf8_slice(encoded) ?? fail bad)
+        }
+        start += len
+    }
+    check_budget(budget)?
+    if (std.sys.Fs.stat_fd(fd) ?? fail bad).len != info.len { fail bad }
+    std.enc.hex_32(hash.finish())
+}
+
+priv fn upload_config(data: std.json.Value, size: u64, media_type: str, md5: str = "") -> str fails { Invalid } {
+    let url = field(data, if md5.is_empty() { "upload_url" } else { "url" })
+    let config = object_config(url)?
+    // With --upload-file curl appends the local filename to a directory URL.
+    if url.ends_with("/") || url.contains("/?") { fail Invalid { message: "expected a cache object URL" } }
+    if !(data.get("upload_parts") ?? .Null).is_null() { fail Invalid { message: "unexpected multipart cache reservation" } }
+    let headers = data.get(if md5.is_empty() { "upload_headers" } else { "headers" }) ?? fail Invalid { message: "missing cache upload headers" }
+    let seen = Set.new<str>()
+    if headers is .Object { keys, values } {
+        for i in 0..keys.len() {
+            let name = std.text.ascii_lower_str(keys[i])
+            let value = values[i].as_str() ?? fail Invalid { message: "invalid cache upload header" }
+            if !seen.insert(name.clone()) { fail Invalid { message: "duplicate cache upload header" } }
+            if name == "content-md5" && !md5.is_empty() && md5 != value { fail Invalid { message: "invalid cache part checksum" } }
+            if name.is_empty() || name == "authorization" || name == "proxy-authorization" || name == "host" || name == "transfer-encoding" { fail Invalid { message: "unsafe cache upload header" } }
+            for j in 0..name.len() {
+                if !std.text.is_ascii_alnum(name.byte(j)) && name.byte(j) != '-' && name.byte(j) != '_' { fail Invalid { message: "invalid cache upload header name" } }
+            }
+            if name == "content-length" {
+                if value != "$size" { fail Invalid { message: "invalid cache upload length" } }
+                continue
+            }
+            if name == "content-type" {
+                let media = value[0..(std.text.find(value, ";") ?? value.len())]
+                if std.text.ascii_lower_str(std.text.trim(media)) != media_type { fail Invalid { message: "cache upload signed for another content type" } }
+            }
+            config.push("header = \"$name: ${curl_quote(value)?}\"\n")
+        }
+    } else { fail Invalid { message: "invalid cache upload headers" } }
+    if !md5.is_empty() && (!seen.contains("content-length") || !seen.contains("content-md5")) { fail Invalid { message: "missing cache part headers" } }
+    config
+}
+
+priv fn upload_cache(mut remote: RemoteCache, name: str, entry: CacheEntry, file: str, budget: CacheBudget, probe: std.sync.Channel<RemoteCache>) -> str needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.os.Libc } fails { Invalid } {
+    let key = entry.key
+    let partial = entry.partial
+    if remote.disabled { return "unavailable" }
+    if remote.read_only { return "read_only" }
+    if remote.scope.is_empty() { return "no_scope" }
+    if !remote_digest(key) || !remote_digest(partial) { fail Invalid { message: "invalid cache identity" } }
+    check_budget(budget)?
+    let info = std.sys.Fs.lstat(file) ?? fail Invalid { message: "missing cache archive" }
+    if info.len > ARCHIVE_LIMIT { return "too_large" }
+    if !(info.kind is .File) || info.len == 0 || file == "-" || file == "." { fail Invalid { message: "invalid cache archive" } }
+    let md5s = Vec.new<str>()
+    let part = if use_parts(info.len, remote.part) { remote.part } else { 0u64 }
+    let digest = archive_digests(file, part, mut md5s, budget)?
+    let doc = Map.new<str, std.json.Value>()
+    doc.insert("name", .Str(name.clone()))
+    doc.insert("partial", .Str(partial.clone()))
+    doc.insert("scope", .Str(remote.scope.clone()))
+    doc.insert("size", .from_u64(info.len))
+    doc.insert("sha256", .Str(digest))
+    if remote.format == 2 { doc.insert("compression", .Str("zstd")) }
+    if !md5s.is_empty() {
+        let parts = std.json.object()
+        parts.push("size", .from_u64(remote.part))
+        parts.push("md5", as_value(md5s))
+        doc.insert("parts", parts.finish())
+    }
+    let reply = loop {
+        let response = cache_api(mut remote, "entries/$key", true, std.json.encode(doc), budget)?
+        if response.status != "422" { break response }
+        let errors = (std.json.Value.parse_bytes(response.body.view_of()) ?? .Null).get("errors") ?? .Null
+        if remote.format == 2 && errors.get_view("compression").is_some() {
+            remote.zstd_refused = true
+            return "error"
+        }
+        if md5s.is_empty() || errors.get_view("parts").is_none() { break response }
+        remote.parts_refused = true
+        let _ = doc.remove("parts")
+        md5s.clear()
+    }
+    remote.checked_write = true
+    if reply.status == "409" { return "saved" }
+    if reply.status == "403" { remote.read_only = true; return "read_only" }
+    if reply.status == "413" { return "too_large" }
+    if reply.status == "507" { return "quota" }
+    if reply.status != "201" { fail Invalid { message: "the cache reservation failed (HTTP ${reply.status})" } }
+    release_probe(mut remote, probe)
+    let data = cache_data(reply)?
+    let id = field(data, "upload_id")
+    if id.is_empty() { fail Invalid { message: "missing cache upload id" } }
+    for i in 0..id.len() {
+        if !std.text.is_ascii_alnum(id.byte(i)) && id.byte(i) != '-' && id.byte(i) != '_' { fail Invalid { message: "invalid cache upload id" } }
+    }
+    let media = if remote.format == 2 { "application/zstd" } else { "application/gzip" }
+    let current = std.sys.Fs.lstat(file) ?? fail Invalid { message: "missing cache archive" }
+    if current.inode != info.inode || current.len != info.len || !(current.kind is .File) { fail Invalid { message: "cache archive changed before upload" } }
+    let listed = data.get("upload_parts") ?? .Null
+    if listed.is_null() {
+        let put = http_request(upload_config(data, info.len, media)?, file, 1048576, budget)?
+        if !put.status.starts_with("2") { fail Invalid { message: "cache upload failed (HTTP ${put.status})" } }
+    } else { upload_parts(listed, media, md5s, info.len, file, remote.part, budget)? }
+    let commit = cache_api(mut remote, "uploads/$id/commit", true, "", budget, if listed.is_null() { 30 } else { 180 })?
+    if commit.status != "200" { fail Invalid { message: "cache commit failed (HTTP ${commit.status})" } }
+    "saved"
+}

@@ -1,0 +1,173 @@
+namespace goodflows
+
+priv struct SpriteStream {
+    printed: u64 = 0, signal: u8 = 0,
+    summary: std.json.Value = .Null, record: std.json.Value = .Null,
+    children: Vec<std.json.Value> = [],
+}
+
+priv fn sprite_summary(event: std.json.Value) -> Summary {
+    let fields = Map.new<str,std.json.Value>()
+    if event is .Object { keys, values } {
+        for i in 0..keys.len() {
+            if keys[i] == "rerun_command" || keys[i] == "rerun_workflow_command" { continue }
+            fields.insert(keys[i].clone(), values[i].clone())
+        }
+    }
+    Summary { workflow: field(event, "workflow"), environment: (event.get("environment") ?? .Null).as_str(), invocation: sprite_invocation(event), interrupted: false, event: fields }
+}
+
+priv fn sprite_invocation(event: std.json.Value) -> Option<Invocation> {
+    if (event.get("invocation_id") ?? .Null).as_str() is .Some(id) {
+        let parent: Option<Vec<str>> = .None
+        if (event.get("parent_run_id") ?? .Null).as_str() is .Some(run) { parent = .Some([run.clone(), field(event, "caller_job")]) }
+        return .Some(Invocation { id: id.clone(), parent })
+    }
+    .None
+}
+
+priv fn sprite_line(mut state: SpriteStream, mut seen: u64, line: str, id: str, json: bool, brief: bool, stream: bool) needs { std.sys.Stdio } fails { Invalid, std.sys.IoError } {
+    let event = std.json.Value.parse(line) ?? fail sprite_transport_error("invalid Sprite event")
+    let kind = field(event, "type")
+    if kind == "sprite_follow" && seen == 0 && (event.get("skip") ?? .Null).as_u64() == .Some(state.printed) {
+        seen = state.printed
+        return
+    }
+    seen += 1
+    if seen <= state.printed { return }
+    state.printed = seen
+    // Only the controller knows the local retry directory and delivery state.
+    if kind == "reporting_finished" || kind == "reporting_skipped" { return }
+    if kind == "sprite_record" {
+        state.record = event.get("record") ?? .Null
+        if (event.get("live") ?? .Null).as_bool() == .Some(false) { fail sprite_transport_error("Sprite worker is gone without a terminal result; check Sprite status") }
+        if field(state.record, "run_id") != id || (state.record.get("terminal") ?? .Null).is_null() {
+            fail sprite_transport_error("missing terminal record; check Sprite status")
+        }
+        return
+    }
+    if kind == "summary" && (event.get("parent_run_id") ?? .Null).is_null() {
+        if state.summary.is_null() && field(event, "run_id") == id { state.summary = move event }
+        return
+    }
+    if kind == "summary" { state.children.push(event.clone()) }
+    if brief && kind != "summary" && kind != "run_started" && kind != "error" && !kind.starts_with("cache_") { return }
+    if json { std.sys.Stdio.write_out("$line\n")?; return }
+    if kind == "summary" { std.sys.Stdio.write_out(report(sprite_summary(event), event.get("results") ?? .Null, "", .None))?; return }
+    if kind == "run_started" {
+        let limit = (event.get("parallelism") ?? .Null).as_u64() ?? 0
+        let jobs = (event.get("jobs") ?? .Null).as_u64() ?? 0
+        let fast = (event.get("fail_fast") ?? .Null).as_bool() ?? false
+        std.sys.Stdio.write_out(run_header(field(event, "workflow"), (event.get("environment") ?? .Null).as_str(), sprite_invocation(event), limit, fast, jobs, field(event, "workdir")))?
+        return
+    }
+    if kind == "job_started" || kind == "job_output" || kind == "job_finished" || kind == "step_started" || kind == "step_finished" {
+        if !stream && kind != "job_finished" { return }
+        let result = event.get("result") ?? .Null
+        let title = if kind == "job_finished" { result_title(result) } else { result_title(event) }
+        let step = if kind == "step_finished" { field(result, "id") } else { field(event, "step") }
+        std.sys.Stdio.write_out(job_text(kind, field(event, "workflow"), sprite_invocation(event), title, step, result, field(event, "stream"), field(event, "data")))?
+        return
+    }
+    if kind == "sprite_hook_output" {
+        std.sys.Stdio.write_out(channel_text(std.text.escape_term_hazards(field(event, "hook")), field(event, "stream"), field(event, "data")))?
+        return
+    }
+    let message = field(event, "message")
+    if kind == "sprite_phase" { message = "Sprite: ${field(event, "phase")}" }
+    if !message.is_empty() { std.sys.Stdio.write_out("${std.text.escape_term_hazards(message)}\n")? }
+}
+
+priv fn sprite_follow(host: SpriteHost, id: str, watcher: std.sys.SignalWatcher, json: bool, brief: bool, stream: bool) -> SpriteStream needs { std.sys.Process, std.sys.Clock, std.sys.Signals, std.sys.Stdio, std.os.Libc } fails { Invalid, std.sys.IoError } {
+    let state = SpriteStream {}
+    let seconds = contract_seconds("FOLLOW_BUDGET", 300)
+    let idle = contract_seconds("FOLLOW_IDLE", 120)
+    let budget = seconds*1000000000
+    let diagnostic = "no diagnostic"
+    let deadline = std.sys.Clock.now()+budget
+    let pause = 1000u64
+    loop {
+        let before = state.printed
+        let args: Vec<str> = ["follow", host.scope.clone(), id.clone()]
+        if before > 0 { args.push("--skip"); args.push("$before") }
+        let cmd = std.sys.command("sprite")
+        cmd.args = sprite_agent_args(host, args, false)
+        let child = std.sys.spawn_io(cmd, std.sys.SpawnOptions {
+            stdin: .Null, stdout: .Capture, stderr: .Capture, own_group: true, reset_sigpipe: true,
+        }) ?? fail sprite_transport_error("cannot follow Sprite run")
+        let errors = std.bytes.Bytes.new()
+        let data = std.bytes.Bytes.new()
+        let seen = 0u64
+        let connected = std.sys.Clock.now()
+        let last = connected
+        try {
+            loop {
+                if state.signal == 0 && std.sys.Signals.try_recv(watcher)? is .Some(sig) {
+                    state.signal = if sig is .Int { 130 } else { 143 }
+                    sprite_cancel(host, id, json, brief)?
+                }
+                let now = std.sys.Clock.now()
+                if now-last >= idle*1000000000 { break }
+                let _ = child.read_stderr_within(mut errors, 0) ?? 0
+                if errors.len() > 65536 { break }
+                let n = try { child.read_stdout_within(mut data, 100000000)? } catch {
+                    std.sys.IoError { kind: .TimedOut, .. } => continue,
+                    std.sys.IoError { .. } => break,
+                }
+                if n == 0 { break }
+                last = std.sys.Clock.now()
+                let start = 0u64
+                while start < data.len() {
+                    let end = std.bytes.find_byte(data.view_of(), start, data.len(), 10)
+                    if end == data.len() { break }
+                    let line = data.to_str_range(start, end) ?? fail sprite_transport_error("invalid Sprite event encoding")
+                    sprite_line(mut state, mut seen, line, id, json, brief, stream)?
+                    start = end+1
+                }
+                data.consume(start)
+                if !state.record.is_null() { break }
+                if data.len() > 67108864 { fail sprite_transport_error("Sprite event exceeded 64 MiB") }
+            }
+        } catch { err => { child.abort(); fail err } }
+        let _ = child.read_stderr_within(mut errors, 0) ?? 0
+        child.abort()
+        let reason = sprite_diagnostic(host, errors.view_of())
+        if !reason.is_empty() { diagnostic = move reason }
+        if !state.record.is_null() {
+            if field(state.record, "scope_digest") != host_scope_digest(host) { fail sprite_transport_error("Sprite record belongs to a different scope") }
+            return state
+        }
+        let now = std.sys.Clock.now()
+        if state.printed > before || (last != connected && now-connected >= std.num.min(budget, 30000000000u64)) { deadline = now+budget; pause = 1000 }
+        if now >= deadline { fail sprite_transport_error("lost connection before the run finished; reconnecting for ${seconds}s brought no new output ($diagnostic); the run continues remotely") }
+        std.sys.Clock.sleep(std.time.millis(std.num.min(pause, (deadline-now)/1000000).to_i64()))
+        pause = std.num.min(pause*2, 15000u64)
+    }
+}
+
+priv fn sprite_finish(result: SpriteStream, json: bool, delivery: str, enforcement: SpriteEnforcement, config: Option<str>, identity: str) -> u8 needs { std.sys.Stdio } fails { Invalid, std.sys.IoError } {
+    let phase = field(result.record, "phase")
+    let terminal = result.record.get("terminal") ?? .Null
+    let native = (terminal.get("exit_code") ?? .Null).as_u64() ?? 1
+    let code = if result.signal != 0 { result.signal } else if native <= 255 { native.to_u8() } else { 1u8 }
+    if code == 0 && enforcement.require_reporting && delivery != "acknowledged" { code = 1 }
+    if phase == "completed" || phase == "cancelled" {
+        if result.summary.is_null() && phase == "completed" { fail sprite_transport_error("missing root workflow summary") }
+        if !result.summary.is_null() {
+            let summary = sprite_summary(result.summary)
+            summary.interrupted = result.signal != 0 || phase == "cancelled"
+            summary.event.insert("delivery", .Str(delivery.clone()))
+            summary.event.insert("exit_code", as_value(code))
+            let record = Record { config: config.clone(), exit_code: .Some(code), enforcement: .Some(as_value(enforcement)), summaries: [move summary] }
+            try { return replay(move record, json, true, true, .Some(identity.clone()))? } catch {
+                std.Malformed { .. } => fail sprite_transport_error("invalid Sprite summary"),
+                _ => ?
+            }
+        } else if !json { std.sys.Stdio.write_out("Sprite workflow $phase (exit code $code)\n")? }
+        return code
+    }
+    let reason = field(terminal, "reason")
+    if phase == "preparation_failed" && reason.starts_with("Sprite workflow launch failed") { fail Invalid { message: reason } }
+    if phase == "preparation_failed" { fail Invalid { message: "Sprite preparation failed: $reason" } }
+    fail sprite_transport_error("Sprite run $phase: $reason")
+}

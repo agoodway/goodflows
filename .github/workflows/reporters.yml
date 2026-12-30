@@ -84,4 +84,6 @@ jobs:
           fi
           npx --no-install jest --version
       - name: Check reporters against the CLI
-        run: scripts/check-reporters.sh
+        run: |
+          scripts/install-blood.sh "$RUNNER_TEMP/blood"
+          PATH="$RUNNER_TEMP/blood:$PATH" scripts/check-reporters.sh

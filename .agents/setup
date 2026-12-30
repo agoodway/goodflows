@@ -7,7 +7,7 @@ TIMEFORMAT='Step completed in %3R seconds'
 echo 'Checking system build and packaging prerequisites'
 time {
   missing=()
-  for package in build-essential ca-certificates curl python3 libdigest-sha-perl; do
+  for package in build-essential ca-certificates clang curl git jq python3 libdigest-sha-perl; do
     if [[ "$(dpkg-query -W -f='${Status}' "$package" 2>/dev/null || true)" != 'install ok installed' ]]; then
       missing+=("$package")
     fi
@@ -18,7 +18,7 @@ time {
   fi
 }
 
-echo 'Preparing Rust 1.88.0 (matching release CI), rustfmt, and Clippy'
+echo 'Preparing Rust 1.88.0 for integration tests and the nextest reporter'
 time {
   export CARGO_HOME="${CARGO_HOME:-$HOME/.cargo}"
   export RUSTUP_HOME="${RUSTUP_HOME:-$HOME/.rustup}"
@@ -26,51 +26,57 @@ time {
   if ! command -v rustup >/dev/null 2>&1; then
     installer="$(mktemp)"
     trap 'rm -f "$installer"' EXIT
-    curl --proto '=https' --tlsv1.2 -fsSL https://sh.rustup.rs -o "$installer"
+    curl --compressed --proto '=https' --tlsv1.2 -fsSL https://sh.rustup.rs -o "$installer"
     bash "$installer" -y --no-modify-path --profile minimal --default-toolchain none
     rm -f "$installer"
     trap - EXIT
   fi
   # Avoid syncing toolchain manifests or downloading components on warm runs.
-  if ! rustup run 1.88.0 rustc --version >/dev/null 2>&1 ||
-     ! rustup component list --toolchain 1.88.0 --installed | grep -q '^rustfmt-' ||
-     ! rustup component list --toolchain 1.88.0 --installed | grep -q '^clippy-'; then
-    rustup toolchain install 1.88.0 --profile minimal --component rustfmt --component clippy
+  if ! rustup run 1.88.0 rustc --version >/dev/null 2>&1; then
+    rustup toolchain install 1.88.0 --profile minimal
   fi
   rustup override set 1.88.0
 
   # Amp and supervised services start separate non-interactive login shells.
-  marker='# goodflows orb Cargo environment'
+  marker='# goodflows orb Blood and Cargo environment'
   if ! grep -Fqx "$marker" "$HOME/.bash_profile" 2>/dev/null; then
     cat >> "$HOME/.bash_profile" <<'EOF'
 
-# goodflows orb Cargo environment
-if [ -f "${CARGO_HOME:-$HOME/.cargo}/env" ]; then
-  . "${CARGO_HOME:-$HOME/.cargo}/env"
-fi
+# goodflows orb Blood and Cargo environment
+case ":$PATH:" in
+  *":${CARGO_HOME:-$HOME/.cargo}/bin:"*) ;;
+  *) export PATH="${CARGO_HOME:-$HOME/.cargo}/bin:$PATH" ;;
+esac
 EOF
   fi
   rustc --version
   cargo --version
 }
 
-echo 'Installing cargo-nextest'
+echo 'Installing Blood and building the CLI'
+time {
+  scripts/install-blood.sh "$CARGO_HOME/bin"
+  blood --version
+  scripts/build.sh
+  cli/goodflows --version
+}
+
+echo 'Installing cargo-nextest for the reporter fixture'
 time {
   if ! cargo nextest --version >/dev/null 2>&1; then
-    curl -LsSf https://get.nexte.st/latest/linux | tar zxf - -C "$CARGO_HOME/bin"
+    curl --compressed -LsSf https://get.nexte.st/latest/linux | tar zxf - -C "$CARGO_HOME/bin"
   fi
   cargo nextest --version
 }
 
-echo 'Caching locked dependencies and compiling development/test targets'
+echo 'Caching integration dependencies and building the nextest reporter'
 time {
-  cargo fetch --locked
-  cargo build --locked --all-targets
+  cargo fetch --locked --manifest-path tests/contracts/Cargo.toml
   cargo build --locked --manifest-path reporters/nextest/Cargo.toml
 }
 
 echo 'Installing the goodflows agent skills from this checkout'
 time {
-  ./target/debug/goodflows skills install --harness amp
+  cli/goodflows skills install --harness amp
 }
-echo 'Orb setup ready; run cargo nextest run --locked or ./target/debug/goodflows'
+echo 'Orb setup ready; run cli/goodflows or rebuild with scripts/build.sh'

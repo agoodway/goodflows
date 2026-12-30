@@ -1,0 +1,36 @@
+namespace goodflows
+
+// Only the private contract binary reads the fixture's environment.
+priv fn contract_seconds(name: str, fallback: u64) -> u64 needs { std.sys.Env } {
+    std.num.parse_u64(std.sys.Env.var("GOODFLOWS_TEST_${name}_SECS") ?? "") ?? fallback
+}
+
+priv fn contract_part_size(part: u64) -> u64 needs { std.sys.Env } {
+    let size = std.num.parse_u64(std.sys.Env.var("GOODFLOWS_TEST_CACHE_PART_BYTES") ?? "") ?? 0
+    if size > 0 && size < part { size } else { part }
+}
+
+priv fn sprite_fault(name: str) -> bool needs { std.sys.Env, std.sys.Fs } {
+    let dir = std.sys.Env.var("GOODFLOWS_TEST_PAUSE_DIR") ?? return false
+    std.sys.Fs.exists("$dir/$name.fail") ?? false
+}
+
+priv fn sprite_release_source() -> (str, str) needs { std.sys.Env } {
+    let base = std.sys.Env.var("GOODFLOWS_TEST_RELEASE_URL") ?? ""
+    let port = std.num.parse_u64(std.text.strip_prefix(base, "http://127.0.0.1:") ?? "") ?? 0
+    ("http://127.0.0.1:$port", "proto = \"=http\"\nnoproxy = \"*\"")
+}
+
+priv fn sprite_pause(name: str, path: str = "") needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock } {
+    let dir = std.sys.Env.var("GOODFLOWS_TEST_PAUSE_DIR") ?? return
+    let point = if path.is_empty() { name.clone() } else { "$name-${std.path.file_name(path) ?? return}" }
+    let reached = "$dir/$point.reached"
+    let claim = "$dir/$point.${std.sys.Process.pid()}"
+    std.sys.Fs.rename("$dir/$point.pause", claim) ?? return
+    std.sys.Fs.write_atomic(claim, "${std.sys.Process.pid()}") ?? return
+    std.sys.Fs.rename(claim, reached) ?? return
+    let start = std.sys.Clock.now()
+    while std.sys.Clock.now()-start < 120000000000 && (std.sys.Fs.exists(reached) ?? false) {
+        std.sys.Clock.sleep(std.time.millis(50))
+    }
+}

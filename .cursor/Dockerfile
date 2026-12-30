@@ -1,6 +1,7 @@
 # Cloud agent image for goodflows.
 # Toolchains match the versions this repo already pins:
-#   Rust 1.88.0  — Cargo.toml rust-version, scripts/sprite-setup.sh, CI
+#   Blood — scripts/install-blood.sh runs after checkout
+#   Rust 1.88.0 — integration tests and nextest reporter
 #   Elixir 1.18.6 / Erlang OTP 27.3.4.19 — reporters.yml and mix.exs "~> 1.18"
 #   Node.js 24.22.2 — CI and reporters.yml request Node 24
 # Dependency fetch lives in .cursor/install.sh, which runs after checkout.
@@ -13,9 +14,13 @@ RUN apt-get update \
     && apt-get install -y --no-install-recommends \
         build-essential \
         ca-certificates \
+        clang \
         curl \
         git \
+        jq \
+        libdigest-sha-perl \
         pkg-config \
+        python3 \
         sudo \
         unzip \
         xz-utils \
@@ -79,8 +84,7 @@ RUN curl -fsSL "https://builds.hex.pm/builds/otp/ubuntu-24.04/OTP-${OTP_VERSION}
     && erl -eval 'io:format("~s~n", [erlang:system_info(otp_release)]), halt().' -noshell \
     && elixir --version
 
-# Rust 1.88.0 via pinned rustup-init 1.29.3. rustfmt and clippy are required
-# by the fmt and clippy jobs in goodflows.toml.
+# Rust 1.88.0 via pinned rustup-init 1.29.3.
 ARG RUSTUP_VERSION=1.29.3
 ARG RUSTUP_SHA256=b1c8cb14e30889e7e2999e6b69e62d9e9b9ffc0f4df8180564d306d9680e6c55
 RUN mkdir -p /usr/local/rustup /usr/local/cargo \
@@ -92,14 +96,12 @@ RUN curl --proto '=https' --tlsv1.2 -fsSL \
     && echo "${RUSTUP_SHA256}  /tmp/rustup-init" | sha256sum -c - \
     && chmod +x /tmp/rustup-init \
     && /tmp/rustup-init -y --no-modify-path --profile minimal \
-        --default-toolchain 1.88.0 -c rustfmt,clippy \
+        --default-toolchain 1.88.0 \
     && rm -f /tmp/rustup-init \
     && rustc --version \
-    && cargo --version \
-    && rustfmt --version \
-    && cargo clippy --version
+    && cargo --version
 USER root
-RUN for cmd in rustup rustc cargo rustdoc rustfmt cargo-fmt cargo-clippy clippy-driver; do \
+RUN for cmd in rustup rustc cargo rustdoc; do \
       ln -sfn "/usr/local/cargo/bin/$cmd" "/usr/local/bin/$cmd"; \
     done
 USER ubuntu

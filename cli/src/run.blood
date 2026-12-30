@@ -1,0 +1,274 @@
+namespace goodflows
+
+priv fn ignore_state(dir: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let fd = try { std.sys.Fs.open(std.path.join(dir, ".gitignore"), .CreateNew)? } catch {
+        std.sys.IoError { kind: .Exists, .. } => return,
+        _ => ?
+    }
+    let written = try std.sys.Fs.write_all(fd, "*\n")
+    std.sys.Fs.close(move fd)?
+    if written is .Err(err) { fail err }
+}
+
+priv fn save_record(path: str, text: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let dir = std.path.parent(path) ?? "."
+    let parent = std.path.parent(dir) ?? "."
+    for folder in [parent.clone(), dir.clone()] {
+        try { std.sys.Fs.create_dir_mode(folder, 448)? } catch {
+            std.sys.IoError { kind: .Exists, .. } => {
+                if !(std.sys.Fs.lstat(folder)?.kind is .Dir) { fail std.sys.IoError { kind: .NotDir, path: folder.clone() } }
+            },
+            _ => ?
+        }
+    }
+    if (std.path.file_name(parent) ?? "") == ".goodflows" { ignore_state(parent)? }
+    ignore_state(dir)?
+    let file = std.sys.AtomicFile.create(path, 384)?
+    try { file.write_all("$text\n")? } catch {
+        err => { file.abort(); fail err }
+    }
+    file.commit()?
+}
+
+priv struct Scope {
+    log_dir: str,
+    workflow: str, id: str, invocation: Option<Invocation>, caller: Option<(u64, u64)>,
+    lineage: Vec<u64>, states: Vec<Instance>, remaining: u64, start: u64, started_at: str,
+    ended: u64 = 0, exit: u8 = 0,
+    slots: u64 = 0, peak: u64 = 0, limit: u64, fail_fast: bool, failed: bool = false, stopped: bool = false,
+}
+
+priv fn select_scope(mut live: Live, scopes: Vec<Scope>, s: u64) {
+    live.scope = s
+    live.run_id = scopes[s].id.clone()
+    live.workflow = scopes[s].workflow.clone()
+    live.invocation = scopes[s].invocation.clone()
+}
+
+priv fn activate(mut scopes: Vec<Scope>, plan: Plan, workflow: str, caller: Option<(u64, u64)>, mut live: Live, mut locks: Vec<LogLock>, config_dir: str) needs { std.sys.Clock, std.sys.Random, std.sys.Fs, std.sys.Stdio, std.sys.Process, std.sys.Env } {
+    let s = scopes.len()
+    let id = if s == 0 && !live.run_id.is_empty() { live.run_id.clone() }
+        else if (try std.Uuid.v4()) is .Ok(uuid) { uuid.text() } else { "${std.sys.Clock.now()}-$s" }
+    let now = std.time.format_rfc3339(std.sys.Clock.wall())
+    let started_at = "${now[0..19]}Z"
+    let log_dir = ""
+    let problem = ""
+    if !live.logs.base.is_empty() {
+        let flat = s == 0 && live.logs.flat && workflow == "default"
+        let component = if flat { "" } else { path_component(workflow) }
+        let group = std.path.join(if live.logs.anchor.is_empty() { live.logs.base.clone() } else { live.logs.anchor.clone() }, component)
+        let display = if live.logs.display.is_empty() { live.logs.base.clone() } else { live.logs.display.clone() }
+        let stem = run_stem(started_at, id)
+        match move (try start_logs(group, stem, plan.jobs, live.logs.anchor)) {
+            .Ok(fd) => {
+                locks.push(LogLock { scope: s, fd: move fd })
+                log_dir = std.path.join(std.path.join(display, component), stem)
+                let keep = if live.logs.keep == 0 { plan.log_runs } else { live.logs.keep }
+                if !prune_logs(group, stem, keep) { std.sys.Stdio.eprintln("Warning: failed to prune log runs in ${diagnostic_text(group)}") }
+            },
+            .Err(err) => { problem = err.message.clone() }
+        }
+    }
+    let lineage = Vec.new<u64>()
+    let parent: Option<Vec<str>> = .None
+    let calls = caller.is_some()
+    if caller is .Some(pair) {
+        let (owner, index) = pair
+        lineage = scopes[owner].lineage.clone()
+        parent = .Some([scopes[owner].id.clone(), scopes[owner].states[index].result.name.clone()])
+        scopes[owner].states[index].result.child_run_id = .Some(id.clone())
+    }
+    lineage.push(s)
+    let states = Vec.new<Instance>()
+    for job in plan.jobs {
+        if !job.caches.is_empty() && live.cache_project.is_empty() && plan.sprite_cache.is_empty() && plan.local {
+            live.cache_project = local_project(plan.dir, config_dir)
+        }
+        calls = calls || job.target.is_some()
+        let command: Option<str> = if job.units.len() == 1 && job.target.is_none() { .Some(mask_text(job.units[0].command, live.masks)) } else { .None }
+        let result = JobResult { name: job.name.clone(), workflow: job.target.clone(), command, partition: job.partition, steps: [], outputs: std.json.object().finish() }
+        result.assignment = job.assignment.clone()
+        if !problem.is_empty() {
+            result.status = "failed"
+            result.error = .Some(problem.clone())
+        }
+        states.push(Instance { result, hits: Map.new(), steps: Map.new(), needs_outputs: Map.new(), stdout: Channel { bytes: std.bytes.Bytes.new() }, stderr: Channel { bytes: std.bytes.Bytes.new() } })
+    }
+    let invocation: Option<Invocation> = if calls { .Some(Invocation { id: id.clone(), parent }) } else { .None }
+    if !live.spool.is_empty() {
+        let dir = "${live.spool}/$id"
+        let prepared = try {
+            let needed = live.spool_history
+            for job in plan.jobs {
+                if !job.reports { continue }
+                needed = true
+                for sub in ["reports", "pending", "acks"] {
+                    let _ = cache_dir("$dir/${spool_base(job.name, job.partition)}/$sub", true)?
+                }
+            }
+            if needed {
+                let _ = cache_dir(dir, true)?
+                if (try ignore_state(live.spool)).is_err() { std.sys.Stdio.eprintln("Warning: could not ignore report files") }
+                let header = std.json.object()
+                header.push("version", as_value(1u64))
+                header.push("state", .Str(if problem.is_empty() { "running" } else { "aborted" }))
+                header.push("workflow_run_id", .Str(id.clone()))
+                header.push("workflow", .Str(workflow.clone()))
+                freeze("$dir/manifest.json", std.json.encode(header.finish()))?
+            }
+        }
+        if prepared.is_err() { let _ = live.unavailable.insert(id.clone()) }
+    }
+    scopes.push(Scope { workflow: workflow.clone(), id, invocation, caller, lineage, states, log_dir, remaining: plan.jobs.len(), start: std.sys.Clock.now(), started_at, limit: plan.limit, fail_fast: plan.fail_fast })
+    select_scope(mut live, scopes, s)
+    if live.json {
+        let begin = event_fields(live, "run_started")
+        begin.insert("workdir", .Str(plan.dir.clone()))
+        begin.insert("jobs", std.json.Value.from_u64(plan.jobs.len()))
+        begin.insert("parallelism", std.json.Value.from_u64(plan.limit))
+        begin.insert("fail_fast", .Bool(plan.fail_fast))
+        live.queue.push_str("${std.json.encode(begin)}\n")
+    } else {
+        live.queue.push_str(run_header(workflow, live.profile, live.invocation, plan.limit, plan.fail_fast, plan.jobs.len(), plan.dir))
+    }
+    if caller.is_none() { live.setup_error = problem.clone() }
+    if !problem.is_empty() && caller is .Some(pair) {
+        let (owner, index) = pair
+        scopes[s].remaining = 0
+        scopes[owner].states[index].result.status = "failed"
+        scopes[owner].states[index].result.error = .Some("workflow '$workflow': $problem")
+    }
+}
+
+priv fn run_header(workflow: str, environment: Option<str>, invocation: Option<Invocation>, limit: u64, fail_fast: bool, jobs: u64, dir: str) -> str {
+    let text = ""
+    if environment is .Some(profile) { text.push("Environment: ${diagnostic_text(profile)}\n") }
+    text.push("goodflows  parallelism=$limit  fail_fast=$fail_fast  jobs=$jobs\nworkflow: ${diagnostic_text(workflow)}")
+    if invocation is .Some(call) {
+        text.push(" [${short_id(call.id)}]")
+        if call.parent is .Some(pair) { text.push("  called by ${diagnostic_text(pair[1])} in run ${short_id(pair[0])}") }
+    }
+    text.push("\nworkdir: ${diagnostic_text(dir)}\n")
+    text
+}
+
+priv fn summarize(scope: Scope, project: Project, root_id: str, dropped: bool) -> Summary {
+    let code = scope.exit
+    let interrupted = code >= 128
+    let failed = for state in scope.states { if state.result.status == "failed" || state.result.status == "timed_out" { break true } } else { false }
+    let outcome = if interrupted && !failed { "cancelled" } else if code == 0 { "passed" } else { "failed" }
+    let event = Map.new<str, std.json.Value>()
+    event.insert("type", .Str("summary"))
+    event.insert("outcome", .Str(outcome))
+    event.insert("success", .Bool(code == 0))
+    event.insert("exit_code", std.json.Value.from_u64(code.to_u64()))
+    event.insert("run_id", .Str(scope.id.clone()))
+    event.insert("host", project.remote.host.clone())
+    if !project.sprite_id.is_empty() && !project.remote.source.is_null() { event.insert("source", project.remote.source.clone()) }
+    if !scope.log_dir.is_empty() { event.insert("log_dir", .Str(scope.log_dir.clone())) }
+    event.insert("started_at", .Str(scope.started_at.clone()))
+    let execution = std.json.object()
+    execution.push("root_run_id", .Str(root_id.clone()))
+    execution.push("config_mode", .Str(project.mode.clone()))
+    execution.push("config_layers", project.layers)
+    execution.push("scope", .Str(project.scope.clone()))
+    event.insert("execution", execution.finish())
+    event.insert("duration_ms", std.json.Value.from_u64((scope.ended - scope.start) / 1000000))
+    event.insert("execute_ms", std.json.Value.from_u64((scope.ended - scope.start) / 1000000))
+    if project.remote.hashes.get_view(scope.workflow) is .Some(hash) { event.insert("graph_sha256", .Str(hash.to_owned())) }
+    event.insert("parallelism", std.json.Value.from_u64(scope.limit))
+    event.insert("max_in_flight", std.json.Value.from_u64(scope.peak))
+    if dropped { event.insert("output_dropped", .Bool(true)) }
+    let results = Vec.new<JobResult>()
+    for state in scope.states { results.push(state.result.clone()) }
+    for status in ["passed", "failed", "timed_out", "cancelled", "skipped"] {
+        let count: u64 = 0
+        for row in results { if row.status == status { count = count + 1 } }
+        event.insert(status.clone(), std.json.Value.from_u64(count))
+    }
+    event.insert("results", as_value(results))
+    Summary { workflow: scope.workflow.clone(), environment: project.profile.clone(), invocation: scope.invocation.clone(), interrupted, event }
+}
+
+priv fn execute(mut project: Project, workflow: str, path: str, json: bool, summary_only: bool, stream: bool, logs: LogOptions, worker: str, config: Option<str> = .None) -> u8 needs { std.tasks.Tasks, std.sys.Stdio, std.sys.Process, std.sys.Clock, std.sys.Signals, std.sys.Env, std.sys.Fs, std.sys.Random, std.os.Libc } fails { std.sys.IoError } {
+    let masks = Vec.new<str>()
+    let forwarded: Option<RemoteCache> = .None
+    let watcher = std.sys.Signals.open([.Int, .Term])?
+    let values = try {
+        if project.sprite_id.is_empty() { read_secrets(project.refs, watcher)? } else { agent_secrets(project, mut masks, mut forwarded)? }
+    } catch {
+        SecretInterrupted { number } => {
+            watcher.close()?
+            let _ = error(json, "runtime", "interrupted by signal $number while reading secrets", "")?
+            return 128 + number
+        },
+        Invalid { code, message, secret } => {
+            watcher.close()?
+            return error(json, code, message, "", [], "", .None, secret)?
+        },
+    }
+    for (name, reference) in project.refs {
+        let value = values.get(reference) ?? ""
+        if value.len() < 4 { std.sys.Stdio.eprintln("Warning: secret $name is shorter than 4 bytes and will not be masked") }
+        else if !masks.contains(value) { masks.push(move value) }
+    }
+    if !project.remote.token.is_empty() { masks.push(project.remote.token.clone()) }
+    if project.sprite_id.is_empty() && !project.remote.source.is_null() {
+        let branch = field(project.remote.source, "branch")
+        if mask_text(branch, masks) != branch { project.remote.source = .Null }
+    }
+    project.remote.host = run_host()
+    if project.remote.history { project.remote.ci = github_ci(masks) }
+    if !project.remote.links.is_null() && (try check_link_secrets(project.remote.links, masks)).is_err() {
+        project.remote.links = .Null
+        std.sys.Stdio.eprintln("Warning: omitted sensitive history links")
+    }
+    let cache = RemoteCache { origin: project.remote.origin.clone(), project: project.remote.project.clone(), token: "", scope: "", disabled: true }
+    let live = Live { workflow: workflow.clone(), json, summary_only, stream, queue: std.bytes.Bytes.new(), values, masks, profile: project.profile.clone(), spool: project.remote.spool.clone(), cache, logs: logs.clone() }
+    live.spool_history = project.remote.history && (!project.sprite_id.is_empty() || (!project.remote.token.is_empty() && !publish_origin(project.remote.origin).is_empty()))
+    live.worker = worker.clone()
+    live.run_id = if worker.is_empty() { project.sprite_id.clone() } else { std.path.file_name(worker) ?? "" }
+    if project.remote.shared && (project.sprite_id.is_empty() || forwarded.is_some()) { configure_target(project.remote, mut live, forwarded) }
+    configure_cache(mut live)
+    let record = schedule(project, workflow, watcher, mut live)
+    record.config = config.clone()
+    watcher.close()?
+    let flushed = try std.sys.Stdio.write_out_no_sigpipe(live.queue)
+    if !live.setup_error.is_empty() { return error(json, "runtime", live.setup_error, "")? }
+    let root = record.summaries.len() - 1
+    let before = std.sys.Clock.now()
+    let delivery = if project.remote.enabled { report_runs(project, mut record, live) } else { "disabled" }
+    let elapsed = (std.sys.Clock.now() - before) / 1000000
+    let keep_history = for summary in record.summaries {
+        if project.plans.get_view(summary.workflow) is .Some(plan) && plan.history.enabled == .Some(true) { break true }
+    } else { false }
+    if keep_history {
+        let fingerprints = Map.new<str, str>()
+        for i in 0..record.summaries.len() {
+            let .Some(plan) = project.plans.get_view(record.summaries[i].workflow) else { continue }
+            if (try save_history(mut record.summaries[i], plan, live.masks, project.remote, mut fingerprints)) is .Err(err) {
+                std.sys.Stdio.eprintln("Warning: cannot save local run history: ${std.text.escape_term_hazards(err.message)}")
+            }
+        }
+    }
+    if project.remote.enabled {
+        let jobs = (record.summaries[root].event.get("execute_ms") ?? .Null).as_u64() ?? 0
+        record.summaries[root].event.insert("duration_ms", as_value(jobs + elapsed))
+    }
+    if project.require_reporting && delivery != "acknowledged" && record.exit_code is .Some(0) {
+        record.exit_code = .Some(1)
+        record.summaries[root].event.insert("exit_code", std.json.Value.from_u64(1))
+    }
+    record.summaries[root].event.insert("delivery", .Str(delivery))
+    if !worker.is_empty() { save_record("$worker/last.json", rust_record(record))? }
+    if project.sprite_id.is_empty() {
+        let saved = try save_record(path, rust_record(record))
+        if saved.is_err() { std.sys.Stdio.eprintln("Warning: could not save the last run at ${std.text.escape_term_hazards(path)}") }
+    }
+    if flushed is .Err(err) { fail err }
+    if live.dropped { std.sys.Stdio.eprintln("Warning: slow reader, some live output was dropped") }
+    try { replay(move record, json, false)? } catch {
+        std.Malformed { .. } => error(json, "internal", "could not render run", "")?,
+        _ => ?
+    }
+}

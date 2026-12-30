@@ -9,11 +9,10 @@ permissions:
   contents: read
 
 # Releases the CLI. Order on a tag push: verify-versions, then the reporters
-# drift guard and build, then publish. Nothing is published unless every check
+# drift guard and Blood builds, then publish. Nothing is published unless every check
 # passed. A workflow_dispatch run builds without publishing. The reporters are
 # versioned on their own and released by Reporter release, not by this workflow.
 jobs:
-  # A tag must name the CLI version in Cargo.toml.
   verify-versions:
     runs-on: ubuntu-24.04
     timeout-minutes: 5
@@ -29,6 +28,8 @@ jobs:
           else
             scripts/verify-versions.sh
           fi
+      - name: Test release assembly, installation and rollback
+        run: scripts/test-release-scripts.sh
 
   # The same reporter drift guard as CI, so a release never ships a CLI that
   # rejects the published reporters' output.
@@ -36,90 +37,52 @@ jobs:
     needs: verify-versions
     uses: ./.github/workflows/reporters.yml
 
-  build:
+  blood:
     needs: verify-versions
-    strategy:
-      fail-fast: false
-      matrix:
-        include:
-          - os: ubuntu-24.04
-            target: x86_64-unknown-linux-gnu
-          - os: ubuntu-24.04-arm
-            target: aarch64-unknown-linux-gnu
-          - os: macos-15-intel
-            target: x86_64-apple-darwin
-          - os: macos-15
-            target: aarch64-apple-darwin
-    runs-on: ${{ matrix.os }}
-    # Linux packaging compiles inside Debian 12, so allow time to build that image.
-    timeout-minutes: 40
+    uses: ./.github/workflows/blood.yml
+
+  prepare:
+    needs: [blood, reporters]
+    runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@v6
-      - name: Install Rust
-        env:
-          TARGET: ${{ matrix.target }}
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@v8
+        with:
+          pattern: goodflows-blood-*
+          merge-multiple: true
+          path: dist
+      - name: Verify the four archives and prepare the installer
         run: |
-          rustup toolchain install 1.88.0 --profile minimal --component rustfmt --component clippy --target "$TARGET"
-          rustup override set 1.88.0
-      - name: Install cargo-nextest
-        run: |
-          case "$RUNNER_OS-$RUNNER_ARCH" in
-            Linux-X64) platform=linux ;;
-            Linux-ARM64) platform=linux-arm ;;
-            macOS-*) platform=mac ;;
-          esac
-          # macOS runners have no ~/.cargo/bin (rustup comes from Homebrew).
-          bin="$RUNNER_TEMP/nextest-bin"
-          mkdir -p "$bin"
-          # Download to a file so a failed or retried download stops the step
-          # instead of feeding tar a partial stream.
-          archive="$RUNNER_TEMP/nextest.tar.gz"
-          curl -LsSf --retry 5 --retry-delay 5 --retry-all-errors -o "$archive" \
-            "https://get.nexte.st/latest/$platform"
-          tar zxf "$archive" -C "$bin"
-          "$bin/cargo-nextest" nextest --version
-          echo "$bin" >> "$GITHUB_PATH"
-      - run: cargo fmt --check
-      - run: cargo clippy --locked --all-targets -- -D warnings
-      - run: cargo nextest run --locked
-      - name: Build and package
-        # Linux targets link in Debian 12. See scripts/package-release.sh.
-        env:
-          TARGET: ${{ matrix.target }}
-          REF_NAME: ${{ github.ref_name }}
-          REF_TYPE: ${{ github.ref_type }}
-        run: |
-          if [ "$REF_TYPE" = tag ]; then
-            tag="$REF_NAME"
-          else
-            tag="v$(python3 -c 'import tomllib; print(tomllib.load(open("Cargo.toml", "rb"))["package"]["version"])')"
-          fi
-          bash scripts/package-release.sh "$TARGET" "$tag"
+          bash scripts/prepare-release.sh dist
+          notes="docs/releases/v$(cat cli/VERSION).md"
+          if [[ -f $notes ]]; then cp "$notes" dist/notes.md; fi
       - uses: actions/upload-artifact@v7
         with:
-          name: goodflows-${{ matrix.target }}
+          name: cli-release
           path: dist/*
           if-no-files-found: error
 
   publish:
     if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')
-    needs: [build, reporters]
+    needs: prepare
     runs-on: ubuntu-24.04
     permissions:
       contents: write
     steps:
       - uses: actions/download-artifact@v8
         with:
-          pattern: goodflows-*
-          merge-multiple: true
+          name: cli-release
           path: dist
-      - name: Verify checksums and publish
+      - name: Publish the verified release
         env:
           GH_TOKEN: ${{ github.token }}
           GH_REPO: ${{ github.repository }}
           RELEASE_TAG: ${{ github.ref_name }}
         run: |
           cd dist
-          cat ./*.sha256 > SHA256SUMS
           sha256sum --check SHA256SUMS
-          gh release create "$RELEASE_TAG" ./*.tar.gz ./*.sha256 SHA256SUMS --verify-tag --generate-notes --title "$RELEASE_TAG"
+          notes=()
+          if [[ -f notes.md ]]; then notes=(--notes "$(cat notes.md)"); fi
+          gh release create "$RELEASE_TAG" ./*.tar.gz ./*.sha256 install.sh SHA256SUMS --verify-tag --generate-notes "${notes[@]}" --title "$RELEASE_TAG"

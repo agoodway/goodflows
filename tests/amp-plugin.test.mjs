@@ -10,7 +10,7 @@ import { promisify } from 'node:util'
 import install from '../.amp/plugins/goodflows.ts'
 
 const exec = promisify(execFile)
-const binary = resolve('target/debug/goodflows')
+const binary = resolve('cli/goodflows')
 
 // Installs the plugin into a simulated Amp host that records commands, tools,
 // webhooks, and messages appended to threads by id. Webhook URLs are stable
@@ -398,7 +398,7 @@ async function goodflowsServer(t, reply) {
   const env = { GOODFLOWS_URL: process.env.GOODFLOWS_URL, GOODFLOWS_API_KEY: process.env.GOODFLOWS_API_KEY, PATH: process.env.PATH }
   process.env.GOODFLOWS_URL = `http://127.0.0.1:${server.address().port}`
   process.env.GOODFLOWS_API_KEY = 'sk_test'
-  process.env.PATH = `${resolve('target/debug')}:${env.PATH}`
+  process.env.PATH = `${resolve('cli')}:${env.PATH}`
   t.after(() => { for (const [k, v] of Object.entries(env)) { if (v === undefined) delete process.env[k]; else process.env[k] = v } })
   return { cwd, requests }
 }

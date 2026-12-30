@@ -1,0 +1,276 @@
+namespace goodflows
+
+priv const SPRITE_USAGE: str = "goodflows run [WORKFLOW] --sprite IDENTITY [run options]\n       goodflows sprite status IDENTITY [--config PATH] [--json]\n       goodflows sprite logs|cancel|collect IDENTITY --run UUID [--output DIR (collect only)] [--config PATH] [--json]\n       goodflows sprite destroy IDENTITY [--yes] [--config PATH] [--json]"
+
+priv struct SpriteCommand { action: str = "", identity: str = "", id: str = "", output: str = "", yes: bool = false }
+
+priv fn sprite_parse(args: Vec<str>) -> SpriteCommand fails { Invalid } {
+    let bad = Invalid { code: "usage", message: SPRITE_USAGE }
+    if args.len() < 2 { fail bad }
+    let cmd = SpriteCommand { action: args[0].clone() }
+    let needs_run = match cmd.action {
+        "status" | "destroy" => false,
+        "logs" | "collect" | "cancel" => true,
+        _ => fail bad,
+    }
+    let i = 1u64
+    while i < args.len() {
+        let arg = args[i]
+        i += 1
+        if arg == "--yes" && cmd.action == "destroy" && !cmd.yes { cmd.yes = true; continue }
+        if arg == "--" && cmd.identity.is_empty() && i+1 == args.len() { cmd.identity = args[i].clone(); break }
+        if !arg.starts_with("-") && cmd.identity.is_empty() { cmd.identity = arg.clone(); continue }
+        let parts = std.text.splitn(arg, "=", 2)
+        for flag in ["--env", "--parallelism", "-p", "--fail-fast", "--no-fail-fast", "--jobs", "--log-dir", "--log-runs", "--history", "--no-history", "--history-dir", "--history-runs", "--history-bytes"] {
+            if parts[0] == flag { fail Invalid { code: "runtime", message: "$flag cannot be used with sprite commands" } }
+        }
+        let value = if parts.len() == 2 { parts[1].clone() } else {
+            if i == args.len() || args[i].starts_with("-") { fail bad }
+            i += 1
+            args[i-1].clone()
+        }
+        if parts[0] == "--run" && cmd.id.is_empty() && log_id(value) { cmd.id = move value }
+        else if parts[0] == "--output" && cmd.action == "collect" && cmd.output.is_empty() && !value.is_empty() { cmd.output = move value }
+        else { fail bad }
+    }
+    if cmd.id.is_empty() == needs_run { fail bad }
+    sprite_check_identity(cmd.identity)?
+    cmd
+}
+
+priv fn sprite_error(json: bool, err: Invalid, identity: str, id: str) -> u8 needs { std.sys.Stdio } fails { std.sys.IoError } {
+    let code = err.code
+    let message = err.message
+    if code != "sprite_transport" {
+        let _ = error(json, code, message, "")?
+        return if code == "usage" || code == "overrides_rejected" { 2 } else { 1 }
+    }
+    let recover = "goodflows sprite status ${quote(identity)}"
+    let event = std.json.object()
+    event.push("type", .Str("sprite_unresolved"))
+    event.push("identity", .Str(identity.clone()))
+    event.push("run_id", if id.is_empty() { .Null } else { .Str(id.clone()) })
+    event.push("reason", .Str(message.clone()))
+    event.push("recover", .Str(recover.clone()))
+    sprite_emit(json, event.finish(), "Sprite operation unresolved $id: $message\nRecover with: $recover")?
+    3
+}
+
+priv fn sprite_unsubmitted(json: bool, interrupt: bool) -> u8 needs { std.sys.Stdio } fails { std.sys.IoError } {
+    let _ = error(json, "runtime", "interrupted before submission; nothing was submitted", "")?
+    if interrupt { 130 } else { 143 }
+}
+
+priv fn sprite_prefix(root: toml.Value) -> str fails { Invalid } {
+    let settings = root.get_table("settings") ?? toml.Value.Table([])
+    settings.get_str("sprite_prefix") ?? fail Invalid { message: "Sprite operations require [settings] sprite_prefix" }
+}
+
+priv fn sprite_check_env(value: toml.Value, denied: Vec<str>) fails { Invalid } {
+    if value is .Table(entries) {
+        for entry in entries {
+            if entry.key == "env" || entry.key == "secrets" {
+                if entry.value is .Table(vars) {
+                    for item in vars {
+                        if denied.contains(item.key) {
+                            let context = if value.get_str("id") is .Some(id) { "step '${diagnostic_text(id)}'" } else { "Sprite" }
+                            fail Invalid { message: "$context ${entry.key} must not set ${item.key}" }
+                        }
+                    }
+                }
+            } else { sprite_check_env(entry.value, denied)? }
+        }
+    } else if value is .Array(items) { for item in items { sprite_check_env(item, denied)? } }
+}
+
+priv fn sprite_reserved(remote: Reporting) -> Vec<str> {
+    ["SPRITE_TOKEN", "SPRITES_TOKEN", "GOODFLOWS_API_KEY", "GOODFLOWS_CACHE_KEY", "OP_SERVICE_ACCOUNT_TOKEN", "GOODFLOWS_SPRITE_CACHE", "GOODFLOWS_SPRITE_SECRETS", remote.token_key.clone(), remote.cache_key.clone()]
+}
+
+priv fn sprite_forward(root: toml.Value, plan: Project, names: Vec<str>, mut sensitive: Vec<str>) -> Map<str, str> needs { std.sys.Env, std.sys.Process, std.sys.Clock, std.sys.Signals } fails { Invalid } {
+    let denied = sprite_reserved(plan.remote)
+    sprite_check_env(root, denied)?
+    for name in denied {
+        if std.sys.Env.var(name) is .Some(value) && !value.is_empty() { sensitive.push(value.clone()) }
+    }
+    let forwarded = Map.new<str, str>()
+    for name in names {
+        if name == plan.remote.project_key { fail Invalid { code: "usage", message: "sprite.pass_env must not forward project_env variable $name" } }
+        if denied.contains(name) || !valid_env_key(name) { fail Invalid { message: "sprite.pass_env must not forward ${diagnostic_text(name)}" } }
+        let value = std.sys.Env.var(name) ?? fail Invalid { message: "sprite.pass_env variable $name is not set" }
+        if value.len() >= 8 { sensitive.push(value.clone()) }
+        forwarded.insert(name.clone(), move value)
+    }
+    let secrets = resolve_secrets(plan.refs)?
+    if !secrets.is_empty() {
+        for key in secrets.keys_view() {
+            let value = secrets.get(key) ?? ""
+            if value.len() >= 8 { sensitive.push(move value) }
+        }
+        forwarded.insert("GOODFLOWS_SPRITE_SECRETS", std.json.encode(secrets))
+    }
+    forwarded
+}
+
+priv fn sprite_frame(mut body: std.bytes.Bytes, text: str) {
+    let start = body.len()
+    body.resize(start+8, 0)
+    let n = text.len()
+    for i in 0..8 { body.set(start+7-i, (n%256).to_u8()); n /= 256 }
+    body.push_str(text)
+}
+
+@derive(std.Json)
+priv struct SpriteRequest {
+    workflow: str, environment: Option<str>, jobs: Vec<str>, parallelism: Option<u64>, fail_fast: Option<bool>,
+    logs: bool, history: Option<bool>, log_runs: Option<u64>, history_runs: Option<u64>, history_bytes: Option<u64>,
+}
+
+@derive(std.Json)
+priv struct SpriteEnforcement {
+    diagnostic: bool, retry: bool = false, selected: bool, config_mode: str, config_layers: std.json.Value,
+    cli_required: Vec<str>, require_complete: bool, require_reporting: bool,
+}
+
+priv fn sprite_run(full: str, root: toml.Value, plan: Project, workflow: str, identity: str, id: str, selection: Selection, parallelism: Option<u64>, fail_fast: Option<bool>, logs: LogOptions, history: HistoryOptions, json: bool, brief: bool, stream: bool, explicit: Option<str>) -> u8 needs { std.sys.Fs, std.sys.FsSys, std.sys.Process, std.sys.Env, std.sys.Clock, std.sys.Signals, std.sys.Random, std.sys.Stdio, std.os.Libc } fails { Invalid, std.sys.IoError } {
+    let started = std.sys.Clock.now()
+    let prefix = sprite_prefix(root)?
+    let options = root.get_table("sprite") ?? toml.Value.Table([])
+    let setup = options.get_str("setup") ?? fail Invalid { message: "Sprite runs require [sprite] setup" }
+    let resume = options.get_str("resume") ?? fail Invalid { message: "Sprite runs require [sprite] resume" }
+    let names = string_list(options, "pass_env")?
+    let sensitive = Vec.new<str>()
+    let forwarded = sprite_forward(root, plan, names, mut sensitive)?
+    let dir = "${std.sys.temp_dir()}/goodflows-sprite-$id"
+    std.sys.Fs.create_dir_mode(dir, 448)?
+    defer { let _ = try std.sys.Fs.remove_tree(dir) }
+    check_link_secrets(plan.remote.links, sensitive)?
+    let excluded = Vec.new<SpriteExclusion>()
+    let (snapshot, git_root, config) = sprite_snapshot(full, root, sensitive, dir, plan, mut excluded)?
+    sprite_pause("snapshot-taken")
+    if !plan.remote.project_key.is_empty() && !plan.remote.project.is_empty() {
+        let override = toml.parse("[reporting]\nproject = ${config_string(plan.remote.project)}") ?? fail Invalid { message: "invalid project" }
+        config = merge_layer(config, override, "root")
+    }
+    let sections = Vec.new<str>()
+    config_sections(config, "", false, mut sections)
+    let text = std.text.join(sections, "\n\n")
+    for value in sensitive { if text.contains(value) { fail Invalid { message: "Sprite config contains a private value" } } }
+    let provision = std.sys.Clock.now()
+    if !brief {
+        let info = std.json.object()
+        info.push("type", .Str("sprite_snapshot"))
+        let files = (snapshot.get("manifest") ?? .Null).len()
+        info.push("files", as_value(files))
+        info.push("excluded", as_value(excluded))
+        info.push("archive_bytes", snapshot.get("archive_bytes") ?? .Null)
+        info.push("duration_ms", as_value((provision-started)/1000000))
+        sprite_emit(json, info.finish(), "Snapshot: $files files")?
+    }
+    let host = sprite_host(prefix, identity, true)?
+    host.masks = move sensitive
+    let base = sprite_base(host, id, "")?
+    let receipt = Map.new<str, std.json.Value>()
+    receipt.insert("schema", as_value(1u64))
+    receipt.insert("run_id", .Str(id.clone()))
+    receipt.insert("identity", .Str(identity.clone()))
+    receipt.insert("prefix", .Str(prefix.clone()))
+    receipt.insert("organization", .Str(host.org.clone()))
+    receipt.insert("sprite", .Str(host.name.clone()))
+    receipt.insert("scope_digest", .Str(host_scope_digest(host)))
+    receipt.insert("created_at_ms", as_value(std.sys.Clock.wall().ns/1000000))
+    freeze("$base/receipt.json", std.json.encode(receipt))?
+    if !brief {
+        receipt.insert("type", .Str("sprite_run"))
+        receipt.insert("receipt", .Str("$base/receipt.json"))
+        sprite_emit(json, as_value(receipt), "Sprite run $id on ${host.name} (${host.org})")?
+    }
+    let watcher = std.sys.Signals.open([.Int, .Term])?
+    defer { let _ = try watcher.close() }
+    let signal_fd = if std.sys.Signals.poll_fd(watcher) is .Some(fd) { fd.raw_fd() } else { -1i32 }
+    try { sprite_prepare(mut host, git_root, dir, json, brief, signal_fd)? } catch {
+        Invalid { code, message, .. } => {
+            if std.sys.Signals.try_recv(watcher)? is .Some(sig) { return sprite_unsubmitted(json, sig is .Int)? }
+            fail Invalid { code, message }
+        },
+        _ => ?
+    }
+    let request = SpriteRequest {
+        workflow: workflow.clone(), environment: plan.profile.clone(), jobs: selection.jobs.clone(), parallelism, fail_fast,
+        logs: !logs.base.is_empty(), history: history.enabled, log_runs: if logs.keep == 0 { .None } else { .Some(logs.keep) },
+        history_runs: if history.runs == 0 { .None } else { .Some(history.runs) }, history_bytes: if history.bytes == 0 { .None } else { .Some(history.bytes) },
+    }
+    let enforcement = SpriteEnforcement { diagnostic: selection.diagnostic, selected: !selection.jobs.is_empty(), config_mode: plan.mode.clone(), config_layers: plan.layers.clone(), cli_required: selection.cli.clone(), require_complete: selection.complete, require_reporting: selection.reporting }
+    let header = std.json.object()
+    if snapshot is .Object { keys, values } { for i in 0..keys.len() { header.push(keys[i], values[i].clone()) } }
+    header.push("protocol", as_value(2u64))
+    header.push("run_id", .Str(id.clone()))
+    header.push("scope_digest", .Str(host_scope_digest(host)))
+    header.push("runner_version", .Str(bundle_version()))
+    header.push("config_text", .Str(move text))
+    header.push("setup", .Str(setup))
+    header.push("resume", .Str(resume))
+    header.push("pass_env", as_value(names))
+    header.push("request", as_value(request))
+    header.push("enforcement", as_value(enforcement))
+    header.push("upload_timeout_secs", as_value(600u64))
+    let body = std.bytes.Bytes.new()
+    sprite_frame(mut body, std.json.encode(header.finish()))
+    if std.sys.Signals.try_recv(watcher)? is .Some(sig) { return sprite_unsubmitted(json, sig is .Int)? }
+    let admission = agent_lock("$base/cache-admission.lock")?
+    defer std.sys.Fs.close_quiet(move admission)
+    if plan.remote.shared {
+        let branch = field(snapshot.get("provenance") ?? .Null, "branch")
+        let scope = cache_scope(plan.remote, .Some(branch))
+        let write = plan.plans.get_view(workflow) is .Some(selected) && selected.write
+        let key = sprite_mint(plan.remote, scope, write, base, json, mut host.masks)
+        if !key.is_empty() { forwarded.insert("GOODFLOWS_SPRITE_CACHE", move key) }
+    }
+    sprite_frame(mut body, std.json.encode(forwarded))
+    sprite_pause("before-submit")
+    if std.sys.Signals.try_recv(watcher)? is .Some(sig) {
+        sprite_revoke(plan.remote, base, json)
+        return sprite_unsubmitted(json, sig is .Int)?
+    }
+    let transfer = std.sys.Clock.now()
+    let reply = sprite_wire(sprite_agent_args(host, ["submit", host.scope.clone()], true), body.view_of(), "$dir/source.tar", "")?
+    let ack = std.json.Value.parse(reply) ?? fail sprite_transport_error("invalid submission reply")
+    let status = field(ack, "status")
+    if status == "caller_busy" || status == "refused" || status == "transfer_failed" { sprite_revoke(plan.remote, base, json) }
+    match status {
+        "accepted" | "existing" => {},
+        "caller_busy" => fail Invalid { message: "Sprite is busy with run ${field(ack, "active_run_id")}" },
+        "refused" => fail Invalid { message: "Sprite refused the run: ${field(ack, "reason")}" },
+        _ => fail sprite_transport_error("Sprite source transfer failed: ${field(ack, "reason")}"),
+    }
+    let accepted = std.sys.Clock.now()
+    let result = sprite_follow(host, id, watcher, json, brief, stream)?
+    sprite_revoke(plan.remote, base, json)
+    let collect = std.sys.Clock.now()
+    let path = try { sprite_download(host, id, "")? } catch {
+        Invalid { message, .. } => {
+            let event = std.json.object()
+            event.push("type", .Str("sprite_collect_failed"))
+            event.push("run_id", .Str(id.clone()))
+            event.push("reason", .Str(message.clone()))
+            if !brief { sprite_emit(json, event.finish(), "Could not collect run $id: $message")? }
+            fail sprite_transport_error("required collection failed; retry with `goodflows sprite collect`")
+        },
+    }
+    if path != "$base/result" { fail sprite_transport_error("required collection is incomplete") }
+    if !brief {
+        sprite_collect_event(path, id, false, json)?
+        let timing = std.json.object()
+        timing.push("type", .Str("sprite_timing"))
+        timing.push("run_id", .Str(id.clone()))
+        timing.push("snapshot_ms", as_value((provision-started)/1000000))
+        timing.push("provision_ms", as_value((transfer-provision)/1000000))
+        timing.push("transfer_ms", as_value((accepted-transfer)/1000000))
+        timing.push("collect_ms", as_value((std.sys.Clock.now()-collect)/1000000))
+        timing.push("remote", result.record.get("timings") ?? .Null)
+        sprite_emit(json, timing.finish(), "Sprite run $id: ${field(result.record, "phase")}")?
+    }
+    let delivery = sprite_publish(path, id, workflow, plan, result, sprite_source(snapshot), json)?
+    if result.signal == 0 && std.sys.Signals.try_recv(watcher)? is .Some(sig) { result.signal = if sig is .Int { 130 } else { 143 } }
+    sprite_finish(result, json, delivery, enforcement, explicit, identity)?
+}

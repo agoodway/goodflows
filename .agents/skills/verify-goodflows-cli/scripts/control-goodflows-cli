@@ -20,7 +20,7 @@
 #   control-goodflows-cli session stub verify [--fail ids] [--cannot-reproduce ids]
 #   control-goodflows-cli session state <name> <change id>     # server and git state of a change
 #   control-goodflows-cli session expect <state>|run:<run> <label> <jq filter>
-#   control-goodflows-cli session url run|old-server|dead | binary current|<rev> | begin|end <scenario>
+#   control-goodflows-cli session url run|old-server|dead | binary current|v0.16.0 | begin|end <scenario>
 #   control-goodflows-cli session plugin <name> load|watch|watch-cr|deliver|inject ... [--fail-appends N] [--fail-deletes N] [--refuse-webhooks] [--twice] [--during-recovery]
 #   control-goodflows-cli record <feature-id> <entry-point> <pass|fail> <artifact>...
 #   control-goodflows-cli result <scenario-id> <passed|failed|not_run> [--step N] [--reason TEXT] [evidence...]
@@ -34,7 +34,7 @@ set -euo pipefail
 
 repo=$(git -C "$(dirname "${BASH_SOURCE[0]}")" rev-parse --show-toplevel)
 evidence_root="$repo/.verify/goodflows-cli"
-binary="$repo/target/debug/goodflows"
+binary="$repo/cli/goodflows"
 
 [[ -f "$HOME/.local/share/goodflows/env" ]] && source "$HOME/.local/share/goodflows/env"
 
@@ -146,8 +146,8 @@ cmd_launch() {
   branch=$(git -C "$repo" branch --show-current || true)
 
   echo "control-goodflows-cli: building the CLI" >&2
-  (cd "$repo" && cargo build --quiet) >"$run_dir/cargo-build.log" 2>&1 ||
-    { tail -30 "$run_dir/cargo-build.log" >&2; die "cargo build failed"; }
+  bash "$repo/scripts/build.sh" >"$run_dir/build.log" 2>&1 ||
+    { tail -30 "$run_dir/build.log" >&2; die "Blood build failed"; }
 
   # Object storage for verify-run evidence, before the server reads CACHE_S3_*.
   local s3_port s3_dir s3_bin s3_secret
@@ -262,7 +262,7 @@ cmd_doctor() {
   local ok=0
   check() { if "${@:2}"; then echo "ok    $1"; else echo "FAIL  $1"; ok=1; fi; }
   web doctor | sed 's/^/web: /' || ok=1
-  check "CLI binary is built from this checkout" test "$binary" -nt "$repo/Cargo.toml"
+  check "CLI binary is built from this checkout" test "$binary" -nt "$repo/cli/package.blood"
   check "checkout is still at the launched commit ${GF_SHA:0:7}" \
     bash -c "[[ \$(git -C '$repo' rev-parse HEAD) == $GF_SHA ]]"
   check "the key reads project $GF_PROJECT" bash -c "[[ \$(curl -s -o /dev/null -w '%{http_code}' \
@@ -589,10 +589,6 @@ cmd_finish() {
 cmd_cleanup() {
   load_run
   web cleanup || true
-  local tree
-  for tree in "$GF_SCRATCH"/goodflows-*; do
-    [[ -d $tree ]] && git -C "$repo" worktree remove --force "$tree" 2>/dev/null || true
-  done
   [[ $GF_SCRATCH == /tmp/verify-goodflows-cli-* ]] && rm -rf "$GF_SCRATCH"
   # setsid made versitygw its own group leader: stop only that group.
   [[ -n ${GF_S3_PID:-} ]] && { kill -- "-$GF_S3_PID" 2>/dev/null || true; }
@@ -759,16 +755,16 @@ session_install() {
 }
 
 session_binary() {
-  local rev=${1:?usage: session binary current|<rev>}
+  local rev=${1:?usage: session binary current|v0.16.0}
   if [[ $rev == current ]]; then
     ln -sfn "$binary" "$GF_SCRATCH/session/binary"
+  elif [[ $rev == v0.16.0 ]]; then
+    local dest="$GF_SCRATCH/session/$rev"
+    GOODFLOWS_INSTALL_DIR="$dest" bash "$repo/scripts/install.sh" "$rev" >"$run_dir/session/install-$rev.log" 2>&1 ||
+      { tail -20 "$run_dir/session/install-$rev.log" >&2; die "installing $rev failed"; }
+    ln -sfn "$dest/goodflows" "$GF_SCRATCH/session/binary"
   else
-    local tree="$GF_SCRATCH/goodflows-$rev" target="$evidence_root/.session-target"
-    [[ -d $tree ]] || git -C "$repo" worktree add -q --detach "$tree" "$rev" || die "no revision $rev"
-    echo "control-goodflows-cli: building goodflows $rev (target $target)" >&2
-    (cd "$tree" && CARGO_TARGET_DIR="$target/$rev" cargo build --quiet) >"$run_dir/session/build-$rev.log" 2>&1 ||
-      { tail -20 "$run_dir/session/build-$rev.log" >&2; die "building $rev failed"; }
-    ln -sfn "$target/$rev/debug/goodflows" "$GF_SCRATCH/session/binary"
+    die "usage: session binary current|v0.16.0"
   fi
   set_session GF_SESSION_BINARY "$rev"
   echo "control-goodflows-cli: the session runs $("$GF_SCRATCH/session/binary" --version)" >&2

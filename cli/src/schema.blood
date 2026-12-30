@@ -1,0 +1,79 @@
+namespace goodflows
+
+priv fn schema_command(args: Vec<str>, json: bool) -> str fails { Invalid } {
+    let usage = Invalid { code: "usage", message: "expected schema list or schema show FORMAT [--source intent|diff]" }
+    let bad = Invalid { code: "runtime", message: "invalid bundled schema" }
+    let formats = std.json.Value.parse(schema_formats()) ?? fail bad
+    let event = std.json.object()
+    event.push("schema_version", as_value(1u64))
+    event.push("goodflows_version", .Str(bundle_version()))
+    let text = ""
+    if args == ["list"] {
+        if json {
+            event.push("type", .Str("schema_list"))
+            event.push("formats", formats)
+            return std.json.encode(event.finish())
+        }
+        for i in 0..formats.len() {
+            let row = formats.at(i) ?? fail bad
+            text.push(field(row, "format"))
+            let variants = local_strings(row, "sources")?
+            if !variants.is_empty() { text.push("  (--source ${std.text.join(variants, "|")})") }
+            text.push("\n  file: ${field(row, "file")}\n  accepts: ${std.text.join(local_strings(row, "accepted")?, ", ")}\n  validate: ${field(row, "validate")}\n")
+        }
+        text.push("\nPrint one with goodflows schema show <format>.")
+        return text
+    }
+    if args.is_empty() || args[0] != "show" { fail usage }
+    let given = ""
+    let source = ""
+    let i = 1u64
+    while i < args.len() {
+        let arg = args[i]
+        i += 1
+        if arg == "--source" || arg.starts_with("--source=") {
+            if !source.is_empty() { fail usage }
+            if arg == "--source" {
+                if i == args.len() { fail usage }
+                source = args[i].clone()
+                i += 1
+            } else { source = arg[9..arg.len()].clone() }
+            if source != "intent" && source != "diff" { fail usage }
+        } else if !given.is_empty() || arg.starts_with("-") || arg.is_empty() { fail usage }
+        else { given = arg.clone() }
+    }
+    if given.is_empty() { fail usage }
+    let name = std.text.splitn(given, "/", 2)[0].clone()
+    let known = Vec.new<str>()
+    for j in 0..formats.len() {
+        let row = formats.at(j) ?? fail bad
+        let format = field(row, "format")
+        known.push(format.clone())
+        if name != field(row, "name") { continue }
+        if given != name && given != format { fail Invalid { code: "usage", message: "this goodflows reads only $format for $name, not $given" } }
+        let variants = local_strings(row, "sources")?
+        if variants.is_empty() && !source.is_empty() { fail Invalid { code: "usage", message: "$format has no variants; leave out --source" } }
+        if !variants.is_empty() && source.is_empty() { fail Invalid { code: "usage", message: "$format has two variants with different keys; pass --source intent or --source diff" } }
+        let rules = (std.json.Value.parse(schema_rules()) ?? fail bad).get("$format:$source") ?? fail bad
+        let syntax = field(row, "syntax")
+        let validate = field(row, "validate")
+        if json {
+            event.push("type", .Str("schema"))
+            event.push("format", .Str(format))
+            event.push("source", if source.is_empty() { .Null } else { .Str(source) })
+            event.push("syntax", .Str(syntax))
+            event.push("validate", .Str(validate))
+            for key in ["template", "fields", "body", "handling"] { event.push(key.clone(), rules.get(key) ?? fail bad) }
+            return std.json.encode(event.finish())
+        }
+        let variant = if source.is_empty() { "" } else { " ($source set)" }
+        text.push("$format$variant, goodflows ${bundle_version()}\n\nTemplate:\n\n```$syntax\n${field(rules, "template")}```\n")
+        for title in ["Fields", "Body", "Handling"] {
+            text.push("\n$title:\n")
+            for rule in local_strings(rules, std.text.ascii_lower_str(title))? { text.push("- $rule\n") }
+        }
+        text.push("\nValidate: $validate")
+        return text
+    }
+    fail Invalid { code: "usage", message: "unknown format $given; the formats are ${std.text.join(known, ", ")} (goodflows schema list)" }
+}

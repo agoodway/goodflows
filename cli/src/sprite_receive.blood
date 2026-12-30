@@ -1,0 +1,309 @@
+namespace goodflows
+
+// The submitter can refuse a header before the private frame arrives, or
+// acknowledge a repeated run without consuming the archive. Never read ahead.
+priv fn agent_exact(size: u64) -> std.bytes.Bytes needs { std.sys.Stdio } fails { Invalid } {
+    let bytes = std.bytes.Bytes.new()
+    while bytes.len() < size {
+        let left = size - bytes.len()
+        let n = std.sys.Stdio.read_in_max(mut bytes, left) ?? fail Invalid { message: "cannot read Sprite submission" }
+        if n == 0 { fail Invalid { message: "truncated Sprite submission" } }
+    }
+    bytes
+}
+
+priv fn agent_frame(limit: u64) -> std.json.Value needs { std.sys.Stdio } fails { Invalid } {
+    let prefix = agent_exact(8)?
+    let size = 0u64
+    for byte in prefix.view_of() { size = 256 * size + byte.to_u64() }
+    if size > limit { fail Invalid { message: "Sprite submission frame too large" } }
+    let body = agent_exact(size)?
+    std.json.decode_value_bytes(body.view_of(), 16) ?? fail Invalid { message: "invalid Sprite submission frame" }
+}
+
+priv fn submission_fields(doc: std.json.Value, allowed: Vec<str>) fails { Invalid } {
+    let bad = Invalid { message: "invalid or repeated Sprite submission field" }
+    let .Object { keys, .. } = doc else { fail bad }
+    let seen = Set.new<str>()
+    for i in 0..keys.len() {
+        if !allowed.contains(keys[i]) || !seen.insert(keys[i].clone()) { fail bad }
+    }
+}
+
+priv fn submission_enforcement(doc: std.json.Value) fails { Invalid } {
+    let bad = Invalid { message: "invalid Sprite enforcement context" }
+    submission_fields(doc, ["diagnostic", "retry", "selected", "config_mode", "config_layers", "cli_required", "require_complete", "require_reporting"])?
+    let e = std.json.decode<SpriteEnforcement>(std.json.encode(doc)) ?? fail bad
+    if doc.len() != 8 || (e.require_complete && (e.diagnostic || e.retry || e.selected)) { fail bad }
+    submission_fields(e.config_layers, ["base", "repo", "local"])?
+    let repo = field(e.config_layers, "repo")
+    let local = field(e.config_layers, "local")
+    if field(e.config_layers, "base") != "applied" { fail bad }
+    if e.config_mode == "base_only" {
+        if repo != "skipped_base_only" || local != "skipped_base_only" { fail bad }
+    } else {
+        if e.config_mode != "layered" && e.config_mode != "reject_overrides" { fail bad }
+        if repo != "absent" && !(repo == "applied" && e.config_mode == "layered") { fail bad }
+        if local != "absent" && local != "skipped_sprite" { fail bad }
+    }
+    let names = Set.new<str>()
+    for name in e.cli_required { if name.trim().is_empty() || !names.insert(name.clone()) { fail bad } }
+}
+
+priv fn submission_names(header: std.json.Value) -> Set<str> fails { Invalid } {
+    let bad = Invalid { message: "invalid Sprite pass_env" }
+    let .List(items) = header.get("pass_env") ?? fail bad else { fail bad }
+    let names = Set.new<str>()
+    for i in 0..items.len() {
+        let .Str(name) = items[i] else { fail bad }
+        if !valid_env_key(name) || !names.insert(name.clone()) { fail bad }
+        match name {
+            "SPRITE_TOKEN" | "SPRITES_TOKEN" | "GOODFLOWS_API_KEY" | "GOODFLOWS_CACHE_KEY" | "OP_SERVICE_ACCOUNT_TOKEN" | "GOODFLOWS_SPRITE_CACHE" | "GOODFLOWS_SPRITE_SECRETS" => fail bad,
+            _ => {},
+        }
+    }
+    names
+}
+
+priv fn agent_private(header: std.json.Value) -> str needs { std.sys.Stdio } fails { Invalid } {
+    let names = submission_names(header)?
+    let env = agent_frame(67_108_864)?
+    let bad = Invalid { message: "invalid private Sprite environment" }
+    let .Object { keys, values } = env else { fail bad }
+    let seen = Set.new<str>()
+    for i in 0..keys.len() {
+        let key = keys[i]
+        if !seen.insert(key.clone()) { fail bad }
+        if key != "GOODFLOWS_SPRITE_CACHE" && key != "GOODFLOWS_SPRITE_SECRETS" && !names.contains(key) { fail bad }
+        let .Str(value) = values[i] else { fail bad }
+        if value.contains("\0") { fail bad }
+    }
+    for name in names.items() { if !seen.contains(name) { fail bad } }
+    std.json.encode(env)
+}
+
+// The native snapshotter emits UTF-8 paths with literal '%' escaped. Reject
+// noncanonical encodings instead of letting two manifest names alias one file.
+priv fn submission_path(encoded: str) -> str fails { Invalid } {
+    let path = std.text.replace(encoded, "%25", "%")
+    if !sprite_relative(path) || std.text.replace(path, "%", "%25") != encoded { fail Invalid { message: "unsafe Sprite source path" } }
+    path
+}
+
+@derive(std.Json)
+priv struct SourceEntry { path: str, size: u64, sha256: str, executable: bool }
+
+priv fn submission_manifest(header: std.json.Value) -> Vec<SourceEntry> fails { Invalid } {
+    let bad = Invalid { message: "invalid Sprite source manifest" }
+    let manifest = header.get("manifest") ?? fail bad
+    let .List(items) = manifest else { fail bad }
+    if items.len() > 100000 { fail bad }
+    let entries = Vec.new<SourceEntry>()
+    let paths = Set.new<str>()
+    let remaining = SNAPSHOT_LIMIT
+    for i in 0..items.len() {
+        let row = items[i]
+        if row.len() != 4 { fail bad }
+        let entry = std.json.decode<SourceEntry>(std.json.encode(row)) ?? fail bad
+        let _ = source_decode(entry.path)?
+        if !paths.insert(entry.path.clone()) || entry.size > remaining || entry.sha256.len() != 64 || !cr_sha(entry.sha256) { fail bad }
+        remaining -= entry.size
+        entries.push(move entry)
+    }
+    // Rust hashes ManifestEntry in declaration order, not JSON wire order.
+    let _ = submission_path(field(header, "config_path"))?
+    if std.enc.hex_32(std.crypto.sha256(std.json.encode(entries))) != field(header, "manifest_sha256") { fail bad }
+    entries
+}
+
+priv fn submission_invocation(header: std.json.Value) fails { Invalid } {
+    let bad = Invalid { message: "invalid Sprite invocation" }
+    let dirs = header.get("workdirs") ?? fail bad
+    submission_fields(dirs, ["settings", "workflows", "environments"])?
+    let settings = dirs.get("settings") ?? .Null
+    if !(settings is .Null) {
+        let .Str(path) = settings else { fail bad }
+        if !path.is_empty() { let _ = submission_path(path)? }
+    }
+    for key in ["workflows", "environments"] {
+        let map = dirs.get(key) ?? continue
+        let .Object { keys, values } = map else { fail bad }
+        let seen = Set.new<str>()
+        for i in 0..keys.len() {
+            let .Str(path) = values[i] else { fail bad }
+            if !seen.insert(keys[i].clone()) { fail bad }
+            if !path.is_empty() { let _ = submission_path(path)? }
+        }
+    }
+    let request = header.get("request") ?? fail bad
+    submission_fields(request, ["workflow", "environment", "jobs", "parallelism", "fail_fast", "logs", "history", "log_runs", "history_runs", "history_bytes"])?
+    if !((request.get("logs") ?? .Null) is .Bool(_)) { fail bad }
+    for key in ["parallelism", "log_runs", "history_runs", "history_bytes"] {
+        let value = request.get(key) ?? .Null
+        if !(value is .Null) && value.as_u64().is_none() { fail bad }
+    }
+    if (try request.get("jobs")) is .Ok(jobs) { let _ = std.json.decode<Vec<str>>(std.json.encode(jobs)) ?? fail bad }
+    let provenance = header.get("provenance") ?? fail bad
+    submission_fields(provenance, ["commit", "branch", "dirty", "controller_version", "links"])?
+    if field(provenance, "controller_version").is_empty() { fail bad }
+    for key in ["fail_fast", "history", "dirty"] {
+        let value = if key == "dirty" { provenance.get(key) ?? .Null } else { request.get(key) ?? .Null }
+        if !(value is .Null) && !(value is .Bool(_)) { fail bad }
+    }
+    for key in ["workflow", "environment", "commit", "branch"] {
+        let value = if key == "commit" || key == "branch" { provenance.get(key) ?? .Null } else { request.get(key) ?? .Null }
+        if !(value is .Null) && !(value is .Str(_)) { fail bad }
+    }
+    if !(provenance.get("links") ?? .Null).is_null() { validate_links(provenance)? }
+}
+
+priv fn agent_header(digest: str) -> std.json.Value needs { std.sys.Stdio } fails { Invalid } {
+    let header = agent_frame(268_435_456)?
+    let protocol = (header.get("protocol") ?? .Null).as_u64() ?? 0
+    if protocol != 2 || field(header, "runner_version") != bundle_version() {
+        fail Invalid { message: "the controller speaks Sprite protocol $protocol; this runner needs Sprite protocol 2 and goodflows v${bundle_version()}. Upgrade the controller and runner together" }
+    }
+    let bad = Invalid { message: "invalid Sprite submission header" }
+    submission_fields(header, ["protocol", "run_id", "scope_digest", "runner_version", "config_text", "config_path", "workdirs", "manifest", "manifest_sha256", "archive_sha256", "archive_bytes", "setup", "resume", "pass_env", "request", "provenance", "upload_timeout_secs", "enforcement"])?
+    if !log_id(field(header, "run_id")) || digest.len() != 64 || !cr_sha(digest) || field(header, "scope_digest") != digest { fail bad }
+    for key in ["config_text", "setup", "resume"] {
+        let .Str(text) = header.get(key) ?? fail bad else { fail bad }
+        if text.contains("\0") { fail bad }
+    }
+    let hash = field(header, "archive_sha256")
+    let size = (header.get("archive_bytes") ?? .Null).as_u64() ?? fail bad
+    if hash.len() != 64 || !cr_sha(hash) || size == 0 || size > SNAPSHOT_LIMIT + 1_048_576 { fail bad }
+    if ((header.get("upload_timeout_secs") ?? .Null).as_u64() ?? 0) == 0 { fail bad }
+    submission_enforcement(header.get("enforcement") ?? fail bad)?
+    submission_invocation(header)?
+    let _ = submission_names(header)?
+    let _ = submission_manifest(header)?
+    header
+}
+
+priv fn source_entry(tar: std.bytes.Bytes, mut at: u64) -> TarEntry fails { Invalid } {
+    let bad = Invalid { message: "invalid Sprite source tar entry" }
+    let name = ""
+    if at + 512 <= tar.len() && tar.byte(at + 156) == 76 {
+        let h = tar.view_range(at, at + 512)
+        let size = tar_number(h[124..136])?
+        if tar_sum(h) != tar_number(h[148..156])? || size < 102 || size > 4096 || (tar.to_str_range(at, at+14) ?? "") != "././@LongLink\0" { fail bad }
+        at += 512
+        if at + tar_end(size) > tar.len() || tar.byte(at+size-1) != 0 { fail bad }
+        name = source_encode(tar.view_range(at, at+size-1))
+        at += tar_end(size)
+    }
+    // Unlike cache entries, source names may be arbitrary bytes, and the
+    // manifest authenticates the exact mode, including absence of set-id bits.
+    if at+512 > tar.len() { fail bad }
+    let h = tar.view_range(at, at+512)
+    if tar_sum(h) != tar_number(h[148..156])? || h[156] != 48 { fail bad }
+    for byte in h[345..500] { if byte != 0 { fail bad } }
+    let len = std.bytes.find_byte(h, 0, 100, 0)
+    for byte in h[len..100] { if byte != 0 { fail bad } }
+    let short = source_encode(h[0..len])
+    if name.is_empty() { name = short.clone() }
+    else if short != "long-path" && (short.is_empty() || !name.starts_with(short)) { fail bad }
+    let size = tar_number(h[124..136])?
+    let mode = tar_number(h[100..108])?
+    let start = at+512
+    if mode > 511 || size > tar.len()-start || tar_end(size) > tar.len()-start { fail bad }
+    at = start+tar_end(size)
+    TarEntry { name, directory: false, mode: mode.to_u32(), start, end: start+size }
+}
+
+priv fn source_write(stage: str, entry: TarEntry, data: [u8]) needs { std.sys.Fs, std.os.Libc } fails { Invalid } {
+    let raw = source_decode(entry.name)?
+    let path = std.path.OsPath.from_str(stage).join(raw.view_of())
+    let bad = Invalid { message: "cannot stage Sprite source" }
+    let parent = std.path.OsPath.from_bytes(path.parent() ?? fail bad)
+    if raw_directory(.Some(parent), true)? is .Some(dir) { dir.close_quiet() }
+    let fd = std.sys.Fs.open_mode_os(path, .CreateNew, 384) ?? fail bad
+    defer std.sys.Fs.close_quiet(move fd)
+    std.sys.Fs.write_all(fd, data) ?? fail bad
+    std.sys.set_file_mode(fd, entry.mode) ?? fail bad
+    std.sys.Fs.sync(fd, .Stable) ?? fail bad
+}
+
+// Recheck the tree that will actually be activated, not just the tar bytes.
+priv fn source_verify(stage: str, entries: Vec<SourceEntry>) needs { std.sys.Fs, std.os.Libc } fails { Invalid } {
+    let bad = Invalid { message: "staged Sprite source does not match manifest" }
+    let pending: Vec<std.path.OsPath> = [std.path.OsPath.from_str(stage)]
+    let remaining = entries.len()
+    while !pending.is_empty() {
+        let dir = pending.pop() ?? fail bad
+        let fd = std.sys.Fs.open_mode_os(dir, .ReadNonBlockNoFollow, 0) ?? fail bad
+        defer std.sys.Fs.close_quiet(move fd)
+        if !((std.sys.Fs.stat_fd(fd) ?? fail bad).kind is .Dir) { fail bad }
+        let children = std.sys.Fs.list_lossless("/proc/self/fd/${fd.borrow().raw_fd()}") ?? fail bad
+        for child in children.entries {
+            if child.kind is .Dir { pending.push(dir.join(child.name)); continue }
+            if !(child.kind is .File) || remaining == 0 { fail bad }
+            remaining -= 1
+        }
+        for child in children.invalid {
+            let path = dir.join(child)
+            let info = std.sys.Fs.stat_os(path) ?? fail bad
+            if info.kind is .Dir { pending.push(move path); continue }
+            if !(info.kind is .File) || remaining == 0 { fail bad }
+            remaining -= 1
+        }
+    }
+    if remaining != 0 { fail bad }
+    for entry in entries {
+        let raw = source_decode(entry.path)?
+        let path = std.path.OsPath.from_str(stage).join(raw.view_of())
+        let info = std.sys.Fs.stat_os(path) ?? fail bad
+        let mode = if entry.executable { 493u32 } else { 420u32 }
+        if !(info.kind is .File) || info.nlink != 1 || info.len != entry.size || info.mode % 4096 != mode { fail bad }
+        let data = source_read(path, entry.size)?
+        if std.enc.hex_32(std.crypto.sha256(data.view_of())) != entry.sha256 { fail bad }
+    }
+}
+
+priv fn agent_receive(run: str, header: std.json.Value) needs { std.sys.Clock, std.os.Libc, std.sys.Fs } fails { Invalid } {
+    let bad = Invalid { message: "invalid or truncated Sprite source archive" }
+    let size = (header.get("archive_bytes") ?? .Null).as_u64() ?? fail bad
+    if size > SNAPSHOT_LIMIT + 1_048_576 { fail bad }
+    let timeout = std.num.min((header.get("upload_timeout_secs") ?? .Null).as_u64() ?? fail bad, 600u64)*1000000000
+    let start = std.sys.Clock.now()
+    let gzip = std.bytes.Bytes.new()
+    loop {
+        let elapsed = std.sys.Clock.now()-start
+        if elapsed >= timeout { fail Invalid { message: "Sprite upload timed out" } }
+        let n = std.sys.read_fd_within(0, "Sprite upload", mut gzip, timeout-elapsed, false) ?? fail Invalid { message: "Sprite upload stalled or disconnected" }
+        if n == 0 { break }
+        if gzip.len() > size { fail bad }
+    }
+    agent_phase(run, "verifying")?
+    if gzip.len() != size { fail bad }
+    if std.enc.hex_32(std.crypto.sha256(gzip.view_of())) != field(header, "archive_sha256") { fail Invalid { message: "Sprite source archive checksum mismatch" } }
+    let decoded = std.compress.gzip.decompress(gzip.view_of(), SNAPSHOT_LIMIT) ?? fail bad
+    let tar = std.bytes.Bytes.from_vec(move decoded)
+    let entries = submission_manifest(header)?
+    let expected = Map.new<str, u64>()
+    for i in 0..entries.len() { expected.insert(entries[i].path.clone(), i) }
+    let stage = "$run/source.incoming"
+    let target = "$run/source"
+    if !cache_dir(run, false)? || cache_stat(target)?.is_some() { fail bad }
+    std.sys.Fs.create_dir_mode(stage, 448) ?? fail bad
+    defer { let _ = try std.sys.Fs.remove_tree(stage) }
+    let at = 0u64
+    for _ in 0..entries.len() {
+        let entry = source_entry(tar, mut at)?
+        let index = expected.remove(entry.name) ?? fail Invalid { message: "unexpected or duplicate Sprite source entry" }
+        let file = entries[index]
+        let data = tar.view_range(entry.start, entry.end)
+        let mode = if file.executable { 493u32 } else { 420u32 }
+        if entry.mode != mode { fail Invalid { message: "Sprite source mode does not match the staged manifest" } }
+        if file.size != data.len() || file.sha256 != std.enc.hex_32(std.crypto.sha256(data)) { fail Invalid { message: "Sprite source does not match the staged manifest" } }
+        source_write(stage, entry, data)?
+    }
+    if at + 1024 > tar.len() || tar.len() % 512 != 0 { fail bad }
+    for byte in tar.view_range(at, tar.len()) { if byte != 0 { fail bad } }
+    source_verify(stage, entries)?
+    let config = submission_path(field(header, "config_path"))?
+    if !(cache_stat("$stage/$config")? is .Some(info) && info.kind is .File) { fail Invalid { message: "Sprite config is not part of the snapshot" } }
+    std.sys.Fs.rename(stage, target) ?? fail Invalid { message: "cannot activate Sprite source" }
+    std.sys.Fs.sync_dir_os(std.path.OsPath.from_str(run)) ?? fail Invalid { message: "cannot sync Sprite run" }
+}

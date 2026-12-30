@@ -1,0 +1,201 @@
+namespace goodflows
+
+@derive(std.Json)
+priv struct StepResult {
+    id: str,
+    command: str,
+    status: str,
+    exit_code: Option<u8>,
+    error: Option<str>,
+    outputs: std.json.Value,
+    duration_ms: u64,
+}
+
+@derive(std.Json)
+priv struct CommandCost {
+    kind: str, wall_ms: u64,
+    @std.Json(omit_empty) step: Option<str> = .None,
+    @std.Json(omit_empty) cpu_user_ms: Option<u64> = .None,
+    @std.Json(omit_empty) cpu_system_ms: Option<u64> = .None,
+    @std.Json(omit_empty) peak_rss_bytes: Option<u64> = .None,
+}
+
+@derive(std.Json)
+priv struct JobResult {
+    name: str,
+    @std.Json(omit_empty) workflow: Option<str>,
+    @std.Json(omit_empty) child_run_id: Option<str> = .None,
+    @std.Json(omit_empty) caches: Vec<CacheReport> = [],
+    command: Option<str>,
+    @std.Json(omit_empty) partition: Option<Partition>,
+    @std.Json(omit_empty) assignment: Option<Assignment> = .None,
+    @std.Json(omit_empty) stdout_log: Option<str> = .None,
+    @std.Json(omit_empty) stderr_log: Option<str> = .None,
+    @std.Json(omit_empty) steps: Vec<StepResult>,
+    outputs: std.json.Value,
+    status: str = "pending",
+    started: bool = false,
+    executed: bool = false,
+    blocked_ms: u64 = 0,
+    queued_ms: u64 = 0,
+    @std.Json(omit_empty) commands: Vec<CommandCost> = [],
+    duration_ms: u64 = 0,
+    exit_code: Option<u8> = .None,
+    error: Option<str> = .None,
+    @std.Json(omit_empty) stdout_tail: Option<str> = .None,
+    @std.Json(omit_empty) stderr_tail: Option<str> = .None,
+    @std.Json(omit_empty) stdout_truncated: Option<bool> = .None,
+    @std.Json(omit_empty) stderr_truncated: Option<bool> = .None,
+    @std.Json(omit_empty) output_head: Option<str> = .None,
+    @std.Json(omit_empty) output_tail: Option<str> = .None,
+    @std.Json(omit_empty) output_truncated: Option<bool> = .None,
+    @std.Json(omit_empty) output_omitted_bytes: Option<u64> = .None,
+}
+
+// Unit zero is the job condition and (for a single-command job) its command.
+priv struct Instance {
+    result: JobResult,
+    skip_reason: str = "skipped_condition",
+    hits: Map<str, bool>,
+    entries: Vec<Option<CacheEntry>> = [],
+    slot: bool = false,
+    position: u64 = 0,
+    ready_at: u64 = 0,
+    launched: u64 = 0,
+    checking: bool = true,
+    start: u64 = 0,
+    unit_start: u64 = 0,
+    steps: Map<str, std.json.Value>,
+    needs_outputs: Map<str, std.json.Value>,
+    stdout: Channel,
+    stderr: Channel,
+    capture: Capture = Capture {},
+    done: bool = false,
+}
+
+pub fn Instance.complete(mut state: Instance, job: Job, mut live: Live, status: str, code: Option<u8>, reason: Option<str>, outputs: std.json.Value) needs { std.sys.Clock } {
+    if state.position > 0 {
+        let part = job.units[state.position]
+        let step = StepResult { id: part.id.clone(), command: mask_text(part.command, live.masks), status: status.clone(), exit_code: code, error: reason.clone(), outputs: outputs.clone(), duration_ms: (std.sys.Clock.now() - state.unit_start) / 1000000 }
+        Live.event(mut live, "step_finished", job, part.id, as_value(step))
+        state.result.steps.push(move step)
+        if status == "passed" || status == "skipped" {
+            state.steps.insert(part.id.clone(), outputs.clone())
+            state.position = state.position + 1
+            state.checking = true
+            state.result.status = "ready"
+            return
+        }
+        state.result.command = .Some(mask_text(part.command, live.masks))
+        if reason is .Some(msg) { state.result.error = .Some("step '${part.id}': $msg") }
+    } else {
+        state.result.error = reason.clone()
+        state.result.outputs = outputs.clone()
+    }
+    state.result.status = status.clone()
+    state.result.exit_code = code
+}
+
+pub fn Instance.finish(mut state: Instance, job: Job, mut live: Live) needs { std.sys.Clock } {
+    let cancelled = state.result.status == "cancelled"
+    let reason = if cancelled { "cancelled by signal" } else if state.position == 0 { "job did not run" } else { "previous step did not pass" }
+    for i in (state.result.steps.len() + 1)..job.units.len() {
+        let part = job.units[i]
+        let step = StepResult { id: part.id.clone(), command: mask_text(part.command, live.masks), status: if cancelled { "cancelled" } else { "skipped" }, error: .Some(reason.clone()), exit_code: .None, outputs: std.json.object().finish(), duration_ms: 0 }
+        if state.position > 0 { Live.event(mut live, "step_finished", job, part.id, as_value(step)) }
+        state.result.steps.push(move step)
+    }
+    if state.start != 0 { state.result.duration_ms = (std.sys.Clock.now() - state.start) / 1000000 }
+    if job.target.is_none() && (state.result.status == "failed" || state.result.status == "timed_out") {
+        let (stdout, out_cut) = Tail.snapshot(state.stdout.tail)
+        let (stderr, err_cut) = Tail.snapshot(state.stderr.tail)
+        let (head, tail, omitted) = Capture.excerpt(state.capture)
+        state.result.stdout_tail = .Some(stdout)
+        state.result.stderr_tail = .Some(stderr)
+        state.result.stdout_truncated = .Some(out_cut)
+        state.result.stderr_truncated = .Some(err_cut)
+        state.result.output_head = .Some(head)
+        state.result.output_tail = .Some(tail)
+        state.result.output_truncated = .Some(omitted > 0)
+        state.result.output_omitted_bytes = .Some(omitted)
+    }
+    state.stdout = Channel { bytes: std.bytes.Bytes.new() }
+    state.stderr = Channel { bytes: std.bytes.Bytes.new() }
+    state.capture = Capture {}
+    state.done = true
+    let result = as_value(state.result)
+    if result is .Object { keys, values } {
+        let event = std.json.object()
+        for i in 0..keys.len() {
+            match keys[i] {
+                "started" | "executed" | "blocked_ms" | "queued_ms" | "commands" | "caches" | "stdout_log" | "stderr_log" => continue,
+                _ => event.push(keys[i], values[i]),
+            }
+        }
+        Live.event(mut live, "job_finished", job, "", event.finish())
+    }
+}
+
+priv fn environment(job: Job, position: u64, base: Map<str, str>) -> Map<str, str> {
+    let env = base.clone()
+    let overrides = job.units[position].env
+    for key in overrides.keys_view() { env.insert(key.clone(), overrides.get(key) ?? "") }
+    if job.partition is .Some(p) {
+        env.insert("GOODFLOWS_PARTITION", "${p.index}")
+        env.insert("GOODFLOWS_PARTITION_COUNT", "${p.count}")
+        if job.assignment is .Some(bin) { env.insert("GOODFLOWS_PARTITION_FILES", std.json.encode(bin.files)) }
+    }
+    env
+}
+
+priv fn next_script(mut state: Instance, job: Job, mut live: Live, env: Map<str, str>) -> Option<str> needs { std.sys.Clock } fails { Invalid } {
+    if state.position == job.units.len() {
+        let mapped = std.json.object()
+        for key in job.outputs.keys_view() {
+            let expr = job.outputs.get(key) ?? ""
+            let value = evaluate_scalar(expr, env, state.steps, state.needs_outputs, state.hits)?
+            if value.is_null() { fail Invalid { message: "job output '$key' cannot be null" } }
+            mapped.push(key, value)
+        }
+        state.result.outputs = mask_outputs(mapped.finish(), live.masks)?
+        state.result.status = "passed"
+        return .None
+    }
+    let part = job.units[state.position]
+    if state.checking {
+        state.unit_start = std.sys.Clock.now()
+        if state.position > 0 { Live.event(mut live, "step_started", job, part.id) }
+        if part.condition is .Shell(script) { return .Some(script.clone()) }
+        if part.condition is .Expression(expr) {
+            if !expr_bool(evaluate_scalar(expr, env, state.steps, state.needs_outputs, state.hits)?)? {
+                state.complete(job, mut live, "skipped", .None, .Some("condition expression was false"), std.json.object().finish())
+                return .None
+            }
+        }
+        state.checking = false
+    }
+    if job.target.is_some() { state.result.status = "calling"; return .None }
+    if part.command.is_empty() {
+        state.position = 1
+        state.checking = true
+        return .None
+    }
+    .Some(part.command.clone())
+}
+
+priv fn read_outputs(path: str, masks: Vec<str>) -> std.json.Value needs { std.sys.Fs } fails { Invalid } {
+    let bytes = std.sys.Fs.read_regular_bounded_nofollow(path, 65536) ?? fail Invalid { message: "cannot read job outputs (64 KiB limit)" }
+    if bytes.is_empty() { return std.json.object().finish() }
+    let obj = std.json.Value.parse_bytes(bytes) ?? fail Invalid { message: "expected a JSON object in GOODFLOWS_OUTPUT" }
+    let .Object { keys, values } = obj else {
+        let lines = std.text.split(std.text.from_utf8_lossy(bytes.view_of()).trim_end(), "\n")
+        fail Invalid { message: "expected a JSON object at line ${lines.len()} column ${lines[lines.len()-1].len()}" }
+    }
+    for i in 0..keys.len() {
+        if !valid_name(keys[i]) { fail Invalid { message: "output name must be nonempty, at most 64 UTF-8 bytes, and contain no control characters" } }
+        if values[i].is_object() || values[i].is_array() || values[i].is_null() {
+            fail Invalid { message: "invalid job output" }
+        }
+    }
+    mask_outputs(obj, masks)?
+}

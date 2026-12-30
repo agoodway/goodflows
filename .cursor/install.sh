@@ -7,11 +7,14 @@ set -euo pipefail
 root="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 cd "$root"
 
-cargo fetch --locked
+scripts/install-blood.sh "${CARGO_HOME:-$HOME/.cargo}/bin"
+scripts/build.sh
+cargo fetch --locked --manifest-path tests/contracts/Cargo.toml
+cargo build --locked --manifest-path reporters/nextest/Cargo.toml
 
-# The `test` job in goodflows.toml runs cargo-nextest.
+# The nextest reporter fixture runs cargo-nextest.
 if ! cargo nextest --version >/dev/null 2>&1; then
-  curl -LsSf https://get.nexte.st/latest/linux | tar zxf - -C "${CARGO_HOME:-$HOME/.cargo}/bin"
+  curl --compressed -LsSf https://get.nexte.st/latest/linux | tar zxf - -C "${CARGO_HOME:-$HOME/.cargo}/bin"
 fi
 
 # Hex and rebar live in the agent's home. The reporter itself has no Hex

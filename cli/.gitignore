@@ -1,0 +1,6 @@
+/.blood/
+/__pycache__/
+/goodflows
+/.goodflows/
+/demo-deps/
+/demo.local.toml

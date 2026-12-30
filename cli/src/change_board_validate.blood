@@ -1,0 +1,160 @@
+namespace goodflows
+
+priv fn board_problems(row: std.json.Value, file: str) -> str {
+    let out = ""
+    for key in ["errors", "warnings"] {
+        let items = row.get(key) ?? .Null
+        let label = if key == "errors" { "error" } else { "warning" }
+        for i in 0..items.len() {
+            let item = items.at(i) ?? continue
+            let path = field(item, "path")
+            out.push("\n  $label: ")
+            if !path.is_empty() {
+                if !file.is_empty() { out.push("$file/") }
+                out.push("${std.text.escape_term_hazards(path)}: ")
+            }
+            out.push(cr_value(item.get("message") ?? item))
+        }
+        let total = cr_count(row, "${key}_total") ?? 0
+        if total > items.len() { out.push("\n  … and ${total-items.len()} more $key the server did not list") }
+    }
+    out
+}
+
+priv fn board_problem(path: str, message: str) -> std.json.Value {
+    let problem = std.json.object()
+    problem.push("path", if path.is_empty() { .Null } else { .Str(path.clone()) })
+    problem.push("message", .Str(message.clone()))
+    problem.finish()
+}
+
+priv fn board_errors(errors: Vec<std.json.Value>) -> std.json.Value {
+    let row = std.json.object()
+    row.push("errors", as_value(errors))
+    row.finish()
+}
+
+priv fn board_refused(response: ProjectResponse, sent: std.json.Value) -> std.json.Value {
+    let lead = "the server refused the change's files (HTTP ${response.status})"
+    let problems = Vec.new<std.json.Value>()
+    let paths = Vec.new<str>()
+    if (sent.get("files") ?? .Null) is .Object { keys, .. } { for i in 0..keys.len() { paths.push("files.${keys[i]}") } }
+    let artifacts = sent.get("artifacts") ?? .Null
+    for i in 0..artifacts.len() { paths.push("artifacts.${field(artifacts.at(i) ?? .Null, "path")}") }
+    if (response.body.get("errors") ?? .Null) is .Object { keys, values } {
+        for i in 0..keys.len() {
+            let key = keys[i]
+            let path = ""
+            let rest = if key == "detail" { "" } else { key.clone() }
+            for candidate in paths {
+                if key != candidate && !key.starts_with("$candidate.") && !key.starts_with("$candidate[") { continue }
+                let name = (std.text.split_once(candidate, ".") ?? continue).after
+                if name.len() <= path.len() { continue }
+                path = name.clone()
+                rest = key[candidate.len()..].clone()
+                if rest.starts_with(".") { rest = rest[1..].clone() }
+            }
+            let prefix = if rest.is_empty() { "$lead: " } else { "$lead: $rest: " }
+            let messages = values[i]
+            if !messages.is_array() {
+                problems.push(board_problem(path, "$prefix${messages.as_str() ?? std.json.encode(messages)}"))
+                continue
+            }
+            for j in 0..messages.len() {
+                let message = messages.at(j) ?? .Null
+                problems.push(board_problem(path, "$prefix${message.as_str() ?? std.json.encode(message)}"))
+            }
+        }
+    }
+    if problems.is_empty() { problems.push(board_problem("", "$lead: ${cr_value(response.body)}")) }
+    board_errors(problems)
+}
+
+priv fn board_check_one(remote: Reporting, top: str, id: str) -> std.json.Value needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Signals, std.os.Libc } fails { Invalid } {
+    let sent = try { change_listing(top, id)? } catch {
+        Invalid { message, .. } => return board_errors([board_problem("", message)]),
+    }
+    let unavailable = "the server could not validate $id, so it was not validated"
+    let response = try { board_request(remote, "changes/validate", "POST", std.json.encode(sent))? } catch {
+        Invalid { message, .. } => {
+            if message == "request interrupted" { fail board_error(message) }
+            return board_errors([board_problem("", "$unavailable: $message. Try again, or pass --local to check it offline")])
+        },
+    }
+    match response.status {
+        "400" | "413" | "415" | "422" => board_refused(response, sent),
+        _ => {
+            if response.status.starts_with("5") { return board_errors([board_problem("", "$unavailable (HTTP ${response.status}). Try again, or pass --local to check it offline")]) }
+            cr_object(board_data(response)?)?
+        },
+    }
+}
+
+priv fn board_validate(remote: Reporting, words: Vec<str>, no_fetch: bool, json: bool) -> (str, u8) needs { std.tasks.Tasks, std.sys.Fs, std.sys.FsSys, std.sys.Process, std.sys.Clock, std.sys.Signals, std.os.Libc } fails { Invalid } {
+    let top = board_top()?
+    let ids = words.clone()
+    if ids.is_empty() {
+        for entry in std.sys.Fs.list("$top/goodflows/changes") ?? [] {
+            if entry.kind is .Dir && entry.name != "archive" { ids.push(entry.name.clone()) }
+        }
+        if ids.is_empty() { fail board_error("found no changes under goodflows/changes/; pass the change ids to check") }
+        ids.sort()
+    }
+    try { board_specs_first(remote, no_fetch)? } catch {
+        Invalid { message, .. } => fail board_error("could not validate changes: $message. Pass --local to check changes offline without the server"),
+    }
+    let files = Vec.new<std.json.Value>()
+    let failed = 0u64
+    let out = ""
+    let results = Vec.new<std.json.Value>()
+    while results.len()+4 <= ids.len() {
+        let i = results.len()
+        let batch = scope {
+            let a = fork { try board_check_one(remote, top, ids[i]) }
+            let b = fork { try board_check_one(remote, top, ids[i+1]) }
+            let c = fork { try board_check_one(remote, top, ids[i+2]) }
+            let d = fork { try board_check_one(remote, top, ids[i+3]) }
+            [std.tasks.Task.join_ok(move a), std.tasks.Task.join_ok(move b), std.tasks.Task.join_ok(move c), std.tasks.Task.join_ok(move d)]
+        }
+        for answer in batch {
+            match answer {
+                .Ok(row) => results.push(row.clone()),
+                .Err(err) => fail board_error(err.message),
+            }
+        }
+    }
+    for i in results.len()..ids.len() { results.push(board_check_one(remote, top, ids[i])?) }
+    for i in 0..ids.len() {
+        let id = ids[i]
+        let file = "goodflows/changes/$id"
+        let result = results[i]
+        let row = std.json.object()
+        row.push("file", .Str(file.clone()))
+        row.push("kind", .Str("change"))
+        let ok = (result.get("valid") ?? .Null).as_bool() ?? true
+        for key in ["errors", "warnings"] {
+            let items = cr_array(result, key) ?? .List(std.buf.new<std.json.Value>())
+            if key == "errors" && items.len() > 0 { ok = false }
+            let total = "${key}_total"
+            row.push(total, as_value(std.num.max(items.len(), cr_count(result, total) ?? 0)))
+            row.push(key, items)
+        }
+        if !ok { failed += 1 }
+        row.push("ok", .Bool(ok))
+        let item = row.finish()
+        if !json {
+            let shown = std.text.escape_term_hazards(file)
+            out.push("${if ok { "ok    " } else { "failed" }} $shown (change)${board_problems(item, shown)}\n")
+        }
+        files.push(move item)
+    }
+    if json {
+        let event = std.json.object()
+        event.push("schema_version", as_value(2u64))
+        event.push("type", .Str("change_validation"))
+        event.push("ok", .Bool(failed == 0))
+        event.push("files", as_value(files))
+        out = std.json.encode(event.finish())
+    } else { out.push("${ids.len()} checked: ${ids.len()-failed} ok, $failed failed") }
+    (out, if failed == 0 { 0u8 } else { 1u8 })
+}

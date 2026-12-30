@@ -3918,6 +3918,7 @@ fn the_root_summary_reports_how_the_run_record_was_delivered() {
     // history off has no delivery to make.
     let output = run_history(&p, &["--json"], None);
     assert_eq!(by_type(&events(&output), "run_upload_skipped").len(), 1);
+    assert!(by_type(&events(&output), "reporting_finished").is_empty());
     assert_eq!(delivery(&output), "error");
     let off = project_with(&HISTORY.replace("history = true", "history = false"), jobs);
     assert_eq!(
@@ -4125,13 +4126,7 @@ fn a_signal_during_the_run_upload_cancels_only_the_upload() {
     }
     assert_eq!(summary["exit_code"], 143);
     assert_eq!(summary["delivery"], "pending");
-    let last_dir = p.dir.join(".goodflows/last");
-    let last = std::fs::read_dir(&last_dir)
-        .unwrap()
-        .next()
-        .unwrap()
-        .unwrap()
-        .path();
+    let last = p.dir.join(".goodflows/last/goodflows.toml.json");
     let last: Value = serde_json::from_slice(&std::fs::read(last).unwrap()).unwrap();
     assert_eq!(last["exit_code"], 143);
 }

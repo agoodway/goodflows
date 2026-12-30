@@ -1,0 +1,119 @@
+namespace goodflows
+
+@derive(std.Json)
+priv struct AgentTiming { phase: str, started_at_ms: u64, duration_ms: Option<u64> = .None }
+
+@derive(std.Json)
+priv struct AgentRecord {
+    schema: u64 = 1, run_id: str, scope_digest: str, phase: str = "accepted", generation: str,
+    submitter: std.json.Value = .Null, accepted_at_ms: u64, updated_at_ms: u64,
+    manifest_sha256: str, workflow: std.json.Value, environment: std.json.Value, jobs: std.json.Value,
+    runner_version: str, protocol: u64 = 2, provenance: std.json.Value,
+    hook: Option<str> = .None, hook_digest: Option<str> = .None,
+    worker: std.json.Value = .Null, children: Vec<std.json.Value> = [], timings: Vec<AgentTiming> = [],
+    terminal: std.json.Value = .Null, cancel_requested: bool = false, workflow_exited: bool = false,
+}
+
+priv fn agent_now() -> u64 needs { std.sys.Clock } { (std.sys.Clock.wall().ns / 1000000).to_u64() }
+
+priv fn agent_uuid() -> str needs { std.sys.Random } fails { Invalid } {
+    (std.Uuid.v4() ?? fail Invalid { message: "cannot allocate Sprite generation" }).text()
+}
+
+priv fn agent_read(path: str) -> std.json.Value needs { std.sys.Fs } fails { Invalid } {
+    let bad = Invalid { message: "invalid or missing Sprite control file" }
+    let data = std.sys.Fs.read_regular_bounded_nofollow(path, 268435456) ?? fail bad
+    std.json.Value.parse(data.to_str() ?? fail bad) ?? fail bad
+}
+
+priv fn agent_record(run: str) -> AgentRecord needs { std.sys.Fs } fails { Invalid } {
+    let bad = Invalid { message: "invalid or missing Sprite run record" }
+    let data = std.sys.Fs.read_regular_bounded_nofollow("$run/record.json", 16777216) ?? fail bad
+    let record = std.json.decode_bytes<AgentRecord>(data.view_of()) ?? fail bad
+    if record.schema != 1 || !log_id(record.run_id) || !run.ends_with("/${record.run_id}") || !log_id(record.generation) { fail bad }
+    record
+}
+
+priv fn agent_lock(path: str, wait: bool = true) -> std.os.Fd needs { std.sys.Fs } fails { Invalid } {
+    let bad = Invalid { code: "busy", message: "cannot acquire Sprite lock" }
+    let fd = std.sys.Fs.open_mode_os(std.path.OsPath.from_str(path), .ReadWriteCreateNoFollow, 384) ?? fail bad
+    errdefer std.sys.Fs.close_quiet(move fd)
+    std.sys.Fs.lock(fd, if wait { .Exclusive } else { .ExclusiveNonBlocking }) ?? fail bad
+    let info = std.sys.Fs.stat_fd(fd) ?? fail bad
+    if !(info.kind is .File) || (std.sys.Fs.lstat(path) ?? fail bad).file_id() != info.file_id() { fail bad }
+    fd
+}
+
+priv fn agent_event(run: str, event: std.json.Value) needs { std.sys.Fs } fails { Invalid } {
+    agent_events(run, "${std.json.encode(event)}\n")?
+}
+
+priv fn agent_events(run: str, lines: str) needs { std.sys.Fs } fails { Invalid } {
+    let bad = Invalid { message: "cannot persist Sprite event" }
+    let fd = agent_lock("$run/events.jsonl")?
+    defer std.sys.Fs.close_quiet(move fd)
+    let end = (std.sys.Fs.stat_fd(fd) ?? fail bad).len
+    let _ = std.sys.Fs.write_at(fd, end, lines) ?? fail bad
+    std.sys.Fs.sync(fd, .Ordered) ?? fail bad
+}
+
+priv fn agent_phase(run: str, phase: str, terminal: std.json.Value = .Null) needs { std.sys.Fs, std.sys.Clock } fails { Invalid } {
+    let guard = agent_lock("$run/record.lock")?
+    defer std.sys.Fs.close_quiet(move guard)
+    let record = agent_record(run)?
+    if !record.terminal.is_null() { fail Invalid { message: "Sprite run already finished" } }
+    let now = agent_now()
+    if !record.timings.is_empty() {
+        let i = record.timings.len()-1
+        let start = record.timings[i].started_at_ms
+        record.timings[i].duration_ms = .Some(now-std.num.min(start, now))
+    }
+    record.timings.push(AgentTiming { phase: phase.clone(), started_at_ms: now, duration_ms: if terminal.is_null() { .None } else { .Some(0) } })
+    if phase == "setup" || phase == "resume" {
+        record.hook = .Some(phase.clone())
+        record.hook_digest = .Some(std.enc.hex_32(std.crypto.sha256(field(agent_read("$run/header.json")?, phase))))
+    }
+    if record.phase == "running" && phase != "interrupted" { record.workflow_exited = true }
+    record.phase = phase.clone()
+    record.updated_at_ms = now
+    record.cancel_requested = cache_stat("$run/cancel")?.is_some()
+    record.terminal = terminal.clone()
+    let event = std.json.object()
+    event.push("schema_version", as_value(1u64))
+    event.push("type", .Str("sprite_phase"))
+    event.push("phase", .Str(phase.clone()))
+    event.push("run_id", .Str(record.run_id.clone()))
+    event.push("message", .Str("sprite run ${record.run_id}: $phase"))
+    if !terminal.is_null() { event.push("terminal", terminal) }
+    agent_event(run, event.finish())?
+    freeze("$run/record.json", std.json.encode(record))?
+}
+
+priv fn agent_finish(run: str, phase: str, code: u8, reason: str) needs { std.sys.Fs, std.sys.Clock } fails { Invalid } {
+    let terminal = std.json.object()
+    let exited = phase == "completed" || phase == "cancelled"
+    terminal.push("exit_code", if exited { as_value(code) } else { .Null })
+    terminal.push("success", if exited { .Bool(code == 0) } else { .Null })
+    terminal.push("reason", if reason.is_empty() { .Null } else { .Str(reason.clone()) })
+    agent_phase(run, phase, terminal.finish())?
+}
+
+priv fn agent_stat(pid: str) -> Vec<str> needs { std.sys.Fs } {
+    let stat = std.sys.Fs.read_text("/proc/$pid/stat") ?? return []
+    let parts = std.text.split(stat, ") ")
+    if parts.len() < 2 { return [] }
+    std.text.split(parts[parts.len()-1], " ")
+}
+
+priv fn agent_identity(generation: str) -> std.json.Value needs { std.sys.Fs, std.sys.Process } fails { Invalid } {
+    let pid = std.sys.Process.pid()
+    let stat = agent_stat("$pid")
+    let bad = Invalid { message: "cannot establish Sprite process identity" }
+    if stat.len() < 20 { fail bad }
+    let info = std.json.object()
+    info.push("pid", as_value(pid))
+    info.push("start_ticks", as_value(std.num.parse_u64(stat[19]) ?? fail bad))
+    info.push("boot_id", .Str((std.sys.Fs.read_text("/proc/sys/kernel/random/boot_id") ?? fail bad).trim()))
+    info.push("generation", .Str(generation.clone()))
+    info.finish()
+}

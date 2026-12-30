@@ -1,0 +1,120 @@
+namespace goodflows
+
+priv fn agent_secrets(project: Project, mut masks: Vec<str>, mut cache: Option<RemoteCache>) -> Map<str, str> needs { std.sys.Stdio } fails { Invalid } {
+    let bad = Invalid { code: "secret_unavailable", message: "missing or invalid secret forwarded by the Sprite controller" }
+    let key = "GOODFLOWS_SPRITE_SECRETS"
+    let raw = "{}"
+    if !std.sys.Stdio.is_tty(0) {
+        let bytes = std.bytes.Bytes.new()
+        while bytes.len() <= 67108864 {
+            let left = 67108865 - bytes.len()
+            if (std.sys.Stdio.read_in_max(mut bytes, left) ?? fail bad) == 0 { break }
+        }
+        if bytes.len() > 67108864 { fail bad }
+        if !bytes.is_empty() {
+            let env = std.json.decode_bytes<Map<str, str>>(bytes) ?? fail bad
+            raw = env.get(key) ?? "{}"
+            if project.remote.shared && env.get_view("GOODFLOWS_SPRITE_CACHE") is .Some(text) {
+                let grant = std.json.Value.parse(text) ?? fail bad
+                let origin = publish_origin(field(grant, "url"))
+                let token = field(grant, "token")
+                let scope = field(grant, "scope")
+                if origin.is_empty() || !token.starts_with("ck_") || !valid_project(project.remote.project) { fail bad }
+                let read_only = scope.is_empty()
+                cache = .Some(RemoteCache { origin, token, project: project.remote.project.clone(), scope, read_only })
+            }
+            for name in env.keys_view() {
+                if name == key || name == "GOODFLOWS_SPRITE_CACHE" { continue }
+                let value = env.get(name) ?? ""
+                if value.len() < 4 { continue }
+                match name {
+                    "GITHUB_ACTIONS" | "GITHUB_EVENT_NAME" | "GITHUB_RUN_ID" | "GITHUB_RUN_ATTEMPT" | "GITHUB_REF" | "RUNNER_NAME" | "GITHUB_SERVER_URL" | "GITHUB_REPOSITORY" => continue,
+                    _ => masks.push(move value),
+                }
+            }
+        }
+    }
+    let forwarded = std.json.Value.parse(raw) ?? fail bad
+    let values = Map.new<str, str>()
+    for (_, reference) in project.refs {
+        let value = (forwarded.get(reference) ?? .Null).as_str() ?? fail bad
+        if value.contains("\0") || value.len() > 65536 { fail bad }
+        values.insert(reference.clone(), move value)
+    }
+    values
+}
+
+priv fn agent_source_dir(run: str, encoded: std.json.Value) -> str needs { std.sys.Fs } fails { Invalid } {
+    let bad = Invalid { message: "invalid or missing Sprite workdir" }
+    let text = encoded.as_str() ?? fail bad
+    let path = if text.is_empty() { "$run/source" } else { "$run/source/${submission_path(text)?}" }
+    if !cache_dir(path, false)? { fail bad }
+    path
+}
+
+// Apply the controller's mappings in memory, before planning (including file
+// balancing). Never load local layers or use a workdir from the source text.
+priv fn agent_config(run: str, header: std.json.Value) -> toml.Value needs { std.sys.Fs } fails { Invalid } {
+    let bad = Invalid { message: "invalid Sprite invocation" }
+    let id = field(header, "run_id")
+    if !log_id(id) || !run.starts_with("/") || !run.ends_with("/runs/$id") || std.path.normalize(run) != run || (header.get("protocol") ?? .Null).as_u64() != .Some(2) { fail bad }
+    let root = toml.parse(field(header, "config_text")) ?? fail bad
+    check_layer(root, "root", "")?
+    let dirs = header.get("workdirs") ?? fail bad
+    let base = if root.get("jobs").is_some() { agent_source_dir(run, dirs.get("settings") ?? .Null)? } else { "$run/source" }
+    // A CLI history_dir also enables history locally. Remap the setting
+    // instead so a remote run still respects each workflow's history flag.
+    let history = config_string("$run/results/history")
+    let overlay = "[settings]\nworkdir = ${config_string(base)}\nhistory_dir = $history\n"
+    for key in ["workflows", "environments"] {
+        let .Some(.Table(entries)) = root.get(key) else { continue }
+        let mapped = dirs.get(key) ?? .Null
+        for entry in entries {
+            let settings = entry.value.get_table("settings") ?? toml.Value.Table([])
+            overlay.push("[$key.${config_string(entry.key, true)}.settings]\nhistory_dir = $history\n")
+            if key == "environments" && settings.get("workdir").is_none() { continue }
+            let path = agent_source_dir(run, mapped.get(entry.key) ?? .Null)?
+            overlay.push("workdir = ${config_string(path)}\n")
+        }
+    }
+    merge_layer(root, toml.parse(overlay) ?? fail bad, "root")
+}
+
+priv fn agent_workdir(run: str, header: std.json.Value) -> str needs { std.sys.Fs } fails { Invalid } {
+    let root = agent_config(run, header)?
+    let request = header.get("request") ?? fail Invalid { message: "missing Sprite request" }
+    let workflow = (request.get("workflow") ?? .Null).as_str() ?? "default"
+    let selected = workflow_source(root, workflow)?
+    if (request.get("environment") ?? .Null).as_str() is .Some(name) {
+        let profiles = root.get_table("environments") ?? toml.Value.Table([])
+        let env = profiles.get_table(name) ?? fail Invalid { message: "unknown environment '$name'" }
+        if env.get_table("settings") is .Some(settings) && settings.get_str("workdir") is .Some(path) { return path }
+    }
+    (selected.get_table("settings") ?? toml.Value.Table([])).get_str("workdir") ?? fail Invalid { message: "missing Sprite workdir" }
+}
+
+priv fn agent_workflow(run: str) -> u8 needs { std.tasks.Tasks, std.sys.Stdio, std.sys.Process, std.sys.Clock, std.sys.Signals, std.sys.Env, std.sys.Fs, std.sys.Random, std.os.Libc } fails { Invalid, std.sys.IoError } {
+    let bad = Invalid { message: "invalid Sprite workflow request" }
+    let bytes = std.sys.Fs.read_regular_bounded_nofollow("$run/header.json", 268435456)?
+    let header = std.json.decode_bytes<std.json.Value>(bytes) ?? fail bad
+    let root = agent_config(run, header)?
+    let request = header.get("request") ?? fail bad
+    let flags = std.json.decode<SpriteEnforcement>(std.json.encode(header.get("enforcement") ?? fail bad)) ?? fail bad
+    let workflow = (request.get("workflow") ?? .Null).as_str() ?? "default"
+    if workflow.is_empty() { fail bad }
+    let profile = (request.get("environment") ?? .Null).as_str()
+    let jobs = if (try request.get("jobs")) is .Ok(items) { std.json.decode<Vec<str>>(std.json.encode(items)) ?? fail bad } else { Vec.new<str>() }
+    let selection = Selection { jobs, cli: flags.cli_required.clone(), retry: flags.retry, diagnostic: flags.diagnostic, complete: flags.require_complete }
+    let history = HistoryOptions { enabled: (request.get("history") ?? .Null).as_bool(),
+        runs: (request.get("history_runs") ?? .Null).as_u64() ?? 0, bytes: (request.get("history_bytes") ?? .Null).as_u64() ?? 0 }
+    let logs = LogOptions { flat: root.get("jobs").is_some(), base: if (request.get("logs") ?? .Null).as_bool() ?? false { "$run/results/logs" } else { "" }, keep: (request.get("log_runs") ?? .Null).as_u64() ?? 0 }
+    let layers = Layers { root, states: flags.config_layers.clone() }
+    let limit = (request.get("parallelism") ?? .Null).as_u64() ?? 0
+    let fast = (request.get("fail_fast") ?? .Null).as_bool()
+    let plan = project(layers, flags.config_mode, "$run/source", workflow, limit, fast, profile, selection, history, true, field(header, "run_id"))?
+    plan.remote.source = sprite_source(header)
+    plan.remote.links = (header.get("provenance") ?? .Null).get("links") ?? .Null
+    if !plan.remote.spool.is_empty() { plan.remote.spool = "$run/results/reports" }
+    if flags.selected && plan.scope == "full" { plan.scope = "selected" }
+    execute(mut plan, workflow, "", true, false, true, logs, "")?
+}

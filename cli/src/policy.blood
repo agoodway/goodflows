@@ -1,0 +1,331 @@
+namespace goodflows
+
+priv struct Selection {
+    jobs: Vec<str> = [], cli: Vec<str> = [], inherited: Vec<str> = [],
+    previous: Option<Vec<str>> = .None, retry: bool = false,
+    diagnostic: bool = false, complete: bool = false, reporting: bool = false,
+}
+
+priv fn retry_selection(record: Record, rust: bool, mut selection: Selection, mut workflow: str, mut profile: Option<str>, mut mode: str) fails { Invalid } {
+    let root = record.summaries[record.summaries.len()-1]
+    if (!workflow.is_empty() && workflow != root.workflow) || (profile.is_some() && profile != root.environment) { fail Invalid { code: "no_last_run", message: "workflow or environment differs from last run" } }
+    workflow = root.workflow.clone()
+    profile = root.environment.clone()
+    let flags = last_enforcement(record, rust)
+    let original = (flags.get("config_mode") ?? .Null).as_str() ?? "layered"
+    if mode != "layered" && mode != original { fail Invalid { code: "usage", message: "--failed keeps the previous config mode" } }
+    if original != "layered" && original != "base_only" && original != "reject_overrides" { fail Invalid { code: "invalid_record", message: "invalid config mode" } }
+    mode = original
+    let diagnostic = (flags.get("diagnostic") ?? .Null).as_bool() ?? false
+    selection.diagnostic = selection.diagnostic || diagnostic
+    let req = root.event.get("requirements") ?? .Null
+    let sources = req.get("sources") ?? .Null
+    if record.enforcement.is_some() {
+        selection.reporting = selection.reporting || ((flags.get("require_reporting") ?? .Null).as_bool() ?? false)
+        let prior = Vec.new<str>()
+        for source in ["config", "cli"] {
+            let names = if source == "cli" { flags.get("cli_required") ?? .Null } else { sources.get("config") ?? .Null }
+            for i in 0..names.len() {
+                let name = (names.at(i) ?? .Null).as_str() ?? fail Invalid { code: "invalid_record", message: "invalid requirement" }
+                if source == "config" { prior.push(move name) } else { selection.inherited.push(move name) }
+            }
+        }
+        selection.previous = .Some(move prior)
+    }
+    selection.jobs = retry_jobs(root, root.event.get("results") ?? .Null)
+    if selection.jobs.is_empty() { fail Invalid { code: "no_failed_jobs", message: "the last run has no failed jobs to rerun" } }
+}
+
+priv fn select_jobs(mut plan: Plan, selection: Selection) -> str fails { Invalid } {
+    if selection.previous is .Some(before) && before != plan.required { fail Invalid { code: "required_jobs_changed", message: "configured requirements changed; rerun the whole workflow" } }
+    if selection.complete && (!selection.jobs.is_empty() || (plan.required.is_empty() && selection.cli.is_empty())) {
+        fail Invalid { code: "usage", message: "--require-complete needs a full run with required jobs" }
+    }
+    let defined = Set.new<str>()
+    let names = Vec.new<str>()
+    for job in plan.jobs { if defined.insert(job.name.clone()) { names.push(job.name.clone()) } }
+    for source in [selection.inherited.clone(), selection.cli.clone()] {
+        for name in source {
+            if !defined.contains(name) { fail Invalid { code: "unknown_required_job", message: "unknown required job '$name'" } }
+            if !plan.cli.contains(name) { plan.cli.push(name.clone()) }
+        }
+    }
+    if !selection.jobs.is_empty() {
+        let wanted = Set.new<str>()
+        for name in selection.jobs {
+            if !defined.contains(name) { fail unknown_name("job", name, names) }
+            let _ = wanted.insert(name.clone())
+        }
+        loop {
+            let before = wanted.len()
+            for job in plan.jobs {
+                if !wanted.contains(job.name) { continue }
+                for dep in job.deps { let _ = wanted.insert(plan.jobs[dep].name.clone()) }
+            }
+            if wanted.len() == before { break }
+        }
+        for name in selection.cli {
+            if !wanted.contains(name) { fail Invalid { code: "usage", message: "required job '$name' is not selected" } }
+        }
+        // Keep declaration order and remap forward edges as well as partition fan-in.
+        let offsets = Vec.new<u64>()
+        let jobs = Vec.new<Job>()
+        for job in plan.jobs {
+            offsets.push(jobs.len())
+            if wanted.contains(job.name) { jobs.push(job.clone()) }
+        }
+        for i in 0..jobs.len() {
+            for j in 0..jobs[i].deps.len() {
+                let old = jobs[i].deps[j]
+                jobs[i].deps[j] = offsets[old]
+            }
+        }
+        plan.jobs = move jobs
+    }
+    if selection.diagnostic { "diagnostic" } else if selection.retry { "retry" } else if !selection.jobs.is_empty() { "selected" } else { "full" }
+}
+
+priv fn assess(plan: Plan, states: Vec<Instance>, scope: str) -> (std.json.Value, bool) {
+    let enforced = scope != "diagnostic"
+    let required = plan.required.clone()
+    for name in plan.cli { if !required.contains(name) { required.push(name.clone()) } }
+    if enforced && required.is_empty() { return (.Null, true) }
+    let passed = Vec.new<str>()
+    let outside = Vec.new<std.json.Value>()
+    let unmet = Vec.new<std.json.Value>()
+    for name in required {
+        if !enforced { break }
+        let seen = false
+        let before = unmet.len()
+        for state in states {
+            let result = state.result
+            if result.name != name { continue }
+            seen = true
+            if result.status == "passed" && result.executed { continue }
+            let reason = match result.status {
+                "passed" => if result.workflow.is_some() { "call_no_evidence" } else { "no_command_executed" },
+                "skipped" => state.skip_reason.clone(),
+                _ => result.status.clone(),
+            }
+            let row = std.json.object()
+            row.push("job", .Str(name.clone()))
+            row.push("status", .Str(result.status.clone()))
+            row.push("reason", .Str(reason))
+            if result.partition is .Some(p) { row.push("partition", as_value(p)) }
+            unmet.push(row.finish())
+        }
+        if !seen {
+            let row = std.json.object()
+            row.push("job", .Str(name.clone()))
+            row.push("reason", .Str("not_selected"))
+            outside.push(row.finish())
+        } else if unmet.len() == before { passed.push(name.clone()) }
+    }
+    let sources = std.json.object()
+    sources.push("config", as_value(plan.required))
+    sources.push("cli", as_value(plan.cli))
+    let doc = std.json.object()
+    doc.push("sources", sources.finish())
+    doc.push("required", as_value(required))
+    doc.push("enforced", .Bool(enforced))
+    doc.push("complete", .Bool(scope == "full" && outside.is_empty()))
+    doc.push("met", if enforced { .Bool(unmet.is_empty()) } else { .Null })
+    doc.push("passed", as_value(passed))
+    doc.push("out_of_scope", as_value(outside))
+    doc.push("unmet", as_value(unmet))
+    (doc.finish(), unmet.is_empty())
+}
+
+// JSON objects retain wire order in Blood. Policy keys may arrive in any order.
+priv fn same_policy(left: std.json.Value, right: std.json.Value) -> bool {
+    if left.len() != right.len() { return false }
+    if left is .Object { keys, values } {
+        if !right.is_object() { return false }
+        for i in 0..keys.len() {
+            if !same_policy(values[i], right.get(keys[i]) ?? return false) { return false }
+        }
+        return true
+    }
+    if left.is_array() {
+        if !right.is_array() { return false }
+        for i in 0..left.len() {
+            if !same_policy(left.at(i) ?? .Null, right.at(i) ?? .Null) { return false }
+        }
+        return true
+    }
+    left == right
+}
+
+priv fn policy_table(doc: std.json.Value, prefix: str, mut lines: Vec<str>) fails { Invalid } {
+    let .Object { keys, .. } = doc else { fail cr_bad() }
+    let names = Vec.new<str>()
+    for i in 0..keys.len() { names.push(keys[i].clone()) }
+    names.sort()
+    for tables in [false, true] {
+        for name in names {
+            let value = doc.get(name) ?? fail cr_bad()
+            let rows = value.is_array() && (value.at(0) ?? .Null).is_object()
+            if tables != (rows || value.is_object()) { continue }
+            let key = if toml.is_valid_bare_key(name) { name.clone() } else { toml.format_toml_string(name) }
+            let path = "$prefix$key"
+            if rows {
+                for i in 0..value.len() {
+                    if !lines.is_empty() { lines.push("") }
+                    lines.push("[[$path]]")
+                    policy_table(value.at(i) ?? .Null, "$path.", mut lines)?
+                }
+            } else if value.is_object() {
+                if !lines.is_empty() { lines.push("") }
+                lines.push("[$path]")
+                policy_table(value, "$path.", mut lines)?
+            } else {
+                // Policy leaves are strings, integers, booleans and string lists.
+                lines.push("$key = ${std.json.encode(value)}")
+            }
+        }
+    }
+}
+
+priv fn policy_view(policy: std.json.Value, effective: bool, written: Option<bool>, json: bool) -> str {
+    if json {
+        let event = std.json.object()
+        event.push("schema_version", as_value(1u64))
+        event.push("type", .Str("review_policy"))
+        event.push("policy", policy)
+        event.push("effective", .Bool(effective))
+        if written is .Some(changed) { event.push("written", .Bool(changed)) }
+        return std.json.encode(event.finish())
+    }
+    let version = cr_value(policy.get("version") ?? .Null)
+    let previous = cr_value(policy.get("previous_version") ?? .Null)
+    let user = cr_value((policy.get("written_by") ?? .Null).get("user_id") ?? .Null)
+    let out = ""
+    if written is .Some(true) { out.push("# Wrote review policy version $version\n") }
+    else if written is .Some(false) { out.push("# Review policy version $version was already written\n") }
+    out.push("# review-policy version $version (previous $previous), written ${cr_value(policy.get("inserted_at") ?? .Null)} by $user\n")
+    if (policy.get("note") ?? .Null).as_str() is .Some(note) { out.push("# note: ${std.text.escape_term_hazards(note)}\n") }
+    let active = policy.get("active_settings") ?? .Null
+    if active.is_array() {
+        let settings = Vec.new<str>()
+        for i in 0..active.len() { settings.push(cr_value(active.at(i) ?? .Null)) }
+        out.push("# active settings: ${if settings.is_empty() { "none" } else { std.text.join(settings, ", ") }}\n")
+    }
+    let builtin = policy.get("builtin_paths") ?? .Null
+    if builtin.is_array() && builtin.len() > 0 {
+        let authored = (policy.get("policy") ?? .Null).get("paths") ?? .Null
+        let rules = Vec.new<str>()
+        for i in 0..builtin.len() {
+            let rule = builtin.at(i) ?? .Null
+            let glob = rule.get("glob") ?? .Null
+            let outcome = rule.get("outcome") ?? .Null
+            if !glob.as_str().is_some() || !outcome.as_str().is_some() { rules.push(cr_value(rule)); continue }
+            let state = ""
+            for j in 0..authored.len() {
+                if ((authored.at(j) ?? .Null).get("glob") ?? .Null) == glob { state = ", replaced by an entry"; break }
+            }
+            rules.push("${cr_value(glob)} (${cr_value(outcome)}$state)")
+        }
+        out.push("# built-in paths, not in this document: ${std.text.join(rules, ", ")}\n")
+    }
+    let doc = policy.get(if effective { "effective" } else { "policy" }) ?? .Null
+    let lines = Vec.new<str>()
+    policy_table(doc, "", mut lines) ?? return "$out${cr_value(doc)}"
+    for i in 0..lines.len() {
+        if i > 0 { out.push("\n") }
+        out.push(std.text.escape_term_hazards(lines[i]))
+    }
+    out
+}
+
+priv fn policy_history(body: std.json.Value, json: bool) -> str fails { Invalid } {
+    let versions = body.get("data") ?? .Null
+    if !versions.is_array() { fail Invalid { code: "runtime", message: "policy history failed: the server's response is not a list of versions" } }
+    let cursor = body.get("next_cursor") ?? .Null
+    if json {
+        let event = std.json.object()
+        event.push("schema_version", as_value(1u64))
+        event.push("type", .Str("review_policy_versions"))
+        event.push("versions", versions)
+        event.push("next_cursor", cursor)
+        return std.json.encode(event.finish())
+    }
+    let lines = Vec.new<str>()
+    for i in 0..versions.len() {
+        let row = versions.at(i) ?? .Null
+        let user = cr_value((row.get("written_by") ?? .Null).get("user_id") ?? .Null)
+        lines.push("v${cr_value(row.get("version") ?? .Null)}  ${cr_value(row.get("inserted_at") ?? .Null)}  $user  ${cr_value(row.get("note") ?? .Null)}")
+    }
+    if cursor is .Str || cursor is .Number { lines.push("next cursor: ${cr_value(cursor)}") }
+    std.text.join(lines, "\n")
+}
+
+priv fn policy_command(remote: Reporting, args: Vec<str>, json: bool) -> (str, u8) needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Signals, std.os.Libc } fails { Invalid } {
+    let bad = Invalid { code: "usage", message: "expected policy get [--version N] [--effective], set FILE [--previous-version N] [--note TEXT], or history [--limit 1..200] [--cursor TOKEN]" }
+    if args.is_empty() { fail bad }
+    let action = args[0]
+    let flags = Map.new<str, str>()
+    let file = ""
+    let effective = false
+    let i = 1u64
+    while i < args.len() {
+        let arg = args[i]
+        i += 1
+        if action == "get" && arg == "--effective" && !effective { effective = true; continue }
+        if action == "set" && !arg.starts_with("-") && file.is_empty() { file = arg.clone(); continue }
+        let pair = std.text.splitn(arg, "=", 2)
+        let key = pair[0]
+        if flags.contains(key) { fail bad }
+        let value = if pair.len() == 2 { pair[1].clone() }
+            else if i < args.len() && !args[i].starts_with("-") { i += 1; args[i-1].clone() } else { fail bad }
+        if (action == "get" && key == "--version") || (action == "set" && key == "--previous-version") || (action == "history" && key == "--limit") {
+            let n = std.num.parse_u64(value) ?? fail bad
+            if key == "--limit" && (n < 1 || n > 200) { fail bad }
+            value = "$n"
+        } else if !(action == "set" && key == "--note") && !(action == "history" && key == "--cursor") { fail bad }
+        flags.insert(key.clone(), move value)
+    }
+    let path = "review-policy"
+    if action == "history" {
+        path.push("/versions")
+        let sep = "?"
+        for key in ["limit", "cursor"] {
+            let value = flags.get("--$key") ?? continue
+            path.push("$sep$key=")
+            std.url.encode_form(mut path, value)
+            sep = "&"
+        }
+        return (policy_history(project_request(remote, path)?.body, json)?, 0u8)
+    }
+    if action == "get" {
+        if (try flags.get("--version")) is .Ok(n) { path.push("/versions/$n") }
+        let policy = cr_object(project_request(remote, path)?.body.get("data") ?? .Null)?
+        return (policy_view(policy, effective, .None, json), 0u8)
+    }
+    if action != "set" || file.is_empty() { fail bad }
+    let bytes = std.sys.Fs.read_regular_bounded(file, 16777216) ?? fail Invalid { code: "runtime", message: "could not read $file as a regular file up to 16 MiB" }
+    let text = std.text.from_utf8_slice(bytes) ?? fail Invalid { code: "runtime", message: "$file is not UTF-8" }
+    let invalid = Invalid { code: "runtime", message: "$file is not valid TOML" }
+    let table = toml.parse(text) ?? fail invalid
+    let doc = std.json.Value.parse(toml.encode_json(table, false)) ?? fail invalid
+    if table.get("format").is_none() { doc = cr_with(doc, "format", .Str("review-policy/1"))? }
+    let note = flags.get("--note") ?? ""
+    let previous = std.num.parse_u64(flags.get("--previous-version") ?? "0") ?? fail bad
+    if !flags.contains("--previous-version") {
+        let current = cr_object(project_request(remote, path)?.body.get("data") ?? .Null)?
+        if (!flags.contains("--note") || (current.get("note") ?? .Null) == .Str(note.clone())) && same_policy(current.get("policy") ?? .Null, doc) {
+            return (policy_view(current, false, .Some(false), json), 0u8)
+        }
+        previous = (current.get("version") ?? .Null).as_u64() ?? fail Invalid { code: "runtime", message: "the server's policy has no version" }
+    }
+    let body = std.json.object()
+    body.push("previous_version", as_value(previous))
+    body.push("policy", doc)
+    if flags.contains("--note") { body.push("note", .Str(note.clone())) }
+    let response = project_request(remote, path, "PUT", std.json.encode(body.finish()), true)?
+    if response.status == "409" && field(response.body.get("errors") ?? .Null, "detail") == "previous_version is not the current policy version" {
+        fail Invalid { code: "runtime", message: "policy set failed: version $previous is no longer the current policy version, because another write landed first; read it with goodflows policy get, make the change again, and set it" }
+    }
+    if response.status != "200" && response.status != "201" { fail Invalid { code: "runtime", message: "policy set failed (HTTP ${response.status})" } }
+    let policy = cr_object(response.body.get("data") ?? .Null)?
+    (policy_view(policy, false, .Some(response.status == "201"), json), 0u8)
+}

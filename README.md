@@ -5,7 +5,8 @@ goodflows runs the jobs in a `goodflows.toml` file. A job is a shell command, a 
 ## TLDR
 
 ```bash
-cargo install --git https://github.com/agoodway/goodflows.git --locked  # install (Rust 1.88+)
+curl -fsSL https://raw.githubusercontent.com/agoodway/goodflows/main/scripts/install.sh -o install-goodflows.sh && bash install-goodflows.sh
+export PATH="$HOME/.local/bin:$PATH"
 
 goodflows init                     # write a goodflows.toml for this project
 goodflows validate                 # check the config without running anything
@@ -66,21 +67,17 @@ goodflows keeps local state, such as the last run record and detached runs, in a
 
 ## Install
 
-With Rust 1.88 or newer:
+On Linux or macOS (x86-64 or ARM64), download the [installer](scripts/install.sh) and run it with Bash. It verifies the archive checksum and CLI version before replacing `~/.local/bin/goodflows`. You don't need a compiler.
 
 ```bash
-cargo install --git https://github.com/agoodway/goodflows.git --locked
+curl -fsSL https://raw.githubusercontent.com/agoodway/goodflows/main/scripts/install.sh -o install-goodflows.sh && bash install-goodflows.sh
+export PATH="$HOME/.local/bin:$PATH"
+goodflows --version
 ```
 
-[GitHub Releases](https://github.com/agoodway/goodflows/releases) also has archives for Linux and macOS, on `x86_64` and `aarch64`. Check the archive against its `.sha256` file, unpack it, and put `goodflows` on your `PATH`:
+Starting with [v0.21.0](docs/releases/v0.21.0.md), we publish only the [Blood CLI](cli/). To roll back to the last Rust release, run `bash install-goodflows.sh v0.20.0`. If you installed with Cargo, put `~/.local/bin` before `~/.cargo/bin` on your `PATH`.
 
-```bash
-sha256sum -c goodflows-v0.20.0-x86_64-unknown-linux-gnu.tar.gz.sha256
-tar -xzf goodflows-v0.20.0-x86_64-unknown-linux-gnu.tar.gz
-install -m 755 goodflows ~/.local/bin/goodflows
-```
-
-The v0.6.0 Linux archives need glibc 2.34 or newer. [docs/install.md](docs/install.md) lists every archive name and covers checksums, glibc, and building from source for musl.
+See [installation and upgrades](docs/install.md) for pinned versions, manual downloads, glibc requirements and building from source.
 
 ## Quick start
 
@@ -753,7 +750,7 @@ Turn history on where the machine stays comparable from run to run, such as the 
 goodflows/history/** text eol=lf linguist-generated
 ```
 
-Or add `goodflows/history/` to `.gitignore`. [`src/history.rs`](src/history.rs) defines the record layout.
+Or add `goodflows/history/` to `.gitignore`. [`cli/src/history.blood`](cli/src/history.blood) defines the record layout.
 
 #### Linking runs to threads and tickets
 
@@ -917,7 +914,7 @@ goodflows reports upload .goodflows/reports/<run-id> --budget 120
 
 With [`[reporting] history = true`](#uploading-run-history), and the key and URL set, goodflows creates each invocation's run directory even when no job lists `reports`. It holds `run-record.json`, the exact run record to send, and the manifest is version 3. Without a run record the manifest is version 1, or version 2 when a job is partitioned. `reports upload` sends the reports first, then the run record within the same budget. When the server stores the record, it writes `run-record.ack.json` and later replays send nothing for it. HTTP 400, 409, and 415 write `run-record.rejected.json`, and goodflows does not send the record again. HTTP 413 and 422 leave it pending, so the next `reports upload` sends it again. `reports upload` exits nonzero while the record is pending, rejected, or invalid, and its text output ends with `Run history: acknowledged`, `pending`, `rejected`, or `invalid`. A tampered, missing, or symlinked `run-record.json`, or one whose run id, workflow, or environment differs from the manifest, counts as invalid. Older goodflows releases refuse a version 3 manifest as an unsupported version.
 
-[`src/reporting/contract.rs`](src/reporting/contract.rs) defines the wire format. Each reporter's README covers its setup and behavior: [ExUnit](reporters/exunit/README.md), [Jest](reporters/jest/README.md) and [nextest](reporters/nextest/README.md).
+[`cli/src/reporting.blood`](cli/src/reporting.blood) checks the records before upload. Each reporter's README covers its setup and behavior: [ExUnit](reporters/exunit/README.md), [Jest](reporters/jest/README.md) and [nextest](reporters/nextest/README.md).
 
 Each reporter has its own version. Pin a tag. Every release writes `test-timings/1`, which goodflows v0.6.0 and later accept. The ExUnit and Jest reporters start at v0.6.0, the nextest reporter at v0.1.0.
 
@@ -1005,7 +1002,7 @@ goodflows cr reapply --untouched --head <SHA>         # every untouched item, at
 goodflows cr reapply path_match:77de question:9c1b    # items you read again, at the current head
 ```
 
-Commands find the change request of the current branch unless given `--number`. The others are `cr status`, `cr verdict`, `cr draft`, `cr close`, `cr reopen`, `cr scenarios list`, `reject` and `diff`, `cr answer`, `cr reapply`, `cr tasks`, `cr merged`, `cr retarget`, `cr parent`, `cr lease acquire|heartbeat|release`, `cr webhooks add|list|delete`, and `cr defect`; `policy get|set|history|calibration` read and write the review policy as TOML; `features sync` uploads the verify skill's feature files that have `paths` globs; and `events` reads the project's event feed after an event id cursor (`--after <id>`), with `--follow` to keep reading and `-n <N>` for one change request's events (it fails, printing nothing of that page, when the server returns another change request's event because it does not support the filter). `cr webhooks add` registers a URL the server POSTs the change request's events to, each with `Idempotency-Key` set to the event id; it reads the URL from stdin, since the URL is a credential, refuses a terminal stdin and stdin that is not UTF-8 or longer than 64 KiB, sending nothing, shows `<webhook URL>` in place of the URL in any error, takes `--type <event type>` (repeatable; default every type) and `--all` for every change request, and registering the same URL again replaces its types. `cr webhooks list` shows each webhook's host, state and last delivery but never its URL, and `cr webhooks delete <id>` removes one. Events are kept 90 days; when the events after a cursor were deleted, `--follow` continues from the server's `latest_cursor` and notes that events were skipped, and a single read fails naming it. `cr wait --until <states>` exits 0 once the verdict is one of them, and 75 when `--timeout` passes first. `cr defect` takes `--number` or `--commit`, and optionally `--ticket` and `--severity` (`low`, `medium`, `high`, or `critical`). `policy calibration [--from <time>] [--to <time>]` prints the window, one line per lane with its defect rate, the counts by policy version, rule and path glob, then one line per defect, newest first: when it was recorded, its change request, severity, ticket, lane, policy version, the rules that fired and the globs it matched. Servers without the defect list print the counts alone. Each command's `--help` has examples, and `--json` prints its result as one JSON event.
+Commands find the change request of the current branch unless given `--number`. The others are `cr status`, `cr verdict`, `cr draft`, `cr close`, `cr reopen`, `cr scenarios list`, `reject` and `diff`, `cr answer`, `cr reapply`, `cr tasks`, `cr merged`, `cr retarget`, `cr parent`, `cr lease acquire|heartbeat|release`, `cr queue join|leave|status|wait` (and `cr queue list`, which takes no number), `cr webhooks add|list|delete`, and `cr defect`; `policy get|set|history|calibration` read and write the review policy as TOML; `features sync` uploads the verify skill's feature files that have `paths` globs; and `events` reads the project's event feed after an event id cursor (`--after <id>`), with `--follow` to keep reading and `-n <N>` for one change request's events (it fails, printing nothing of that page, when the server returns another change request's event because it does not support the filter). `cr webhooks add` registers a URL the server POSTs the change request's events to, each with `Idempotency-Key` set to the event id; it reads the URL from stdin, since the URL is a credential, refuses a terminal stdin and stdin that is not UTF-8 or longer than 64 KiB, sending nothing, shows `<webhook URL>` in place of the URL in any error, takes `--type <event type>` (repeatable; default every type) and `--all` for every change request, and registering the same URL again replaces its types. `cr webhooks list` shows each webhook's host, state and last delivery but never its URL, and `cr webhooks delete <id>` removes one. Events are kept 90 days; when the events after a cursor were deleted, `--follow` continues from the server's `latest_cursor` and notes that events were skipped, and a single read fails naming it. `cr queue join` queues the change request at its reported head and target; `cr queue wait` waits on the event feed and exits 0 only while current status shows that same entry `ready` before its `claim_by`, and exits 1 with `queue_absent`, `queue_removed`, `queue_replaced` or `queue_expired` when the turn is gone, without joining again; then `cr lease acquire --queue-entry <entry_id>` takes the slot only while that entry has the turn. `cr wait --until <states>` exits 0 once the verdict is one of them, and 75 when `--timeout` passes first. `cr defect` takes `--number` or `--commit`, and optionally `--ticket` and `--severity` (`low`, `medium`, `high`, or `critical`). `policy calibration [--from <time>] [--to <time>]` prints the window, one line per lane with its defect rate, the counts by policy version, rule and path glob, then one line per defect, newest first: when it was recorded, its change request, severity, ticket, lane, policy version, the rules that fired and the globs it matched. Servers without the defect list print the counts alone. Each command's `--help` has examples, and `--json` prints its result as one JSON event.
 
 `cr scenarios upload` sends the set file byte for byte, because the approved digest covers its raw bytes, with a digest per scenario section: under `## Scenarios`, from a scenario's `### <id>. ` heading (`#### <id>. ` under a group heading) to the next heading at that level or higher. It refuses a diff set whose `revision` ends `+dirty`. An intent set uploaded to a change request linked to a change also sends `approval: "change"`, so the change's approving move approves the set when the change's approved version holds the same bytes; `--json` carries the server's `change_approval`, and an approval the server does not record still exits 0, with the text naming its `reason`. A diff set never sends `approval`. `cr runs upload` reads a run folder's `scenarios.md`, whose SHA-256 is the graded set's digest, and the `verify-run-notes/1` YAML front matter of its `run.md`: `format`, `commit`, `branch`, `dirty`, `started_at`, `finished_at`, and `results` (`id`, `result`, `failed_step`, `reason`, and `evidence` paths in the folder), and optionally `set` (`path`, `sha256`, which must match `scenarios.md`), `changed_files`, `features`, `drift`, `run_id`, `merge_result`, `links`, and `workflow_run_id`. It uploads each evidence file to the URL the server returns, then commits the run, retrying up to 5 times while the server answers `503` (waiting its `retry-after`, at most 10 seconds). `policy set` without `--previous-version` writes nothing when the current version already has the same document and note. Every project's policy, new or existing, also has a built-in `needs_review` rule for the root `goodflows.toml`, renames included, outside the 100 `[[paths]]` entries; neither the document nor `policy get --effective` holds it, so a get and set round trip writes none. The server lists it in `builtin_paths`, which `--json` carries and the text output names in a `# built-in paths` comment line, marking a rule an entry replaces as `replaced by an entry`. An entry with exactly `glob = "goodflows.toml"` replaces it, `ignore` and `blocked` included, and other globs that match the file add to it.
 

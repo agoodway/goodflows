@@ -1,0 +1,246 @@
+namespace goodflows
+
+priv fn read_markdown(path: str) -> str needs { std.sys.Fs } fails { Invalid } {
+    let bad = Invalid { message: "cannot read $path as regular UTF-8 Markdown (16 MiB limit)" }
+    let bytes = std.sys.Fs.read_regular_bounded_nofollow(path, 16777216) ?? fail bad
+    let text = std.text.from_utf8_slice(bytes) ?? fail bad
+    if text.contains("\0") { fail bad }
+    text
+}
+
+priv fn front_range(text: str) -> (u64, u64, u64) fails { Invalid } {
+    let bad = Invalid { message: "expected YAML front matter between --- lines" }
+    let start = if text.starts_with("---\r\n") { 5u64 } else if text.starts_with("---\n") { 4u64 } else { fail bad }
+    let pos = start
+    while pos < text.len() {
+        let end = std.text.find_from(text, "\n", pos) ?? text.len()
+        let line = text[pos..end]
+        if line == "---" || line == "---\r" { return (start, pos, std.num.min(text.len(), end+1)) }
+        pos = end+1
+    }
+    fail bad
+}
+
+// Parser limits bound the input tree, not the tree expanded by feature aliases.
+@derive(Copy)
+priv struct YamlBudget { nodes: u64 = 100000, bytes: u64 = 16777216, aliases: u64 }
+
+priv fn yaml_value(doc: yaml.Doc, node: yaml.NodeId, mut budget: YamlBudget, depth: u64) -> std.json.Value fails { Invalid } {
+    let limit = Invalid { message: "YAML expansion limit exceeded" }
+    if depth > 64 || budget.nodes == 0 { fail limit }
+    budget.nodes -= 1
+    let id = doc.resolve_with_budget(node, mut budget.aliases) ?? fail limit
+    if doc.tag(id).is_some() { fail Invalid { message: "YAML tags are not supported" } }
+    match doc.kind(id) {
+        .Scalar => {
+            let bytes = doc.as_bytes(id)
+            if bytes.len() > budget.bytes { fail limit }
+            budget.bytes -= bytes.len()
+            if doc.is_null(id) { return .Null }
+            if doc.as_bool(id) is .Some(b) { return .Bool(b) }
+            // serde_yaml_ng treats zero-padded decimal identifiers as strings.
+            let start = if bytes.len() > 0 && (bytes[0] == '+' || bytes[0] == '-') { 1u64 } else { 0u64 }
+            if bytes.len() > start+1 && bytes[start] == '0' {
+                let i = start+1
+                while i < bytes.len() && std.text.is_ascii_digit(bytes[i]) { i += 1 }
+                if i == bytes.len() { return .Str(doc.as_str(id) ?? fail limit) }
+            }
+            if doc.as_u64(id) is .Some(n) { return std.json.Value.from_u64(n) }
+            if doc.as_i64(id) is .Some(n) { return as_value(n) }
+            if doc.as_f64(id).is_some() { fail Invalid { message: "only integer numbers are supported" } }
+            .Str(doc.as_str(id) ?? fail limit)
+        },
+        .Map => {
+            let obj = std.json.object()
+            let keys = Set.new<str>()
+            let next = doc.first_child(id)
+            while next is .Some(key) {
+                let raw = yaml_value(doc, key, mut budget, depth+1)?
+                let name = if raw.is_number() || raw.as_bool().is_some() { std.json.encode(raw) }
+                    else { raw.as_str() ?? fail Invalid { message: "mapping keys must be strings" } }
+                // Distinct YAML keys such as true and "true" can collide in JSON.
+                if keys.contains(name) { fail Invalid { message: "duplicate key" } }
+                let _ = keys.insert(name.clone())
+                let value = doc.next_child(id, key) ?? fail limit
+                obj.push(name, yaml_value(doc, value, mut budget, depth+1)?)
+                next = doc.next_child(id, value)
+            }
+            obj.finish()
+        },
+        .Seq => {
+            let rows = std.buf.new<std.json.Value>()
+            let next = doc.first_child(id)
+            while next is .Some(child) {
+                rows.push(yaml_value(doc, child, mut budget, depth+1)?)
+                next = doc.next_child(id, child)
+            }
+            .List(rows)
+        },
+        _ => fail limit,
+    }
+}
+
+priv fn yaml_mapping(source: str, feature: bool) -> std.json.Value fails { Invalid } {
+    let doc = try {
+        yaml.parse_with(source, yaml.Options { allow_duplicate_keys: false, validate_aliases: feature, max_depth: 64, max_nodes: 100000 })?
+    } catch {
+        yaml.Error { kind, msg, line, col, .. } => {
+            // Never quote a rejected key: links can contain private URLs.
+            let reason = if kind is .UndefinedAlias { "unknown anchor" } else { msg.clone() }
+            fail Invalid { message: "the front matter is not valid YAML: $reason at line $line column $col" }
+        }
+    }
+    let bad = Invalid { message: "the front matter is not a YAML mapping" }
+    let root = doc.root_id() ?? fail bad
+    if !feature {
+        for i in 0..doc.node_count() {
+            let node = yaml.NodeId { idx: i.to_u32() }
+            if doc.anchor(node).is_some() || doc.kind(node) is .Alias {
+                fail Invalid { message: "YAML anchors and aliases are not supported" }
+            }
+        }
+    }
+    if !(doc.kind(root) is .Map) { fail bad }
+    let budget = YamlBudget { aliases: if feature { 10000u64 } else { 0u64 } }
+    try { yaml_value(doc, root, mut budget, 0)? } catch {
+        Invalid { message, .. } => fail Invalid { message: "unsupported front matter: $message" }
+    }
+}
+
+priv fn front_fields(text: str) -> std.json.Value fails { Invalid } {
+    let (start, end, _) = front_range(text)?
+    yaml_mapping(text[start..end], false)?
+}
+
+priv fn validate_claims(text: str) -> std.json.Value fails { Invalid } {
+    let fields = front_fields(text)?
+    let errors = Vec.new<str>()
+    claims_problems(fields, mut errors)
+    if !errors.is_empty() { fail Invalid { message: errors[0].clone() } }
+    if field(fields, "head").is_empty() { fail Invalid { message: "expected a nonempty claims head" } }
+    fields
+}
+
+priv fn claims_problems(fields: std.json.Value, mut errors: Vec<str>) {
+    let number = fields.get("cr") ?? .Null
+    if field(fields, "format") != "change-claims/2" { errors.push("format must be change-claims/2") }
+    if !number.is_null() && (number.as_u64() ?? 0) == 0 { errors.push("cr must be a change request number or null") }
+    if (fields.get("head") ?? .Null).as_str().is_none() { errors.push("head must be the commit the claims describe") }
+    for key in ["questions", "decisions"] {
+        let rows = fields.get(key) ?? continue
+        if !rows.is_array() { continue }
+        for i in 0..rows.len() {
+            if field(rows.at(i) ?? .Null, "id").trim().is_empty() { errors.push("$key[$i].id must be a quoted string, such as id: \"1\"") }
+        }
+    }
+}
+
+priv struct ScenarioSet { source: str, ids: Vec<str>, dirty: bool, digest: str }
+
+priv fn scenario_id(row: std.json.Value) -> str fails { Invalid } {
+    let id = row.get("id") ?? .Null
+    let n = id.as_u64() ?? 0
+    if n > 0 { return "$n" }
+    let s = id.as_str() ?? ""
+    if s.is_empty() { fail Invalid { message: "scenario id must be a positive integer or nonempty string" } }
+    s
+}
+
+priv fn scenario_set(text: str) -> ScenarioSet fails { Invalid } {
+    let fields = front_fields(text)?
+    let errors = Vec.new<str>()
+    let ids = scenario_ids(fields, mut errors)
+    if !errors.is_empty() { fail Invalid { message: errors[0].clone() } }
+    ScenarioSet { source: field(fields, "source"), ids, dirty: field(fields, "revision").ends_with("+dirty"), digest: std.enc.hex_32(std.crypto.sha256(text)) }
+}
+
+priv fn scenario_ids(fields: std.json.Value, mut errors: Vec<str>) -> Vec<str> {
+    let source = field(fields, "source")
+    let rows = fields.get("scenarios") ?? .Null
+    if field(fields, "format") != "qa-scenarios/2" { errors.push("format must be qa-scenarios/2") }
+    if source != "intent" && source != "diff" { errors.push("source must be intent or diff") }
+    let ids = Vec.new<str>()
+    if !rows.is_array() || rows.len() == 0 {
+        errors.push("scenarios must list at least one scenario")
+        return ids
+    }
+    let seen = Map.new<str, bool>()
+    for i in 0..rows.len() {
+        let id = scenario_id(rows.at(i) ?? .Null) ?? ""
+        if id.is_empty() {
+            errors.push("scenarios[$i]: every scenario needs an id, a positive integer or a nonempty string")
+            continue
+        }
+        if seen.contains(id) { errors.push("scenario id $id appears twice"); continue }
+        seen.insert(id.clone(), true)
+        ids.push(move id)
+    }
+    ids
+}
+
+priv fn scenario_sections(text: str, ids: Vec<str>) -> std.json.Value fails { Invalid } {
+    let errors = Vec.new<str>()
+    let sections = collect_sections(text, ids, mut errors)?
+    if !errors.is_empty() { fail Invalid { message: errors[0].clone() } }
+    sections
+}
+
+// Keep offsets into the original bytes: both CRLF and the final newline count.
+priv fn collect_sections(text: str, ids: Vec<str>, mut errors: Vec<str>) -> std.json.Value fails { Invalid } {
+    let (_, _, start) = front_range(text)?
+    let pos = start
+    let fence = ""
+    let active = false
+    let found = Map.new<str, str>()
+    let twice = Map.new<str, bool>()
+    let open = Map.new<u64, str>()
+    let offsets = Map.new<u64, u64>()
+    while pos <= text.len() {
+        let offset = pos
+        let end = std.text.find_from(text, "\n", pos) ?? text.len()
+        let line = text[pos..end]
+        pos = if end == text.len() && offset < end { end } else { end+1 }
+        let level = 0u64
+        let title = ""
+        if offset < text.len() {
+            let trimmed = line.trim()
+            if trimmed.starts_with("```") || trimmed.starts_with("~~~") {
+                if fence.is_empty() { fence = trimmed[0..3].clone() } else if trimmed.starts_with(fence) { fence = "" }
+                continue
+            }
+            if !fence.is_empty() { continue }
+            while level < line.len() && line.byte(level) == '#' { level += 1 }
+            if level == 0 || level > 6 || level == line.len() || line.byte(level) != ' ' { continue }
+            title = line[level..].trim().clone()
+        }
+        if !active { active = level == 2 && title == "Scenarios"; continue }
+        for depth in 3u64..5u64 {
+            if depth < level { continue }
+            let id = open.remove(depth) ?? continue
+            let from = offsets.get(depth) ?? fail cr_bad()
+            found.insert(id.clone(), std.enc.hex_32(std.crypto.sha256(text[from..offset])))
+        }
+        if level <= 2 { break }
+        if level > 4 { continue }
+        let pair = std.text.split_once(title, ". ") ?? continue
+        let id = pair.before
+        if !ids.contains(id) { continue }
+        if found.contains(id) || (open.get(3) ?? "") == id {
+            if !twice.contains(id) { errors.push("scenario $id has more than one heading"); twice.insert(id.clone(), true) }
+            continue
+        }
+        open.insert(level, id.clone())
+        offsets.insert(level, offset)
+    }
+    if !active { fail Invalid { message: "the body has no \"## Scenarios\" heading" } }
+    let sections = Vec.new<std.json.Value>()
+    for id in ids {
+        let hash = found.get(id) ?? ""
+        if hash.is_empty() { errors.push("scenario $id has no \"### $id. <name>\" heading under ## Scenarios"); continue }
+        let row = std.json.object()
+        row.push("id", .Str(id.clone()))
+        row.push("sha256", .Str(hash))
+        sections.push(row.finish())
+    }
+    as_value(sections)
+}

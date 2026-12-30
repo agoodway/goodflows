@@ -1,0 +1,70 @@
+namespace goodflows
+
+priv fn config_label(name: str) -> str {
+    let out = ""
+    for c in std.text.chars(name) {
+        match c {
+            0 => out.push("\\0"), 9 => out.push("\\t"), 10 => out.push("\\n"), 13 => out.push("\\r"),
+            34 => out.push("\\\""), 39 => out.push("\\'"), 92 => out.push("\\\\"),
+            _ if c < 32 || (c >= 127 && c <= 159) => {
+                out.push("\\u{")
+                std.text.push_hex_u64(mut out, c.to_u64(), if c < 16 { 1 } else { 2 })
+                out.push("}")
+            },
+            _ => std.text.push_char(mut out, c),
+        }
+    }
+    out
+}
+
+priv fn name_problem(kind: str, name: str) -> str {
+    "$kind '${config_label(name)}': $kind name must be nonempty, at most 64 UTF-8 bytes, and contain no control characters"
+}
+
+priv fn suggestion(name: str, candidates: Vec<str>) -> str {
+    let a = Vec.new<u64>()
+    for c in std.text.chars(name) { a.push(std.text.lower_char(c).to_u64()) }
+    let limit = std.num.max(1u64, a.len()/3)
+    let close = Vec.new<str>()
+    let scores = Map.new<str, u64>()
+    for candidate in candidates {
+        if !valid_name(candidate) { continue }
+        let b = Vec.new<u64>()
+        for c in std.text.chars(candidate) { b.push(std.text.lower_char(c).to_u64()) }
+        if a.len() > b.len()+limit || b.len() > a.len()+limit || scores.contains(candidate) { continue }
+        // Keep two preceding rows so a transposition counts as one edit.
+        let older = Vec.new<u64>()
+        let prev = Vec.new<u64>()
+        for j in 0..=b.len() { prev.push(j) }
+        for i in 1..=a.len() {
+            let row: Vec<u64> = [i]
+            for j in 1..=b.len() {
+                let cost = if a[i-1] == b[j-1] { 0u64 } else { 1u64 }
+                let best = std.num.min(prev[j-1]+cost, std.num.min(row[j-1], prev[j])+1)
+                if i > 1 && j > 1 && a[i-1] == b[j-2] && a[i-2] == b[j-1] { best = std.num.min(best, older[j-2]+1) }
+                row.push(best)
+            }
+            older = move prev
+            prev = move row
+        }
+        if prev[b.len()] <= limit {
+            close.push(candidate.clone())
+            scores.insert(candidate.clone(), prev[b.len()])
+        }
+    }
+    if close.is_empty() { return "" }
+    close.sort()
+    let picks = Vec.new<str>()
+    for distance in 0..=limit {
+        for candidate in close {
+            if scores.lookup(candidate) == .Some(distance) { picks.push("'${config_label(candidate)}'") }
+            if picks.len() == 3 { break }
+        }
+        if picks.len() == 3 { break }
+    }
+    "did you mean ${std.text.join(picks, " or ")}?"
+}
+
+priv fn unknown_name(kind: str, name: str, names: Vec<str>) -> Invalid {
+    Invalid { code: "unknown_$kind", message: "unknown $kind '${config_label(name)}' (available: ${std.text.join(names, ", ")})", hint: suggestion(name, names) }
+}

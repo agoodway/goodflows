@@ -1,10 +1,12 @@
 ---
 paths:
-  - "src/change_requests/verify_run.rs"
-  - "src/change_requests/mod.rs"
-  - "src/change_requests/api.rs"
-  - "src/output/change_requests.rs"
-  - "src/schema.rs"
+  - "cli/src/cr_evidence.blood"
+  - "cli/src/cr.blood"
+  - "cli/src/cr_upload.blood"
+  - "cli/src/cr_validate.blood"
+  - "cli/src/cr_view.blood"
+  - "cli/src/schema.blood"
+  - "cli/schema_rules.json"
 ---
 
 # Verify runs

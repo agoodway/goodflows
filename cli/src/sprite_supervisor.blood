@@ -1,0 +1,152 @@
+namespace goodflows
+
+priv fn supervisor_line(fd: std.os.Fd) -> std.json.Value needs { std.os.Libc, std.sys.Clock } fails { Invalid, std.sys.IoError } {
+    let data = std.bytes.Bytes.new()
+    let start = std.sys.Clock.now()
+    while data.len() <= 67112960 && std.sys.Clock.now()-start < 30000000000 {
+        if std.sys.read_fd_within(fd.borrow().raw_fd(), "Sprite supervisor", mut data, 30000000000, false)? == 0 { break }
+        if data.byte(data.len()-1) == 10 { return std.json.Value.parse_bytes(data.view_of()) ?? fail Invalid { message: "invalid supervisor request" } }
+    }
+    fail Invalid { message: "incomplete supervisor request" }
+}
+
+priv fn supervisor_call(root: str, request: std.json.Value) -> std.json.Value needs { std.sys.Unix, std.sys.Net, std.os.Libc, std.sys.Clock } fails { Invalid, std.sys.IoError } {
+    let socket = std.sys.Unix.connect("$root/control/supervisor.sock")?
+    defer std.sys.Net.close_quiet(move socket)
+    std.sys.Net.send(socket, "${std.json.encode(request)}\n")?
+    supervisor_line(socket)?
+}
+
+priv fn supervisor_ready(root: str, exe: str) -> std.json.Value needs { std.sys.Unix, std.sys.Net, std.os.Libc, std.sys.Clock } {
+    let ping = std.json.object()
+    ping.push("op", .Str("ping"))
+    let reply = supervisor_call(root, ping.finish()) ?? return .Null
+    if field(reply, "runner") != exe || (reply.get("protocol") ?? .Null).as_u64() != .Some(2) || !log_id(field(reply, "generation")) { return .Null }
+    reply
+}
+
+priv fn supervisor_ensure(root: str) -> std.json.Value needs { std.sys.Unix, std.sys.Net, std.os.Libc, std.sys.Clock, std.sys.Process, std.sys.Fs } fails { Invalid, std.sys.IoError } {
+    let exe = std.sys.Process.self_path()?
+    let ready = supervisor_ready(root, exe)
+    if !ready.is_null() { return ready }
+    if cache_stat("$root/control/supervisor.json")?.is_some() {
+        let remove = std.sys.command("sprite-env")
+        remove.args = ["services", "delete", "goodflows-supervisor"]
+        remove.timeout_ns = 20000000000
+        let _ = std.sys.run_bytes(remove, 65536)?
+    }
+    let cmd = std.sys.command("sprite-env")
+    cmd.args = ["services", "create", "goodflows-supervisor", "--cmd", exe.clone(), "--args", "__sprite-agent,serve", "--dir", std.path.parent(root) ?? fail Invalid { message: "missing Sprite home" }, "--no-stream"]
+    cmd.timeout_ns = 20000000000
+    let _ = std.sys.run_bytes(cmd, 65536)?
+    let start = std.sys.Clock.now()
+    while std.sys.Clock.now()-start < 20000000000 {
+        let reply = supervisor_ready(root, exe)
+        if !reply.is_null() { return reply }
+        std.sys.Clock.sleep(std.time.millis(100))
+    }
+    fail Invalid { message: "Sprite supervisor did not become ready" }
+}
+
+// A Sprite belongs to one scope. The service reaps its one worker before
+// accepting more work. Status, follow and cancellation use the durable record.
+priv fn supervisor_request(socket: std.os.Fd, info: std.json.Value) needs { std.sys.Net, std.os.Libc, std.sys.Clock, std.sys.Process } fails { Invalid, std.sys.IoError } {
+    let request = supervisor_line(socket)?
+    if field(request, "op") == "ping" {
+        std.sys.Net.send(socket, "${std.json.encode(info)}\n")?
+        return
+    }
+    let id = field(request, "run_id")
+    let generation = field(request, "generation")
+    let bad = Invalid { message: "worker registration failed" }
+    if field(request, "op") != "spawn" || !log_id(id) || !log_id(generation) { fail bad }
+    let input = std.bytes.Bytes.new()
+    sprite_frame(mut input, std.json.encode(request.get("env") ?? fail bad))
+    let cmd = std.sys.command(std.sys.Process.self_path()?)
+    cmd.args = ["__sprite-agent", "worker", id, generation]
+    let child = std.sys.spawn_io(cmd, std.sys.SpawnOptions { stdin: .Pipe, stdout: .Capture, stderr: .Inherit, own_group: false, detached: true, reset_sigpipe: true })?
+    try {
+        if sprite_fault("worker-handshake") { fail bad }
+        child.write_all(input.view_of())?
+        let line = std.bytes.Bytes.new()
+        while line.len() < 11 {
+            if child.read_stdout_within(mut line, 20000000000)? == 0 { fail bad }
+        }
+        if (line.to_str() ?? "") != "registered\n" { fail bad }
+        child.write_all("GO\n")?
+        child.close_stdin()
+    } catch { err => { child.abort(); fail err } }
+    // Once GO is sent, losing the submitter must never stop the worker.
+    let sent = try std.sys.Net.send(socket, "{\"status\":\"registered\"}\n")
+    let _ = child.close_exit()?
+    if sent is .Err(err) { fail err }
+}
+
+priv fn supervisor_serve(root: str) -> u8 needs { std.sys.Fs, std.sys.Process, std.sys.Random, std.sys.Net, std.sys.Unix, std.sys.Clock, std.sys.Stdio, std.os.Libc } fails { Invalid, std.sys.IoError } {
+    let guard = agent_lock("$root/control/service.lock", false)?
+    defer std.sys.Fs.close_quiet(move guard)
+    let path = "$root/control/supervisor.sock"
+    if cache_stat(path)?.is_some() { std.sys.Fs.remove(path)? }
+    let listener = std.sys.Unix.listen_with_mode(path, 8, 384)?
+    defer std.sys.Net.close_quiet(move listener)
+    let generation = agent_uuid()?
+    let info = std.json.object()
+    let identity = agent_identity(generation)?
+    for key in ["pid", "start_ticks", "boot_id", "generation"] { info.push(key, identity.get(key) ?? .Null) }
+    info.push("runner", .Str(std.sys.Process.self_path()?))
+    info.push("protocol", as_value(2u64))
+    info.push("version", .Str(bundle_version()))
+    info.push("status", .Str("ready"))
+    let ready = info.finish()
+    freeze("$root/control/supervisor.json", std.json.encode(ready))?
+    loop {
+        let socket = std.sys.Unix.accept(listener)?
+        defer std.sys.Net.close_quiet(move socket)
+        try { supervisor_request(socket, ready)? } catch {
+            Invalid { message, .. } => std.sys.Stdio.eprintln(message),
+            std.sys.IoError { .. } => std.sys.Stdio.eprintln("Sprite supervisor connection lost"),
+        }
+    }
+}
+
+priv fn agent_worker(root: str, id: str, generation: str) -> u8 needs { std.sys.Fs, std.sys.Process, std.sys.Stdio, std.sys.Env, std.sys.Clock, std.os.Libc } fails { Invalid, std.sys.IoError } {
+    let run = "$root/runs/$id"
+    let bad = Invalid { message: "worker no longer admitted" }
+    let header = agent_read("$run/header.json")?
+    let digest = field(header, "scope_digest")
+    if !cr_sha(digest) || digest != field(agent_read("$root/owner.json")?, "scope_digest") { fail bad }
+    let caller = "$root/callers/$digest"
+    let lock = local_lock("$caller/lock", .SharedNonBlocking) ?? fail bad
+    defer std.sys.Fs.close_quiet(move lock)
+    let private = agent_private(header)?
+    let registration = agent_lock("$run/record.lock")?
+    defer std.sys.Fs.close_quiet(move registration)
+    let active = agent_read("$caller/active.json")?
+    let record = agent_record(run)?
+    if record.phase != "verifying" || !record.worker.is_null() || record.generation != generation || field(active, "run_id") != id || field(active, "generation") != generation { fail bad }
+    record.worker = agent_identity(generation)?
+    record.submitter = .Null
+    freeze("$run/record.json", std.json.encode(record))?
+    std.sys.Fs.lock(registration, .Unlock)?
+    std.sys.Stdio.write_out("registered\n")?
+    if (agent_exact(3)?.to_str() ?? "") != "GO\n" { fail bad }
+    sprite_pause("registered")
+    defer agent_release(id)
+    let reason = ""
+    let (phase, code) = try { agent_execute(root, run, header, private, generation)? } catch {
+        Invalid { code: "sprite_launch", message, .. } => { reason = message.clone(); ("preparation_failed", 1u8) },
+        Invalid { message, .. } => { reason = message.clone(); ("interrupted", 1u8) },
+        std.sys.IoError { .. } => { reason = "Sprite worker I/O failed; inspect the run logs"; ("interrupted", 1u8) },
+    }
+    if phase == "preparation_failed" && reason.is_empty() { reason = "Sprite hook exited $code" }
+    if phase == "cancelled" && (std.sys.Fs.read_text("$run/cancel") ?? "") == "wake hold renewal failed" { reason = "wake hold renewal failed" }
+    sprite_pause("finalizing")
+    agent_finish(run, phase, code, reason)?
+    sprite_pause("terminal-written")
+    std.sys.Fs.remove("$caller/active.json")?
+    sprite_pause("pointer-cleared")
+    worker_clear("$root/control/hold-degraded", id)
+    std.sys.Fs.lock(lock, .Unlock)?
+    sprite_pause("unlocked")
+    code
+}

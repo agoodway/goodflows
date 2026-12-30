@@ -1,8 +1,9 @@
 ---
 paths:
-  - "src/change_requests/mod.rs"
-  - "src/change_requests/api.rs"
-  - "src/output/change_requests.rs"
+  - "cli/src/cr.blood"
+  - "cli/src/cr_actions.blood"
+  - "cli/src/cr_view.blood"
+  - "cli/src/events.blood"
 ---
 
 # Review and events

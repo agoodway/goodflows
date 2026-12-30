@@ -1,0 +1,105 @@
+namespace goodflows
+
+@derive(std.Json)
+priv struct SlowTest { group: str, name: str, file: Option<str>, duration_us: u64 }
+
+@derive(std.Json, Copy)
+priv struct FileTiming { reports: u64 = 0, tests: u64 = 0, total_us: u64 = 0 }
+
+@derive(std.Json)
+priv struct TimingAnalysis {
+    reports: u64 = 0, unfinished_reports: u64 = 0, duplicates: u64 = 0,
+    finished_tests: u64 = 0, timed_tests: u64 = 0,
+    slowest: Vec<SlowTest>, files: Map<str, FileTiming>, weights: Map<str, u64>,
+}
+
+priv fn analyze_timings(paths: Vec<str>) -> TimingAnalysis needs { std.sys.Fs } fails { Invalid } {
+    if paths.is_empty() { fail Invalid { message: "expected a timing report" } }
+    let analysis = TimingAnalysis { slowest: [], files: Map.new(), weights: Map.new() }
+    let seen = Set.new<str>()
+    for path in paths {
+        let data = std.sys.Fs.read_regular_bounded_nofollow(path, 33554432) ?? fail Invalid { message: "cannot read timing report $path" }
+        let text = std.text.from_utf8_slice(data) ?? fail Invalid { message: "invalid timing encoding in $path" }
+        // Report IDs are scoped to a job, so only deduplicate identical inputs across runs.
+        if !seen.insert(cache_hash(text)) { analysis.duplicates += 1; continue }
+        let lines = text.lines()
+        if lines.is_empty() || lines.len() > 100000 { fail Invalid { message: "invalid timing record count in $path" } }
+        let id = ""
+        let suite = ""
+        let ended = false
+        let complete = false
+        let sampled = Set.new<str>()
+        for line in lines {
+            let row = std.json.Value.parse(line) ?? fail Invalid { message: "invalid timing JSON in $path" }
+            let event = field(row, "event")
+            check_timing(row, event)?
+            if id.is_empty() {
+                id = field(row, "report_id")
+                suite = field(row, "suite_id")
+                if event != "suite_started" || field(row, "format") != "test-timings/1" || id.is_empty() || suite.is_empty() {
+                    fail Invalid { message: "invalid timing header in $path" }
+                }
+                continue
+            }
+            if ended || event == "suite_started" || field(row, "report_id") != id || field(row, "suite_id") != suite {
+                fail Invalid { message: "inconsistent timing records in $path" }
+            }
+            let duration = row.get("duration_us") ?? std.json.Value.Null
+            if !(duration is .Null) && duration.as_u64().is_none() { fail Invalid { message: "invalid duration_us in $path" } }
+            if event == "suite_finished" {
+                ended = true
+                complete = !((row.get("aborted") ?? .Null).as_bool() ?? true)
+                for key in ["unfinished_tests", "unfinished_groups"] {
+                    if ((row.get(key) ?? .Null).as_u64() ?? 1) != 0 { complete = false }
+                }
+            }
+            if event != "test_finished" { continue }
+            analysis.finished_tests += 1
+            let .Some(us) = duration.as_u64() else { continue }
+            analysis.timed_tests += 1
+            let source = row.get("file") ?? std.json.Value.Null
+            let file = source.as_str()
+            if !(source is .Null) && file.is_none() { fail Invalid { message: "invalid test file in $path" } }
+            if file is .Some(name) && !name.trim().is_empty() {
+                let stats = analysis.files.get(name) ?? FileTiming {}
+                if us > std.u64.MAX - stats.total_us { fail Invalid { message: "timing total overflow in $path" } }
+                stats.total_us += us
+                stats.tests += 1
+                // Summing across reports first gives the same mean as summing each report separately.
+                if sampled.insert(name.clone()) { stats.reports += 1 }
+                analysis.files.insert(name.clone(), stats)
+            }
+            if analysis.slowest.len() < 10 || us > analysis.slowest[9].duration_us {
+                analysis.slowest.push(SlowTest { group: field(row, "group"), name: field(row, "name"), file, duration_us: us })
+                analysis.slowest.sort_by { a, b => b.duration_us.cmp(a.duration_us) }
+                if analysis.slowest.len() > 10 { analysis.slowest = analysis.slowest.slice(0, 10) }
+            }
+        }
+        analysis.reports += 1
+        if !complete { analysis.unfinished_reports += 1 }
+    }
+    for name in analysis.files.keys_view() {
+        let stats = analysis.files.get(name) ?? continue
+        analysis.weights.insert(name.clone(), stats.total_us / stats.reports)
+    }
+    analysis
+}
+
+priv fn show_timings(analysis: TimingAnalysis, json: bool) -> str {
+    if json { return std.json.encode(analysis) }
+    let out = "Reports: ${analysis.reports} (unfinished: ${analysis.unfinished_reports}, duplicates skipped: ${analysis.duplicates})"
+    out.push("\nFinished tests: ${analysis.finished_tests} (timed: ${analysis.timed_tests})  Files: ${analysis.files.len()}")
+    if !analysis.slowest.is_empty() { out.push("\nSlowest tests:") }
+    for item in analysis.slowest {
+        let file = item.file ?? "unknown file"
+        let label = std.text.escape_term_hazards("${item.group} / ${item.name} ($file)")
+        out.push("\n  ${item.duration_us} us  $label")
+    }
+    if !analysis.files.is_empty() { out.push("\nFiles (mean per report):") }
+    for name in analysis.files.keys_view() {
+        let stats = analysis.files.get(name) ?? continue
+        let weight = analysis.weights.get(name) ?? 0
+        out.push("\n  $weight us  ${std.text.escape_term_hazards(name)} (timed tests: ${stats.tests}, reports: ${stats.reports})")
+    }
+    out
+}

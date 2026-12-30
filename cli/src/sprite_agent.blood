@@ -1,0 +1,276 @@
+namespace goodflows
+
+priv fn agent_reply(status: str, key: str = "", value: std.json.Value = .Null) -> u8 needs { std.sys.Stdio } fails { std.sys.IoError } {
+    let reply = std.json.object()
+    reply.push("status", .Str(status.clone()))
+    if !key.is_empty() { reply.push(key, value) }
+    std.sys.Stdio.write_out("${std.json.encode(reply.finish())}\n")?
+    0
+}
+
+priv fn agent_owner(root: str, encoded: str) -> std.json.Value needs { std.sys.Fs } fails { Invalid } {
+    let bad = Invalid { message: "unverified Sprite ownership" }
+    let bytes = std.enc.hex_decode_vec(encoded) ?? fail bad
+    let scope = std.json.Value.parse_bytes(bytes.view_of()) ?? fail bad
+    let owner = agent_read("$root/owner.json")?
+    if scope.len() != 3 || (owner.get("schema") ?? .Null).as_u64() != .Some(1) || field(owner, "kind") != "goodflows-sprite-owner" || field(owner, "sprite_id").is_empty() { fail bad }
+    for key in ["organization", "prefix", "identity"] {
+        if field(scope, key).is_empty() || field(scope, key) != field(owner, key) { fail bad }
+    }
+    let prefix = field(scope, "prefix")
+    let identity = field(scope, "identity")
+    sprite_check_prefix(prefix)?
+    sprite_check_identity(identity)?
+    let name = host_digest("goodflows-sprite-name/v1", [prefix.clone(), identity.clone()])
+    let digest = host_digest("goodflows-sprite-scope/v1", [field(scope, "organization"), prefix.clone(), identity])
+    if field(owner, "name_digest") != name || field(owner, "name") != "$prefix-${name[0..32]}" || field(owner, "scope_digest") != digest { fail bad }
+    owner
+}
+
+priv fn agent_active(caller: str) -> std.json.Value needs { std.sys.Fs } fails { Invalid } {
+    if cache_stat("$caller/active.json")?.is_none() { return .Null }
+    let active = agent_read("$caller/active.json")?
+    let id = field(active, "run_id")
+    if !log_id(id) { fail Invalid { message: "invalid active run" } }
+    .Str(id)
+}
+
+// Only the admission lock holder may repair a stale pointer. Inspect orphan
+// records too: the submitter can die between the two atomic writes.
+priv fn agent_reconcile(root: str, digest: str, starting: bool) -> std.json.Value needs { std.sys.Fs, std.sys.Clock } fails { Invalid, std.sys.IoError } {
+    let caller = "$root/callers/$digest"
+    let active = agent_active(caller)?
+    let found = active.is_null()
+    for item in std.sys.Fs.list("$root/runs")? {
+        if !log_id(item.name) { continue }
+        let run = "$root/runs/${item.name}"
+        if !(item.kind is .Dir) || cache_stat("$run/record.json")?.is_none() { continue }
+        let record = agent_record(run)?
+        if record.scope_digest != digest { continue }
+        if (active.as_str() ?? "") == item.name { found = true }
+        if !export_terminal(record)? {
+            if export_live(record) { return .Str(item.name.clone()) }
+            let reason = if active.is_null() { "submission abandoned without an active pointer" } else if starting { "worker loss confirmed by supervisor startup reconciliation" } else { "worker is no longer alive" }
+            agent_finish(run, "interrupted", 1, reason)?
+        }
+    }
+    if !found { return active }
+    if !active.is_null() { std.sys.Fs.remove("$caller/active.json")? }
+    let degraded = "$root/control/hold-degraded"
+    if cache_stat(degraded)?.is_some() { std.sys.Fs.remove(degraded)? }
+    .Null
+}
+
+priv fn agent_status(root: str, owner: std.json.Value, active: std.json.Value, busy: bool, reconciled: bool) -> u8 needs { std.sys.Fs, std.sys.Stdio } fails { Invalid, std.sys.IoError } {
+    let rows = Vec.new<AgentRecord>()
+    for item in std.sys.Fs.list("$root/runs")? {
+        if !(item.kind is .Dir) || !log_id(item.name) { continue }
+        let record = agent_record("$root/runs/${item.name}") ?? continue
+        if record.scope_digest == field(owner, "scope_digest") { rows.push(move record) }
+    }
+    rows.sort_by { a, b => b.accepted_at_ms.cmp(a.accepted_at_ms) }
+    let runs = std.buf.new<std.json.Value>()
+    for i in 0..std.num.min(rows.len(), 20u64) {
+        let summary = std.json.object()
+        let record = as_value(rows[i])
+        for key in ["run_id", "phase", "workflow", "environment", "accepted_at_ms", "terminal", "timings"] { summary.push(key, record.get(key) ?? .Null) }
+        summary.push("path", .Str("$root/runs/${rows[i].run_id}"))
+        runs.push(summary.finish())
+    }
+    let reply = std.json.object()
+    let scope = std.json.object()
+    for key in ["organization", "prefix", "identity", "name", "sprite_id"] { scope.push(key, owner.get(key) ?? .Null) }
+    reply.push("owner", scope.finish())
+    reply.push("status", .Str("ok"))
+    reply.push("runs", .List(runs))
+    let prepared = agent_read("$root/prepared.json") ?? .Null
+    let preparation = std.json.object()
+    for key in ["run_id", "setup_digest", "prepared_at_ms"] { preparation.push(key, prepared.get(key) ?? .Null) }
+    reply.push("prepared", if prepared.is_null() { .Null } else { preparation.finish() })
+    reply.push("active_run_id", active)
+    reply.push("busy", .Bool(busy || !active.is_null()))
+    reply.push("reconciled", .Bool(reconciled))
+    reply.push("degraded", .Bool(cache_stat("$root/control/hold-degraded")?.is_some()))
+    reply.push("destroying", .Bool(cache_stat("$root/control/destroying")?.is_some()))
+    let service = agent_read("$root/control/supervisor.json") ?? .Null
+    let pid = (service.get("pid") ?? .Null).as_u64() ?? 0
+    let stat = agent_stat("$pid")
+    let live = stat.len() >= 20 && stat[0] != "Z" && (service.get("start_ticks") ?? .Null).as_u64() == .Some(std.num.parse_u64(stat[19]) ?? 0)
+    let supervisor = std.json.object()
+    for key in ["protocol", "generation", "runner", "version"] { supervisor.push(key, service.get(key) ?? .Null) }
+    reply.push("supervisor", if live { supervisor.finish() } else { .Null })
+    std.sys.Stdio.write_out("${std.json.encode(reply.finish())}\n")?
+    0
+}
+
+priv fn agent_destroy(root: str, owner: std.json.Value, op: str, token: str) -> u8 needs { std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Stdio, std.os.Libc } fails { Invalid, std.sys.IoError } {
+    let dir = "$root/control/destroying"
+    if op == "prepare-destroy" {
+        let _ = cache_dir(dir, true)?
+        let now = agent_now()
+        let claim = agent_uuid()?
+        freeze("$dir/$claim", "$now")?
+        for item in std.sys.Fs.list(dir)? {
+            if item.name == claim || !(item.kind is .File) { continue }
+            let path = "$dir/${item.name}"
+            let bytes = std.sys.Fs.read_regular_bounded_nofollow(path, 64) ?? continue
+            let written = std.num.parse_u64((bytes.to_str() ?? "").trim()) ?? 0
+            if now >= written && now-written >= 900000 { std.sys.Fs.remove(path) ?? continue }
+        }
+        let reply = std.json.object()
+        reply.push("status", .Str("ready"))
+        reply.push("token", .Str(claim))
+        reply.push("sprite_id", owner.get("sprite_id") ?? .Null)
+        std.sys.Stdio.write_out("${std.json.encode(reply.finish())}\n")?
+        return 0
+    }
+    let held = cache_dir(dir, false)? && cache_stat("$dir/$token")? is .Some(info) && info.kind is .File
+    if op == "check-destroy" { return agent_reply("ok", "held", .Bool(held))? }
+    if held { std.sys.Fs.remove("$dir/$token")? }
+    // An atomic rmdir cannot remove another controller's claim.
+    let cleared = (try std.os.rmdir(dir)).is_ok() || cache_stat(dir)?.is_none()
+    agent_reply("ok", "cleared", .Bool(cleared))?
+}
+
+priv fn agent_submit(root: str, header: std.json.Value, private: str, lock: std.os.Fd) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Clock, std.sys.Random, std.sys.Process, std.sys.Unix, std.sys.Net, std.os.Libc } fails { Invalid, std.sys.IoError } {
+    let id = field(header, "run_id")
+    let run = "$root/runs/$id"
+    let digest = field(header, "scope_digest")
+    let caller = "$root/callers/$digest"
+    let generation = agent_uuid()?
+    // Admission holds ensure.lock exclusively. Switch before publishing the
+    // active pointer so the worker can overlap this lock until registration.
+    std.sys.Fs.lock(lock, .Shared)?
+    try {
+        if cache_stat("$root/control/destroying")?.is_some() { return agent_reply("refused", "reason", .Str("destruction of this Sprite is in progress"))? }
+        std.sys.Fs.create_dir_mode(run, 448)?
+        let now = agent_now()
+        let request = header.get("request") ?? .Null
+        let record = AgentRecord {
+            run_id: id.clone(), generation: generation.clone(), scope_digest: digest.clone(), manifest_sha256: field(header, "manifest_sha256"),
+            runner_version: bundle_version(), provenance: header.get("provenance") ?? .Null, submitter: agent_identity("submit")?,
+            workflow: request.get("workflow") ?? .Null, environment: request.get("environment") ?? .Null, jobs: request.get("jobs") ?? .Null,
+            accepted_at_ms: now, updated_at_ms: now,
+        }
+        freeze("$run/header.json", std.json.encode(header))?
+        freeze("$run/record.json", std.json.encode(record))?
+        sprite_pause("accept-record")
+        freeze("$caller/active.json", "{\"run_id\":\"$id\",\"generation\":\"$generation\"}")?
+        agent_phase(run, "accepted")?
+        agent_phase(run, "uploading")?
+        sprite_pause("uploading")
+        agent_receive(run, header)?
+        freeze("$run/invocation.toml", field(header, "config_text"))?
+    } catch {
+        Invalid { message, .. } => {
+            agent_finish(run, "transfer_failed", 1, message)?
+            std.sys.Fs.remove("$caller/active.json")?
+            return agent_reply("transfer_failed", "reason", .Str(message))?
+        },
+        _ => ?
+    }
+    let spawn = std.json.object()
+    spawn.push("op", .Str("spawn"))
+    spawn.push("run_id", .Str(id.clone()))
+    spawn.push("generation", .Str(generation))
+    spawn.push("env", std.json.Value.parse(private) ?? fail Invalid { message: "invalid private frame" })
+    sprite_pause("handoff")
+    let ack = supervisor_call(root, spawn.finish()) ?? .Null
+    if field(ack, "status") != "registered" { return agent_reply("unresolved", "reason", .Str("worker did not acknowledge registration"))? }
+    agent_reply("accepted", "run_id", .Str(id))?
+}
+
+priv fn sprite_dispatch(args: Vec<str>) -> u8 needs { std.tasks.Tasks, std.sys.Stdio, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Signals, std.sys.Env, std.sys.Random, std.sys.Net, std.sys.Unix, std.os.Libc } fails { Invalid, std.sys.IoError } {
+    let op = args[1]
+    let bad = Invalid { message: "invalid Sprite agent arguments" }
+    if !(std.os.target() is .Linux) { fail bad }
+    if op == "hello" {
+        let arch = match std.os.host_arch() { .Some(.X86_64) => "x86_64", .Some(.Aarch64) => "aarch64", _ => fail bad }
+        std.sys.Stdio.write_out("{\"version\":\"${bundle_version()}\",\"protocol\":2,\"os\":\"linux\",\"arch\":\"$arch\"}\n")?
+        return 0
+    }
+    // HOME can be deliberately forwarded to a workflow. Only the worker's
+    // absolute run argument identifies the control tree in that process.
+    if op == "exec-workflow" && args.len() == 4 {
+        let id = export_run(args[2])?
+        let record = agent_record(args[2])?
+        if record.run_id != id || record.generation != args[3] || record.phase != "running" { fail bad }
+        return agent_workflow(args[2])?
+    }
+    let raw = std.sys.Env.var("HOME") ?? fail bad
+    let home = std.path.normalize(raw)
+    if raw != home && !cache_dir(raw, false)? { fail bad }
+    let root = "$home/.goodflows"
+    if !home.starts_with("/") || !sprite_relative(home[1..]) || !cache_dir(root, false)? { fail bad }
+    if op == "serve" { return supervisor_serve(root)? }
+    if args.len() < 3 { fail bad }
+    if op == "worker" && args.len() == 4 && log_id(args[2]) && log_id(args[3]) { return agent_worker(root, args[2], args[3])? }
+    let owner = agent_owner(root, args[2])?
+    let digest = field(owner, "scope_digest")
+    let caller = "$root/callers/$digest"
+    for dir in ["$root/control", "$root/state", "$root/runs", caller.clone()] { let _ = cache_dir(dir, true)? }
+    let id = if args.len() > 3 { args[3].clone() } else { "" }
+    if op == "follow" || op == "logs" || op == "cancel" || op == "export" {
+        let run = "$root/runs/$id"
+        if !log_id(id) || !cache_dir(run, false)? || agent_record(run)?.scope_digest != digest { fail bad }
+        if op == "cancel" {
+            let guard = agent_lock("$run/record.lock")?
+            defer std.sys.Fs.close_quiet(move guard)
+            if export_terminal(agent_record(run)?)? { return agent_reply("already_terminal", "run_id", .Str(id))? }
+            freeze("$run/cancel", "${agent_now()}")?
+            return agent_reply("requested", "run_id", .Str(id))?
+        }
+        if op == "export" {
+            try { agent_export(run)? } catch {
+                Invalid { code: "collection_limit", .. } => return 98,
+                _ => ?
+            }
+            return 0
+        }
+        let skip = if args.len() == 4 { 0u64 } else if args.len() == 6 && args[4] == "--skip" { std.num.parse_u64(args[5]) ?? fail bad } else { fail bad }
+        agent_logs(run, op == "follow", skip)?
+        return 0
+    }
+    let header: std.json.Value = if op == "submit" {
+        try { agent_header(digest)? } catch { Invalid { message, .. } => return agent_reply("refused", "reason", .Str(message))? }
+    } else { .Null }
+    let private = if op == "submit" { agent_private(header)? } else { "" }
+    // Hold the gate through the Unix socket registration handshake. During
+    // the caller-lock handoff no other native admission can reconcile the run.
+    let gate = agent_lock("$root/control/ensure.lock", op != "status" && op != "submit" && op != "ensure-supervisor") ?? {
+        if op == "status" { return agent_status(root, owner, agent_active(caller)?, true, false)? }
+        if op == "ensure-supervisor" || op == "submit" { return agent_reply("caller_busy", "active_run_id", agent_active(caller)?)? }
+        fail Invalid { message: "cannot serialize Sprite admission" }
+    }
+    defer std.sys.Fs.close_quiet(move gate)
+    if op == "submit" && cache_stat("$root/runs/${field(header, "run_id")}")?.is_some() {
+        return agent_reply("existing", "record", agent_read("$root/runs/${field(header, "run_id")}/record.json") ?? .Null)?
+    }
+    let lock = agent_lock("$caller/lock", false) ?? {
+        let active = agent_active(caller)?
+        if op == "status" { return agent_status(root, owner, active, true, false)? }
+        if op == "ensure-supervisor" && field(agent_read("$root/control/supervisor.json") ?? .Null, "runner") != std.sys.Process.self_path()? {
+            return agent_reply("runner_busy", "active_run_id", active)?
+        }
+        return agent_reply("caller_busy", "active_run_id", active)?
+    }
+    defer std.sys.Fs.close_quiet(move lock)
+    let reconcile = op != "status" || id == "reconcile"
+    let starting = op == "ensure-supervisor" && !agent_active(caller)?.is_null() && supervisor_ready(root, std.sys.Process.self_path()?).is_null()
+    let active = if reconcile { agent_reconcile(root, digest, starting)? } else { agent_active(caller)? }
+    if op == "status" {
+        let destroying = "$root/control/destroying"
+        if reconcile && active.is_null() && cache_dir(destroying, false)? && std.sys.Fs.list(destroying)?.is_empty() {
+            std.os.rmdir(destroying) ?? fail Invalid { message: "cannot clear empty Sprite destruction marker" }
+        }
+        return agent_status(root, owner, active, false, reconcile)?
+    }
+    if !active.is_null() { return agent_reply("caller_busy", "active_run_id", active)? }
+    if op == "submit" { return agent_submit(root, header, private, lock)? }
+    if op == "ensure-supervisor" {
+        let ready = supervisor_ensure(root)?
+        return agent_reply("ready", "generation", ready.get("generation") ?? .Null)?
+    }
+    if op == "prepare-destroy" || ((op == "abort-destroy" || op == "check-destroy") && log_id(id)) { return agent_destroy(root, owner, op, id)? }
+    fail bad
+}

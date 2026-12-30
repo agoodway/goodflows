@@ -1,0 +1,202 @@
+namespace goodflows
+
+@derive(Copy)
+priv struct ExprParser {
+    src: [u8], at: u64, validating: bool = false,
+    env: view Map<str, str>, steps: view Map<str, std.json.Value>, needs: view Map<str, std.json.Value>, hits: view Map<str, bool>
+}
+
+priv fn check_expression(source: str, steps: Map<str, std.json.Value>, needs_outputs: Map<str, std.json.Value>, hits: Map<str, bool>) fails { Invalid } {
+    let env = Map.new<str, str>()
+    let p = ExprParser { src: source, at: 0, env, steps, needs: needs_outputs, hits, validating: true }
+    let _ = p.parse_condition(false)?
+}
+
+priv fn evaluate_scalar(source: str, env: Map<str, str>, steps: Map<str, std.json.Value>, needs_outputs: Map<str, std.json.Value>, hits: Map<str, bool>) -> std.json.Value fails { Invalid } {
+    let p = ExprParser { src: source, at: 0, env, steps, needs: needs_outputs, hits }
+    p.parse_condition(true)?
+}
+
+priv fn expr_bool(v: std.json.Value) -> bool fails { Invalid } {
+    let .Some(b) = v.as_bool() else { fail Invalid { message: "expression requires a boolean" } }
+    b
+}
+
+priv fn ExprParser.parse_condition(mut p: ExprParser, active: bool) -> std.json.Value fails { Invalid } {
+    if p.src.len() > 16384 { fail Invalid { message: "expression exceeds 16384 bytes" } }
+    let result = p.expression(1, 0, active)?
+    if p.at != p.src.len() { fail Invalid { message: "unexpected input at byte ${p.at}" } }
+    result
+}
+
+priv fn ExprParser.space(mut p: ExprParser) {
+    while p.at < p.src.len() && std.bytes.is_space(p.src[p.at]) { p.at += 1 }
+}
+
+priv fn ExprParser.take(mut p: ExprParser, token: str) -> bool {
+    p.space()
+    if !p.src[p.at..].starts_with(token) { return false }
+    p.at += token.len()
+    true
+}
+
+// Inactive branches still parse every operand but do no lookups or type checks.
+priv fn ExprParser.expression(mut p: ExprParser, minimum: u64, depth: u64, active: bool) -> std.json.Value fails { Invalid } {
+    if depth > 64 { fail Invalid { message: "expression nesting exceeds 64" } }
+    let left = if p.take("!") {
+        let child = p.expression(6, depth + 1, active)?
+        std.json.Value.Bool(active && !expr_bool(child)?)
+    } else if p.take("(") {
+        let inner = p.expression(1, depth + 1, active)?
+        if !p.take(")") { fail Invalid { message: "expected ')' at byte ${p.at}" } }
+        inner
+    } else { p.atom(active)? }
+    loop {
+        p.space()
+        let op = for token in ["??", "||", "&&", "==", "!=", "<=", ">=", "<", ">"] {
+            if p.src[p.at..].starts_with(token) { break token.clone() }
+        } else { return left }
+        let rank: u64 = match op { "??" => 1, "||" => 2, "&&" => 3, "==" | "!=" => 4, _ => 5 }
+        if rank < minimum { return left }
+        p.at += op.len()
+        let use_right = active && match op {
+            "??" => left.is_null(), "||" => !expr_bool(left)?, "&&" => expr_bool(left)?, _ => true,
+        }
+        let right = p.expression(rank + 1, depth + 1, use_right)?
+        if use_right {
+            left = match op {
+                "??" => right,
+                "||" | "&&" => std.json.Value.Bool(expr_bool(right)?),
+                _ => std.json.Value.Bool(expr_compare(op, left, right)?),
+            }
+        }
+    }
+}
+
+priv fn ExprParser.name(mut p: ExprParser) -> str fails { Invalid } {
+    p.space()
+    let start = p.at
+    while p.at < p.src.len() {
+        let c = p.src[p.at]
+        if !(c >= 'a' && c <= 'z' || c >= 'A' && c <= 'Z' || std.text.is_ascii_digit(c) || c == '_' || c == '-') { break }
+        p.at += 1
+    }
+    if start == p.at { fail Invalid { message: "expected name at byte $start" } }
+    std.text.from_utf8_lossy(p.src[start..p.at])
+}
+
+priv fn ExprParser.quoted(mut p: ExprParser) -> str fails { Invalid } {
+    p.space()
+    if p.at == p.src.len() || (p.src[p.at] != '"' && p.src[p.at] != '\'') { fail Invalid { message: "expected quoted name" } }
+    let quote = p.src[p.at]
+    p.at += 1
+    let text = std.bytes.Bytes.new()
+    text.push_byte('"')
+    while p.at < p.src.len() {
+        let c = p.src[p.at]
+        p.at += 1
+        if c == quote {
+            text.push_byte('"')
+            let .Str(s) = std.json.Value.parse_bytes(text.view_of()) ?? .Null else { fail Invalid { message: "invalid expression string" } }
+            return s
+        }
+        if c == '\\' {
+            if p.at == p.src.len() { break }
+            if quote != '\'' || p.src[p.at] != '\'' { text.push_byte('\\') }
+            text.push_byte(p.src[p.at])
+            p.at += 1
+        } else {
+            if c == '"' { text.push_byte('\\') }
+            text.push_byte(c)
+        }
+    }
+    fail Invalid { message: "unterminated expression string" }
+}
+
+priv fn ExprParser.component(mut p: ExprParser) -> str fails { Invalid } {
+    if p.take(".") { return p.name()? }
+    if !p.take("[") { fail Invalid { message: "expected '.' or '[' at byte ${p.at}" } }
+    let key = p.quoted()?
+    if !p.take("]") { fail Invalid { message: "expected ']' at byte ${p.at}" } }
+    key
+}
+
+priv fn ExprParser.atom(mut p: ExprParser, active: bool) -> std.json.Value fails { Invalid } {
+    if p.at == p.src.len() { fail Invalid { message: "expected expression operand" } }
+    let first = p.src[p.at]
+    if first == '"' || first == '\'' { return .Str(p.quoted()?) }
+    if first == '-' || std.text.is_ascii_digit(first) {
+        let start = p.at
+        let integer = true
+        while p.at < p.src.len() {
+            let c = p.src[p.at]
+            if !std.text.is_ascii_digit(c) && c != '-' && c != '+' && c != '.' && c != 'e' && c != 'E' { break }
+            if c == '.' || c == 'e' || c == 'E' { integer = false }
+            p.at += 1
+        }
+        let number = std.json.Value.parse_bytes(p.src[start..p.at]) ?? .Null
+        let valid = if integer {
+            number.as_i64().is_some() || number.as_u64().is_some()
+        } else if number.as_f64() is .Some(n) { n.is_finite() } else { false }
+        if !valid { fail Invalid { message: "invalid number at byte $start" } }
+        return number
+    }
+    let root = p.name() ?? fail Invalid { message: "expected scalar literal or reference at byte ${p.at}" }
+    match root {
+        "true" => return .Bool(true), "false" => return .Bool(false), "null" => return .Null,
+        "env" | "steps" | "needs" | "caches" => (),
+        _ => fail Invalid { message: "unknown expression namespace or literal" },
+    }
+    let id = p.component()?
+    if root == "caches" {
+        if p.component()? != "hit" { fail Invalid { message: "expected caches.NAME.hit" } }
+        let .Some(hit) = p.hits.lookup(id) else { fail Invalid { message: "cache '$id' unavailable here" } }
+        return .Bool(hit)
+    }
+    if root == "env" {
+        if active {
+            if p.env.lookup(id) is .Some(s) { return .Str(s) }
+        }
+        return .Null
+    }
+    if p.component()? != "outputs" { fail Invalid { message: "expected outputs in expression reference" } }
+    let key = p.component()?
+    if !active && !p.validating { return .Null }
+    let outputs = if root == "steps" { p.steps.get_view(id) } else { p.needs.get_view(id) }
+    let .Some(obj) = outputs else {
+        if p.validating && root == "steps" { fail Invalid { message: "output reference requires an earlier step '${config_label(id)}'" } }
+        fail Invalid { message: "missing $root outputs for '${config_label(id)}'" }
+    }
+    if p.validating {
+        if obj is .Str(kind) { fail Invalid { message: "$kind job '${config_label(id)}' publishes no outputs" } }
+        return .Null
+    }
+    let .Some(value) = obj.get_view(key) else { fail Invalid { message: "missing output $root.$id.outputs.$key" } }
+    if value.is_array() || value.is_object() { fail Invalid { message: "expression output must be scalar" } }
+    value.to_owned()
+}
+
+priv fn expr_compare(op: str, a: std.json.Value, b: std.json.Value) -> bool fails { Invalid } {
+    if op == "==" || op == "!=" {
+        if a.is_null() || b.is_null() { return (a.is_null() == b.is_null()) == (op == "==") }
+        if a.is_bool() && b.is_bool() { return (expr_bool(a)? == expr_bool(b)?) == (op == "==") }
+    }
+    let order: std.Ordering = if a.is_str() && b.is_str() {
+        std.bytes.cmp(a.as_str() ?? "", b.as_str() ?? "")
+    } else if a.is_number() && b.is_number() {
+        match (a.as_u64(), b.as_u64(), a.as_i64(), b.as_i64()) {
+            (.Some(x), .Some(y), _, _) => if x < y { .Less } else if x > y { .Greater } else { .Equal },
+            (_, _, .Some(x), .Some(y)) => if x < y { .Less } else if x > y { .Greater } else { .Equal },
+            _ => {
+                let .Some(x) = a.as_f64() else { fail Invalid { message: "invalid expression number" } }
+                let .Some(y) = b.as_f64() else { fail Invalid { message: "invalid expression number" } }
+                if x < y { .Less } else if x > y { .Greater } else { .Equal }
+            },
+        }
+    } else { fail Invalid { message: "incompatible expression operands for '$op'" } }
+    match op {
+        "==" => order is .Equal, "!=" => !(order is .Equal),
+        "<" => order is .Less, ">" => order is .Greater,
+        "<=" => !(order is .Greater), _ => !(order is .Less),
+    }
+}

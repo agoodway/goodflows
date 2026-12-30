@@ -1,0 +1,107 @@
+namespace goodflows
+
+priv struct GitRange { before: str, after: str }
+
+priv fn cr_facts(dir: str, target: str, tips: GitRange) -> std.json.Value needs { std.sys.Process } fails { Invalid } {
+    let head = tips.after
+    let ancestor = cr_git(dir, ["merge-base", head.clone(), tips.before.clone()])?.trim().clone()
+    let listed = cr_git(dir, ["rev-list", "--reverse", "--parents", "--max-count=1001", "$ancestor..$head", "--"])?
+    let lines = listed.lines()
+    if lines.len() > 1000 { fail Invalid { message: "git-facts/1 allows at most 1000 commits" } }
+    let commits = std.buf.new<std.json.Value>()
+    for line in lines {
+        let ids = std.text.split(line, " ")
+        if ids.len() < 2 { fail Invalid { message: "commit after the merge base has no parent" } }
+        let parents = std.buf.new<std.json.Value>()
+        for i in 1..ids.len() { parents.push(.Str(ids[i].clone())) }
+        let commit = std.json.object()
+        commit.push("sha", .Str(ids[0].clone()))
+        commit.push("parents", .List(parents))
+        commit.push("changed_files", cr_changed_files(dir, GitRange { before: ids[1].clone(), after: ids[0].clone() })?)
+        commits.push(commit.finish())
+    }
+    let branch = std.json.object()
+    branch.push("branch", .Str(target.clone()))
+    branch.push("merge_base", .Str(ancestor.clone()))
+    let diff = std.json.object()
+    diff.push("files", cr_changed_files(dir, GitRange { before: ancestor.clone(), after: head.clone() })?)
+    let doc = std.json.object()
+    doc.push("format", .Str("git-facts/1"))
+    doc.push("head", .Str(head.clone()))
+    doc.push("target", branch.finish())
+    doc.push("commits", .List(commits))
+    doc.push("diff", diff.finish())
+    doc.finish()
+}
+
+priv fn cr_diff_field(fields: Vec<str>, mut index: u64) -> str fails { Invalid } {
+    if index >= fields.len() || fields[index].is_empty() { fail Invalid { message: "incomplete git diff output" } }
+    index += 1
+    fields[index - 1].clone()
+}
+
+priv fn cr_diff_path(path: str) -> std.json.Value fails { Invalid } {
+    if path.len() > 4096 || path.starts_with("/") { fail Invalid { message: "git-facts/1 requires relative paths of at most 4096 bytes" } }
+    for c in std.text.chars(path) {
+        if c < 32 || (c >= 127 && c <= 159) { fail Invalid { message: "git-facts/1 paths cannot contain control characters" } }
+    }
+    .Str(path.clone())
+}
+
+priv fn cr_diff_count(value: str) -> std.json.Value fails { Invalid } {
+    if value == "-" { return std.json.Value.from_u64(0) }
+    std.json.Value.from_u64(std.num.parse_u64(value) ?? fail Invalid { message: "invalid git diff line count" })
+}
+
+priv fn cr_diff(dir: str, commits: GitRange, format: str) -> Vec<str> needs { std.sys.Process } fails { Invalid } {
+    let output = cr_git(dir, [
+        "diff", "--no-ext-diff", "--no-textconv", "--no-relative", "-M", "-z", "--no-abbrev",
+        format.clone(), commits.before.clone(), commits.after.clone(), "--",
+    ])?
+    if !output.is_empty() && !output.ends_with("\0") { fail Invalid { message: "incomplete git diff output" } }
+    std.text.split(output, "\0")
+}
+
+// Both formats list the same paths in order. With -z, a rename uses two
+// path fields in --raw and an empty name followed by both paths in --numstat.
+priv fn cr_changed_files(dir: str, commits: GitRange) -> std.json.Value needs { std.sys.Process } fails { Invalid } {
+    let raw = cr_diff(dir, commits, "--raw")?
+    let counts = cr_diff(dir, commits, "--numstat")?
+    let files = std.buf.new<std.json.Value>()
+    let r: u64 = 0
+    let n: u64 = 0
+    while r + 1 < raw.len() {
+        if files.len() >= 10000 { fail Invalid { message: "git-facts/1 allows at most 10000 changed files" } }
+        let meta = std.text.split(cr_diff_field(raw, mut r)?, " ")
+        if meta.len() != 5 || !meta[0].starts_with(":") || meta[4].is_empty() || !meta[4].is_char_boundary(1) {
+            fail Invalid { message: "invalid git diff --raw output" }
+        }
+        let id = meta[3]
+        if !cr_sha(id) { fail Invalid { message: "expected a full git object ID" } }
+        let status = match meta[4][0..1] {
+            "A" => "added", "M" => "modified", "D" => "deleted",
+            "R" => "renamed", "C" => "copied", "T" => "type_changed",
+            _ => fail Invalid { message: "unsupported git diff file status" },
+        }
+        let stats = std.text.splitn(cr_diff_field(counts, mut n)?, "\t", 3)
+        if stats.len() != 3 { fail Invalid { message: "invalid git diff --numstat output" } }
+        let file = std.json.object()
+        let named = stats[2].clone()
+        if status == "renamed" || status == "copied" {
+            let old = cr_diff_field(raw, mut r)?
+            if !named.is_empty() || cr_diff_field(counts, mut n)? != old { fail Invalid { message: "git diff rename paths disagree" } }
+            file.push("old_path", cr_diff_path(old)?)
+            named = cr_diff_field(counts, mut n)?
+        }
+        let path = cr_diff_field(raw, mut r)?
+        if path != named { fail Invalid { message: "git diff paths disagree" } }
+        file.push("path", cr_diff_path(path)?)
+        file.push("status", .Str(status))
+        file.push("additions", cr_diff_count(stats[0])?)
+        file.push("deletions", cr_diff_count(stats[1])?)
+        if meta[1] != "000000" && meta[1] != "160000" { file.push("blob", .Str(id.clone())) }
+        files.push(file.finish())
+    }
+    if n + 1 != counts.len() { fail Invalid { message: "unexpected extra git diff counts" } }
+    .List(files)
+}

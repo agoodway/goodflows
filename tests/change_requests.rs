@@ -2793,7 +2793,9 @@ fn lease_acquire_names_the_holder_of_a_taken_slot() {
     let error = stderr(&output);
     assert!(
         error.contains("cr lease acquire failed: another lease holds the merge slot")
-            && error.contains("change request #3 holds it until 2026-11-21T10:10:00Z"),
+            && error.contains(
+                "change request #3 holds it until 2026-11-21T10:10:00Z; wait for it to merge or expire, then acquire again"
+            ),
         "{error}"
     );
     let request = mock.requests().pop().unwrap();
@@ -4786,4 +4788,847 @@ fn an_unset_project_env_fails_before_any_request() {
         stderr(&output)
     );
     assert!(mock.requests().is_empty());
+}
+
+const QUEUE: &str = "/api/v1/projects/goodcases/change-requests";
+const FUTURE: &str = "2999-01-01T00:00:00Z";
+
+fn queue_entry(
+    cr: u64,
+    entry: &str,
+    head: &str,
+    target: &str,
+    position: u64,
+    claim_by: Option<&str>,
+) -> Value {
+    json!({"entry_id": entry, "change_request": cr, "head": head, "target_branch": target,
+           "position": position, "state": if claim_by.is_some() { "ready" } else { "waiting" },
+           "claim_by": claim_by})
+}
+
+fn queue_event(id: u64, kind: &str, cr: u64, data: Value) -> Value {
+    json!({"id": id, "type": kind, "number": cr, "data": data, "actor": null,
+           "inserted_at": "2026-12-01T00:00:00Z"})
+}
+
+/// A server whose `GET change-requests/2/merge-queue` answers `statuses` in
+/// order and whose `GET events` answers `pages` in order (the last of
+/// each repeats; events end with a 401 once `pages` runs out).
+fn wait_server(statuses: Vec<Reply>, pages: Vec<Reply>) -> Mock {
+    let statuses = std::sync::Mutex::new(std::collections::VecDeque::from(statuses));
+    let pages = std::sync::Mutex::new(std::collections::VecDeque::from(pages));
+    Mock::start(move |r: &Request, _| {
+        let path = r.path.split('?').next().unwrap();
+        let next = |queue: &std::sync::Mutex<std::collections::VecDeque<Reply>>| {
+            queue.lock().unwrap().pop_front().unwrap_or_else(|| {
+                Reply::Status(
+                    401,
+                    vec![],
+                    r#"{"errors":{"detail":"Unauthorized"}}"#.into(),
+                )
+            })
+        };
+        match (r.method.as_str(), path) {
+            ("GET", p) if p == format!("{QUEUE}/2/merge-queue") => next(&statuses),
+            ("GET", "/api/v1/projects/goodcases/events") => next(&pages),
+            _ => Reply::Status(404, vec![], String::new()),
+        }
+    })
+}
+
+fn page(events: Vec<Value>, next: Option<u64>) -> Reply {
+    ok(json!({"data": events, "next_cursor": next}))
+}
+
+fn calls(mock: &Mock) -> Vec<String> {
+    mock.requests()
+        .iter()
+        .map(|r| format!("{} {}", r.method, r.path))
+        .collect()
+}
+
+#[test]
+fn queue_join_posts_the_reported_revision_and_reports_new_and_duplicate_entries() {
+    let p = checkout();
+    // The change request's reported head is not this checkout's HEAD.
+    let reported = "c".repeat(40);
+    // Its target is not this checkout's default branch either.
+    let entry = queue_entry(
+        1,
+        "e1",
+        &reported,
+        "release",
+        1,
+        Some("2026-12-29T10:05:00Z"),
+    );
+    let replies = std::sync::Mutex::new(vec![
+        ok(json!({"data": entry})),
+        created(json!({"data": entry})),
+    ]);
+    let head = reported.clone();
+    let entry_reply = entry.clone();
+    let mock = Mock::start(move |r: &Request, _| match r.method.as_str() {
+        "GET" => {
+            let mut stored = cr(1, "open", None);
+            stored["head"] = json!(head);
+            stored["target_branch"] = json!("release");
+            ok(json!({"data": stored}))
+        }
+        _ => replies
+            .lock()
+            .unwrap()
+            .pop()
+            .unwrap_or_else(|| ok(json!({"data": entry_reply}))),
+    });
+    for _ in 0..2 {
+        let output = run(&p, &mock, &["cr", "queue", "join", "-n", "1", "--json"]);
+        success(&output);
+        // The whole stdout is exactly one JSON event.
+        let event: Value = serde_json::from_str(&stdout(&output)).unwrap();
+        assert_eq!(event["type"], "merge_queue");
+        assert_eq!(event["action"], "join");
+        assert_eq!(event["data"], entry);
+    }
+    assert_eq!(
+        calls(&mock),
+        [
+            format!("GET {QUEUE}/1"),
+            format!("POST {QUEUE}/1/merge-queue"),
+            format!("GET {QUEUE}/1"),
+            format!("POST {QUEUE}/1/merge-queue"),
+        ]
+    );
+    for request in mock.requests().iter().filter(|r| r.method == "POST") {
+        assert_eq!(
+            request.json(),
+            json!({"head": reported, "target_branch": "release"})
+        );
+    }
+
+    // Text output shows every field of the entry.
+    let text = run(&p, &mock, &["cr", "queue", "join", "-n", "1"]);
+    success(&text);
+    for part in [
+        "change_request: 1",
+        "position: 1",
+        "state: ready",
+        "claim_by: 2026-12-29T10:05:00Z",
+        "target_branch: release",
+        "entry_id: e1",
+    ] {
+        assert!(stdout(&text).contains(part), "{part}: {}", stdout(&text));
+    }
+}
+
+#[test]
+fn queue_join_names_each_conflict_and_sends_one_request() {
+    let p = checkout();
+    for code in [
+        "not_open",
+        "stale_head",
+        "target_changed",
+        "not_mergeable",
+        "already_leased",
+    ] {
+        let mock = Mock::start(move |r: &Request, _| {
+            match r.method.as_str() {
+            "GET" => {
+                let mut stored = cr(1, "open", None);
+                stored["head"] = json!("c".repeat(40));
+                ok(json!({"data": stored}))
+            }
+            _ => Reply::Status(
+                409,
+                vec![],
+                json!({"errors": {"error": code, "detail": "x", "head": "d".repeat(40), "state": "needs_review"}})
+                    .to_string(),
+            ),
+        }
+        });
+        let output = run(&p, &mock, &["cr", "queue", "join", "-n", "1", "--json"]);
+        assert_eq!(output.status.code(), Some(1), "{code}");
+        let event = last_event(&output);
+        assert_eq!(event["code"], "runtime", "{code}");
+        let message = event["message"].as_str().unwrap();
+        assert!(
+            message.starts_with("cr queue join failed: ") && message.contains(code),
+            "{code}: {message}"
+        );
+        assert!(!message.contains("HTTP 409"), "{code}: {message}");
+        if code == "not_open" {
+            assert!(message.contains("goodflows cr ready -n 1"), "{message}");
+        }
+        if code == "already_leased" {
+            assert!(
+                message.contains("goodflows cr lease release <lease_id>"),
+                "{message}"
+            );
+        }
+        assert_eq!(
+            mock.requests()
+                .iter()
+                .filter(|r| r.method == "POST")
+                .count(),
+            1,
+            "{code}"
+        );
+    }
+}
+
+#[test]
+fn queue_join_without_a_reported_head_or_target_posts_nothing() {
+    let p = checkout();
+    for (field, part) in [
+        ("head", "has no reported head"),
+        ("target_branch", "has no target branch"),
+    ] {
+        let mock = Mock::start(move |r: &Request, _| match r.method.as_str() {
+            "GET" => {
+                let mut stored = cr(1, "open", None);
+                stored["head"] = json!("c".repeat(40));
+                stored["target_branch"] = json!("main");
+                stored[field] = Value::Null;
+                ok(json!({"data": stored}))
+            }
+            _ => created(json!({"data": queue_entry(1, "e1", "x", "main", 1, None)})),
+        });
+        let output = run(&p, &mock, &["cr", "queue", "join", "-n", "1", "--json"]);
+        assert_eq!(output.status.code(), Some(1), "{field}");
+        let event = last_event(&output);
+        assert_eq!(event["type"], "error", "{field}");
+        let message = event["message"].as_str().unwrap();
+        assert!(
+            message.starts_with("cr queue join failed: change request #1 ")
+                && message.contains(part)
+                && message.contains("-n 1")
+                && message.contains("then join again"),
+            "{field}: {message}"
+        );
+        assert_eq!(calls(&mock), [format!("GET {QUEUE}/1")], "{field}");
+    }
+}
+
+#[test]
+fn queue_list_status_and_leave_print_text() {
+    let p = checkout();
+    let queue = json!([
+        queue_entry(1, "e1", &"a".repeat(40), "main", 1, Some(FUTURE)),
+        queue_entry(3, "e3", &"c".repeat(40), "release", 1, None),
+    ]);
+    let lists = std::sync::Mutex::new(vec![ok(json!({"data": []})), ok(json!({"data": queue}))]);
+    let mock = Mock::start(move |r: &Request, _| {
+        let path = r.path.split('?').next().unwrap();
+        match (r.method.as_str(), path) {
+            ("GET", "/api/v1/projects/goodcases/merge-queue") => {
+                lists.lock().unwrap().pop().unwrap()
+            }
+            ("GET", p) if p.ends_with("/2/merge-queue") => ok(json!({"data": null})),
+            ("DELETE", p) if p.ends_with("/2/merge-queue") => {
+                Reply::Status(204, vec![], String::new())
+            }
+            _ => Reply::Status(404, vec![], String::new()),
+        }
+    });
+
+    let list = run(&p, &mock, &["cr", "queue", "list"]);
+    success(&list);
+    let text = stdout(&list);
+    let lines: Vec<_> = text.lines().map(str::trim).collect();
+    assert_eq!(lines.iter().filter(|l| **l == "-").count(), 2, "{text}");
+    let first = text.find("change_request: 1").expect(&text);
+    let second = text.find("change_request: 3").expect(&text);
+    assert!(first < second, "{text}");
+    for part in [
+        "entry_id: e1",
+        "target_branch: release",
+        "state: waiting",
+        "claim_by: 2999-01-01T00:00:00Z",
+    ] {
+        assert!(text.contains(part), "{part}: {text}");
+    }
+
+    let empty = run(&p, &mock, &["cr", "queue", "list"]);
+    success(&empty);
+    assert_eq!(stdout(&empty).trim(), "No change request is queued.");
+
+    let leave = run(&p, &mock, &["cr", "queue", "leave", "-n", "2"]);
+    success(&leave);
+    assert_eq!(stdout(&leave).trim(), "Not in the merge queue.");
+
+    let absent = run(&p, &mock, &["cr", "queue", "status", "-n", "2"]);
+    success(&absent);
+    assert_eq!(stdout(&absent).trim(), "Not in the merge queue.");
+}
+
+#[test]
+fn queue_list_status_and_leave_report_the_server_queue() {
+    let p = checkout();
+    let queue = json!([
+        queue_entry(1, "e1", &"a".repeat(40), "main", 1, Some(FUTURE)),
+        queue_entry(2, "e2", &"b".repeat(40), "main", 2, None),
+        queue_entry(3, "e3", &"c".repeat(40), "release", 1, Some(FUTURE)),
+    ]);
+    let listed = queue.clone();
+    let statuses = std::sync::Mutex::new(vec![
+        Reply::Status(500, vec![], r#"{"errors":{"detail":"boom"}}"#.into()),
+        ok(json!({"data": null})),
+        ok(json!({"data": queue[1]})),
+    ]);
+    let mock = Mock::start(move |r: &Request, _| {
+        let path = r.path.split('?').next().unwrap();
+        match (r.method.as_str(), path) {
+            ("GET", "/api/v1/projects/goodcases/merge-queue") => ok(json!({"data": listed})),
+            ("GET", p) if p.ends_with("/2/merge-queue") => statuses.lock().unwrap().pop().unwrap(),
+            ("DELETE", p) if p.ends_with("/2/merge-queue") => {
+                Reply::Status(204, vec![], String::new())
+            }
+            _ => Reply::Status(404, vec![], String::new()),
+        }
+    });
+
+    let list = run(&p, &mock, &["cr", "queue", "list", "--json"]);
+    success(&list);
+    let event = last_event(&list);
+    assert_eq!(
+        (&event["type"], &event["action"]),
+        (&json!("merge_queue"), &json!("list"))
+    );
+    assert_eq!(event["data"], queue);
+
+    let status = run(&p, &mock, &["cr", "queue", "status", "-n", "2"]);
+    success(&status);
+    for part in [
+        "change_request: 2",
+        "position: 2",
+        "state: waiting",
+        "claim_by: -",
+        "target_branch: main",
+    ] {
+        assert!(
+            stdout(&status).contains(part),
+            "{part}: {}",
+            stdout(&status)
+        );
+    }
+
+    for _ in 0..2 {
+        let leave = run(&p, &mock, &["cr", "queue", "leave", "-n", "2", "--json"]);
+        success(&leave);
+        let event = last_event(&leave);
+        assert_eq!(event["action"], "leave");
+        assert!(event.get("data").is_some_and(Value::is_null), "{event}");
+    }
+
+    let absent = run(&p, &mock, &["cr", "queue", "status", "-n", "2", "--json"]);
+    success(&absent);
+    let event = last_event(&absent);
+    assert_eq!(event["action"], "status");
+    assert!(event.get("data").is_some_and(Value::is_null), "{event}");
+
+    // A failed read is an error, not absence.
+    let failed = run(&p, &mock, &["cr", "queue", "status", "-n", "2", "--json"]);
+    assert_eq!(failed.status.code(), Some(1));
+    let event = last_event(&failed);
+    assert_eq!(event["type"], "error");
+    assert_eq!(event["code"], "runtime");
+
+    assert_eq!(
+        calls(&mock),
+        [
+            "GET /api/v1/projects/goodcases/merge-queue".to_owned(),
+            format!("GET {QUEUE}/2/merge-queue"),
+            format!("DELETE {QUEUE}/2/merge-queue"),
+            format!("DELETE {QUEUE}/2/merge-queue"),
+            format!("GET {QUEUE}/2/merge-queue"),
+            format!("GET {QUEUE}/2/merge-queue"),
+        ]
+    );
+}
+
+#[test]
+fn queue_commands_without_a_number_use_the_current_branch_change_request() {
+    let p = checkout();
+    let head = "c".repeat(40);
+    let entry = queue_entry(5, "e5", &head, "main", 1, Some(FUTURE));
+    let (stored_head, stored_entry) = (head.clone(), entry.clone());
+    let mock = Mock::start(move |r: &Request, _| {
+        let path = r.path.split('?').next().unwrap();
+        let mut stored = cr(5, "open", None);
+        stored["head"] = json!(stored_head);
+        match (r.method.as_str(), path) {
+            ("GET", QUEUE) if r.path.contains("state=open") => ok(json!({"data": [stored]})),
+            ("GET", QUEUE) => ok(json!({"data": []})),
+            ("GET", p) if p == format!("{QUEUE}/5") => ok(json!({"data": stored})),
+            ("DELETE", p) if p == format!("{QUEUE}/5/merge-queue") => {
+                Reply::Status(204, vec![], String::new())
+            }
+            (_, p) if p == format!("{QUEUE}/5/merge-queue") => ok(json!({"data": stored_entry})),
+            _ => Reply::Status(404, vec![], String::new()),
+        }
+    });
+    for verb in ["join", "leave", "status", "wait"] {
+        let output = run(&p, &mock, &["cr", "queue", verb, "--json"]);
+        success(&output);
+        let event = last_event(&output);
+        assert_eq!(event["action"], verb);
+        let expected = if verb == "leave" {
+            Value::Null
+        } else {
+            entry.clone()
+        };
+        assert_eq!(event["data"], expected, "{verb}");
+    }
+    let branch =
+        |state: &str| format!("GET {QUEUE}?state={state}&source_branch=feat%2Flogin&limit=200");
+    let lookup = [branch("draft"), branch("open")];
+    let after = |calls: &[&str]| {
+        lookup
+            .iter()
+            .cloned()
+            .chain(calls.iter().map(|c| c.to_string()))
+            .collect::<Vec<_>>()
+    };
+    let expected: Vec<String> = [
+        after(&[
+            &format!("GET {QUEUE}/5"),
+            &format!("POST {QUEUE}/5/merge-queue"),
+        ]),
+        after(&[&format!("DELETE {QUEUE}/5/merge-queue")]),
+        after(&[&format!("GET {QUEUE}/5/merge-queue")]),
+        after(&[&format!("GET {QUEUE}/5/merge-queue")]),
+    ]
+    .concat();
+    assert_eq!(calls(&mock), expected);
+}
+
+#[test]
+fn queue_commands_without_a_number_leave_a_draft_to_the_server() {
+    let p = checkout();
+    let mock = Mock::start(move |r: &Request, _| {
+        let path = r.path.split('?').next().unwrap();
+        let mut stored = cr(6, "draft", None);
+        stored["head"] = json!("c".repeat(40));
+        match (r.method.as_str(), path) {
+            ("GET", QUEUE) if r.path.contains("state=draft") => ok(json!({"data": [stored]})),
+            ("GET", QUEUE) => ok(json!({"data": []})),
+            ("GET", p) if p == format!("{QUEUE}/6") => ok(json!({"data": stored})),
+            ("POST", p) if p == format!("{QUEUE}/6/merge-queue") => Reply::Status(
+                409,
+                vec![],
+                json!({"errors": {"error": "not_open", "detail": "x"}}).to_string(),
+            ),
+            ("DELETE", p) if p == format!("{QUEUE}/6/merge-queue") => {
+                Reply::Status(204, vec![], String::new())
+            }
+            ("GET", p) if p == format!("{QUEUE}/6/merge-queue") => ok(json!({"data": null})),
+            _ => Reply::Status(404, vec![], String::new()),
+        }
+    });
+
+    let join = run(&p, &mock, &["cr", "queue", "join", "--json"]);
+    assert_eq!(join.status.code(), Some(1), "{}", stdout(&join));
+    let message = last_event(&join)["message"].as_str().unwrap().to_owned();
+    assert!(
+        message.contains("not_open") && message.contains("goodflows cr ready -n 6"),
+        "{message}"
+    );
+
+    let leave = run(&p, &mock, &["cr", "queue", "leave", "--json"]);
+    success(&leave);
+    assert!(last_event(&leave)["data"].is_null());
+
+    let status = run(&p, &mock, &["cr", "queue", "status", "--json"]);
+    success(&status);
+    let event = last_event(&status);
+    assert_eq!(event["action"], "status");
+    assert!(event.get("data").is_some_and(Value::is_null), "{event}");
+
+    let wait = run(&p, &mock, &["cr", "queue", "wait", "--json"]);
+    assert_eq!(wait.status.code(), Some(1), "{}", stdout(&wait));
+    assert_eq!(last_event(&wait)["code"], "queue_absent");
+
+    let queue_calls: Vec<String> = calls(&mock)
+        .into_iter()
+        .filter(|c| c.contains("/merge-queue"))
+        .collect();
+    assert_eq!(
+        queue_calls,
+        [
+            format!("POST {QUEUE}/6/merge-queue"),
+            format!("DELETE {QUEUE}/6/merge-queue"),
+            format!("GET {QUEUE}/6/merge-queue"),
+            format!("GET {QUEUE}/6/merge-queue"),
+        ]
+    );
+}
+
+#[test]
+fn queue_wait_rechecks_status_after_a_promotion_event() {
+    let p = checkout();
+    let head = "b".repeat(40);
+    let waiting = queue_entry(2, "e2", &head, "main", 2, None);
+    let ready = queue_entry(2, "e2", &head, "main", 1, Some(FUTURE));
+    let mock = wait_server(
+        vec![ok(json!({"data": waiting})), ok(json!({"data": ready}))],
+        vec![page(
+            vec![queue_event(
+                41,
+                "merge_queue_ready",
+                2,
+                json!({"entry_id": "e2", "head": head, "target_branch": "main", "claim_by": FUTURE}),
+            )],
+            Some(41),
+        )],
+    );
+    let output = run(&p, &mock, &["cr", "queue", "wait", "-n", "2", "--json"]);
+    success(&output);
+    let event = last_event(&output);
+    assert_eq!(
+        (&event["type"], &event["action"]),
+        (&json!("merge_queue"), &json!("wait"))
+    );
+    assert_eq!(event["data"], ready);
+    let requests = calls(&mock);
+    assert_eq!(
+        requests,
+        [
+            format!("GET {QUEUE}/2/merge-queue"),
+            "GET /api/v1/projects/goodcases/events?wait=30&change_request=2".to_owned(),
+            format!("GET {QUEUE}/2/merge-queue"),
+        ]
+    );
+
+    // A ready entry at the start ends the wait at once.
+    let at_once = wait_server(vec![ok(json!({"data": ready}))], vec![]);
+    let output = run(&p, &at_once, &["cr", "queue", "wait", "-n", "2"]);
+    success(&output);
+    assert_eq!(calls(&at_once), [format!("GET {QUEUE}/2/merge-queue")]);
+}
+
+#[test]
+fn queue_wait_rechecks_after_a_quiet_poll_and_a_retention_gap() {
+    let p = checkout();
+    let head = "b".repeat(40);
+    let waiting = ok(json!({"data": queue_entry(2, "e2", &head, "main", 2, None)}));
+    let again = ok(json!({"data": queue_entry(2, "e2", &head, "main", 2, None)}));
+    let after_gap = ok(json!({"data": queue_entry(2, "e2", &head, "main", 2, None)}));
+    let ready = ok(json!({"data": queue_entry(2, "e2", &head, "main", 1, Some(FUTURE))}));
+    let mock = wait_server(
+        vec![waiting, again, after_gap, ready],
+        vec![
+            page(vec![], Some(7)),
+            Reply::Status(
+                410,
+                vec![],
+                r#"{"errors":{"detail":"gone"},"latest_cursor":90}"#.into(),
+            ),
+            page(vec![], Some(90)),
+        ],
+    );
+    let output = run(&p, &mock, &["cr", "queue", "wait", "-n", "2", "--json"]);
+    success(&output);
+    assert_eq!(
+        calls(&mock),
+        [
+            format!("GET {QUEUE}/2/merge-queue"),
+            "GET /api/v1/projects/goodcases/events?wait=30&change_request=2".to_owned(),
+            format!("GET {QUEUE}/2/merge-queue"),
+            "GET /api/v1/projects/goodcases/events?after=7&wait=30&change_request=2".to_owned(),
+            format!("GET {QUEUE}/2/merge-queue"),
+            "GET /api/v1/projects/goodcases/events?after=90&wait=30&change_request=2".to_owned(),
+            format!("GET {QUEUE}/2/merge-queue"),
+        ]
+    );
+}
+
+#[test]
+fn queue_wait_pauses_a_second_after_an_empty_page_that_returns_at_once() {
+    let p = checkout();
+    let head = "b".repeat(40);
+    let waiting = queue_entry(2, "e2", &head, "main", 2, None);
+    let ready = queue_entry(2, "e2", &head, "main", 1, Some(FUTURE));
+    let statuses = std::sync::Mutex::new(vec![
+        ok(json!({"data": ready})),
+        ok(json!({"data": waiting})),
+        ok(json!({"data": waiting})),
+    ]);
+    let polled = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+    let times = polled.clone();
+    let mock = Mock::start(move |r: &Request, _| {
+        let path = r.path.split('?').next().unwrap();
+        match path {
+            "/api/v1/projects/goodcases/events" => {
+                times.lock().unwrap().push(std::time::Instant::now());
+                page(vec![], Some(5))
+            }
+            p if p == format!("{QUEUE}/2/merge-queue") => statuses.lock().unwrap().pop().unwrap(),
+            _ => Reply::Status(404, vec![], String::new()),
+        }
+    });
+    let output = run(&p, &mock, &["cr", "queue", "wait", "-n", "2", "--json"]);
+    success(&output);
+    let polled = polled.lock().unwrap();
+    assert_eq!(polled.len(), 2);
+    let gap = polled[1] - polled[0];
+    assert!(gap >= std::time::Duration::from_millis(950), "{gap:?}");
+}
+
+fn wait_error(p: &Project, mock: &Mock) -> Value {
+    let output = run(p, mock, &["cr", "queue", "wait", "-n", "2", "--json"]);
+    assert_eq!(output.status.code(), Some(1), "{}", stdout(&output));
+    let event = last_event(&output);
+    assert_eq!(event["type"], "error", "{event}");
+    event
+}
+
+#[test]
+fn queue_wait_ignores_old_events_and_ends_on_removal_absence_replacement_or_expiry() {
+    let p = checkout();
+    let head = "b".repeat(40);
+    let waiting = || ok(json!({"data": queue_entry(2, "e2", &head, "main", 2, None)}));
+    let old = vec![
+        queue_event(
+            3,
+            "merge_queue_ready",
+            2,
+            json!({"entry_id": "e0", "head": head, "target_branch": "main", "claim_by": FUTURE}),
+        ),
+        queue_event(
+            4,
+            "merge_queue_removed",
+            2,
+            json!({"entry_id": "e0", "head": head, "target_branch": "main", "reason": "left"}),
+        ),
+    ];
+    let removed = queue_event(
+        9,
+        "merge_queue_removed",
+        2,
+        json!({"entry_id": "e2", "head": head, "target_branch": "main", "reason": "left"}),
+    );
+
+    // Old events of an earlier entry do not end the wait; the removal does.
+    let mock = wait_server(
+        vec![waiting(), ok(json!({"data": null}))],
+        vec![
+            page(old.clone(), Some(4)),
+            page(vec![removed.clone()], Some(9)),
+        ],
+    );
+    let event = wait_error(&p, &mock);
+    assert_eq!(event["code"], "queue_removed");
+    assert_eq!(event["reason"], "left");
+    assert!(
+        mock.requests().iter().all(|r| r.method == "GET"),
+        "no join, no lease"
+    );
+    assert!(
+        calls(&mock).contains(
+            &"GET /api/v1/projects/goodcases/events?after=4&wait=30&change_request=2".to_owned()
+        ),
+        "{:?}",
+        calls(&mock)
+    );
+
+    // A removal event without a reason: the error event carries none.
+    let mut no_reason = removed.clone();
+    no_reason["data"].as_object_mut().unwrap().remove("reason");
+    let unexplained = wait_server(
+        vec![waiting(), ok(json!({"data": null}))],
+        vec![page(vec![no_reason], Some(9))],
+    );
+    let event = wait_error(&p, &unexplained);
+    assert_eq!(event["code"], "queue_removed");
+    assert!(event.get("reason").is_none(), "{event}");
+    assert!(
+        !event["message"].as_str().unwrap().contains("unknown"),
+        "{event}"
+    );
+
+    // Absent from the start.
+    let absent = wait_server(vec![ok(json!({"data": null}))], vec![]);
+    assert_eq!(wait_error(&p, &absent)["code"], "queue_absent");
+    assert_eq!(absent.requests().len(), 1);
+
+    // Absent after a quiet poll with no removal event for the entry.
+    let vanished = wait_server(
+        vec![waiting(), ok(json!({"data": null}))],
+        vec![page(old.clone(), Some(4)), page(vec![], Some(4))],
+    );
+    assert_eq!(wait_error(&p, &vanished)["code"], "queue_absent");
+
+    // Left and joined again at the same head: a new entry_id.
+    let replaced = wait_server(
+        vec![
+            waiting(),
+            ok(json!({"data": queue_entry(2, "e3", &head, "main", 2, None)})),
+        ],
+        vec![page(vec![removed.clone()], Some(9))],
+    );
+    assert_eq!(wait_error(&p, &replaced)["code"], "queue_replaced");
+    assert!(replaced.requests().iter().all(|r| r.method == "GET"));
+
+    // The same entry_id back at another head or target is a replacement too,
+    // whether the moved entry is ready or still waiting.
+    for (head, target) in [("d".repeat(40), "main"), (head.clone(), "release")] {
+        for claim_by in [Some(FUTURE), None] {
+            let moved = wait_server(
+                vec![
+                    waiting(),
+                    ok(json!({"data": queue_entry(2, "e2", &head, target, 1, claim_by)})),
+                ],
+                vec![page(vec![], Some(4)), page(vec![], Some(4))],
+            );
+            assert_eq!(
+                wait_error(&p, &moved)["code"],
+                "queue_replaced",
+                "{target} {claim_by:?}"
+            );
+            let polls = calls(&moved)
+                .iter()
+                .filter(|c| c.contains("/events"))
+                .count();
+            assert_eq!(polls, 1, "{target} {claim_by:?}: {:?}", calls(&moved));
+        }
+    }
+
+    // A ready entry whose claim deadline passed.
+    let expired = wait_server(
+        vec![ok(
+            json!({"data": queue_entry(2, "e2", &head, "main", 1, Some("2000-01-01T00:00:00Z"))}),
+        )],
+        vec![],
+    );
+    assert_eq!(wait_error(&p, &expired)["code"], "queue_expired");
+
+    // A failed read is a runtime error.
+    let down = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let url = format!("http://{}", down.local_addr().unwrap());
+    drop(down);
+    let output = p
+        .command()
+        .env("GOODFLOWS_URL", &url)
+        .env("GOODFLOWS_API_KEY", "sk_test")
+        .args(["cr", "queue", "wait", "-n", "2", "--json"])
+        .output()
+        .unwrap();
+    assert_eq!(output.status.code(), Some(1));
+    assert_eq!(last_event(&output)["code"], "runtime");
+}
+
+#[test]
+fn lease_acquire_without_a_holder_names_the_next_turn() {
+    let p = checkout();
+    let refuse = |errors: Value| {
+        Mock::start(move |_, _| Reply::Status(409, vec![], json!({"errors": errors}).to_string()))
+    };
+    let acquire = |mock: &Mock| {
+        let output = run(
+            &p,
+            mock,
+            &["cr", "lease", "acquire", "-n", "2", "--base", "main"],
+        );
+        assert_eq!(output.status.code(), Some(1));
+        stderr(&output)
+    };
+    let both = acquire(&refuse(
+        json!({"error": "slot_taken", "next_change_request": 7, "position": 2}),
+    ));
+    assert!(
+        both.contains("cr lease acquire failed:")
+            && both.contains("change request #7 is next")
+            && both.contains("position 2")
+            && both.contains("goodflows cr queue")
+            && !both.contains("another lease holds"),
+        "{both}"
+    );
+    let next_only = acquire(&refuse(
+        json!({"error": "slot_taken", "next_change_request": 7}),
+    ));
+    assert!(
+        next_only.contains("change request #7 is next") && !next_only.contains("position"),
+        "{next_only}"
+    );
+    let position_only = acquire(&refuse(
+        json!({"error": "slot_taken", "position": 2, "holder": null}),
+    ));
+    assert!(
+        position_only.contains("position 2") && !position_only.contains("is next"),
+        "{position_only}"
+    );
+    let neither = acquire(&refuse(json!({"error": "slot_taken"})));
+    assert!(
+        neither.contains("goodflows cr queue")
+            && !neither.contains("another lease holds")
+            && !neither.contains("until"),
+        "{neither}"
+    );
+}
+
+#[test]
+fn lease_acquire_sends_queue_entry_only_when_given_and_never_retries_without_it() {
+    let p = checkout();
+    let lease = Mock::start(|_, _| ok(json!({"data": {"id": "7c0e", "state": "active"}})));
+    success(&run(
+        &p,
+        &lease,
+        &["cr", "lease", "acquire", "-n", "1", "--base", "main"],
+    ));
+    success(&run(
+        &p,
+        &lease,
+        &[
+            "cr",
+            "lease",
+            "acquire",
+            "-n",
+            "1",
+            "--base",
+            "main",
+            "--queue-entry",
+            "e9",
+        ],
+    ));
+    let bodies: Vec<Value> = lease.requests().iter().map(|r| r.json()).collect();
+    assert!(bodies[0].get("queue_entry").is_none(), "{}", bodies[0]);
+    assert_eq!(bodies[1]["queue_entry"], "e9");
+    assert_eq!(bodies[1]["head"], git(&p, &["rev-parse", "HEAD"]));
+
+    let stale = Mock::start(|_, _| {
+        Reply::Status(
+            409,
+            vec![],
+            json!({"errors": {"error": "stale_queue_entry", "detail": "x"}}).to_string(),
+        )
+    });
+    let output = run(
+        &p,
+        &stale,
+        &[
+            "cr",
+            "lease",
+            "acquire",
+            "-n",
+            "1",
+            "--base",
+            "main",
+            "--queue-entry",
+            "old",
+            "--json",
+        ],
+    );
+    assert_eq!(output.status.code(), Some(1));
+    let event = last_event(&output);
+    assert_eq!(event["code"], "runtime");
+    let message = event["message"].as_str().unwrap();
+    assert!(
+        message.starts_with("cr lease acquire failed: ")
+            && message.contains("stale_queue_entry")
+            && message.contains("goodflows cr queue wait -n 1")
+            && message.contains("--queue-entry <entry_id>")
+            && !message.contains("HTTP 409"),
+        "{event}"
+    );
+    assert_eq!(stale.requests().len(), 1);
+    assert_eq!(stale.requests()[0].json()["queue_entry"], "old");
 }

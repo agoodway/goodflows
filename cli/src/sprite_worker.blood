@@ -1,0 +1,286 @@
+namespace goodflows
+
+priv struct SpriteHold {
+    id: str, run: str, degraded: str, last_ok: u64, next: u64, failed: bool = false,
+}
+
+priv fn worker_task(id: str, release: bool) -> bool needs { std.sys.Env, std.sys.Clock, std.os.Libc } {
+    let socket = std.sys.Env.var("GOODFLOWS_SPRITE_API_SOCKET") ?? "/.sprite/api.sock"
+    let fd = std.os.unix_connect(socket) ?? return false
+    defer std.os.close_quiet(move fd)
+    let method = if release { "DELETE" } else { "PUT" }
+    let body = if release { "" } else { r#"{"expire":"12s"}"# }
+    std.os.send_all(fd, "$method /v1/tasks/gf-$id HTTP/1.1\r\nHost: sprite\r\nContent-Type: application/json\r\nContent-Length: ${body.len()}\r\nConnection: close\r\n\r\n$body") ?? return false
+    let data = std.bytes.Bytes.new()
+    let start = std.sys.Clock.now()
+    while data.len() < 65536 {
+        let elapsed = std.sys.Clock.now()-start
+        if elapsed >= 1000000000 || (std.sys.read_fd_within(fd.borrow().raw_fd(), "Tasks API", mut data, 1000000000-elapsed, false) ?? 0) == 0 { return false }
+        let end = std.bytes.find_byte(data.view_of(), 0, data.len(), 10)
+        if end == data.len() { continue }
+        let parts = std.text.split_whitespace(data.to_str_range(0, end) ?? return false)
+        if parts.len() < 2 || !parts[0].starts_with("HTTP/") { return false }
+        let status = std.num.parse_u64(parts[1]) ?? return false
+        return (status >= 200 && status < 300) || (release && status == 404)
+    }
+    false
+}
+
+priv fn worker_clear(path: str, id: str) needs { std.sys.Fs } {
+    if (std.sys.Fs.read_text(path) ?? "") == id { std.sys.Fs.remove(path) ?? return }
+}
+
+priv fn agent_release(id: str) needs { std.sys.Env, std.sys.Fs, std.sys.Clock, std.os.Libc } {
+    let ok = worker_task(id, true)
+    let home = std.sys.Env.var("HOME") ?? return
+    let run = "$home/.goodflows/runs/$id"
+    let cleared = "null"
+    if !sprite_fault("release-diagnostics") && (try agent_record(run)) is .Ok(record) {
+        if (try agent_active("$home/.goodflows/callers/${record.scope_digest}")) is .Ok(active) { cleared = std.json.encode((active.as_str() ?? "") != id) }
+    }
+    let _ = append_log("$run/hold.jsonl", "{\"op\":\"release\",\"ok\":$ok,\"active_cleared\":$cleared,\"at_ms\":${agent_now()}}\n")
+}
+
+priv fn worker_renew(mut hold: SpriteHold) needs { std.sys.Env, std.sys.Fs, std.sys.Clock, std.os.Libc } fails { Invalid } {
+    let now = std.sys.Clock.now()
+    if hold.failed || now < hold.next { return }
+    let ok = worker_task(hold.id, false)
+    let op = if hold.next == 0 { "create" } else { "renew" }
+    let line = "{\"op\":\"$op\",\"ok\":$ok,\"at_ms\":${std.sys.Clock.wall().ns/1000000}}\n"
+    let _ = append_log("${hold.run}/hold.jsonl", line)
+    if ok {
+        hold.last_ok = now
+        worker_clear(hold.degraded, hold.id)
+    } else {
+        if hold.next == 0 { fail Invalid { message: "cannot create Sprite wake hold; no hook or job started" } }
+        freeze(hold.degraded, hold.id)?
+        hold.failed = std.sys.Clock.now()-hold.last_ok >= 9000000000
+        if hold.failed { freeze("${hold.run}/cancel", "wake hold renewal failed")? }
+    }
+    hold.next = now+3000000000
+}
+
+priv struct HookPipe {
+    stream: str, bytes: std.bytes.Bytes = std.bytes.Bytes.new(), remaining: u64 = 1048576,
+}
+
+// Continue draining after the log budget is exhausted. Never flush a partial
+// mask at a pipe boundary or at the truncation point.
+priv fn worker_output(mut pipe: HookPipe, hold: SpriteHold, hook: str, masks: Vec<str>, eof: bool) needs { std.sys.Fs, std.os.Libc } fails { Invalid } {
+    if pipe.bytes.is_empty() { return }
+    if pipe.remaining == 0 { pipe.bytes.clear(); return }
+    let (data, consumed) = scan_masks(pipe.bytes.view_of(), masks, eof)
+    pipe.bytes.consume(consumed)
+    if data.is_empty() { return }
+    if data.len() >= pipe.remaining {
+        data.resize(pipe.remaining, 0)
+        data.push_str("\n[hook output truncated]\n")
+        pipe.remaining = 0
+    } else { pipe.remaining -= data.len() }
+    if !append_log("${hold.run}/hooks/$hook.${pipe.stream}", data.view_of()) { fail Invalid { message: "cannot write Sprite hook output" } }
+    let lines = ""
+    let start = 0u64
+    while start < data.len() {
+        let end = std.num.min(data.len(), std.bytes.find_byte(data.view_of(), start, data.len(), 10)+1)
+        let event = std.json.object()
+        event.push("schema_version", as_value(1u64))
+        event.push("type", .Str("sprite_hook_output"))
+        event.push("run_id", .Str(hold.id.clone()))
+        event.push("hook", .Str(hook.clone()))
+        event.push("stream", .Str(pipe.stream.clone()))
+        event.push("data", .Str(std.text.from_utf8_lossy(data.view_range(start, end))))
+        lines.push("${std.json.encode(event.finish())}\n")
+        start = end
+    }
+    agent_events(hold.run, lines)?
+}
+
+// Jobs may create their own process groups inside the detached worker's session.
+priv fn worker_cleanup() needs { std.sys.Process, std.sys.Fs, std.sys.Clock } {
+    let me = std.sys.Process.pid().to_u64()
+    for _ in 0..50 {
+        let killed = false
+        for entry in std.sys.Fs.list("/proc") ?? [] {
+            let pid = std.num.parse_u64(entry.name) ?? continue
+            if pid == me || pid < 2 { continue }
+            let fields = agent_stat(entry.name)
+            if fields.len() >= 4 && fields[3] == "$me" && fields[0] != "Z" {
+                if (try std.sys.Process.kill(pid, 9)).is_ok() { killed = true }
+            }
+        }
+        if !killed { break }
+        std.sys.Clock.sleep(std.time.millis(20))
+    }
+}
+
+// Serialize the final cancellation check and launch with the cancel acknowledgement.
+priv fn worker_spawn(run: str, cmd: std.sys.Command, hook: str) -> Option<std.sys.IoChild> needs { std.sys.Fs, std.sys.Process } fails { Invalid, std.sys.IoError } {
+    let guard = agent_lock("$run/record.lock")?
+    defer std.sys.Fs.close_quiet(move guard)
+    if std.sys.Fs.exists("$run/cancel")? { return .None }
+    let workflow = hook.is_empty()
+    let child = std.sys.spawn_io(cmd, std.sys.SpawnOptions {
+        stdin: if workflow { .Pipe } else { .Null },
+        stdout: if workflow { .File { path: "$run/workflow.jsonl" } } else { .Capture },
+        stderr: if workflow { .File { path: "$run/workflow.stderr" } } else { .Capture },
+        own_group: true, reset_sigpipe: true,
+    })?
+    errdefer child.abort()
+    sprite_pause(if workflow { "spawned-workflow" } else { "spawned-hook" })
+    if sprite_fault("worker-error") { fail Invalid { message: "injected worker error" } }
+    let record = agent_record(run)?
+    let info = std.json.object()
+    let pid = child.pid()
+    let stat = agent_stat("$pid")
+    info.push("role", .Str(if workflow { "workflow" } else { hook.clone() }))
+    info.push("pgid", as_value(pid))
+    info.push("boot_id", .Str(field(record.worker, "boot_id")))
+    info.push("start_ticks", as_value(if stat.len() >= 20 { std.num.parse_u64(stat[19]) ?? 0 } else { 0u64 }))
+    record.children.push(info.finish())
+    freeze("$run/record.json", std.json.encode(record))?
+    .Some(move child)
+}
+
+priv fn worker_supervise(mut hold: SpriteHold, cmd: std.sys.Command, hook: str, masks: Vec<str>, input: str) -> (bool, u8) needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock, std.os.Libc } fails { Invalid, std.sys.IoError } {
+    let workflow = hook.is_empty()
+    let run = hold.run.clone()
+    let out = HookPipe { stream: "stdout" }
+    let err = HookPipe { stream: "stderr" }
+    if workflow {
+        freeze("$run/workflow.jsonl", "")?
+        freeze("$run/workflow.stderr", "")?
+    } else {
+        freeze("$run/hooks/$hook.stdout", "")?
+        freeze("$run/hooks/$hook.stderr", "")?
+    }
+    worker_renew(mut hold)?
+    defer worker_cleanup()
+    let child = worker_spawn(run, cmd, hook)? ?? return (true, 143)
+    defer child.abort()
+    // setpriv can exit before the private frame reaches stdin. Reap it and
+    // inspect its diagnostic before treating a broken pipe as worker loss.
+    let sent = !workflow || (try child.write_all(input)).is_ok()
+    if workflow { child.close_stdin() }
+    let stopping = 0u64
+    loop {
+        let exit = child.try_wait()?
+        let busy = false
+        if !workflow {
+            for _ in 0..16 {
+                let a = child.read_stdout_within(mut out.bytes, 0) ?? 0
+                let b = child.read_stderr_within(mut err.bytes, 0) ?? 0
+                if a == 0 && b == 0 { break }
+                busy = true
+            }
+            worker_output(mut out, hold, hook, masks, exit.is_some())?
+            worker_output(mut err, hold, hook, masks, exit.is_some())?
+        }
+        if exit is .Some(status) {
+            let code: u8 = match status { .Code(n) => n, .Signal(n) => 128+n, .Unknown => 1 }
+            if workflow && stopping == 0 && code != 0 && std.sys.Fs.stat("$run/workflow.jsonl")?.len == 0 {
+                let diagnostic = std.sys.Fs.read_regular_bounded_nofollow("$run/workflow.stderr", 65536) ?? std.bytes.Bytes.new()
+                if std.bytes.starts_with(diagnostic.view_of(), "setpriv:") {
+                    fail Invalid { code: "sprite_launch", message: "Sprite workflow launch failed before any job started: capabilities could not be dropped" }
+                }
+            }
+            if !sent { fail Invalid { message: "could not deliver the Sprite workflow environment" } }
+            return (stopping != 0, if stopping != 0 && code == 0 { 143 } else { code })
+        }
+        worker_renew(mut hold)?
+        let now = std.sys.Clock.now()
+        if stopping == 0 && (hold.failed || std.sys.Fs.exists("$run/cancel")?) {
+            stopping = now
+            let pid = child.pid().to_i32()
+            provide { std.sys.ProcSys } { let _ = std.sys.ProcSys.kill(if workflow { pid } else { -pid }, 15) }
+        }
+        if hold.failed && now-hold.last_ok >= 11000000000 { return (true, 137) }
+        let grace = if workflow { 30000000000u64 } else { 5000000000u64 }
+        if stopping != 0 && now-stopping >= grace { return (true, 137) }
+        if !busy { std.sys.Clock.sleep(std.time.millis(20)) }
+    }
+}
+
+priv fn agent_execute(root: str, run: str, header: std.json.Value, private: str, generation: str) -> (str, u8) needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock, std.os.Libc } fails { Invalid, std.sys.IoError } {
+    let id = field(header, "run_id")
+    let hold = SpriteHold { id: id.clone(), run: run.clone(), degraded: "$root/control/hold-degraded", last_ok: 0, next: 0 }
+    freeze("$run/hold.jsonl", "")?
+    worker_renew(mut hold)?
+    sprite_pause("hold-created")
+    let _ = cache_dir("$root/state", true)?
+    let _ = cache_dir("$run/hooks", true)?
+    let _ = cache_dir("$run/results", true)?
+    let dir = agent_workdir(run, header) ?? return ("preparation_failed", 1)
+    let env = std.json.decode<Map<str, str>>(private) ?? fail Invalid { message: "invalid Sprite private environment" }
+    let masks = Vec.new<str>()
+    let vars = Vec.new<str>()
+    for key in ["HOME", "USER", "LOGNAME", "LANG", "LC_ALL", "TZ", "PATH"] {
+        if !env.contains(key) && std.sys.Env.var(key) is .Some(value) { vars.push("$key=$value") }
+    }
+    for key in env.keys_view() {
+        let value = env.get(key) ?? ""
+        if key == "GOODFLOWS_SPRITE_CACHE" || key == "GOODFLOWS_SPRITE_SECRETS" {
+            if (std.json.Value.parse(value) ?? .Null) is .Object { values, .. } {
+                for i in 0..values.len() { if values[i] is .Str(secret) && !secret.is_empty() { masks.push(secret.clone()) } }
+            }
+            continue
+        }
+        if !valid_env_key(key) || key == "GOODFLOWS_SPRITE_STATE_DIR" { fail Invalid { message: "invalid forwarded environment name" } }
+        vars.push("$key=$value")
+        if !value.is_empty() { masks.push(move value) }
+    }
+    vars.push("GOODFLOWS_SPRITE_STATE_DIR=$root/state")
+    let marker = "$root/prepared.json"
+    let prepared = std.sys.Fs.exists(marker)?
+    let hook = if prepared { "resume" } else { "setup" }
+    let digest = std.enc.hex_32(std.crypto.sha256(field(header, "setup")))
+    if std.sys.Fs.exists("$run/cancel")? { return ("cancelled", 143) }
+    agent_phase(run, hook)?
+    if prepared {
+        let old = std.json.Value.parse(std.sys.Fs.read_text(marker) ?? "") ?? .Null
+        if !old.is_null() && field(old, "setup_digest") != digest {
+            let event = std.json.object()
+            event.push("schema_version", as_value(1u64))
+            event.push("type", .Str("sprite_setup_changed"))
+            event.push("run_id", .Str(id.clone()))
+            event.push("message", .Str("setup text changed since this Sprite was prepared; running resume, not setup (destroy the idle Sprite to prepare it again)"))
+            agent_event(run, event.finish())?
+        }
+    }
+    let shell = std.sys.command("/bin/sh")
+    shell.args = ["-c", field(header, hook)]
+    shell.env = .Some(vars.clone())
+    shell.cwd = dir
+    let (stopped, status) = worker_supervise(mut hold, shell, hook, masks, "")?
+    if stopped { return ("cancelled", status) }
+    if status != 0 { return ("preparation_failed", status) }
+    if !prepared {
+        let record = std.json.object()
+        record.push("schema", as_value(1u64))
+        record.push("run_id", .Str(id.clone()))
+        record.push("setup_digest", .Str(digest))
+        record.push("prepared_at_ms", as_value(std.sys.Clock.wall().ns/1000000))
+        freeze(marker, std.json.encode(record.finish()))?
+    }
+    if std.sys.Fs.exists("$run/cancel")? { return ("cancelled", 143) }
+    agent_phase(run, "running")?
+    let runner = std.sys.command("/usr/bin/setpriv")
+    runner.args = ["--no-new-privs", "--inh-caps=-all", "--ambient-caps=-all"]
+    if sprite_fault("caps") { runner.args.push("--bounding-set=-invalid") }
+    let proc = std.sys.Fs.read_text("/proc/self/status") ?? fail Invalid { message: "cannot inspect worker capabilities" }
+    if !proc.contains("CapEff:\t0000000000000000\n") { runner.args.push("--bounding-set=-all") }
+    runner.args.push(std.sys.Process.self_path()?)
+    runner.args.push("__sprite-agent")
+    runner.args.push("exec-workflow")
+    runner.args.push(run.clone())
+    runner.args.push(generation.clone())
+    runner.env = .Some(move vars)
+    runner.cwd = run.clone()
+    let (cancelled, code) = worker_supervise(mut hold, runner, "", [], private)?
+    agent_phase(run, "finalizing")?
+    for name in ["workflow.jsonl", "workflow.stderr"] {
+        let fd = std.sys.Fs.open_mode_os(std.path.OsPath.from_str("$run/$name"), .Read, 0)?
+        defer std.sys.Fs.close_quiet(move fd)
+        std.sys.Fs.sync(fd, .Stable)?
+    }
+    (if cancelled { "cancelled" } else { "completed" }, code)
+}

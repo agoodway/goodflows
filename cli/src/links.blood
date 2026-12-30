@@ -1,0 +1,228 @@
+namespace goodflows
+
+priv struct RunLinks { threads: Vec<str> = [], tickets: Vec<str> = [] }
+
+priv fn valid_ticket(ticket: str) -> bool {
+    if ticket.is_empty() || ticket.len() > 64 { return false }
+    for i in 0..ticket.len() {
+        let b = ticket.byte(i)
+        if b < 33 || b > 126 || b == ',' { return false }
+    }
+    true
+}
+
+// Check the serialized host and path, preserving the spelling of percent triplets.
+priv fn thread_url(input: str, origin_only: bool = false) -> str {
+    // Blood escapes a raw caret as %5E, but reqwest leaves it outside the allowed path set.
+    if input.len() > 2048 || input.contains("^") { return "" }
+    let url = std.url.parse(input) ?? return ""
+    if origin_only && url.path != "/" { return "" }
+    if url.scheme != "https" || url.host.is_empty() || !url.userinfo.is_empty() || url.query.is_some() || url.fragment.is_some() || url.text.len() > 2048 { return "" }
+    if !url.host.starts_with("[") {
+        for i in 0..url.host.len() {
+            let b = url.host.byte(i)
+            if b >= 128 || (!std.text.is_ascii_alnum(b) && !"-._~!$&'()*+,;=".contains(url.host[i..i+1])) { return "" }
+        }
+    }
+    for i in 0..url.path.len() {
+        let b = url.path.byte(i)
+        if b == '%' {
+            if i+2 >= url.path.len() || !std.text.is_ascii_hexdigit(url.path.byte(i+1)) || !std.text.is_ascii_hexdigit(url.path.byte(i+2)) { return "" }
+        } else if b >= 128 || (!std.text.is_ascii_alnum(b) && !"-._~!$&'()*+,;=:@/".contains(url.path[i..i+1])) { return "" }
+    }
+    url.text
+}
+
+// Keep repetitions until collection: the CLI limit counts occurrences, not unique values.
+priv fn link_flag(mut links: RunLinks, flag: str, value: str) fails { Invalid } {
+    if flag == "--ticket" {
+        if links.tickets.len() >= 32 { fail Invalid { message: "--ticket can be given at most 32 times" } }
+        if !valid_ticket(value) { fail Invalid { message: "invalid value for --ticket: expected 1-64 bytes of printable ASCII without whitespace or commas" } }
+        links.tickets.push(value.clone())
+    } else {
+        if links.threads.len() >= 32 { fail Invalid { message: "--thread-url can be given at most 32 times" } }
+        let url = thread_url(value)
+        if url.is_empty() { fail Invalid { message: "invalid value for --thread-url: expected an https URL of at most 2048 bytes with a host, no userinfo, query or fragment, and only RFC 3986 host and path characters" } }
+        links.threads.push(url)
+    }
+}
+
+priv fn check_link_secrets(links: std.json.Value, masks: Vec<str>) fails { Invalid } {
+    if links.is_null() || masks.is_empty() { return }
+    for key in ["threads", "tickets"] {
+        if links.get_view(key).is_none() { continue }
+        for item in local_strings(links, key)? {
+            if mask_text(item, masks) != item { fail Invalid { message: "history links contain a private value" } }
+        }
+    }
+}
+
+priv fn validate_links(doc: std.json.Value) fails { Invalid } {
+    let .Some(links) = doc.get_view("links") else { return }
+    let bad = Invalid { message: "invalid history links" }
+    local_keys(links, "", "threads tickets") ?? fail bad
+    if links.len() == 0 { fail bad }
+    for key in ["threads", "tickets"] {
+        let .Some(items) = links.get_view(key) else { continue }
+        if !items.is_array() || items.len() == 0 || items.len() > 32 { fail bad }
+        let seen = Vec.new<str>()
+        for value in local_strings(links, key)? {
+            if key == "threads" {
+                if thread_url(value) != value || seen.contains(value) { fail bad }
+                seen.push(value.clone())
+            } else {
+                if !valid_ticket(value) { fail bad }
+                let lower = std.text.ascii_lower_str(value)
+                if seen.contains(lower) { fail bad }
+                seen.push(lower)
+            }
+        }
+    }
+}
+
+priv fn add_ticket(mut links: RunLinks, ticket: str) {
+    if links.tickets.len() >= 32 { return }
+    for other in links.tickets { if std.text.eq_ignore_ascii_case(ticket, other) { return } }
+    links.tickets.push(ticket.clone())
+}
+
+priv fn add_thread(mut links: RunLinks, url: str) {
+    if !url.is_empty() && links.threads.len() < 32 && !links.threads.contains(url) { links.threads.push(url.clone()) }
+}
+
+priv fn link_env(mut links: RunLinks, name: str) needs { std.sys.Env, std.sys.Stdio } {
+    let raw = std.sys.Env.var(name) ?? return
+    let parts = ""
+    for c in raw.chars() {
+        let ch = std.text.Char(c)
+        if c == ',' || std.text.is_whitespace(ch) { parts.push(" ") }
+        else { std.text.push_char(mut parts, ch) }
+    }
+    let entries = std.text.split_whitespace(parts)
+    for i in 0..entries.len() {
+        let entry = entries[i]
+        if name == "GOODFLOWS_TICKETS" {
+            if valid_ticket(entry) { add_ticket(mut links, entry) }
+            else { std.sys.Stdio.eprintln("Warning: $name entry ${i+1} is not a valid ticket; ignored") }
+        } else {
+            let url = thread_url(entry)
+            if !url.is_empty() { add_thread(mut links, url) }
+            else { std.sys.Stdio.eprintln("Warning: $name entry ${i+1} is not a valid thread URL; ignored") }
+        }
+    }
+}
+
+priv fn amp_origin() -> str needs { std.sys.Env } {
+    let raw = std.sys.Env.var("AMP_URL") ?? ""
+    if raw.is_empty() { return "https://ampcode.com/" }
+    thread_url(raw, true)
+}
+
+priv fn amp_thread(origin: str, id: str) -> str {
+    if origin.is_empty() || !id.starts_with("T-") { return "" }
+    let uuid = std.Uuid.parse(id[2..]) ?? return ""
+    if uuid.text() != id[2..] { return "" }
+    thread_url("${origin}threads/$id")
+}
+
+// Scan complete ASCII words so a non-ASCII boundary cannot split a UTF-8 scalar.
+priv fn subject_tickets(mut links: RunLinks, prefixes: Vec<str>, text: str) {
+    if prefixes.is_empty() { return }
+    let i = 0u64
+    while i < text.len() && links.tickets.len() < 32 {
+        if !std.text.is_ascii_alnum(text.byte(i)) { i += 1; continue }
+        let start = i
+        while i < text.len() && std.text.is_ascii_alnum(text.byte(i)) { i += 1 }
+        if i == text.len() || text.byte(i) != '-' { continue }
+        let end = i+1
+        while end < text.len() && std.text.is_ascii_digit(text.byte(end)) { end += 1 }
+        if end == i+1 || end-start > 64 || (end < text.len() && std.text.is_ascii_alnum(text.byte(end))) { continue }
+        for prefix in prefixes {
+            if std.text.eq_ignore_ascii_case(prefix, text[start..i]) {
+                add_ticket(mut links, "$prefix${text[i..end]}")
+                break
+            }
+        }
+        i = end
+    }
+}
+
+priv fn link_git(dir: str, args: Vec<str>, deadline: u64, fallback: str = "") -> str needs { std.sys.Process, std.sys.Clock, std.sys.Env } {
+    let now = std.sys.Clock.now()
+    if now >= deadline { return fallback.clone() }
+    let cmd = std.sys.command("git")
+    std.sys.in_dir(mut cmd, dir)
+    cmd.args = args.clone()
+    let env: Vec<str> = ["GIT_OPTIONAL_LOCKS=0", "GIT_NO_LAZY_FETCH=1", "GIT_TERMINAL_PROMPT=0"]
+    if std.sys.Env.var("GIT_CEILING_DIRECTORIES") is .Some(limit) { env.push("GIT_CEILING_DIRECTORIES=$limit") }
+    cmd.env = .Some(move env)
+    cmd.stderr = .Null
+    cmd.timeout_ns = deadline-now
+    let out = std.sys.run_bytes(cmd, 8388608) ?? return fallback.clone()
+    if out.timed_out || out.truncated || !(out.status is .Code(0)) { return fallback.clone() }
+    std.text.from_utf8_lossy(out.stdout)
+}
+
+priv fn checkout_source(dir: str) -> std.json.Value needs { std.sys.Process, std.sys.Clock, std.sys.Env } {
+    let deadline = std.sys.Clock.now()+2000000000
+    let commit = link_git(dir, ["rev-parse", "HEAD"], deadline).trim()
+    if !cr_sha(commit) { return .Null }
+    let source = std.json.object()
+    source.push("commit", .Str(commit.clone()))
+    let branch = link_git(dir, ["symbolic-ref", "--short", "-q", "HEAD"], deadline).trim()
+    let valid = !branch.is_empty() && branch.len() <= 256 && diagnostic_text(branch) == branch
+    source.push("branch", if valid { .Str(branch.clone()) } else { .Null })
+    let status = link_git(dir, ["status", "--porcelain", "--untracked-files=no"], deadline, "\0")
+    source.push("dirty", if status == "\0" { .Null } else { .Bool(!status.trim().is_empty()) })
+    source.finish()
+}
+
+priv fn link_messages(dir: str, deadline: u64) -> Vec<str> needs { std.sys.Process, std.sys.Clock, std.sys.Env } {
+    let shallow = link_git(dir, ["rev-parse", "--is-shallow-repository"], deadline).trim()
+    if shallow.is_empty() { return [] }
+    if shallow == "false" {
+        for name in [std.sys.Env.var("GITHUB_BASE_REF") ?? "", "HEAD"] {
+            if name.is_empty() { continue }
+            let base = link_git(dir, ["rev-parse", "--verify", "--quiet", "refs/remotes/origin/$name^{commit}"], deadline).trim()
+            if base.is_empty() { continue }
+            let listed = link_git(dir, ["log", "-z", "--max-count=200", "--format=%B", "HEAD", "--not", base], deadline)
+            let messages = std.text.split(listed, "\0")
+            for message in messages { if !message.trim().is_empty() { return messages } }
+            break
+        }
+    }
+    std.text.split(link_git(dir, ["log", "-z", "-1", "--format=%B", "HEAD"], deadline), "\0")
+}
+
+priv fn run_links(flags: RunLinks, prefixes: Vec<str>, dir: str) -> std.json.Value needs { std.sys.Env, std.sys.Process, std.sys.Clock, std.sys.Stdio } {
+    let links = RunLinks {}
+    for ticket in flags.tickets { add_ticket(mut links, ticket) }
+    for url in flags.threads { add_thread(mut links, url) }
+    link_env(mut links, "GOODFLOWS_TICKETS")
+    link_env(mut links, "GOODFLOWS_THREAD_URLS")
+    let origin = amp_origin()
+    let session = std.sys.Env.var("AMP_CURRENT_THREAD_ID") ?? ""
+    if session.is_empty() { session = std.sys.Env.var("AMP_THREAD_ID") ?? "" }
+    add_thread(mut links, amp_thread(origin, session))
+    let deadline = std.sys.Clock.now()+2000000000
+    for message in link_messages(dir, deadline) {
+        let lines = std.text.split(message, "\n")
+        if !lines.is_empty() { subject_tickets(mut links, prefixes, lines[0]) }
+        for line in lines {
+            if links.threads.len() >= 32 { break }
+            let rest = std.text.strip_prefix(line.trim(), "Amp-Thread-ID:") ?? continue
+            let value = rest.trim()
+            add_thread(mut links, if value.starts_with("T-") { amp_thread(origin, value) } else { thread_url(value) })
+        }
+    }
+    if !prefixes.is_empty() {
+        let branch = link_git(dir, ["symbolic-ref", "--short", "-q", "HEAD"], deadline).trim()
+        subject_tickets(mut links, prefixes, branch)
+    }
+    subject_tickets(mut links, prefixes, std.sys.Env.var("GITHUB_HEAD_REF") ?? "")
+    if links.threads.is_empty() && links.tickets.is_empty() { return .Null }
+    let result = std.json.object()
+    if !links.threads.is_empty() { result.push("threads", as_value(links.threads)) }
+    if !links.tickets.is_empty() { result.push("tickets", as_value(links.tickets)) }
+    result.finish()
+}

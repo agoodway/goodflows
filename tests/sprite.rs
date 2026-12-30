@@ -117,7 +117,7 @@ impl Fake {
             .env("PATH", path)
             .env("FAKE_SPRITE_ROOT", &self.root)
             .env("NO_COLOR", "1")
-            // Unarmed pause points cost nothing; see src/sprite/testhook.rs.
+            // Unarmed pause points cost nothing; see cli/sprite-test/hooks.blood.in.
             .env("GOODFLOWS_TEST_PAUSE_DIR", self.root.join("pause"))
             .env("GOODFLOWS_TEST_OWNER_WAIT_SECS", "5")
             // A short follow reconnect budget keeps lost-connection tests fast.
@@ -197,7 +197,7 @@ impl Fake {
             .sum()
     }
 
-    /// Arm a pause point (src/sprite/testhook.rs).
+    /// Arm a pause point in the private test build.
     fn arm(&self, point: &str) {
         std::fs::write(self.root.join("pause").join(format!("{point}.pause")), "").unwrap();
     }
@@ -610,15 +610,12 @@ fn remote_run_snapshots_prepares_executes_and_collects() {
     assert!(!hooks.iter().any(|e| e["hook"] == "resume"));
     let excluded = &of_type(&all, "sprite_snapshot")[0]["excluded"];
     assert!(excluded.to_string().contains(".env"), "{excluded}");
-    // Forwarded values are exact; configured env overrides forwarding for jobs.
+    // Job output masks forwarded credentials and respects configured overrides.
     let job_output: String = of_type(&all, "job_output")
         .iter()
         .map(|e| e["data"].as_str().unwrap().to_owned())
         .collect();
-    assert_eq!(
-        job_output,
-        format!("{SENTINEL} \"quoted\" $(x) ;\nline2||configured")
-    );
+    assert_eq!(job_output, "[redacted]||configured");
     // The remote source is exactly the working tree.
     let source = fake.run_dir(&run).join("source");
     assert_eq!(

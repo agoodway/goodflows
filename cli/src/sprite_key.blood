@@ -1,0 +1,105 @@
+namespace goodflows
+
+priv fn sprite_key_id(id: str) -> bool {
+    if id.is_empty() || id.len() > 128 { return false }
+    for i in 0..id.len() {
+        let b = id.byte(i)
+        if !std.text.is_ascii_alnum(b) && b != '-' && b != '_' { return false }
+    }
+    true
+}
+
+priv fn sprite_key_reason(remote: Reporting) -> str {
+    if remote.project.is_empty() { return "project_unset" }
+    if !valid_project(remote.project) { return "invalid_project" }
+    if !remote.enabled || remote.origin.is_empty() || remote.token.is_empty() { return "credentials_unavailable" }
+    if publish_origin(remote.origin).is_empty() { return "invalid_url" }
+    ""
+}
+
+priv fn sprite_key_target(remote: Reporting) -> str {
+    host_digest("sprite-cache-target", [publish_origin(remote.origin), remote.project.clone()])
+}
+
+// The target and bearer always come from controller reporting settings, never
+// from a bundle or the Sprite. Use the cache transport without a second signal watcher.
+priv fn sprite_key_request(remote: Reporting, id: str, body: str) -> HttpReply needs { std.sys.Process, std.sys.Clock, std.os.Libc } fails { Invalid } {
+    let url = "${publish_origin(remote.origin)}/api/v1/projects/${remote.project}/cache-keys"
+    let config = "header = \"Accept: application/json\"\nheader = \"Authorization: Bearer ${curl_quote(remote.token)?}\"\n"
+    if id.is_empty() {
+        config.push("url = \"$url\"\nrequest = POST\nheader = \"Content-Type: application/json\"\ndata-raw = \"${curl_quote(body)?}\"\n")
+    } else {
+        config.push("url = \"$url/$id\"\nrequest = DELETE\n")
+    }
+    let budget = CacheBudget { start: std.sys.Clock.now(), seconds: 30, signal_fd: -1 }
+    http_request(config, "", 1048576, budget)?
+}
+
+priv fn sprite_key_unavailable(reason: str, json: bool) -> str needs { std.sys.Stdio } {
+    let event = std.json.object()
+    event.push("type", .Str("cache_remote_unavailable"))
+    event.push("reason", .Str(reason.clone()))
+    sprite_emit(json, event.finish(), "Warning: remote cache unavailable ($reason)") ?? return ""
+    ""
+}
+
+priv fn sprite_mint(remote: Reporting, scope: str, write: bool, base: str, json: bool, mut masks: Vec<str>) -> str needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.os.Libc, std.sys.Stdio } {
+    if !remote.shared { return "" }
+    let reason = sprite_key_reason(remote)
+    if !reason.is_empty() { return sprite_key_unavailable(reason, json) }
+    let body = std.json.object()
+    body.push("name", .Str("goodflows sprite run"))
+    body.push("ttl_seconds", as_value(86400u64))
+    body.push("access", .Str(if write && !scope.is_empty() { "read_write" } else { "read" }))
+    if !scope.is_empty() { body.push("scope", .Str(scope.clone())) }
+    let reply = sprite_key_request(remote, "", std.json.encode(body.finish())) ?? return sprite_key_unavailable("mint_failed", json)
+    if reply.status != "201" { return sprite_key_unavailable("mint_failed", json) }
+    let doc = std.json.Value.parse_bytes(reply.body.view_of()) ?? .Null
+    let data = doc.get("data") ?? .Null
+    let raw = data.get("id") ?? .Null
+    let id = if raw.as_i64().is_some() || raw.as_u64().is_some() { std.json.encode(raw) } else { raw.as_str() ?? "" }
+    let token = field(data, "token")
+    if !sprite_key_id(id) || id == token || id == remote.token || token == remote.token || !token.starts_with("ck_") || token.len() > 512 {
+        return sprite_key_unavailable("mint_failed", json)
+    }
+    for i in 0..token.len() {
+        if token.byte(i) < 33 || token.byte(i) > 126 { return sprite_key_unavailable("mint_failed", json) }
+    }
+    let record = std.json.object()
+    record.push("id", .Str(id.clone()))
+    record.push("target", .Str(sprite_key_target(remote)))
+    if (try freeze("$base/cache-key.json", std.json.encode(record.finish()))).is_err() {
+        sprite_delete_key(remote, id, json)
+        return sprite_key_unavailable("mint_failed", json)
+    }
+    let forwarded = std.json.object()
+    forwarded.push("url", .Str(remote.origin.clone()))
+    masks.push(token.clone())
+    forwarded.push("token", .Str(move token))
+    forwarded.push("scope", if scope.is_empty() { .Null } else { .Str(scope.clone()) })
+    std.json.encode(forwarded.finish())
+}
+
+priv fn sprite_revoke(remote: Reporting, base: str, json: bool) needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.os.Libc, std.sys.Stdio } {
+    if !sprite_key_reason(remote).is_empty() || !(cache_dir(base, false) ?? false) { return }
+    let file = "$base/cache-key.json"
+    let bytes = std.sys.Fs.read_regular_bounded_nofollow(file, 4096) ?? return
+    let record = std.json.Value.parse_bytes(bytes.view_of()) ?? .Null
+    let id = field(record, "id")
+    if !sprite_key_id(id) { return }
+    // Rust's legacy file contains only the id. Never derive a destination from disk.
+    if record.len() != 1 && field(record, "target") != sprite_key_target(remote) { return }
+    sprite_delete_key(remote, id, json, file)
+}
+
+priv fn sprite_delete_key(remote: Reporting, id: str, json: bool, file: str = "") needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.os.Libc, std.sys.Stdio } {
+    if (try sprite_key_request(remote, id, "")) is .Ok(reply) && (reply.status == "204" || reply.status == "200" || reply.status == "404") {
+        if !file.is_empty() { std.sys.Fs.remove(file) ?? return }
+        return
+    }
+    let event = std.json.object()
+    event.push("type", .Str("cache_warning"))
+    let message = "Revoking the run's cache key failed; it expires on its own"
+    event.push("message", .Str(message.clone()))
+    sprite_emit(json, event.finish(), message) ?? return
+}
