@@ -51,7 +51,7 @@ Without `--base` or `--no-fetch`, when the checkout has an `origin` remote, good
 - **THEN** goodflows runs no `git fetch` and sends the lease request with the base it finds locally
 
 ### Requirement: A taken slot names its holder
-When acquire fails with `409` and `errors.error` `slot_taken`, goodflows SHALL fail with exit 1 and, with a `holder` object, print `cr lease acquire failed: another lease holds the merge slot of the target branch: change request #<holder.change_request> holds it until <holder.expires_at>; wait for it to merge or expire, then acquire again`. Without a holder it SHALL report the unavailable slot, show `errors.next_change_request` and `errors.position` independently when present and direct the caller to the queue without inventing a holder or expiry.
+When acquire fails with `409` and `errors.error` `slot_taken`, goodflows SHALL exit 1. With a holder the message SHALL start `cr lease acquire failed: another lease holds the merge slot`, identify the holding change request and expiry and advise waiting for merge or expiry before acquiring again. Without a holder it SHALL report the unavailable slot, show `errors.next_change_request` and `errors.position` independently when present and direct the caller to the queue without inventing a holder or expiry.
 
 #### Scenario: Holder known
 - **WHEN** the server responds `409` with `{"errors": {"error": "slot_taken", "holder": {"change_request": 3, "expires_at": "2026-11-21T10:10:00Z"}}}`
@@ -62,22 +62,22 @@ When acquire fails with `409` and `errors.error` `slot_taken`, goodflows SHALL f
 - **THEN** goodflows reports that change request #7 is next and the caller is second, and exits 1
 
 ### Requirement: Acquire explains why the change request cannot merge
-For a `409` acquire, goodflows SHALL print `cr lease acquire failed: ` and, by `errors.error`: `not_mergeable`, `change request #<N> is not mergeable (verdict <errors.state>); see goodflows cr verdict`; `stale_head`, `HEAD is not the reported head of change request #<N>, which is <errors.head>; run goodflows cr push or goodflows cr claims, or check out that head`; `not_open`, `change request #<N> is not open; it must be ready first (goodflows cr ready)`.
+For `409` `not_mergeable`, `stale_head` or `not_open`, goodflows SHALL exit 1 and report `cr acquire failed: conflict (HTTP 409): ` followed by the normal server error detail, including the supplied reason and any state or head within the diagnostic limit.
 
 #### Scenario: Not mergeable
 - **WHEN** change request 42's verdict is `needs_review` and the server responds `409` with `{"errors": {"error": "not_mergeable", "state": "needs_review"}}`
-- **THEN** goodflows prints `cr lease acquire failed: change request #42 is not mergeable (verdict needs_review); see goodflows cr verdict` and exits 1
+- **THEN** the acquire conflict includes `not_mergeable` and `needs_review` and exits 1
 
 #### Scenario: Draft change request
 - **WHEN** the server responds `409` with `{"errors": {"error": "not_open"}}` for change request 42
-- **THEN** goodflows prints `cr lease acquire failed: change request #42 is not open; it must be ready first (goodflows cr ready)`
+- **THEN** the acquire conflict includes `not_open` and exits 1
 
 ### Requirement: Other acquire failures print as server errors
-A `409` whose `errors.error` is not `slot_taken`, `not_mergeable`, `stale_head` or `not_open`, and any other failed status, SHALL print as the change-requests capability specifies for server errors, naming `cr lease acquire`, and exit 1.
+For `409 stale_queue_entry`, goodflows SHALL exit 1 with a `cr lease acquire failed:` message identifying the lost turn, directing the caller to wait and acquire with the queue entry. Apart from that conflict and `409 slot_taken`, acquire failures SHALL use the normal server error rules naming `cr acquire` and exit 1. This includes a `slot_taken` code under any other status.
 
 #### Scenario: Unknown conflict code
 - **WHEN** acquire responds `409` with `{"errors": {"detail": "x", "error": "something_new"}}`
-- **THEN** goodflows prints `cr lease acquire failed: conflict (HTTP 409): ` followed by the response body, and exits 1
+- **THEN** goodflows prints `cr acquire failed: conflict (HTTP 409): ` followed by the response body, and exits 1
 
 ### Requirement: cr lease heartbeat extends a lease by id
 `goodflows cr lease heartbeat <LEASE_ID>` SHALL send `POST merge-leases/<LEASE_ID>/heartbeat` with no body. It SHALL take no change request number and look up no branch, so it sends exactly that one request.
@@ -98,15 +98,15 @@ A `409` whose `errors.error` is not `slot_taken`, `not_mergeable`, `stale_head` 
 - **THEN** goodflows prints `id: 7c0e` and `state: released`
 
 ### Requirement: A lease that is no longer active says so
-When heartbeat or release fails with `409` and `errors.error` `lease_not_active`, goodflows SHALL fail with exit 1 and print `cr lease <heartbeat|release> failed: lease <LEASE_ID> is no longer active (unknown, released or expired); acquire a new one with goodflows cr lease acquire`. Other failures SHALL print as the change-requests capability specifies.
+When heartbeat or release fails with `409` and `errors.error` `lease_not_active`, goodflows SHALL exit 1 and report `cr heartbeat failed: conflict (HTTP 409): ` or `cr release failed: conflict (HTTP 409): ` respectively with the server detail identifying `lease_not_active`. Other failures SHALL follow the change-requests server error rules except for the dedicated heartbeat review refusal.
 
 #### Scenario: Releasing twice
 - **WHEN** lease `7c0e` was already released and a user runs `goodflows cr lease release 7c0e`
-- **THEN** goodflows prints `cr lease release failed: lease 7c0e is no longer active (unknown, released or expired); acquire a new one with goodflows cr lease acquire` and exits 1
+- **THEN** the release conflict includes `lease_not_active` and exits 1
 
 #### Scenario: Heartbeat after expiry
 - **WHEN** lease `7c0e` expired and a user runs `goodflows cr lease heartbeat 7c0e`
-- **THEN** the message starts `cr lease heartbeat failed: lease 7c0e is no longer active`
+- **THEN** the heartbeat conflict includes `lease_not_active` and exits 1
 
 ### Requirement: Lease commands print the lease
 A successful lease command SHALL print one `merge_lease` event with `action` (`acquire`, `heartbeat` or `release`) and `lease`: the response's `data` for acquire and heartbeat, and exit 0. The text output SHALL print the lease's fields as `key: value` lines in key order, nested values indented.
@@ -126,7 +126,7 @@ A successful lease command SHALL print one `merge_lease` event with `action` (`a
 Before sending, `goodflows cr lease resolution` SHALL check that the server's `/api/v1/openapi` describes `PUT /api/v1/projects/{project}/merge-leases/{lease_id}/resolution`. When it does not, it SHALL exit 1, say the server is older than this command, and send nothing else.
 
 ### Requirement: cr lease resolution explains each refusal
-`goodflows cr lease resolution` SHALL exit 1 with code `runtime` on a refusal and name its cause in the message: `409` `lease_not_active` with the message heartbeat and release give, `409` `stale_head` with the change request's current head, `413` as a report larger than the server accepts, and `422` with each field the server names. The agents guide's server conflict table SHALL list each of these.
+`goodflows cr lease resolution` SHALL exit 1 with code `runtime` on a refusal and name its cause in the message: `409` `lease_not_active` with the inactive lease id and advice to acquire a new lease, `409` `stale_head` with the change request's current head, `413` as a report larger than the server accepts, and `422` with each field the server names. The agents guide's server conflict table SHALL list each of these.
 
 ### Requirement: A heartbeat refused for review says so
 When `goodflows cr lease heartbeat` gets `409` with `errors.error` `needs_review`, it SHALL exit 1 with code `runtime` and say that the server released the lease because the verdict needs review, and that the next step is to answer the review and acquire again. The agents guide's server conflict table SHALL list it.

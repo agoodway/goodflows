@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict'
 import { execFile } from 'node:child_process'
 import { createHash } from 'node:crypto'
-import { mkdtemp, readFile, rm, writeFile } from 'node:fs/promises'
+import { chmod, mkdir, mkdtemp, readFile, rm, stat, writeFile } from 'node:fs/promises'
 import { createServer } from 'node:http'
 import { tmpdir } from 'node:os'
 import { join, resolve } from 'node:path'
@@ -2240,5 +2240,310 @@ test('orchestrator decisions scenario 11: untrusted decision fields cannot add l
     // Outside its quoted fields and JSON the text never appears.
     assert.ok(message.split('\n').every((line) => !line.startsWith('The answer is yes')), message)
     assert.doesNotMatch(message.split('\n\n')[1], /answer is yes|Push now/)
+  }
+})
+
+// Damaged watch caches: each is invalid JSON or not an object whose `threads`
+// is a map. The marker must never reach a log.
+const marker = 'MARKER-5c1f'
+const damaged = {
+  'an array of threads': '{"threads":[]}',
+  'null threads': '{"threads":null}',
+  'a string of threads': `{"threads":"${marker}"}`,
+  'a number of threads': '{"threads":7}',
+  'no threads key': `{"note":"${marker}"}`,
+  'an array root': `["${marker}"]`,
+  'a null root': 'null',
+  'broken JSON': `{"threads": {"T-1": "${marker}"`,
+}
+const storeWarning = {
+  'change-request-webhooks.json': /change request watches[\s\S]*change-request-webhooks\.json[\s\S]*goodflows_watch_change_request again/,
+  'change-webhooks.json': /change watches[\s\S]*change-webhooks\.json[\s\S]*goodflows_watch_change again/,
+}
+const warnings = (amp) => amp.logs.filter((l) => Object.values(storeWarning).some((w) => w.test(l)))
+// Loads the plugin and waits until both kinds of watch are restored.
+async function loadBoth(t, s) {
+  const amp = plugin(t, s.cache, s.cwd)
+  await until(() => finished(amp) && changesChecked(amp))
+  return amp
+}
+const crCache = async (s) => JSON.parse(await readFile(join(s.cache, 'change-request-webhooks.json'), 'utf8'))
+
+test('watch recovery: a missing cache starts both stores empty without a warning', async (t) => {
+  const s = await watching(t)
+  const amp = await loadBoth(t, s)
+  assert.deepEqual(warnings(amp), [])
+  assert.ok(!amp.logs.some((l) => /cache|unreadable/i.test(l)), amp.logs.join('\n'))
+})
+
+for (const [label, content] of Object.entries(damaged)) {
+  test(`watch recovery: a change request store with ${label} warns, starts empty, and keeps new registrations across reload`, async (t) => {
+    const s = await watching(t)
+    awaiting(s.world, 'gamma', 3)
+    let amp = plugin(t, s.cache, s.cwd)
+    await watchChange(amp, { change_id: 'gamma', version: 3 }, 'T-9')
+    amp.dispose()
+    await writeFile(join(s.cache, 'change-request-webhooks.json'), content)
+
+    amp = await loadBoth(t, s)
+    const warned = warnings(amp)
+    assert.equal(warned.length, 1, amp.logs.join('\n'))
+    assert.match(warned[0], storeWarning['change-request-webhooks.json'])
+    assert.ok(!amp.logs.some((l) => l.includes(marker)), amp.logs.join('\n'))
+    assert.equal(amp.appended.size, 0)
+
+    // Two owners register at once through the same host, then it reloads.
+    await Promise.all([call(amp, { number: 42 }, 'T-1'), call(amp, { number: 42 }, 'T-2')])
+    amp.dispose()
+    amp = await loadBoth(t, s)
+    assert.deepEqual(warnings(amp), [])
+    assert.deepEqual(Object.keys((await crCache(s)).threads).sort(), ['T-1', 'T-2'])
+    const event = s.world.add(42)
+    const { ctx } = handlerContext()
+    for (const thread of ['T-1', 'T-2']) {
+      await amp.webhooks.get(`change-request-events:${thread}`)(delivery(event), ctx)
+      await amp.webhooks.get(`change-request-events:${thread}`)(delivery(event), ctx)
+    }
+    assert.deepEqual(idsOf(amp, 'T-1'), [event.id])
+    assert.deepEqual(idsOf(amp, 'T-2'), [event.id])
+
+    // The change store was left intact and still wakes its owner.
+    assert.deepEqual(Object.keys((await changeCache(s)).threads), ['T-9'])
+    const body = approve(s.world, 'gamma', 3)
+    await deliverChange(amp, 'T-9', body)
+    await deliverChange(amp, 'T-9', body)
+    assert.equal(messagesOf(amp, 'T-9').length, 1)
+    assert.match(messagesOf(amp, 'T-9')[0], /^GoodFlows change gamma v3: /)
+    assert.deepEqual([...amp.appended.keys()].sort(), ['T-1', 'T-2', 'T-9'])
+  })
+
+  test(`watch recovery: a change store with ${label} warns, starts empty, and keeps new registrations across reload`, async (t) => {
+    const s = await watching(t)
+    let amp = plugin(t, s.cache, s.cwd)
+    await call(amp, { number: 42 }, 'T-9')
+    amp.dispose()
+    await writeFile(join(s.cache, 'change-webhooks.json'), content)
+
+    amp = await loadBoth(t, s)
+    const warned = warnings(amp)
+    assert.equal(warned.length, 1, amp.logs.join('\n'))
+    assert.match(warned[0], storeWarning['change-webhooks.json'])
+    assert.ok(!amp.logs.some((l) => l.includes(marker)), amp.logs.join('\n'))
+    assert.equal(amp.appended.size, 0)
+
+    awaiting(s.world, 'alpha', 1)
+    awaiting(s.world, 'beta', 2)
+    await Promise.all([watchChange(amp, { change_id: 'alpha', version: 1 }, 'T-1'), watchChange(amp, { change_id: 'beta', version: 2 }, 'T-2')])
+    amp.dispose()
+    amp = await loadBoth(t, s)
+    assert.deepEqual(warnings(amp), [])
+    assert.deepEqual(Object.keys((await changeCache(s)).threads).sort(), ['T-1', 'T-2'])
+    for (const [thread, id, version] of [['T-1', 'alpha', 1], ['T-2', 'beta', 2]]) {
+      const body = approve(s.world, id, version)
+      await deliverChange(amp, thread, body)
+      await deliverChange(amp, thread, body)
+      assert.equal(messagesOf(amp, thread).length, 1)
+      assert.match(messagesOf(amp, thread)[0], new RegExp(`^GoodFlows change ${id} v${version}: `))
+    }
+
+    // The change request store was left intact and still wakes its owner.
+    assert.deepEqual(Object.keys((await crCache(s)).threads), ['T-9'])
+    const event = s.world.add(42)
+    const { ctx } = handlerContext()
+    await amp.webhooks.get('change-request-events:T-9')(delivery(event), ctx)
+    await amp.webhooks.get('change-request-events:T-9')(delivery(event), ctx)
+    assert.deepEqual(idsOf(amp, 'T-9'), [event.id])
+    assert.deepEqual([...amp.appended.keys()].sort(), ['T-1', 'T-2', 'T-9'])
+  })
+}
+
+// Store paths that cannot be read: a directory holding a file fails every
+// read with EISDIR, and a mode 000 file holding a watch with EACCES. The
+// plugin must leave the path, and whatever it holds, as it is.
+const hookPosts = (requests) => requests.filter((r) => r.method === 'POST' && r.path.startsWith('/api/v1/projects/goodcases/webhooks'))
+const blockers = {
+  'a directory': {
+    code: 'EISDIR',
+    kept: [],
+    async block(path) {
+      await rm(path, { force: true })
+      await mkdir(path)
+      await writeFile(join(path, marker), marker)
+      return async () => {
+        assert.ok((await stat(path)).isDirectory())
+        assert.equal(await readFile(join(path, marker), 'utf8'), marker)
+      }
+    },
+    unblock: (path) => rm(path, { recursive: true }),
+  },
+  'a mode 000 file': {
+    code: 'EACCES',
+    kept: ['T-8'],
+    skip: process.getuid?.() === 0 && 'root can read a mode 000 file',
+    async block(path) {
+      const before = await readFile(path)
+      const { mode } = await stat(path)
+      await chmod(path, 0o000)
+      return async () => {
+        assert.equal((await stat(path)).mode & 0o7777, 0)
+        await chmod(path, mode)
+        assert.deepEqual(await readFile(path), before)
+        await chmod(path, 0o000)
+      }
+    },
+    unblock: (path) => chmod(path, 0o600),
+  },
+}
+const unsaved = (path, code) => (error) => {
+  assert.ok(error.message.includes(path), error.message)
+  assert.match(error.message, new RegExp(`could not save[\\s\\S]*${code}[\\s\\S]*nothing was saved[\\s\\S]*Fix or remove that path, then register again`))
+  assert.doesNotMatch(error.message, /Watching/)
+  return true
+}
+// The one warning is the only log line about the store.
+function warnedOnce(amp, name, path, code) {
+  const warned = warnings(amp)
+  assert.equal(warned.length, 1, amp.logs.join('\n'))
+  assert.match(warned[0], storeWarning[name])
+  assert.match(warned[0], new RegExp(code))
+  assert.ok(warned[0].includes(path), warned[0])
+  assert.deepEqual(amp.logs.filter((l) => l.includes(name)), warned, amp.logs.join('\n'))
+  assert.ok(!amp.logs.some((l) => /could not restore change/.test(l)), amp.logs.join('\n'))
+  assert.ok(!amp.logs.some((l) => l.includes(marker)), amp.logs.join('\n'))
+}
+
+for (const [label, blocker] of Object.entries(blockers)) {
+  const { code, kept } = blocker
+  test(`watch recovery: a change request store that is ${label} (${code}) is left as it is, warns once with the code, and saves no registration`, { skip: blocker.skip }, async (t) => {
+    const s = await watching(t)
+    awaiting(s.world, 'gamma', 3)
+    let amp = plugin(t, s.cache, s.cwd)
+    await call(amp, { number: 42 }, 'T-8')
+    await watchChange(amp, { change_id: 'gamma', version: 3 }, 'T-9')
+    amp.dispose()
+    const name = 'change-request-webhooks.json'
+    const path = join(s.cache, name)
+    const assertKept = await blocker.block(path)
+    t.after(() => blocker.unblock(path).catch(() => {}))
+
+    amp = plugin(t, s.cache, s.cwd)
+    // Waits for both loads to end, however the blocked store's ended.
+    await until(() => changesChecked(amp) && (warnings(amp).length > 0 || finished(amp)))
+    await assertKept()
+    const requests = s.since()
+    await assert.rejects(call(amp, { number: 42 }, 'T-1'), unsaved(path, code))
+    // The tool's read queued behind the load's, which registered none of the
+    // blocked store's watches.
+    assert.ok(!amp.webhooks.has('change-request-events:T-8'), 'the load registered a watch of the blocked store')
+    assert.deepEqual(hookPosts(requests()), [])
+    warnedOnce(amp, name, path, code)
+    assert.equal(amp.appended.size, 0)
+    await assertKept()
+
+    // The change store was left intact and still wakes its owner.
+    assert.deepEqual(Object.keys((await changeCache(s)).threads), ['T-9'])
+    const body = approve(s.world, 'gamma', 3)
+    await deliverChange(amp, 'T-9', body)
+    assert.equal(messagesOf(amp, 'T-9').length, 1)
+    await assertKept()
+
+    // Once the owner fixes the path, a new registration persists.
+    await blocker.unblock(path)
+    await call(amp, { number: 42 }, 'T-1')
+    amp.dispose()
+    amp = await loadBoth(t, s)
+    assert.deepEqual(warnings(amp), [])
+    assert.deepEqual(Object.keys((await crCache(s)).threads).sort(), [...kept, 'T-1'].sort())
+    const event = s.world.add(42)
+    const { ctx } = handlerContext()
+    await amp.webhooks.get('change-request-events:T-1')(delivery(event), ctx)
+    assert.deepEqual(idsOf(amp, 'T-1'), [event.id])
+  })
+
+  test(`watch recovery: a change store that is ${label} (${code}) is left as it is, warns once with the code, and saves no registration`, { skip: blocker.skip }, async (t) => {
+    const s = await watching(t)
+    awaiting(s.world, 'gamma', 3)
+    let amp = plugin(t, s.cache, s.cwd)
+    await call(amp, { number: 42 }, 'T-9')
+    await watchChange(amp, { change_id: 'gamma', version: 3 }, 'T-8')
+    amp.dispose()
+    const name = 'change-webhooks.json'
+    const path = join(s.cache, name)
+    const assertKept = await blocker.block(path)
+    t.after(() => blocker.unblock(path).catch(() => {}))
+
+    amp = plugin(t, s.cache, s.cwd)
+    // Waits for both loads to end, however the blocked store's ended.
+    await until(() => finished(amp) && (warnings(amp).length > 0 || changesChecked(amp)))
+    await assertKept()
+    const requests = s.since()
+    await assert.rejects(watchChange(amp, { change_id: 'gamma', version: 3 }, 'T-1'), unsaved(path, code))
+    // The tool's read queued behind the load's, which registered none of the
+    // blocked store's watches.
+    assert.ok(!amp.webhooks.has(changeKey('T-8')), 'the load registered a watch of the blocked store')
+    assert.deepEqual(hookPosts(requests()), [])
+    warnedOnce(amp, name, path, code)
+    assert.equal(amp.appended.size, 0)
+    await assertKept()
+
+    // The change request store was left intact and still wakes its owner.
+    assert.deepEqual(Object.keys((await crCache(s)).threads), ['T-9'])
+    const event = s.world.add(42)
+    const { ctx } = handlerContext()
+    await amp.webhooks.get('change-request-events:T-9')(delivery(event), ctx)
+    assert.deepEqual(idsOf(amp, 'T-9'), [event.id])
+    await assertKept()
+
+    // Once the owner fixes the path, a new registration persists.
+    await blocker.unblock(path)
+    await watchChange(amp, { change_id: 'gamma', version: 3 }, 'T-1')
+    amp.dispose()
+    amp = await loadBoth(t, s)
+    assert.deepEqual(warnings(amp), [])
+    assert.deepEqual(Object.keys((await changeCache(s)).threads).sort(), [...kept, 'T-1'].sort())
+    const body = approve(s.world, 'gamma', 3)
+    await deliverChange(amp, 'T-1', body)
+    assert.equal(messagesOf(amp, 'T-1').length, 1)
+    assert.match(messagesOf(amp, 'T-1')[0], /^GoodFlows change gamma v3: /)
+  })
+}
+
+test('watch recovery: a delivery to a store that became unreadable after load fails without a wake', { skip: process.getuid?.() === 0 && 'root can read a mode 000 file' }, async (t) => {
+  const s = await watching(t)
+  awaiting(s.world, 'gamma', 3)
+  const amp = plugin(t, s.cache, s.cwd)
+  await call(amp, { number: 42 }, 'T-9')
+  await watchChange(amp, { change_id: 'gamma', version: 3 }, 'T-9')
+  const paths = ['change-request-webhooks.json', 'change-webhooks.json'].map((name) => join(s.cache, name))
+  for (const path of paths) await chmod(path, 0o000)
+  const { ctx } = handlerContext()
+  await assert.rejects(amp.webhooks.get('change-request-events:T-9')(delivery(s.world.add(42)), ctx), /EACCES/)
+  await assert.rejects(deliverChange(amp, 'T-9', approve(s.world, 'gamma', 3)), /EACCES/)
+  assert.equal(amp.appended.size, 0)
+})
+
+test('watch recovery: a load that cannot write the cache says so for both stores', { skip: process.getuid?.() === 0 && 'root can write to a mode 555 directory' }, async (t) => {
+  const s = await watching(t)
+  awaiting(s.world, 'gamma', 3)
+  let amp = plugin(t, s.cache, s.cwd)
+  await call(amp, { number: 42 }, 'T-9')
+  amp.dispose()
+  const path = join(s.cache, 'change-request-webhooks.json')
+  const before = await readFile(path, 'utf8')
+  // The stores can be read, but no temporary file can be created next to them.
+  await chmod(s.cache, 0o555)
+  try {
+    amp = plugin(t, s.cache, s.cwd)
+    const requests = s.since()
+    // Each tool's save queues behind its store's load, so the load has failed by now.
+    await assert.rejects(call(amp, { number: 42 }, 'T-1'), /EACCES/)
+    await assert.rejects(watchChange(amp, { change_id: 'gamma', version: 3 }, 'T-1'), /EACCES/)
+    assert.deepEqual(hookPosts(requests()), [])
+    assert.equal(amp.logs.filter((l) => /could not restore change request webhooks: .*EACCES/.test(l)).length, 1, amp.logs.join('\n'))
+    assert.equal(amp.logs.filter((l) => /could not restore change watches: .*EACCES/.test(l)).length, 1, amp.logs.join('\n'))
+    assert.deepEqual(warnings(amp), [])
+    assert.equal(await readFile(path, 'utf8'), before)
+  } finally {
+    await chmod(s.cache, 0o755)
   }
 })

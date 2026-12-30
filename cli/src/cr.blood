@@ -432,7 +432,7 @@ priv fn run_cr(remote: Reporting, req: CrArgs, json: bool) -> (str, u8) needs { 
         if action == "acquire" && response.status == "409" && field(errors, "error") == "stale_queue_entry" {
             fail cr_failure("lease acquire", "the entry no longer has the turn (stale_queue_entry); nothing was acquired; run goodflows cr queue wait -n $number, then acquire with --queue-entry <entry_id>")
         }
-        if action == "acquire" && field(errors, "error") == "slot_taken" {
+        if action == "acquire" && response.status == "409" && field(errors, "error") == "slot_taken" {
             let holder = errors.get("holder") ?? .Null
             if holder.is_null() {
                 let message = "the merge slot of the target branch is not available"
@@ -442,7 +442,7 @@ priv fn run_cr(remote: Reporting, req: CrArgs, json: bool) -> (str, u8) needs { 
             }
             fail cr_failure("lease acquire", "another lease holds the merge slot; change request #${cr_value(holder.get("change_request") ?? .Null)} holds it until ${field(holder, "expires_at")}; wait for it to merge or expire, then acquire again")
         }
-        if action == "heartbeat" && field(errors, "error") == "needs_review" {
+        if action == "heartbeat" && response.status == "409" && field(errors, "error") == "needs_review" {
             fail cr_failure("lease heartbeat", "the verdict of lease $item's change request needs review (needs_review), so the server released the lease; answer the review (goodflows cr review), then acquire again with goodflows cr lease acquire")
         }
         fail cr_http_failure(action, response)

@@ -2857,19 +2857,43 @@ fn agents_prints_the_guide_for_this_version() {
     }
 }
 
-/// The heartbeat loop of the installed gf-change-merge, run against a fake
-/// `goodflows` whose heartbeat fails with `message`: returns how many
-/// heartbeats it sent and what it wrote to `heartbeat-failed`.
-fn heartbeat_loop_after(message: &str) -> (usize, String) {
+/// The `--json` runtime error the CLI prints for a heartbeat the server
+/// refused because the verdict of lease `lease`'s change request needs review.
+fn review_refusal(lease: &str) -> String {
+    json!({"code": "runtime", "message": format!("cr lease heartbeat failed: the verdict of lease {lease}'s change request needs review (needs_review), so the server released the lease; answer the review (goodflows cr review), then acquire again with goodflows cr lease acquire"), "schema_version": 1, "type": "error"}).to_string()
+}
+
+/// The `--json` runtime error of an ordinary 409 whose body quotes the whole
+/// review refusal of lease 7c0e.
+fn quoting_conflict() -> String {
+    let refusal: Value = serde_json::from_str(&review_refusal("7c0e")).unwrap();
+    let body = json!({"errors": {"error": "lease_not_active", "detail": refusal["message"]}}).to_string();
+    json!({"code": "runtime", "message": format!("cr heartbeat failed: conflict (HTTP 409): {body}"), "schema_version": 1, "type": "error"}).to_string()
+}
+
+/// What the installed gf-change-merge's heartbeat loop for lease 7c0e did.
+struct LoopRun {
+    exit: Option<i32>,
+    calls: usize,
+    /// The argument of every `sleep`, the loop's own interval of 0 included.
+    sleeps: Vec<String>,
+    failed: String,
+    p: Project,
+}
+
+/// The heartbeat loop of the installed gf-change-merge, run in the
+/// foreground against a fake `goodflows` whose nth heartbeat answers
+/// `replies[n]`, an exit code and its output, and a fake `sleep` that
+/// returns at once. Once the replies run out, the fake removes the loop's
+/// token, so the next check ends the loop with exit 0.
+fn heartbeat_loop_with(replies: &[(i32, &str)]) -> LoopRun {
     let p = Project::new("");
     success(&install(&p, &[], &[]));
     let skill = p.read(".agents/skills/gf-change-merge/SKILL.md");
-    let start = skill
-        .find("```bash\nmkdir -p .goodflows/merge/<number>")
+    let script = bash_blocks(&skill)
+        .into_iter()
+        .find(|b| b.starts_with("mkdir -p .goodflows/merge/<number>"))
         .unwrap()
-        + 8;
-    let script = &skill[start..start + skill[start..].find("```").unwrap()];
-    let script = script
         .replace("<number>", "42")
         .replace("<interval>", "0")
         .replace("<lease id>", "7c0e")
@@ -2877,21 +2901,16 @@ fn heartbeat_loop_after(message: &str) -> (usize, String) {
         .replace(" >/dev/null 2>&1 &", "");
     let bin = p.dir.join("bin");
     std::fs::create_dir_all(&bin).unwrap();
-    std::fs::write(p.dir.join("message"), message).unwrap();
-    std::fs::write(
-        bin.join("goodflows"),
-        "#!/bin/sh\necho x >> calls\ncat message >&2\nexit 1\n",
-    )
-    .unwrap();
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        std::fs::set_permissions(
-            bin.join("goodflows"),
-            std::fs::Permissions::from_mode(0o755),
-        )
-        .unwrap();
+    for (n, (code, out)) in replies.iter().enumerate() {
+        std::fs::write(p.dir.join(format!("reply.{}", n + 1)), out).unwrap();
+        std::fs::write(p.dir.join(format!("code.{}", n + 1)), code.to_string()).unwrap();
     }
+    let root = p.dir.display();
+    make_executable(
+        &bin.join("goodflows"),
+        &format!("#!/bin/sh\necho x >> '{root}/calls'\nn=$(wc -l < '{root}/calls' | tr -d ' ')\n[ -f '{root}/reply.'$n ] || {{ rm -f '{root}/.goodflows/merge/42/heartbeat.token'; exit 0; }}\ncat '{root}/reply.'$n\nexit $(cat '{root}/code.'$n)\n"),
+    );
+    make_executable(&bin.join("sleep"), &format!("#!/bin/sh\necho \"$*\" >> '{root}/sleeps'\n"));
     let path = format!("{}:{}", bin.display(), std::env::var("PATH").unwrap());
     let output = std::process::Command::new("bash")
         .args(["-c", &script])
@@ -2899,24 +2918,161 @@ fn heartbeat_loop_after(message: &str) -> (usize, String) {
         .env("PATH", path)
         .output()
         .unwrap();
-    // The loop ran in the foreground and exited 1 after writing the file.
-    assert_eq!(output.status.code(), Some(1), "{}", stderr(&output));
-    let calls = p.read("calls").lines().count();
-    (calls, p.read(".goodflows/merge/42/heartbeat-failed"))
+    let read = |file: &str| std::fs::read_to_string(p.dir.join(file)).unwrap_or_default();
+    LoopRun {
+        exit: output.status.code(),
+        calls: read("calls").lines().count(),
+        sleeps: read("sleeps").lines().map(str::to_owned).collect(),
+        failed: read(".goodflows/merge/42/heartbeat-failed"),
+        p,
+    }
 }
 
-/// Scenario 8 of report-merge-conflict-resolution: a heartbeat the server
-/// refused for review is written at once, without the retry that would
-/// only say lease_not_active; any other failure is still retried once.
+/// Runs the installed gf-change-merge's review check, for lease 7c0e,
+/// on `.goodflows/merge/42/<file>` of `p`: true for the review refusal.
+fn names_review(p: &Project, file: &str) -> bool {
+    let skill = p.read(".agents/skills/gf-change-merge/SKILL.md");
+    let check = bash_blocks(&skill)
+        .into_iter()
+        .find(|b| b.starts_with("case \"$(tail -n 1 .goodflows/merge/<number>/<file>)\" in"))
+        .expect("the review check")
+        .replace("<number>", "42")
+        .replace("<lease id>", "7c0e")
+        .replace("<file>", file);
+    let output = std::process::Command::new("bash")
+        .args(["-c", &check])
+        .current_dir(&p.dir)
+        .output()
+        .unwrap();
+    match output.status.code() {
+        Some(0) => true,
+        Some(127) | None => panic!("review check did not run: {}", stderr(&output)),
+        _ => false,
+    }
+}
+
+/// Scenario 3 of fix-merge-queue-release, step 1: the current lease's
+/// dedicated review refusal stops the loop on either attempt, and the saved
+/// failure keeps it, so the review check reads it back as the refusal.
 #[test]
-fn installed_gf_change_merge_heartbeat_loop_stops_on_needs_review_without_retrying() {
-    let review = "cr lease heartbeat failed: the verdict of lease 7c0e's change request needs review (needs_review), so the server released the lease";
-    let (calls, failed) = heartbeat_loop_after(review);
-    assert_eq!(calls, 1);
-    assert!(failed.contains("needs_review"), "{failed}");
-    let (calls, failed) = heartbeat_loop_after("request failed (HTTP 502)");
-    assert_eq!(calls, 2);
-    assert!(failed.contains("HTTP 502"), "{failed}");
+fn installed_gf_change_merge_heartbeat_loop_keeps_the_review_refusal_on_either_attempt() {
+    let run = heartbeat_loop_with(&[(1, &review_refusal("7c0e"))]);
+    assert_eq!((run.exit, run.calls), (Some(1), 1));
+    assert!(!run.sleeps.contains(&"5".to_owned()), "{:?}", run.sleeps);
+    assert!(run.failed.contains(&review_refusal("7c0e")), "{}", run.failed);
+    assert!(names_review(&run.p, "heartbeat-failed"));
+
+    let run = heartbeat_loop_with(&[(1, "request interrupted"), (1, &review_refusal("7c0e"))]);
+    assert_eq!((run.exit, run.calls), (Some(1), 2));
+    assert_eq!(run.sleeps, ["0", "5"]);
+    assert!(run.failed.contains(&review_refusal("7c0e")), "{}", run.failed);
+    assert!(names_review(&run.p, "heartbeat-failed"));
+}
+
+/// The review check reads the real CLI's raw output, merged as the skill
+/// saves it: a 409 needs_review heartbeat is the review refusal, and a 409
+/// lease_not_active is not. Ties the check's byte match to the CLI's
+/// `--json` error line, which `review_refusal` only imitates.
+#[test]
+fn installed_gf_change_merge_review_check_reads_the_real_cli_heartbeat_refusal() {
+    let p = Project::new("[reporting]\nproject = 'goodcases'\n");
+    success(&install(&p, &[], &[]));
+    std::fs::create_dir_all(p.dir.join(".goodflows/merge/42")).unwrap();
+    for (error, review) in [("needs_review", true), ("lease_not_active", false)] {
+        let mock = common::mock::Mock::start(move |_, _| {
+            common::mock::Reply::Status(
+                409,
+                vec![],
+                json!({"errors": {"error": error, "detail": "x"}}).to_string(),
+            )
+        });
+        let output = std::process::Command::new("bash")
+            .args([
+                "-c",
+                "\"$GOODFLOWS\" cr lease heartbeat 7c0e --json > .goodflows/merge/42/heartbeat-out 2>&1",
+            ])
+            .current_dir(&p.dir)
+            .env("GOODFLOWS", env!("CARGO_BIN_EXE_goodflows"))
+            .env("GOODFLOWS_URL", &mock.url)
+            .env("GOODFLOWS_API_KEY", "sk_test")
+            .env("NO_COLOR", "1")
+            .env_remove("GOODFLOWS_PROJECT")
+            .env_remove("GOODFLOWS_RUN_ID")
+            .env_remove("GOODFLOWS_REPORT_DIR")
+            .output()
+            .unwrap();
+        assert_eq!(output.status.code(), Some(1), "{error}");
+        let out = p.read(".goodflows/merge/42/heartbeat-out");
+        assert!(out.contains(error), "{error}: {out}");
+        assert_eq!(names_review(&p, "heartbeat-out"), review, "{error}: {out}");
+    }
+}
+
+/// Scenario 3 of fix-merge-queue-release, step 2: a conflict quoting the
+/// whole refusal, another lease's refusal and malformed output naming
+/// needs_review are ordinary failures, retried once after 5 s; two generic
+/// conflicts in a row are a lost lease that the review check does not
+/// read as review.
+#[test]
+fn installed_gf_change_merge_heartbeat_loop_retries_failures_that_only_quote_review() {
+    let truncated = review_refusal("7c0e");
+    let truncated = &truncated[..truncated.find("), so").unwrap() + 1];
+    let other = review_refusal("9f9f");
+    let quoting = quoting_conflict();
+    for first in [quoting.as_str(), other.as_str(), truncated, "needs_review"] {
+        let run = heartbeat_loop_with(&[(1, first), (0, "{\"data\":{}}")]);
+        assert_eq!((run.exit, run.calls), (Some(0), 3), "{first}");
+        assert_eq!(run.sleeps[..2], ["0", "5"], "{first}");
+        assert_eq!(run.failed, "", "{first}");
+    }
+    let run = heartbeat_loop_with(&[(1, &quoting), (1, &quoting)]);
+    assert_eq!((run.exit, run.calls), (Some(1), 2));
+    assert!(run.failed.contains(&quoting), "{}", run.failed);
+    assert!(!names_review(&run.p, "heartbeat-failed"));
+}
+
+/// Scenario 3 of fix-merge-queue-release, step 3: the direct heartbeats
+/// after the gate and before the push use the same review check, only the
+/// one after the gate retries, and only a missing answer.
+#[test]
+fn installed_gf_change_merge_direct_heartbeats_route_only_the_review_refusal() {
+    let p = Project::new("");
+    success(&install(&p, &[], &[]));
+    std::fs::create_dir_all(p.dir.join(".goodflows/merge/42")).unwrap();
+    for (out, review) in [
+        (review_refusal("7c0e"), true),
+        (quoting_conflict(), false),
+        (review_refusal("9f9f"), false),
+        ("needs_review".to_owned(), false),
+        (String::new(), false),
+    ] {
+        std::fs::write(p.dir.join(".goodflows/merge/42/heartbeat-out"), &out).unwrap();
+        assert_eq!(names_review(&p, "heartbeat-out"), review, "{out}");
+    }
+    let skill = p.read(".agents/skills/gf-change-merge/SKILL.md");
+    let gate = &skill[skill.find("**Then check the lease**").unwrap()..];
+    let gate = &gate[..gate.find("\n2. ").unwrap()];
+    for text in [
+        "goodflows cr lease heartbeat <lease id> --json > .goodflows/merge/<number>/heartbeat-out 2>&1",
+        "the review check",
+        "send it once more after 5 s",
+        "A heartbeat the server refuses is never retried",
+    ] {
+        assert!(gate.contains(text), "{text} in:\n{gate}");
+    }
+    let push = step(&skill, "## 6. Push and report the merge");
+    for text in [
+        "goodflows cr lease heartbeat <lease id> --json > .goodflows/merge/<number>/heartbeat-out 2>&1",
+        "the review check",
+        "never retried",
+    ] {
+        assert!(push.contains(text), "{text} in:\n{push}");
+    }
+    assert!(!skill.contains("*needs_review*"), "the loop still matches needs_review anywhere");
+    // The review check needs no tool the skill does not already require.
+    for block in bash_blocks(&skill).into_iter().filter(|b| b.contains("(needs_review)")) {
+        assert!(!block.contains("jq"), "the review check uses jq:\n{block}");
+    }
 }
 
 /// The installed gf-change-merge's heartbeat start and wait, run for real in
@@ -3496,10 +3652,10 @@ fn installed_gf_change_merge_gates_every_merge_commit_before_any_drive() {
             "Each merge commit's gate gets its own folder, so a report names only this commit's logs; folders from earlier merge commits stay as they are, and a folder already there for this commit is renamed to `<merged sha>.<n>/` first, so no run that still needs uploading is lost.",
             "The gate has no time limit beyond what `run-ci-<app>` and its checks set",
             // Scenario 4.
-            "before any merge-result drive, whether the gate ran or was skipped: the loop is alive, and `goodflows cr lease heartbeat <lease id> --json` succeeds",
+            "before any merge-result drive, whether the gate ran or was skipped: the loop is alive, and `goodflows cr lease heartbeat <lease id> --json > .goodflows/merge/<number>/heartbeat-out 2>&1` succeeds",
             "send it once more after 5 s",
             "is a lost lease: no merge-result run is driven or uploaded on it",
-            "except a failure that names `needs_review`, which stops as the heartbeat rule says",
+            "except the review refusal, on either try or in `heartbeat-failed`, which stops as the heartbeat rule says",
             // Scenario 5.
             "When `KEPT` is set and `kept.json`'s `gate` is the merged commit, the gate already passed on this exact commit: skip the full check gate, but still run any workflow a `merge_result_workflow_missing` reason names",
             "\"person\": {\"<source>\": \"<run folder>\", ...}, \"gate\": \"<full sha>\"}",

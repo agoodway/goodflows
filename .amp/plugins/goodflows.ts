@@ -2,7 +2,7 @@ import type { PluginAPI, ThreadID } from '@ampcode/plugin'
 import { spawn } from 'node:child_process'
 import { createHash, randomUUID } from 'node:crypto'
 import { mkdir, readFile, rename, stat, writeFile } from 'node:fs/promises'
-import { join } from 'node:path'
+import { basename, join } from 'node:path'
 
 type Event = Record<string, unknown>
 type Execution = {
@@ -467,6 +467,10 @@ function supersededMessage(id: string, version: number, latest: number): string 
   ].join('\n\n')
 }
 
+// A store that cannot be read. Its store already warned once, so a load that
+// fails on it logs nothing more.
+class Unreadable extends Error {}
+
 export default function (amp: PluginAPI) {
   let running: AbortController | undefined
   // Stops this instance's backfills, so a reload never has two appending.
@@ -480,26 +484,46 @@ export default function (amp: PluginAPI) {
   // One read-modify-write at a time per state file, shared with the instance
   // a reload replaced, so concurrent deliveries keep each other's ids.
   const queues: Map<string, Promise<unknown>> = (globalThis as { goodflowsStateQueues?: Map<string, Promise<unknown>> }).goodflowsStateQueues ??= new Map()
-  const store = <S extends { threads: object }>(path: string) => <T>(change: (state: S) => T): Promise<T> => {
-    const next = (queues.get(path) ?? Promise.resolve()).then(async () => {
-      let state = { threads: {} } as S
-      try {
-        const parsed = JSON.parse(await readFile(path, 'utf8'))
-        if (parsed && typeof parsed.threads === 'object') state = parsed
-      } catch (error) {
-        if ((error as NodeJS.ErrnoException).code !== 'ENOENT') amp.logger.log(`GoodFlows webhook state unreadable, starting over: ${error}`)
-      }
-      const result = change(state)
-      await mkdir(amp.system.cacheDirectory, { recursive: true })
-      const temporary = `${path}.${randomUUID()}.tmp`
-      await writeFile(temporary, JSON.stringify(state))
-      await rename(temporary, path)
-      return result
-    })
-    queues.set(path, next.catch(() => {}))
-    return next
+  // `watches` names what a damaged file held and `again` how their owners get
+  // them back. The warning never quotes the file, as a JSON error would. A
+  // path that cannot be read is never written: every use of the store fails
+  // until its owner fixes the path, and the warning comes once per failure.
+  const store = <S extends { threads: object }>(path: string, watches: string, again: string) => {
+    let warned: string | undefined
+    return <T>(change: (state: S) => T): Promise<T> => {
+      const next = (queues.get(path) ?? Promise.resolve()).then(async () => {
+        let state = { threads: {} } as S
+        let problem: string | undefined
+        try {
+          const parsed = JSON.parse(await readFile(path, 'utf8'))
+          const map = (value: unknown) => typeof value === 'object' && value !== null && !Array.isArray(value)
+          if (map(parsed) && map(parsed.threads)) state = parsed
+          else problem = 'it is not an object whose threads are a map'
+        } catch (error) {
+          const code = (error as NodeJS.ErrnoException).code
+          if (error instanceof SyntaxError) problem = 'it is not valid JSON'
+          else if (code !== 'ENOENT') {
+            const why = code ?? 'unknown error'
+            if (warned !== why) amp.logger.log(`GoodFlows ${watches} could not be restored from ${basename(path)} in the plugin cache, because it could not be read (${why}). The plugin leaves that path as it is and saves no ${watches} until it can be read: fix or remove ${path}, then ${again}`)
+            warned = why
+            throw new Unreadable(`GoodFlows could not save to its cache file ${path}, which could not be read (${why}), so nothing was saved and the path was left as it is. Fix or remove that path, then register again.`)
+          }
+        }
+        warned = undefined
+        if (problem) amp.logger.log(`GoodFlows ${watches} could not be restored from ${basename(path)} in the plugin cache, because ${problem}, so they start empty: ${again}`)
+        const result = change(state)
+        await mkdir(amp.system.cacheDirectory, { recursive: true })
+        const temporary = `${path}.${randomUUID()}.tmp`
+        await writeFile(temporary, JSON.stringify(state))
+        await rename(temporary, path)
+        return result
+      })
+      queues.set(path, next.catch(() => {}))
+      return next
+    }
   }
-  const update = store<Watches>(statePath)
+  const update = store<Watches>(statePath, 'change request watches',
+    'each thread that watched a change request must call goodflows_watch_change_request again to be woken by its events.')
   // Changes, or with `undefined` drops, a thread's record of one change request.
   const record = (thread: string, number: number, change: (watched: Watched) => Watched | undefined) => update((w) => {
     const watching = w.threads[thread]?.watching
@@ -835,7 +859,7 @@ export default function (amp: PluginAPI) {
     }
     amp.logger.log(`GoodFlows finished backfilling the missed events of ${backfills.length} change requests${disposed.signal.aborted ? ', stopped by the plugin\'s disposal' : ''}.`)
   }
-  void restore().catch((error) => amp.logger.log(`GoodFlows could not restore change request webhooks: ${error}`))
+  void restore().catch((error) => { if (!(error instanceof Unreadable)) amp.logger.log(`GoodFlows could not restore change request webhooks: ${error}`) })
 
   amp.registerTool({
     name: 'goodflows_watch_change_request',
@@ -862,6 +886,9 @@ export default function (amp: PluginAPI) {
       const types = input.types ?? watchedTypes
       if (!Array.isArray(types) || types.some((t) => typeof t !== 'string' || !t)) throw new Error('types must be a list of event type names.')
       const thread = ctx.thread.id
+      // Fails first when the store cannot be read, so GoodFlows never gets a
+      // webhook this thread cannot record.
+      await update(() => {})
       const { url } = await register(thread)
       ctx.signal.throwIfAborted()
       const webhook = await add(url, number as number | undefined, types as string[], amp.helpers.filePathFromURI(root), ctx.signal)
@@ -885,7 +912,8 @@ export default function (amp: PluginAPI) {
   })
 
   const changeStatePath = join(amp.system.cacheDirectory, 'change-webhooks.json')
-  const changeState = store<ChangeWatches>(changeStatePath)
+  const changeState = store<ChangeWatches>(changeStatePath, 'change watches',
+    'each thread that watched a change version must call goodflows_watch_change again for each version still awaiting review.')
   // One piece of work at a time per key, shared with the instance a reload
   // replaced: per watched change, so a delivery and a recovery check notify
   // once, and per thread and project, so a release never deletes the webhook
@@ -1088,7 +1116,7 @@ export default function (amp: PluginAPI) {
     }
     amp.logger.log(`GoodFlows finished checking the change watches of ${threads.length} threads.`)
   }
-  void restoreChanges().catch((error) => amp.logger.log(`GoodFlows could not restore change watches: ${bounded(String((error as Error).message ?? error), errorLimit)}`))
+  void restoreChanges().catch((error) => { if (!(error instanceof Unreadable)) amp.logger.log(`GoodFlows could not restore change watches: ${bounded(String((error as Error).message ?? error), errorLimit)}`) })
 
   amp.registerTool({
     name: 'goodflows_watch_change',
@@ -1119,6 +1147,9 @@ export default function (amp: PluginAPI) {
       const { url } = await registerChanges(thread)
       ctx.signal.throwIfAborted()
       const { webhook, newer } = await serialize(`${thread}:${project}`, async () => {
+        // Fails first when the store cannot be read, so GoodFlows never gets
+        // a webhook this thread cannot record.
+        await changeState(() => {})
         const webhook = await add(url, null, changeTypes, cwd, ctx.signal)
         let newer: number | undefined
         await changeState((s) => {

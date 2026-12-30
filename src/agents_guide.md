@@ -86,10 +86,7 @@ keeps the generic message.
 | `slot_taken` | `cr lease acquire` | With a holder, another change request holds the target branch's merge slot until the time the message names; wait for it to merge or expire, then acquire again. Without one, the slot is kept for the merge queue's turn, and the message names the next change request and this one's position when the server sends them; join with `goodflows cr queue join`, wait with `goodflows cr queue wait`, then acquire with `--queue-entry <entry_id>` |
 | `not_open`, `stale_head`, `target_changed`, `not_mergeable`, `already_leased` | `cr queue join` | Nothing was queued, and the message names the code: make the change request ready, check its reported head or target with `goodflows cr status`, see `goodflows cr verdict`, or merge under the lease it already holds or release it with `goodflows cr lease release <lease_id>`; then join again |
 | `stale_queue_entry` | `cr lease acquire --queue-entry` | That entry no longer has the turn and nothing was acquired; wait with `goodflows cr queue wait -n <N>`, then acquire with the `entry_id` it prints |
-| `not_mergeable` | `cr lease acquire` | The verdict is not `mergeable`; read `goodflows cr verdict` |
-| `stale_head` | `cr lease acquire` | HEAD is not the change request's reported head; run `goodflows cr push` or `goodflows cr claims`, or check out the head the message names |
-| `not_open` | `cr lease acquire` | The change request is not open; run `goodflows cr ready` first |
-| `lease_not_active` | `cr lease heartbeat`, `cr lease release`, `cr lease resolution` | The lease is unknown, released or expired; acquire a new one with `goodflows cr lease acquire` |
+| `lease_not_active` | `cr lease resolution` | The lease is unknown, released or expired; acquire a new one with `goodflows cr lease acquire` |
 | `needs_review` | `cr lease heartbeat` | The verdict needs review, so the server released the lease; answer the review (`goodflows cr review`), then acquire again |
 | `stale_head` | `cr lease resolution` | The change request moved to the head the message names after the lease was taken; nothing was recorded; acquire a lease at that head, merge again and report again |
 | `413` | `cr lease resolution` | The report is larger than the server accepts; nothing was recorded; merge the target into the branch by hand and push it with `goodflows cr push` |
@@ -113,6 +110,17 @@ keeps the generic message.
 | `approver_forbidden` (`403`) | `change move` | The project's `scenarios.approver` does not let this key's member approve the change, so it was not moved; ask a member the policy allows to run `goodflows change move <id> ready_for_agent` |
 | `change_invalid` | `change move` | The server validated the latest version against the project's specs snapshot and found errors, which the message lists with their files; the change stays where it was; fix them, push, and move it again |
 | `version_conflict` | `change move` | A newer version exists, and the message names it; nothing was approved; read it with `goodflows change pull <id>`, then approve it |
+
+These lease conflicts keep the generic message. The server's code is in
+the body after the prefix, and the body can quote anything, so match the
+prefix the CLI writes first:
+
+| Server conflict | Message starts | Next step |
+|---|---|---|
+| `not_mergeable` | `cr acquire failed: conflict (HTTP 409): ` | The verdict is not `mergeable`, and the body names its state; read `goodflows cr verdict` |
+| `stale_head` | `cr acquire failed: conflict (HTTP 409): ` | HEAD is not the change request's reported head, which the body names; run `goodflows cr push` or `goodflows cr claims`, or check out that head |
+| `not_open` | `cr acquire failed: conflict (HTTP 409): ` | The change request is not open; run `goodflows cr ready` first |
+| `lease_not_active` | `cr heartbeat failed: conflict (HTTP 409): ` or `cr release failed: conflict (HTTP 409): ` | The lease is unknown, released or expired; acquire a new one with `goodflows cr lease acquire` |
 
 `cr reapply` is all or nothing. A `422` that refuses some items fails
 with exit `1`, says nothing was re-applied and names each refused id
