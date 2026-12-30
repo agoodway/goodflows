@@ -1725,6 +1725,86 @@ fn an_accepted_intent_upload_reports_the_server_change_approval_answer() {
     }
 }
 
+/// add-covering-scenarios-during-build QA scenarios 1, 2 and 9: a recorded
+/// change approval that lists added scenarios names each one, escaped, on a
+/// second line; `content_differs`, from an edited set or under
+/// `other_member`, names none and gives a next step for both cases.
+#[test]
+fn an_intent_upload_names_the_scenarios_added_after_approval() {
+    let p = checkout();
+    let added = SET.replace(
+        "\r\n---\r\n# QA",
+        "\r\n  - {id: 3, name: Retry, priority: must}\r\n---\r\n# QA",
+    ) + "\r\n### 3. Retry (Must)\r\n\r\n1. Retry.\r\n";
+    std::fs::write(p.dir.join("added.md"), &added).unwrap();
+    let upload = |answer: Value| {
+        let digest = sha256(added.as_bytes());
+        let mock = Mock::start(move |r, _| match r.method.as_str() {
+            "GET" => ok(json!({"data": full(cr(7, "draft", Some("add-login")), Value::Null)})),
+            _ => created(json!({"data": {"version": 2, "digest": digest, "source": "intent",
+                "change_approval": answer.clone()}})),
+        });
+        let json = run(
+            &p,
+            &mock,
+            &["cr", "scenarios", "upload", "added.md", "-n", "7", "--json"],
+        );
+        success(&json);
+        let text = run(&p, &mock, &["cr", "scenarios", "upload", "added.md", "-n", "7"]);
+        success(&text);
+        (last_event(&json), stdout(&text))
+    };
+
+    // Scenario 1: the server recorded the approval and lists scenario 3.
+    let (event, shown) = upload(json!({"recorded": true, "added": ["3"]}));
+    assert_eq!(
+        event["change_approval"],
+        json!({"recorded": true, "added": ["3"]})
+    );
+    let lines: Vec<&str> = shown.lines().collect();
+    assert_eq!(lines.len(), 2, "{shown}");
+    assert!(lines[0].starts_with("Uploaded intent set of change request #7 as version 2"));
+    assert!(lines[1].contains("added after approval"), "{shown}");
+    assert!(lines[1].ends_with(": 3"), "{shown}");
+
+    // Every added id is named, escaped.
+    let (_, shown) = upload(json!({"recorded": true, "added": ["3", "4\u{1b}[31m\u{9b}\u{85}"]}));
+    assert!(
+        !shown.chars().any(|c| c.is_control() && c != '\n'),
+        "{shown:?}"
+    );
+    assert_eq!(shown.lines().count(), 2, "{shown}");
+    assert!(shown.contains(": 3, 4"), "{shown}");
+
+    // Scenarios 2 and 9: an edited set, or any addition under other_member.
+    let (event, shown) = upload(json!({"recorded": false, "reason": "content_differs"}));
+    assert_eq!(
+        event["change_approval"],
+        json!({"recorded": false, "reason": "content_differs"})
+    );
+    assert!(shown.contains("content_differs"), "{shown}");
+    assert!(!shown.contains("added after approval"), "{shown}");
+    assert!(
+        shown.contains("only adds scenarios")
+            && shown.contains("goodflows cr scenarios approve"),
+        "a next step for an added set: {shown}"
+    );
+    assert!(
+        shown.contains("moving it to ready_for_agent with goodflows change move"),
+        "a next step for an edited set: {shown}"
+    );
+
+    // Additions the server lists without recording the approval are not
+    // named as added after approval.
+    let (event, shown) = upload(json!({"recorded": false, "reason": "content_differs", "added": ["3"]}));
+    assert_eq!(
+        event["change_approval"],
+        json!({"recorded": false, "reason": "content_differs", "added": ["3"]})
+    );
+    assert!(shown.contains("content_differs"), "{shown}");
+    assert!(!shown.contains("added after approval"), "{shown}");
+}
+
 /// QA scenario 3: a refusal other than 400 or 422 is not retried, a failed
 /// retry is the command's error, and an upload without `approval` is never
 /// retried.
