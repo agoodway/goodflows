@@ -289,11 +289,15 @@ Without a claims file, `cr open` SHALL create the change request from `--title` 
 - **THEN** stdout contains `#7 draft  feat/login -> main  Add login`, `Claims: uploaded from` and a `Verdict:` line
 
 ### Requirement: cr push pushes then reports facts
-`cr push` SHALL first find the change request, so nothing is pushed without one, then run `git push` with the arguments after `--`, with git's stdout and stderr both sent to stderr, then report Git facts for the new HEAD. A failed push MUST exit 1 with `git push failed` and report nothing. It SHALL NOT upload claims.
+`cr push` SHALL first find the change request, so nothing is pushed without one, then run `git push` with the arguments after `--`, with git's stdout and stderr both sent to stderr with the userinfo of every URL removed, then report Git facts for the new HEAD. A failed push MUST exit 1 with `git push failed; Git facts were not reported` and report nothing; with `--json`, the error event's `message` SHALL add git's output, without URL userinfo, on the lines after it. It SHALL NOT upload claims.
 
 #### Scenario: Push with arguments
 - **WHEN** `goodflows cr push --json -- -u origin HEAD` runs
 - **THEN** it runs `git push -u origin HEAD`, stdout is one JSON line with `action` `push`, `git_facts` and `verdict`, and git's `[new branch]` line is on stderr
+
+#### Scenario: A failed push shows git's reason
+- **WHEN** `goodflows cr push` runs on a branch with no upstream, or `cr push --json -- origin HEAD` runs where a pre-push hook prints `denied by https://alice:s3cret@example.com/x.git` and exits 1
+- **THEN** it exits 1 with git's `has no upstream branch` line on stderr before the error, or with `denied by https://example.com/x.git` on stderr and in the JSON error's `message`, `s3cret` in neither stream, and no facts sent
 
 ### Requirement: cr status shows the record and its history
 `cr status` SHALL read `GET .../change-requests/<N>` and print `change_request` with `action` `status`. Text SHALL print `#<N> <state>  <source> -> <target>  <title>`, a line with `head <12 chars>` and `OpenSpec <id>` and `parent #<n>` when set, the merge line when merged, the verdict, and one `  <inserted_at>  <from> -> <to>  <user_id>` line per history entry.
