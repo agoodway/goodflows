@@ -4,5 +4,6 @@ set -euo pipefail
 cd "$(dirname "${BASH_SOURCE[0]}")/.."
 # No services or authentication to restore. Never install dependencies on wake.
 export PATH="${CARGO_HOME:-$HOME/.cargo}/bin:$PATH"
-rustc --version
+blood --version
+jq --version
 cargo --version

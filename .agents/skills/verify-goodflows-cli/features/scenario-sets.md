@@ -1,10 +1,13 @@
 ---
 paths:
-  - "src/change_requests/mod.rs"
-  - "src/change_requests/markdown.rs"
-  - "src/change_requests/git.rs"
-  - "src/output/change_requests.rs"
-  - "src/schema.rs"
+  - "cli/src/cr.blood"
+  - "cli/src/cr_markdown.blood"
+  - "cli/src/cr_sync.blood"
+  - "cli/src/cr_upload.blood"
+  - "cli/src/cr_validate.blood"
+  - "cli/src/cr_view.blood"
+  - "cli/src/schema.blood"
+  - "cli/schema_rules.json"
 ---
 
 # Scenario sets

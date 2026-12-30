@@ -1,24 +1,16 @@
 # Releasing goodflows
 
-The repository commits `Cargo.lock` for reproducible dependency resolution.
-Edition 2021 does not make the resolver MSRV-aware, so `.cargo/config.toml` sets
-`[resolver] incompatible-rust-versions = "fallback"`. With that setting, a plain
-`cargo update` prefers versions compatible with `rust-version` (1.88). Confirm
-with `cargo +1.88.0 check --locked`. HTTPS uses rustls on the ring provider, so
-release binaries need no OpenSSL.
-
-CI runs formatting, Clippy, tests, a release build, and goodflows's own checks on
-Linux and macOS with Rust 1.88 and stable. Release builds run checks on all four
-native platform and architecture combinations before packaging. The release then
-compiles Linux archives with Rust 1.88.0 in a Debian 12 container, so the binary
-runs on Ampcode orbs (glibc 2.36).
+The release workflow builds the CLI with Blood 0.0.26 and the dependencies in
+`cli/package.lock` for Linux and macOS on x86-64 and ARM64. Blood builds both
+macOS targets on Apple Silicon and runs the Intel binary under Rosetta.
+The Linux packager rejects binaries that need a newer glibc than Debian 12 (2.36).
 
 The CLI and each reporter have their own versions and their own releases, each
 from its own tag:
 
 | Tag                           | Releases             | Version in                              |
 | ----------------------------- | -------------------- | --------------------------------------- |
-| `v<version>`                  | the CLI              | `Cargo.toml`                            |
+| `v<version>`                  | the CLI              | `cli/VERSION`                           |
 | `exunit-reporter-v<version>`  | the ExUnit reporter  | `reporters/exunit/mix.exs` (`@version`) |
 | `jest-reporter-v<version>`    | the Jest reporter    | `reporters/jest/package.json`           |
 | `nextest-reporter-v<version>` | the nextest reporter | `reporters/nextest/Cargo.toml`          |
@@ -26,30 +18,37 @@ from its own tag:
 A CLI release never touches the reporter mirrors, so a reporter only gets a new
 version when it changes. The reporters write `test-timings/1`, which every
 goodflows release from v0.6.0 accepts. A change to that contract ships as a new
-format (see `src/reporting/contract.rs`), not as a reporter release that needs a
-matching CLI.
+format, not as a reporter release that needs a matching CLI.
 
 ## CLI releases
 
-You can dispatch the Release workflow manually to build artifacts without
-publishing. Pushing a `v<version>` tag that matches `Cargo.toml` builds and
-publishes archives, individual SHA-256 checksums, and `SHA256SUMS`.
+Dispatch **Release** manually to inspect the `cli-release` artifact without
+publishing. It contains four `goodflows-blood-v<version>-<target>.tar.gz` archives,
+their individual SHA-256 checksums, the version-pinned `install.sh` and `SHA256SUMS`.
+Keep the historical v0.20.0 assets available for `bash install.sh --rust`.
+
+When `docs/releases/v<version>.md` exists, the workflow includes it as
+`notes.md` in the preview and puts its contents before GitHub's generated notes.
 
 On a tag push the jobs run in this order, and each stops the release if it fails:
 
-1. `verify-versions` checks that the tag names the `Cargo.toml` version.
-2. `build` runs, and `reporters` runs the same reporter drift guard as CI
-   alongside it. A CLI that rejects the bundled reporters' output therefore
-   never ships.
-3. `publish` creates the GitHub release.
+1. `verify-versions` checks that the tag matches `cli/VERSION` and tests installation and rollback.
+2. `blood` runs the [build and test matrix](../.github/workflows/blood.yml) and `reporters` checks the bundled reporters.
+3. `prepare` verifies every expected archive against its sidecar and creates the release artifact.
+4. Only a tag push runs `publish`, which verifies the manifest and creates one GitHub release.
 
 To cut a CLI release:
 
-1. Bump the version in `Cargo.toml` and run `cargo update -p goodflows`. Check
-   locally with `scripts/verify-versions.sh v<version>`.
+1. Bump `cli/VERSION`. Run `python3 cli/refresh_bundle.py` and `scripts/verify-versions.sh v<version>`. Include the refreshed bundle in the release commit.
 2. Review CI on `main`.
 3. Push the tag from `main` with `git tag v<version> origin/main`, then
    `git push origin v<version>`.
+
+To test packaging locally on x86-64 Linux, install the [build tools](install.md#build-from-source) and run:
+
+```bash
+python3 cli/package_release.py x86_64-unknown-linux-gnu dist
+```
 
 ## Reporter releases
 
@@ -108,12 +107,5 @@ reporter:
    `nextest-reporter-v*` tags.
 5. Dispatch Reporter release with `nextest` to dry-run the split.
 
-CI runs `scripts/test-release-scripts.sh`, which tests `verify-versions.sh` and
-`mirror-reporters.sh` against local bare repositories.
-
-You can exercise packaging locally. Linux targets need Docker, and macOS builds
-natively. Run:
-
-```bash
-bash scripts/package-release.sh x86_64-unknown-linux-gnu v0.5.0
-```
+CI runs `scripts/test-release-scripts.sh`, which checks versions, release assembly,
+installation and rollback locally and tests mirrors against local bare repositories.

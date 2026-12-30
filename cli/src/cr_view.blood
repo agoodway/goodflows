@@ -1,0 +1,355 @@
+namespace goodflows
+
+priv fn cr_bad() -> Invalid {
+    Invalid { code: "runtime", message: "invalid change request response from the server" }
+}
+
+priv fn cr_text(row: std.json.Value, key: str, required: bool = false) -> str fails { Invalid } {
+    let value = row.get(key) ?? .Null
+    if value.is_null() && !required { return "-" }
+    std.text.escape_term_hazards(value.as_str() ?? fail cr_bad())
+}
+
+priv fn cr_count(row: std.json.Value, key: str) -> u64 fails { Invalid } {
+    (row.get(key) ?? .Null).as_u64() ?? fail cr_bad()
+}
+
+priv fn cr_array(row: std.json.Value, key: str) -> std.json.Value fails { Invalid } {
+    let value = row.get(key) ?? fail cr_bad()
+    if !value.is_array() { fail cr_bad() }
+    value
+}
+
+priv fn cr_object(value: std.json.Value) -> std.json.Value fails { Invalid } {
+    if !value.is_object() { fail cr_bad() }
+    value.clone()
+}
+
+priv fn cr_with(row: std.json.Value, key: str, value: std.json.Value) -> std.json.Value fails { Invalid } {
+    let out = std.json.object()
+    match row {
+        .Object { keys, values } => {
+            for i in 0..keys.len() { if keys[i] != key { out.push(keys[i], values[i]) } }
+        },
+        _ => fail cr_bad(),
+    }
+    out.push(key, value)
+    out.finish()
+}
+
+priv fn cr_match_number(row: std.json.Value, key: str, number: u64) -> u64 fails { Invalid } {
+    let actual = cr_count(row, key)?
+    if actual == 0 || (number != 0 && actual != number) { fail cr_bad() }
+    actual
+}
+
+priv fn cr_match_id(row: std.json.Value, key: str, id: str) -> str fails { Invalid } {
+    let actual = (row.get(key) ?? .Null).as_str() ?? fail cr_bad()
+    if actual.is_empty() || (!id.is_empty() && actual != id) { fail cr_bad() }
+    std.text.escape_term_hazards(actual)
+}
+
+priv fn cr_value(value: std.json.Value) -> str {
+    if value.is_null() { return "-" }
+    if value.as_str() is .Some(text) { return std.text.escape_term_hazards(text) }
+    std.text.escape_term_hazards(std.json.encode(value))
+}
+
+priv fn cr_details(row: std.json.Value, keys: Vec<str>) -> str fails { Invalid } {
+    cr_object(row)?
+    let out = ""
+    for key in keys {
+        let value = row.get(key) ?? .Null
+        if !value.is_null() { out.push("\n  $key: ${cr_value(value)}") }
+    }
+    out
+}
+
+priv fn cr_reasons(rows: std.json.Value) -> str fails { Invalid } {
+    if !rows.is_array() { fail cr_bad() }
+    let out = ""
+    for i in 0..rows.len() {
+        let row = cr_object(rows.at(i) ?? .Null)?
+        out.push("\n  ${cr_text(row, "outcome")?}  ${cr_text(row, "rule", true)?}")
+        let subject = row.get("subject") ?? .Null
+        if !subject.is_null() && !subject.is_array() { fail cr_bad() }
+        if subject.is_array() && subject.len() > 0 { out.push("  [${cr_value(subject)}]") }
+        let message = cr_text(row, "message")?
+        if message != "-" { out.push("\n    $message") }
+    }
+    out
+}
+
+priv fn cr_verdict(row: std.json.Value) -> str fails { Invalid } {
+    cr_object(row)?
+    if !std.text.split("pending blocked needs_review mergeable", " ").contains(field(row, "state")) { fail cr_bad() }
+    let out = "Verdict: ${cr_text(row, "state", true)?} (head ${cr_text(row, "head")?}, policy v${cr_value(row.get("policy_version") ?? .Null)})"
+    out.push(cr_reasons(cr_array(row, "reasons")?)?)
+    out.push(cr_details(row, ["scenarios", "coverage", "review"])?)
+    out
+}
+
+priv fn cr_record(row: std.json.Value, number: u64, detail: bool) -> str fails { Invalid } {
+    cr_object(row)?
+    let n = cr_match_number(row, "number", number)?
+    let out = "#$n ${cr_text(row, "state", true)?}  ${cr_text(row, "source_branch", true)?} -> ${cr_text(row, "target_branch", true)?}  ${cr_text(row, "title", true)?}"
+    if detail {
+        if !field(row, "url").is_empty() { out.push("\n  ${cr_text(row, "url")?}") }
+        out.push(cr_details(row, ["head", "change_id", "parent", "dependencies", "merge"])?)
+        let verdict = row.get("verdict") ?? .Null
+        if !verdict.is_null() { out.push("\n${cr_verdict(verdict)?}") }
+        let history = row.get("history") ?? .Null
+        if !history.is_null() {
+            if !history.is_array() { fail cr_bad() }
+            for i in 0..history.len() {
+                let entry = cr_object(history.at(i) ?? .Null)?
+                out.push("\n  ${cr_text(entry, "inserted_at", true)?}  ${cr_text(entry, "from_state")?} -> ${cr_text(entry, "to_state", true)?}  ${cr_text(entry, "user_id")?}")
+            }
+        }
+    }
+    out
+}
+
+priv fn cr_answer(row: std.json.Value, item: str) -> str fails { Invalid } {
+    cr_object(row)?
+    let id = cr_match_id(row, "item_id", item)?
+    let out = "Answer $id: ${cr_text(row, "answer", true)?}"
+    out.push(cr_details(row, ["option", "note", "head", "carried_from", "reapplied_from"])?)
+    out
+}
+
+priv fn cr_task(row: std.json.Value, number: u64, item: str) -> str fails { Invalid } {
+    cr_object(row)?
+    let id = cr_match_id(row, "id", item)?
+    let n = if !item.is_empty() && row.get_view("number").is_none() { number } else { cr_match_number(row, "number", number)? }
+    let out = "- [${cr_text(row, "state", true)?}] $id (change request #$n)"
+    out.push(cr_details(row, ["kind", "item_id", "answer", "note", "head"])?)
+    out
+}
+
+priv fn cr_packet(row: std.json.Value, number: u64) -> str fails { Invalid } {
+    cr_object(row)?
+    let n = if row.get_view("number").is_none() { number } else { cr_match_number(row, "number", number)? }
+    let out = "Review: change request #$n\nVerdict: ${cr_text(row, "verdict", true)?} at head ${cr_text(row, "head")?}"
+    out.push(cr_details(row, ["base", "policy_version", "passed"])?)
+    for key in ["blocked", "pending"] {
+        if row.get_view(key).is_none() { continue }
+        let reasons = cr_array(row, key)?
+        if reasons.len() > 0 { out.push("\n$key (no answer clears these):${cr_reasons(reasons)?}") }
+    }
+    let items = cr_array(row, "items")?
+    out.push("\nReview items: ${items.len()}")
+    let ids = Vec.new<str>()
+    let untouched = 0u64
+    let skipped = 0u64
+    for i in 0..items.len() {
+        let entry = cr_object(items.at(i) ?? .Null)?
+        let id = cr_match_id(entry, "id", "")?
+        if ids.contains(id) { fail cr_bad() }
+        ids.push(id.clone())
+        out.push("\n\n$id (${cr_text(entry, "kind", true)?}): ${cr_text(entry, "message", true)?}")
+        let data = entry.get("data") ?? .Null
+        if !data.is_null() {
+            cr_object(data)?
+            if cr_text(entry, "kind", true)? == "question" {
+                out.push("\n  ${cr_text(data, "text", true)?}")
+                let options = cr_array(data, "options")?
+                for j in 0..options.len() {
+                    let option = (options.at(j) ?? .Null).as_str() ?? fail cr_bad()
+                    out.push("\n    - ${std.text.escape_term_hazards(option)}")
+                }
+                out.push("\n  recommendation: ${cr_text(data, "recommendation")?}")
+            } else if data.len() > 0 { out.push("\n  data: ${cr_value(data)}") }
+        }
+        let answer = entry.get("answer") ?? .Null
+        if !answer.is_null() { out.push("\n  ${cr_answer(answer, (entry.get("id") ?? .Null).as_str() ?? "")?}") }
+        let earlier = entry.get("earlier_answer") ?? .Null
+        if (earlier.get("reapplicable") ?? .Null).as_bool() ?? false {
+            if reapply_skip(earlier).is_empty() { untouched += 1 } else { skipped += 1 }
+        }
+        if !earlier.is_null() { out.push(cr_details(entry, ["earlier_answer"])?) }
+        let answers = cr_array(entry, "answers")?
+        let choices = Vec.new<str>()
+        for j in 0..answers.len() {
+            let choice = (answers.at(j) ?? .Null).as_str() ?? fail cr_bad()
+            if choice != "approve" && choice != "choose" && choice != "reject" && choice != "request_change" { fail cr_bad() }
+            choices.push(if choice == "choose" { "choose --option <option>" } else if choice == "reject" || choice == "request_change" { "$choice --note <why>" } else { choice.clone() })
+        }
+        out.push("\n  answers: ${std.text.join(choices, "; ")}")
+    }
+    if untouched > 0 {
+        let count = if untouched == 1 { "1 item is" } else { "$untouched items are" }
+        out.push("\n$count untouched since their earlier answer (same paths, same content): `goodflows cr reapply -n $n --untouched --head ${cr_text(row, "head")?}`")
+    }
+    if skipped > 0 { out.push("\n$skipped more items have earlier answers to review individually.") }
+    out
+}
+
+priv fn cr_sets(sets: std.json.Value, source: str) -> std.json.Value fails { Invalid } {
+    cr_object(sets)?
+    let result = sets.clone()
+    for name in ["intent", "diff"] {
+        let set = cr_object(sets.get(name) ?? .Null)?
+        let versions = cr_array(set, "versions")?
+        let current = set.get("current") ?? fail cr_bad()
+        if !current.is_null() { cr_object(current)? }
+        let baseline: u64 = 1
+        let found = current.is_null() && versions.len() == 0
+        let seen = Vec.new<u64>()
+        for i in 0..versions.len() {
+            let row = cr_object(versions.at(i) ?? .Null)?
+            let version = cr_count(row, "version")?
+            if version == 0 || seen.contains(version) { fail cr_bad() }
+            seen.push(version)
+            cr_text(row, "digest", true)?
+            cr_text(row, "inserted_at", true)?
+            for key in ["approved", "accepted"] {
+                let flag = row.get(key) ?? .Null
+                if !flag.is_null() && flag.as_bool().is_none() { fail cr_bad() }
+            }
+            if !current.is_null() && version == cr_count(current, "version")? {
+                if current.get_view("digest").is_some() && (row.get("digest") ?? .Null) != (current.get("digest") ?? .Null) { fail cr_bad() }
+                found = true
+            }
+            if (row.get("accepted") ?? .Null).as_bool() ?? false {
+                if version > baseline { baseline = version }
+            }
+        }
+        if !found { fail cr_bad() }
+        if name == "diff" && versions.len() > 0 {
+            result = cr_with(result, name, cr_with(set, "baseline_version", std.json.Value.from_u64(baseline))?)?
+        }
+    }
+    if !source.is_empty() && source != "intent" && source != "diff" { fail cr_bad() }
+    result
+}
+
+priv fn cr_view(action: str, number: u64, item: str, body: std.json.Value, json: bool) -> str fails { Invalid } {
+    cr_object(body)?
+    let data = body.get("data") ?? fail cr_bad()
+    let event = std.json.object()
+    event.push("schema_version", std.json.Value.from_u64(1))
+    let out = ""
+    match action {
+        "list" => {
+            if !data.is_array() { fail cr_bad() }
+            let cursor = body.get("next_cursor") ?? .Null
+            if !cursor.is_null() && cursor.as_str().is_none() { fail cr_bad() }
+            out = if data.len() == 0 { "No change requests." } else { "Change requests:" }
+            for i in 0..data.len() { out.push("\n${cr_record(data.at(i) ?? .Null, 0, false)?}") }
+            if !cursor.is_null() { out.push("\nnext: --cursor ${cr_value(cursor)}") }
+            event.push("type", .Str("change_requests"))
+            event.push("change_requests", data)
+            event.push("next_cursor", cursor)
+        },
+        "open" | "claims" | "status" | "ready" | "draft" | "close" | "reopen" | "retarget" | "parent" | "merged" => {
+            out = cr_record(data, number, true)?
+            event.push("type", .Str("change_request"))
+            event.push("action", .Str(action.clone()))
+            event.push("change_request", if data.get_view("url").is_none() { cr_with(data, "url", .Null)? } else { data.clone() })
+            if action == "claims" { out = "Reported Git facts and claims for #$number.\n$out" }
+            if action == "open" {
+                let created = item == "created"
+                event.push("created", .Bool(created))
+                out = "${if created { "Created" } else { "Using" }} change request #${cr_count(data, "number")?}\n$out"
+            }
+        },
+        "verdict" => {
+            if number == 0 { fail cr_bad() }
+            out = cr_verdict(data)?
+            let head = cr_text(data, "head")?
+            if !item.is_empty() && head != "-" && item != ((data.get("head") ?? .Null).as_str() ?? "") {
+                out.push("\nLocal HEAD ${std.text.escape_term_hazards(item)} differs from the reported head. Check the branch before uploading claims.")
+            }
+            event.push("type", .Str("change_request_verdict"))
+            event.push("number", std.json.Value.from_u64(number))
+            event.push("verdict", data)
+            event.push("local_head", if item.is_empty() { .Null } else { .Str(item.clone()) })
+        },
+        "review" => {
+            out = cr_packet(data, number)?
+            event.push("type", .Str("review_packet"))
+            event.push("number", std.json.Value.from_u64(number))
+            event.push("packet", data)
+        },
+        "answer" => {
+            if number == 0 || item.is_empty() { fail cr_bad() }
+            out = cr_answer(data, item)?
+            event.push("type", .Str("review_answer"))
+            event.push("number", std.json.Value.from_u64(number))
+            event.push("item_id", .Str(item.clone()))
+            event.push("answer", data)
+        },
+        "tasks" => {
+            if number == 0 || !data.is_array() { fail cr_bad() }
+            out = if data.len() == 0 { "No tasks." } else { "Tasks:" }
+            for i in 0..data.len() { out.push("\n${cr_task(data.at(i) ?? .Null, number, "")?}") }
+            event.push("type", .Str("change_request_tasks"))
+            event.push("number", std.json.Value.from_u64(number))
+            event.push("tasks", data)
+        },
+        "done" => {
+            if item.is_empty() { fail cr_bad() }
+            out = cr_task(data, number, item)?
+            if cr_text(data, "state", true)? != "done" { fail cr_bad() }
+            event.push("type", .Str("change_request_task"))
+            event.push("task", data)
+        },
+        "scenarios" => {
+            if number == 0 { fail cr_bad() }
+            let sets = cr_sets(data, item)?
+            let sources: Vec<str> = if item.is_empty() { ["intent", "diff"] } else { [item.clone()] }
+            for source in sources {
+                let set = sets.get(source) ?? .Null
+                let versions = cr_array(set, "versions")?
+                if !out.is_empty() { out.push("\n") }
+                out.push("$source set of change request #$number:")
+                if versions.len() == 0 { out.push(" no versions") }
+                for i in 0..versions.len() {
+                    let row = versions.at(i) ?? .Null
+                    let version = cr_count(row, "version")?
+                    out.push("\n  v$version  ${reapply_head(row.get("digest") ?? .Null)?}  ${cr_text(row, "inserted_at", true)?}")
+                    let tags = Vec.new<str>()
+                    if version == cr_count(set.get("current") ?? .Null, "version")? { tags.push("current") }
+                    for flag in ["approved", "accepted"] { if (row.get(flag) ?? .Null).as_bool() ?? false { tags.push(flag.clone()) } }
+                    if source == "diff" && version == cr_count(set, "baseline_version")? { tags.push("baseline") }
+                    if !tags.is_empty() { out.push("  ${std.text.join(tags, ", ")}") }
+                }
+            }
+            event.push("type", .Str("scenario_sets"))
+            event.push("number", std.json.Value.from_u64(number))
+            event.push("sources", as_value(sources))
+            event.push("sets", sets)
+        },
+        "approve" | "reject" => {
+            if number == 0 { fail cr_bad() }
+            cr_object(data)?
+            let digest = if data.get_view("digest").is_none() { item.clone() } else { cr_match_id(data, "digest", item)? }
+            if cr_text(data, "decision", true)? != action { fail cr_bad() }
+            let repeated = (body.get("repeated") ?? .Bool(false)).as_bool() ?? fail cr_bad()
+            out = "${if action == "approve" { "Approved" } else { "Rejected" }} intent set digest $digest of change request #$number"
+            if repeated { out.push(" (already recorded)") }
+            out.push(cr_details(data, ["note"])?)
+            event.push("type", .Str("scenario_decision"))
+            event.push("number", std.json.Value.from_u64(number))
+            event.push("digest", .Str(digest))
+            event.push("decision", data)
+            event.push("repeated", .Bool(repeated))
+        },
+        "acquire" | "heartbeat" | "release" => {
+            cr_object(data)?
+            let id = cr_match_id(data, "id", if action == "acquire" { "" } else { item })?
+            let state = cr_text(data, "state", true)?
+            if action == "release" && state != "released" { fail cr_bad() }
+            if action == "heartbeat" || data.get_view("change_request").is_some() { cr_match_number(data, "change_request", number)? }
+            out = "Merge lease $id: $state"
+            out.push(cr_details(data, ["change_request", "target_branch", "head", "base", "expires_at", "release_reason"])?)
+            event.push("type", .Str("merge_lease"))
+            event.push("action", .Str(action.clone()))
+            event.push("lease", data)
+        },
+        _ => fail cr_bad(),
+    }
+    if json { return std.json.encode(event.finish()) }
+    out
+}

@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
-# Tests scripts/verify-versions.sh and scripts/mirror-reporters.sh without
-# GitHub: versions are checked in a scratch copy of the four manifests, and
+# Tests version checks, release assembly, installation and mirrors without
+# GitHub: versions are checked in a scratch copy of the manifests, and
 # mirrors are local bare repositories reached through MIRROR_URL_BASE, with a
 # local bare repository as the source `origin`. Covers independent CLI and
 # reporter versions, tags that do not match what they release, missing deploy
@@ -62,11 +62,10 @@ check() {
 # ---- verify-versions.sh ----
 
 versions="$work/versions"
-mkdir -p "$versions/scripts" "$versions/reporters/exunit" "$versions/reporters/jest" "$versions/reporters/nextest"
-cp "$root/scripts/verify-versions.sh" "$versions/scripts/"
-# Writes the four manifests with the given CLI, ExUnit, Jest and nextest versions.
+mkdir -p "$versions/scripts" "$versions/cli" "$versions/reporters/exunit" "$versions/reporters/jest" "$versions/reporters/nextest"
+cp "$root"/scripts/{verify-versions,prepare-release,install}.sh "$versions/scripts/"
 manifests() {
-  printf '[package]\nname = "goodflows"\nversion = "%s"\n' "$1" >"$versions/Cargo.toml"
+  printf '%s\n' "$1" >"$versions/cli/VERSION"
   printf 'defmodule X.MixProject do\n  @version "%s"\nend\n' "$2" >"$versions/reporters/exunit/mix.exs"
   printf '{"name": "goodflows-jest-reporter", "version": "%s"}\n' "$3" >"$versions/reporters/jest/package.json"
   printf '[package]\nname = "goodflows-nextest-reporter"\nversion = "%s"\n' "$4" >"$versions/reporters/nextest/Cargo.toml"
@@ -74,9 +73,9 @@ manifests() {
 verify="$versions/scripts/verify-versions.sh"
 
 manifests 0.7.0 0.6.1 0.6.0 0.1.0
-expect 0 "Cargo.toml: 0.7.0" "independent versions pass without a tag" -- bash "$verify"
+expect 0 "cli/VERSION: 0.7.0" "independent versions pass without a tag" -- bash "$verify"
 expect 0 "tag: v0.7.0" "a CLI tag that names the CLI version passes" -- bash "$verify" v0.7.0
-expect 1 "tag v0.6.0 does not match Cargo.toml version v0.7.0" "a CLI tag that does not match the CLI version fails" -- \
+expect 1 "tag v0.6.0 does not match cli/VERSION version v0.7.0" "a CLI tag that does not match the CLI version fails" -- \
   bash "$verify" v0.6.0
 expect 0 "tag: exunit-reporter-v0.6.1" "an ExUnit reporter tag that names its version passes" -- \
   bash "$verify" exunit-reporter-v0.6.1
@@ -91,11 +90,69 @@ expect 0 "tag: nextest-reporter-v0.1.0" "a nextest reporter tag that names its v
 expect 1 "does not match reporters/nextest/Cargo.toml version nextest-reporter-v0.1.0" \
   "a nextest reporter tag does not take the CLI version" -- bash "$verify" nextest-reporter-v0.7.0
 expect 1 "is not a release tag" "a tag of no release fails" -- bash "$verify" nightly
+manifests 0.7 0.6.1 0.6.0 0.1.0
+expect 1 'cli/VERSION must contain' 'a malformed CLI version fails even if the tag matches' -- bash "$verify" v0.7
 manifests 0.7.0 "" 0.6.0 0.1.0
 expect 1 "every version must be set" "a missing version fails" -- bash "$verify"
 manifests 0.7.0 0.6.1 0.6.0 ""
 expect 1 "every version must be set" "a missing version fails" -- bash "$verify"
 expect 0 "" "this checkout's versions are set" -- bash "$root/scripts/verify-versions.sh"
+
+# Exercise the published installer with local archives and no GitHub credentials.
+echo 0.21.0 >"$versions/cli/VERSION"
+dist="$work/dist"
+mkdir "$dist" "$work/legacy"
+(
+  for version in 0.20.0 0.21.0; do
+    if [[ $version == 0.20.0 ]]; then
+      cd "$work/legacy"
+      prefix=goodflows
+    else
+      cd "$dist"
+      prefix=goodflows-blood
+    fi
+    printf '#!/bin/sh\necho goodflows %s\n# %s\n' "$version" "$prefix" >goodflows
+    for target in {x86_64,aarch64}-{unknown-linux-gnu,apple-darwin}; do
+      asset=$prefix-v$version-$target.tar.gz
+      tar czf "$asset" goodflows
+      sha256sum "$asset" >"$asset.sha256"
+    done
+    rm goodflows
+  done
+)
+prepare="$versions/scripts/prepare-release.sh"
+expect 0 '' 'prepare four Blood archives without Rust' -- bash "$prepare" "$dist"
+check 'the manifest covers four archives and the installer' test "$(wc -l <"$dist/SHA256SUMS")" -eq 5
+expect 0 'install.sh: OK' 'the manifest verifies' -- bash -c 'cd "$1" && sha256sum -c SHA256SUMS' _ "$dist"
+cat >"$versions/scripts/curl" <<'EOF'
+#!/usr/bin/env bash
+url=${!#}
+case "$url" in
+  https://github.com/agoodway/goodflows/releases/download/v0.21.0/goodflows-blood-v0.21.0-*) cp "$FIXTURES/dist/${url##*/}" . ;;
+  https://github.com/agoodway/goodflows/releases/download/v0.20.0/goodflows-v0.20.0-*) cp "$FIXTURES/legacy/${url##*/}" . ;;
+  *) exit 22 ;;
+esac
+EOF
+chmod +x "$versions/scripts/curl"
+install_cli=(env PATH="$versions/scripts:$PATH" FIXTURES="$work" GOODFLOWS_INSTALL_DIR="$work/installed bin" bash "$dist/install.sh")
+expect 0 'v0.21.0 \(blood\)' 'the pinned installer defaults to Blood' -- "${install_cli[@]}"
+check 'installed the Blood executable' grep -q 'goodflows-blood' "$work/installed bin/goodflows"
+expect 2 'No Rust build' 'an explicit tag cannot silently downgrade' -- "${install_cli[@]}" --rust v0.21.0
+expect 0 'v0.20.0 \(rust\)' 'explicit Rust rollback works' -- "${install_cli[@]}" --rust
+expect 22 'Installing goodflows-blood-v0.20.0-' 'an explicit Blood request never falls back' -- "${install_cli[@]}" --blood v0.20.0
+expect 0 'v0.20.0 \(rust\)' 'a legacy pin installs Rust' -- "${install_cli[@]}" v0.20.0
+extra="$dist/goodflows-v0.21.0-aarch64-apple-darwin.tar.gz"
+touch "$extra"
+expect 1 'unexpected release assets' 'a stray Rust archive cannot publish' -- bash "$prepare" "$dist"
+rm "$extra"
+missing="$dist/goodflows-blood-v0.21.0-aarch64-apple-darwin.tar.gz"
+mv "$missing" "$work/missing"
+expect 1 '' 'an incomplete release cannot publish' -- bash "$prepare" "$dist"
+mv "$work/missing" "$missing"
+for archive in "$dist"/goodflows-blood-*.tar.gz; do echo corrupt >> "$archive"; done
+expect 1 '' 'a corrupt release cannot publish' -- bash "$prepare" "$dist"
+expect 1 '' 'a corrupt upgrade fails' -- "${install_cli[@]}"
+check 'the old executable survived' grep -qx '# goodflows' "$work/installed bin/goodflows"
 
 # ---- mirror-reporters.sh: deploy keys ----
 

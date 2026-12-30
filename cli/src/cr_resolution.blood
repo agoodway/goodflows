@@ -1,0 +1,216 @@
+namespace goodflows
+
+// Use an exact environment and a bare repository. Only objects, not local
+// config, attributes, drivers, replace refs or grafts, come from the checkout.
+priv fn resolution_command(dir: str, args: Vec<str>) -> std.sys.Command {
+    let cmd = std.sys.command("git")
+    std.sys.in_dir(mut cmd, dir)
+    cmd.args = args.clone()
+    cmd.env = .Some(["GIT_CONFIG_GLOBAL=/dev/null", "GIT_CONFIG_NOSYSTEM=1", "GIT_ATTR_NOSYSTEM=1",
+        "GIT_OPTIONAL_LOCKS=0", "GIT_NO_LAZY_FETCH=1", "GIT_TERMINAL_PROMPT=0"])
+    cmd.stderr = .Null
+    cmd.timeout_ns = 30000000000
+    cmd
+}
+
+priv fn resolution_git(dir: str, args: Vec<str>, merging: bool = false) -> Vec<u8> needs { std.sys.Process } fails { Invalid } {
+    let bad = Invalid { code: "runtime", message: "isolated git failed or exceeded 16 MiB; check that all merge objects are present; nothing was sent" }
+    let result = std.sys.run_bytes(resolution_command(dir, args), 16777216) ?? fail bad
+    if result.truncated || result.timed_out || (!(result.status is .Code(0)) && !(merging && result.status is .Code(1))) { fail bad }
+    result.stdout.clone()
+}
+
+// Strip parent labels only on removed conflict markers. Patch contents need
+// not be UTF-8, even though paths in the JSON report must be.
+priv fn resolution_patch_id(dir: str, patch: Vec<u8>) -> std.json.Value needs { std.sys.Process } fails { Invalid } {
+    let clean = Vec.with_capacity_u8(patch.len())
+    let left = std.text.into_bytes("-<<<<<<< ")
+    let right = std.text.into_bytes("->>>>>>> ")
+    let start: u64 = 0
+    while start < patch.len() {
+        let end = std.bytes.find_byte(patch.view_of(), start, patch.len(), 10)
+        let line = patch.view_range(start, end)
+        let marker = std.bytes.starts_with(line, left.view_of()) || std.bytes.starts_with(line, right.view_of())
+        let keep = if marker { start + 8 } else { end }
+        clean.push_bytes(patch.view_range(start, keep))
+        if end < patch.len() { clean.push_byte(10) }
+        start = end + 1
+    }
+    let bad = Invalid { code: "runtime", message: "git patch-id failed; nothing was sent" }
+    let cmd = resolution_command(dir, ["-c", "patchid.verbatim=false", "patch-id", "--stable"])
+    let child = std.sys.spawn_stdin(cmd) ?? fail bad
+    if (try child.write_all(clean.view_of())) is .Err(_) { child.abort(); fail bad }
+    let result = child.close() ?? fail bad
+    if !(result.status is .Code(0)) || result.timed_out { fail bad }
+    if result.stdout.trim().is_empty() { return .Null }
+    let id = std.text.split(result.stdout.trim(), " ")[0].clone()
+    if !cr_sha(id) { fail bad }
+    .Str(id)
+}
+
+// Read tree metadata in the real checkout, where Git can fetch promised
+// objects. Keep the actual merge and patch computation isolated.
+priv fn resolution_changes(dir: str, from: str, to: str) -> Map<str, Vec<str>> needs { std.sys.Process } fails { Invalid } {
+    let bad = cr_failure("lease resolution", "could not read the partial clone's trees; nothing was sent; check the promisor remote")
+    let cmd = std.sys.command("git")
+    std.sys.in_dir(mut cmd, dir)
+    cmd.args = ["diff-tree", "-r", "-z", "--no-renames", "--no-abbrev", from.clone(), to.clone(), "--"]
+    cmd.env = .Some(["GIT_TERMINAL_PROMPT=0"])
+    cmd.timeout_ns = 30000000000
+    let result = std.sys.run_bytes(cmd, 16777216) ?? fail bad
+    if result.truncated || !(result.status is .Code(0)) { fail bad }
+    let parts = std.text.split(std.text.from_utf8(result.stdout) ?? fail bad, "\0")
+    let changes = Map.new<str, Vec<str>>()
+    let i = 0u64
+    while i+1 < parts.len() {
+        let meta = std.text.split(parts[i].replace(":", ""), " ")
+        if meta.len() < 5 { fail bad }
+        let blobs = Vec.new<str>()
+        for j in 0..2 {
+            if meta[j] == "100644" || meta[j] == "100755" || meta[j] == "120000" {
+                if !cr_sha(meta[j+2]) { fail bad }
+                blobs.push(meta[j+2].clone())
+            }
+        }
+        changes.insert(parts[i+1].clone(), move blobs)
+        i += 2
+    }
+    changes
+}
+
+priv fn resolution_fetch(dir: str, wanted: str) needs { std.sys.Process } fails { Invalid } {
+    if wanted.is_empty() { return }
+    let bad = cr_failure("lease resolution", "could not fetch the files the merge reads; nothing was sent; check the promisor remote")
+    let cmd = std.sys.command("git")
+    std.sys.in_dir(mut cmd, dir)
+    cmd.args = ["cat-file", "--batch-check=%(objectname)"]
+    cmd.env = .Some(["GIT_TERMINAL_PROMPT=0"])
+    cmd.timeout_ns = 30000000000
+    let child = std.sys.spawn_stdin(cmd) ?? fail bad
+    let input = std.text.into_bytes(wanted.clone())
+    if (try child.write_all(input.view_of())) is .Err(_) { child.abort(); fail bad }
+    let result = child.close() ?? fail bad
+    if !(result.status is .Code(0)) || result.timed_out || result.stdout.contains(" missing") { fail bad }
+}
+
+priv fn resolution_report(dir: str, commit: str) -> str needs { std.sys.Fs, std.sys.Process, std.sys.Random, std.sys.Env } fails { Invalid } {
+    let version = std.text.split(cr_git(dir, ["version"])?.trim().replace("git version ", ""), ".")
+    let major = std.num.parse_u64(version[0]) ?? 0
+    if major < 2 || (major == 2 && (version.len() < 2 || (std.num.parse_u64(version[1]) ?? 0) < 38)) {
+        fail Invalid { code: "runtime", message: "cr lease resolution requires Git 2.38 or newer; nothing was sent" }
+    }
+    let objects = cr_git(dir, ["rev-parse", "--path-format=absolute", "--git-path", "objects"])?.trim().clone()
+    let format = cr_git(dir, ["rev-parse", "--show-object-format"])?.trim().clone()
+    let bad = Invalid { code: "runtime", message: "cannot prepare isolated git repository; nothing was sent" }
+    if !objects.starts_with("/") || objects.contains("\n") { fail bad }
+    let uuid = std.Uuid.v4() ?? fail bad
+    let scratch = "${std.sys.temp_dir()}/goodflows-resolution-${uuid.text()}"
+    std.sys.Fs.create_dir_mode(scratch, 448) ?? fail bad
+    defer { let _ = try std.sys.Fs.remove_tree(scratch) }
+    let _ = resolution_git(scratch, ["init", "-q", "--bare", "--template=", "--object-format=$format", "."])?
+    std.sys.Fs.make_dir_all("$scratch/objects/info") ?? fail bad
+    std.sys.write_text("$scratch/objects/info/alternates", "$objects\n") ?? fail bad
+    let listed = resolution_git(scratch, ["rev-list", "--no-walk", "--parents", commit.clone(), "--"])?
+    let ids = std.text.split((std.text.from_utf8(listed) ?? fail bad).trim(), " ")
+    if ids.len() != 3 {
+        let count = ids.len() - 1
+        let unit = if count == 1 { "parent" } else { "parents" }
+        fail Invalid { code: "runtime", message: "commit $commit has $count $unit; nothing was sent; pass the full SHA of the merge commit with two parents" }
+    }
+    let partial = (cr_git(dir, ["config", "--bool", "remote.origin.promisor"]) ?? "").trim() == "true"
+    if partial {
+        let bases = std.text.split(cr_git(dir, ["merge-base", "--all", ids[1].clone(), ids[2].clone()])?.trim(), "\n")
+        let wanted = ""
+        for base in bases {
+            let sides = [resolution_changes(dir, base, ids[1])?, resolution_changes(dir, base, ids[2])?]
+            for side in 0..2 {
+                for path in sides[side].keys_view() {
+                    let blobs = sides[side].get(path) ?? fail bad
+                    if bases.len() == 1 && blobs.len() == 2 && !sides[1-side].contains(path) { continue }
+                    for blob in blobs { wanted.push("$blob\n") }
+                }
+            }
+        }
+        resolution_fetch(dir, wanted)?
+    }
+    let merge_error = if partial { cr_failure("lease resolution", "git merge-tree failed; nothing was sent; this partial clone may lack trees the merge reads, so run git fetch --refetch --filter=blob:none origin, then report again") } else { cr_failure("lease resolution", "git merge-tree failed; check that all merge objects are present; nothing was sent") }
+    let merged = resolution_git(scratch, [
+        "-c", "merge.conflictStyle=merge", "-c", "merge.renames=true", "-c", "merge.directoryRenames=conflict",
+        "-c", "merge.renameLimit=7000", "-c", "merge.renormalize=false", "-c", "core.attributesFile=/dev/null",
+        "-c", "core.bigFileThreshold=512m", "merge-tree", "--write-tree", ids[1].clone(), ids[2].clone(),
+    ], true) ?? fail merge_error
+    let first = std.bytes.find_byte(merged.view_of(), 0, merged.len(), 10)
+    let tree = std.text.from_utf8_slice(merged.view_range(0, first)) ?? fail bad
+    if !cr_sha(tree) { fail bad }
+    let diff: Vec<str> = ["-c", "core.attributesFile=/dev/null", "-c", "core.bigFileThreshold=512m", "-c", "core.quotePath=true",
+        "-c", "diff.suppressBlankEmpty=false", "-c", "diff.noprefix=false", "-c", "diff.mnemonicPrefix=false",
+        "diff", "--no-color", "--no-ext-diff", "--no-textconv", "--no-renames", "--no-relative", "--ignore-submodules=none"]
+    let names = diff.clone()
+    let sides = Vec.new<Map<str, Vec<str>>>()
+    if partial {
+        for i in 1..3 { sides.push(resolution_changes(dir, ids[i], commit)?) }
+    }
+    names.append_move(["--name-only", "-z", tree.clone(), commit.clone(), "--"])
+    let output = std.text.from_utf8(resolution_git(scratch, names)?) ?? fail Invalid { code: "runtime", message: "resolved path is not UTF-8; nothing was sent" }
+    if output.is_empty() { fail Invalid { code: "runtime", message: "commit $commit holds no conflict resolution; nothing was sent; go on without reporting" } }
+    if !output.ends_with("\0") { fail bad }
+    let paths = std.buf.new<std.json.Value>()
+    let wanted = ""
+    for path in std.text.split(output, "\0") {
+        for side in sides {
+            let blobs = side.get(path) ?? continue
+            for blob in blobs { wanted.push("$blob\n") }
+        }
+        if !path.is_empty() { paths.push(.Str(path.clone())) }
+        if paths.len() > 10000 { fail Invalid { code: "runtime", message: "resolution exceeds 10000 paths; nothing was sent" } }
+    }
+    resolution_fetch(dir, wanted)?
+    diff.append_move(["--diff-algorithm=myers", "--indent-heuristic", "--unified=3", "--inter-hunk-context=0",
+        "--src-prefix=a/", "--dst-prefix=b/", "--submodule=short", tree.clone(), commit.clone(), "--"])
+    let report = std.json.object()
+    report.push("commit", .Str(commit.clone()))
+    report.push("paths", .List(paths))
+    report.push("patch_id", resolution_patch_id(scratch, resolution_git(scratch, diff)?)?)
+    std.json.encode(report.finish())
+}
+
+priv fn cr_resolution(remote: Reporting, id: str, revision: str, json: bool) -> str needs { std.sys.Fs, std.sys.FsSys, std.sys.Process, std.sys.Clock, std.sys.Signals, std.os.Libc, std.sys.Random, std.sys.Env } fails { Invalid } {
+    let commit = cr_commit(remote.dir, revision)?
+    let report = resolution_report(remote.dir, commit)?
+    let spec = project_request(remote, "/api/v1/openapi", "GET", "", true)?.body
+    let supported = false
+    if (spec.get("paths") ?? .Null) is .Object { keys, values } {
+        for i in 0..keys.len() {
+            if keys[i].ends_with("/merge-leases/{lease_id}/resolution") && values[i].get_view("put").is_some() { supported = true; break }
+        }
+    }
+    if !supported { fail Invalid { code: "runtime", message: "cr lease resolution failed: the server is older than this command: /api/v1/openapi does not describe PUT .../merge-leases/{lease_id}/resolution; nothing was sent; merge without a server record or upgrade the server" } }
+    let response = project_request(remote, "merge-leases/$id/resolution", "PUT", report, true)?
+    if !response.status.starts_with("2") {
+        let errors = response.body.get("errors") ?? .Null
+        let advice = "merge the target into the branch by hand and push it with goodflows cr push"
+        if response.status == "409" {
+            if field(errors, "error") == "lease_not_active" { fail cr_failure("lease resolution", "lease $id is no longer active (unknown, released or expired); acquire a new one with goodflows cr lease acquire") }
+            if field(errors, "error") == "stale_head" { fail cr_failure("lease resolution", "lease $id no longer covers the head, which is now ${field(errors, "head")}; acquire a new lease") }
+        }
+        if response.status == "413" { fail cr_failure("lease resolution", "the resolution of $commit is larger than the server accepts; $advice") }
+        if response.status == "422" && errors is .Object { keys, values } {
+            let details = Vec.new<str>()
+            for i in 0..keys.len() {
+                if values[i].is_array() { for j in 0..values[i].len() { details.push("${keys[i]}: ${cr_value(values[i].at(j) ?? .Null)}") } }
+            }
+            if !details.is_empty() { fail cr_failure("lease resolution", "${std.text.join(details, "; ")}; $advice") }
+        }
+        fail cr_http_failure("lease resolution", response)
+    }
+    let stored = cr_object(response.body.get("data") ?? .Null)?
+    if !json {
+        let details = cr_details(stored, ["lease_id", "change_request", "paths", "patch_id", "reported_at"])?
+        return "Merge resolution $commit$details"
+    }
+    let event = std.json.object()
+    event.push("schema_version", std.json.Value.from_u64(1))
+    event.push("type", .Str("merge_resolution"))
+    event.push("resolution", stored)
+    std.json.encode(event.finish())
+}

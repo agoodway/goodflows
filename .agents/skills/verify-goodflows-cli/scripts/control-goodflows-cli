@@ -26,7 +26,8 @@
 #   control-goodflows-cli session calls <name>             # goodflows and watch calls since the last snapshot
 #   control-goodflows-cli session state <name> <change id>     # server and git state of a change
 #   control-goodflows-cli session expect <state>|run:<run>|calls:<calls> <label> <jq filter>
-#   control-goodflows-cli session url run|old-server|dead | binary current|<rev> | begin|end <scenario>
+#   control-goodflows-cli session url run|old-server|dead | binary current|v0.16.0 | begin|end <scenario>
+#   control-goodflows-cli session plugin <name> load|watch|watch-cr|deliver|inject ... [--fail-appends N] [--fail-deletes N] [--refuse-webhooks] [--twice] [--during-recovery]
 #   control-goodflows-cli record <feature-id> <entry-point> <pass|fail> <artifact>...
 #   control-goodflows-cli result <scenario-id> <passed|failed|not_run> [--step N] [--reason TEXT] [evidence...]
 #   control-goodflows-cli drift <text>
@@ -40,7 +41,7 @@ set -euo pipefail
 
 repo=$(git -C "$(dirname "${BASH_SOURCE[0]}")" rev-parse --show-toplevel)
 evidence_root="$repo/.verify/goodflows-cli"
-binary="$repo/target/debug/goodflows"
+binary="$repo/cli/goodflows"
 
 [[ -f "$HOME/.local/share/goodflows/env" ]] && source "$HOME/.local/share/goodflows/env"
 
@@ -192,8 +193,8 @@ instance_lines() {
 start_instance() {
   local web_dir=$1 run_id=$2 stamp=$3
   echo "control-goodflows-cli: building the CLI" >&2
-  (cd "$repo" && cargo build --quiet) >"$run_dir/cargo-build.log" 2>&1 ||
-    { tail -30 "$run_dir/cargo-build.log" >&2; die "cargo build failed"; }
+  bash "$repo/scripts/build.sh" >"$run_dir/build.log" 2>&1 ||
+    { tail -30 "$run_dir/build.log" >&2; die "Blood build failed"; }
 
   # Object storage for verify-run evidence, before the server reads CACHE_S3_*.
   local s3_bin s3_secret
@@ -284,7 +285,7 @@ cmd_doctor() {
   local ok=0
   check() { if "${@:2}"; then echo "ok    $1"; else echo "FAIL  $1"; ok=1; fi; }
   web doctor | sed 's/^/web: /' || ok=1
-  check "CLI binary is built from this checkout" test "$binary" -nt "$repo/Cargo.toml"
+  check "CLI binary is built from this checkout" test "$binary" -nt "$repo/cli/package.blood"
   check "checkout is still at the launched commit ${GF_SHA:0:7}" \
     bash -c "[[ \$(git -C '$repo' rev-parse HEAD) == $GF_SHA ]]"
   check "the key reads project $GF_PROJECT" bash -c "[[ \$(curl -s -o /dev/null -w '%{http_code}' \
@@ -611,10 +612,6 @@ cmd_finish() {
 cmd_cleanup() {
   load_run
   web cleanup || true
-  local tree
-  for tree in "$GF_SCRATCH"/goodflows-*; do
-    [[ -d $tree ]] && git -C "$repo" worktree remove --force "$tree" 2>/dev/null || true
-  done
   [[ $GF_SCRATCH == /tmp/verify-goodflows-cli-* ]] && rm -rf "$GF_SCRATCH"
   # setsid made versitygw its own group leader: stop only that group.
   [[ -n ${GF_S3_PID:-} ]] && { kill -- "-$GF_S3_PID" 2>/dev/null || true; }
@@ -644,7 +641,7 @@ cmd_relaunch() {
   local n=1 name moved=()
   while [[ -e "$run_dir/launch-$n" ]]; do n=$((n + 1)); done
   mkdir "$run_dir/launch-$n"
-  for name in session session.env cli api old-server.log versitygw.log mint-key.log project.json cargo-build.log; do
+  for name in session session.env cli api old-server.log versitygw.log mint-key.log project.json build.log; do
     if [[ -e "$run_dir/$name" ]]; then mv "$run_dir/$name" "$run_dir/launch-$n/" && moved+=("$name"); fi
   done
   cp -p "$run_dir/instance.env" "$run_dir/launch-$n/instance.env"
@@ -1055,16 +1052,16 @@ session_install() {
 }
 
 session_binary() {
-  local rev=${1:?usage: session binary current|<rev>}
+  local rev=${1:?usage: session binary current|v0.16.0}
   if [[ $rev == current ]]; then
     ln -sfn "$binary" "$GF_SCRATCH/session/binary"
+  elif [[ $rev == v0.16.0 ]]; then
+    local dest="$GF_SCRATCH/session/$rev"
+    GOODFLOWS_INSTALL_DIR="$dest" bash "$repo/scripts/install.sh" "$rev" >"$run_dir/session/install-$rev.log" 2>&1 ||
+      { tail -20 "$run_dir/session/install-$rev.log" >&2; die "installing $rev failed"; }
+    ln -sfn "$dest/goodflows" "$GF_SCRATCH/session/binary"
   else
-    local tree="$GF_SCRATCH/goodflows-$rev" target="$evidence_root/.session-target"
-    [[ -d $tree ]] || git -C "$repo" worktree add -q --detach "$tree" "$rev" || die "no revision $rev"
-    echo "control-goodflows-cli: building goodflows $rev (target $target)" >&2
-    (cd "$tree" && CARGO_TARGET_DIR="$target/$rev" cargo build --quiet) >"$run_dir/session/build-$rev.log" 2>&1 ||
-      { tail -20 "$run_dir/session/build-$rev.log" >&2; die "building $rev failed"; }
-    ln -sfn "$target/$rev/debug/goodflows" "$GF_SCRATCH/session/binary"
+    die "usage: session binary current|v0.16.0"
   fi
   set_session GF_SESSION_BINARY "$rev"
   echo "control-goodflows-cli: the session runs $("$GF_SCRATCH/session/binary" --version)" >&2
@@ -1094,6 +1091,29 @@ session_run() {
     bash -c "$*") >"$out.stdout" 2>"$out.stderr" </dev/null || code=$?
   echo "$code" >"$out.exit"
   printf -- '- %s `%s` run `%s`: exit %s\n' "$(date -u +%H:%M:%SZ)" "$name" "$*" "$code" >>"$run_dir/session/transcript.md"
+  echo "exit $code  ($out.stdout)"
+  cat "$out.stdout"
+  [[ -s $out.stderr ]] && sed 's/^/stderr: /' "$out.stderr"
+  return 0
+}
+
+# One load of this checkout's Amp plugin in a simulated Amp host (plugin-host.mjs),
+# against the run's server through the session's CLI, with one cache directory
+# per run, so each call is also a reload. Messages the plugin appends go to
+# session/plugin/messages.jsonl and its log to session/plugin/plugin.log.
+session_plugin() {
+  [[ $# -ge 2 ]] || die "usage: session plugin <name> load|watch|watch-cr|deliver|inject ..."
+  [[ $GF_SESSION_URL =~ $session_loopback ]] || die "the session URL is not loopback; never drive another server"
+  local name=$1 out="$run_dir/session/run/$1" code=0 dir="$run_dir/session/plugin"
+  shift
+  mkdir -p "$dir"
+  printf 'plugin %s\n' "$*" >"$out.cmd"
+  (cd "$GF_CHECKOUT" && env -i PATH="$GF_SCRATCH/session/bin:$(dirname "$(command -v node)"):/usr/local/bin:/usr/bin:/bin" HOME="$GF_HOME" \
+    LANG=C.UTF-8 NO_COLOR=1 TERM=dumb GOODFLOWS_URL="$GF_SESSION_URL" GOODFLOWS_API_KEY="$GOODFLOWS_API_KEY" \
+    node "$repo/.agents/skills/verify-goodflows-cli/scripts/plugin-host.mjs" "$dir" "$GF_CHECKOUT" "$repo/.amp/plugins/goodflows.ts" "$@") \
+    >"$out.stdout" 2>"$out.stderr" </dev/null || code=$?
+  echo "$code" >"$out.exit"
+  printf -- '- %s `%s` plugin `%s`: exit %s\n' "$(date -u +%H:%M:%SZ)" "$name" "$*" "$code" >>"$run_dir/session/transcript.md"
   echo "exit $code  ($out.stdout)"
   cat "$out.stdout"
   [[ -s $out.stderr ]] && sed 's/^/stderr: /' "$out.stderr"
@@ -1490,11 +1510,11 @@ cmd_session() {
   shift || true
   case $sub in
     install) session_install ;;
-    binary | url | run | stub | amp | other) session_env; "session_$sub" "$@" ;;
+    binary | url | run | stub | plugin | amp | other) session_env; "session_$sub" "$@" ;;
     say | reply | calls) mkdir -p "$run_dir/session"; "session_$sub" "$@" ;;
     state | expect) "session_$sub" "$@" ;;
     begin | end) mkdir -p "$run_dir/session"; session_clock "$sub" "$@" ;;
-    *) die "usage: session install|binary|url|run|say|reply|stub|amp|other|calls|state|expect|begin|end ..." ;;
+    *) die "usage: session install|binary|url|run|plugin|say|reply|stub|amp|other|calls|state|expect|begin|end ..." ;;
   esac
 }
 
@@ -1503,5 +1523,5 @@ shift || true
 case $command in
   launch | doctor | cli | git | api | key | session | record | result | drift | finish | cleanup | relaunch) "cmd_$command" "$@" ;;
   old-server | old-cli) "cmd_${command//-/_}" "$@" ;;
-  *) sed -n '2,38p' "${BASH_SOURCE[0]}" | sed 's/^# \{0,1\}//'; exit 2 ;;
+  *) sed -n '2,39p' "${BASH_SOURCE[0]}" | sed 's/^# \{0,1\}//'; exit 2 ;;
 esac

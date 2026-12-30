@@ -1,0 +1,272 @@
+namespace goodflows
+
+priv struct Layers {
+    root: toml.Value, states: std.json.Value,
+    sources: Map<str, str> = Map.new<str, str>(),
+}
+
+priv fn source_part(name: str) -> str {
+    if name.contains(".") || name.contains("\"") || name.contains("\\") { std.json.encode(name) } else { name.clone() }
+}
+
+// Only jobs merge by name. All other arrays, including steps and caches,
+// have a single source even when they contain tables.
+priv fn record_sources(value: toml.Value, path: str, kind: str, role: str, mut sources: Map<str, str>) {
+    if value is .Table(entries) {
+        for entry in entries {
+            let key = source_part(entry.key)
+            let child = if path.is_empty() { key.clone() } else { "$path.$key" }
+            let next = match (kind, entry.key) {
+                ("root", "workflows") => "workflows",
+                ("workflows", _) => "workflow",
+                ("root" | "workflow", "jobs") => "jobs",
+                _ => "",
+            }
+            record_sources(entry.value, child, next, role, mut sources)
+        }
+    } else if kind == "jobs" && value is .Array(jobs) {
+        for job in jobs {
+            let name = source_part(job.get_str("name") ?? "")
+            record_sources(job, "$path.$name", "", role, mut sources)
+        }
+    } else { sources.insert(path.clone(), role.clone()) }
+}
+
+priv fn string_list(table: toml.Value, key: str) -> Vec<str> fails { Invalid } {
+    let items = Vec.new<str>()
+    for item in table.get_array(key) ?? [] {
+        let .Str(text) = item else { fail Invalid { message: "expected strings in $key" } }
+        items.push(text.clone())
+    }
+    items
+}
+
+priv fn local_in_ci() -> bool needs { std.sys.Env } {
+    // A non-UTF-8 CI value is still set.
+    let ci = (std.sys.Env.var_strict("CI") ?? return true) ?? ""
+    (!ci.is_empty() && ci != "0" && std.text.ascii_lower_str(ci) != "false") || (std.sys.Env.var("GITHUB_ACTIONS") ?? "") == "true"
+}
+
+priv fn layer_file(name: str, role: str) -> str {
+    if role == "base" { return name.clone() }
+    let stem = if name.len() > 5 && name.ends_with(".toml") { name[0..name.len()-5].clone() } else { name.clone() }
+    "$stem.$role.toml"
+}
+
+priv fn load_layers(full: str, mode: str, completion: bool = false, provenance: bool = false, sprite: bool = false, raw: Option<std.path.OsPath> = .None) -> Layers needs { std.sys.Fs, std.sys.Env } fails { Invalid } {
+    let name = std.path.file_name(full) ?? ""
+    let dir = std.path.parent(full) ?? "."
+    let root = read_layer(full, name, completion, raw)?
+    let origins = Map.new<str, str>()
+    if provenance { record_sources(root, "", "root", "base", mut origins) }
+    let states = std.json.object()
+    states.push("base", .Str("applied"))
+    for role in ["repo", "local"] {
+        let file = layer_file(name, role)
+        let path = std.path.join(dir, file)
+        let sibling: Option<std.path.OsPath> = if raw is .Some(base) {
+            let bytes = base.view_of()
+            let end = if name.len() > 5 && name.ends_with(".toml") { bytes.len()-5 } else { bytes.len() }
+            let out = std.bytes.Bytes.new()
+            out.push_bytes(bytes[0..end])
+            out.push_str(".$role.toml")
+            .Some(std.path.OsPath.from_bytes(out.view_of()))
+        } else { .None }
+        let state = if mode == "base_only" { "skipped_base_only" }
+        else if sibling.is_none() && cache_stat(path)?.is_none() { "absent" }
+        else if sibling is .Some(os_path) && !(std.sys.Fs.exists_os(os_path) ?? fail Invalid { message: "cannot inspect $file" }) { "absent" }
+        else if role == "local" && sprite { "skipped_sprite" }
+        else if role == "local" && local_in_ci() { "skipped_ci" }
+        else if mode == "reject_overrides" {
+            fail Invalid { code: "overrides_rejected", message: "--reject-overrides: the $role layer $file would apply" }
+        } else {
+            let layer = read_layer(path, file, completion, sibling)?
+            if provenance { record_sources(layer, "", "root", role, mut origins) }
+            root = merge_layer(root, layer, "root")
+            "applied"
+        }
+        states.push(role, .Str(state))
+    }
+    // Intersect with the final leaves so replaced actions, conditions and
+    // project selectors cannot leave stale source entries behind.
+    if provenance {
+        let leaves = Map.new<str, str>()
+        record_sources(root, "", "root", "", mut leaves)
+        for path in origins.keys() {
+            if !leaves.contains(path) { let _ = origins.remove(path) }
+        }
+    }
+    if root.get_table("settings") is .Some(settings) && settings.get_str("sprite_prefix") is .Some(prefix) { sprite_check_prefix(prefix)? }
+    if root.get_table("settings") is .Some(settings) {
+        let seen = Set.new<str>()
+        for prefix in string_list(settings, "ticket_prefixes")? {
+            let bad = Invalid { message: "settings.ticket_prefixes must contain unique 1-16 character ASCII alphanumeric prefixes starting with a letter" }
+            if prefix.is_empty() || prefix.len() > 16 || std.text.is_ascii_digit(prefix.byte(0)) || !seen.insert(std.text.ascii_lower_str(prefix)) { fail bad }
+            for i in 0..prefix.len() { if !std.text.is_ascii_alnum(prefix.byte(i)) { fail bad } }
+        }
+    }
+    if root.get_table("sprite") is .Some(options) {
+        for key in ["setup", "resume"] {
+            if options.get_str(key) is .Some(hook) && (hook.trim().is_empty() || hook.contains("\0")) { fail Invalid { message: "invalid sprite.$key" } }
+        }
+        let names = Set.new<str>()
+        for name in string_list(options, "pass_env")? {
+            if !valid_env_key(name) || !names.insert(name.clone()) { fail Invalid { message: "invalid or duplicate sprite.pass_env name '$name'" } }
+        }
+    }
+    Layers { root: move root, states: states.finish(), sources: move origins }
+}
+
+priv fn read_layer(path: str, file: str, completion: bool, raw: Option<std.path.OsPath>) -> toml.Value needs { std.sys.Fs } fails { Invalid } {
+    let missing = Invalid { code: "missing_config", message: "cannot read $file" }
+    let source = if raw is .Some(os_path) {
+        let data = std.bytes.Bytes.new()
+        std.sys.Fs.read_into_os(os_path, mut data) ?? fail missing
+        data.to_str() ?? fail missing
+    } else if completion {
+        let bytes = std.sys.Fs.read_regular_bounded(path, 1048576) ?? fail missing
+        bytes.to_str() ?? fail missing
+    } else { std.sys.Fs.read_text(path) ?? fail missing }
+    try {
+        let table = toml.parse(source)?
+        check_layer(table, "root", "", source)?
+        move table
+    } catch {
+        toml.Error { line, col, msg, .. } => fail Invalid { code: "config_parse", message: "$file:$line:$col: $msg" },
+        Invalid { code, message, .. } => {
+            let detail = "$file: $message"
+            if code == "config_invalid" { fail Invalid { code: code.clone(), message: detail.clone(), problems: [detail] } }
+            fail Invalid { code: "config_parse", message: detail }
+        },
+    }
+}
+
+// Check types before an override can hide a malformed field. Required fields,
+// exclusive choices and references belong to the merged workflow planner.
+priv fn check_layer(table: toml.Value, kind: str, prefix: str, source: str = "") fails { Invalid } {
+    let .Table(entries) = table else { fail Invalid { message: "expected a table at $prefix" } }
+    for entry in entries {
+        let key = entry.key
+        let path = "$prefix$key"
+        let value = entry.value
+        let expected = match (kind, key) {
+            ("root", "workflows" | "environments" | "reporting" | "sprite") => key.clone(),
+            ("settings", "sprite_prefix") if prefix == "settings." => "string",
+            ("settings", "sprite_prefix") => fail Invalid { message: "$path: sprite_prefix is project-wide; set it in [settings]" },
+            ("settings", "ticket_prefixes") if prefix == "settings." => "list",
+            ("sprite", "setup" | "resume") => "string",
+            ("sprite", "pass_env") => "list",
+            ("environments", _) => "profile",
+            ("profile", "settings" | "cache") => key.clone(),
+            ("profile", "partitions") => "counts",
+            ("counts", _) => "integer",
+            ("reporting", "project" | "project_env" | "url_env" | "token_env" | "spool_dir") => "string",
+            ("reporting", "url" | "api_key" | "token") => fail Invalid { message: "$path must not be written inline" },
+            ("reporting" | "settings", "history") => "boolean",
+            ("settings", "history_runs" | "history_bytes") => "integer",
+            ("settings", "history_dir") => "string",
+            ("settings", "secrets") => "strings",
+            ("jobs", "secrets" | "reports") => "list",
+            ("workflows", _) => "workflow",
+            ("root" | "workflow", "settings" | "jobs" | "cache") => key.clone(),
+            ("root" | "workflow", "require_passed") => "list",
+            ("cache", "remote" | "token_env" | "scope") if prefix == "cache." => "string",
+            ("cache", "local_bytes") => "integer",
+            ("settings", "parallelism" | "log_runs") | ("jobs" | "caches", "timeout_secs") | ("partitions", "count") => "integer",
+            ("partitions", "files" | "timings") => "list",
+            ("jobs" | "steps", "shell") | ("settings", "fail_fast") | ("cache", "local" | "write") | ("caches", "fallback") => "boolean",
+            ("jobs", "steps" | "caches" | "partitions") | ("jobs" | "steps", "condition") | ("caches", "key") => key.clone(),
+            ("settings" | "jobs" | "steps", "env") | ("jobs", "outputs") => "strings",
+            ("jobs", "depends_on") | ("caches", "paths") | ("key", "files" | "values" | "unique") => "list",
+            ("strings", _) | ("settings", "workdir") | ("jobs", "name" | "workflow") | ("jobs" | "steps", "command") |
+            ("steps", "id") | ("partitions", "strategy") | ("condition", "shell" | "expression") | ("caches", "name" | "save") => "string",
+            _ => fail Invalid { message: "unknown field '$path'" },
+        }
+        match (expected, value) {
+            ("integer", .Int(n)) if kind == "cache" && n <= 0 => fail Invalid { message: "$path must be positive" },
+            ("string" | "condition", .Str(_)) | ("integer" | "partitions", .Int(_)) | ("boolean", .Bool(_)) => {},
+            ("boolean", _) if path == "reporting.history" => fail Invalid { message: "reporting.history must be a boolean" },
+            ("condition", _) if !(value is .Table(_)) => fail Invalid { message: "$path did not match any variant of untagged enum Condition" },
+            ("partitions", _) if !(value is .Table(_)) => fail Invalid { message: "$path: expected a partition count integer or a table" },
+            ("integer", _) if kind == "counts" => {
+                // The TOML tree has no spans. Only quote a standalone assignment in its own section.
+                let header = "[${prefix[0..prefix.len()-1]}]"
+                let section = false
+                let line = 0u64
+                for raw in std.text.split(source, "\n") {
+                    line += 1
+                    let text = raw.trim()
+                    if text.starts_with("[") { section = text == header; continue }
+                    if !section || text.len() > 256 || text.contains("#") { continue }
+                    let pair = std.text.split_once(text, "=") ?? continue
+                    if pair.before.trim() != key { continue }
+                    let parsed = toml.parse(text) ?? continue
+                    if toml.encode_json(parsed.get(key) ?? continue, false) == toml.encode_json(value, false) {
+                        fail Invalid { message: "line $line: $text: expected i64 for $path" }
+                    }
+                }
+                fail Invalid { message: "invalid type for $path: expected i64" }
+            },
+            ("list", .Array(items)) => {
+                for item in items {
+                    let .Str(_) = item else { fail Invalid { message: "$path must contain strings" } }
+                }
+            },
+            ("jobs" | "steps" | "caches", .Array(items)) => {
+                let names = Set.new<str>()
+                for i in 0..items.len() {
+                    if expected == "jobs" {
+                        let .Some(name) = items[i].get_str("name") else { fail Invalid { message: "$path entry ${i+1} has no name" } }
+                        if !names.insert(name.clone()) { fail Invalid { code: "config_invalid", message: "$path entry ${i+1}: duplicate job name '$name'" } }
+                    }
+                    check_layer(items[i], expected, "$path.", source)?
+                }
+            },
+            ("integer" | "boolean" | "string" | "list" | "jobs" | "steps" | "caches", _) => fail Invalid { message: "invalid type for $path: expected $expected" },
+            _ => check_layer(value, expected, "$path.", source)?,
+        }
+    }
+}
+
+priv fn merge_layer(base: toml.Value, over: toml.Value, kind: str) -> toml.Value {
+    let .Table(before) = base else { return over.clone() }
+    let .Table(after) = over else { return over.clone() }
+    let replaces_action = kind == "job" && (over.get("command").is_some() || over.get("workflow").is_some() || over.get("steps").is_some())
+    let replaces_project = kind == "reporting" && (over.get("project").is_some() || over.get("project_env").is_some())
+    let entries = Vec.new<toml.Entry>()
+    for entry in before {
+        let key = entry.key
+        let .Some(next) = over.get(key) else {
+            if replaces_project && (key == "project" || key == "project_env") { continue }
+            if replaces_action && (key == "command" || key == "steps" || key == "workflow") { continue }
+            entries.push(entry.clone())
+            continue
+        }
+        let value = if (kind == "root" || kind == "workflow") && key == "jobs" {
+            merge_layer_jobs(entry.value, next)
+        } else if kind == "job" && key == "condition" { next.clone() }
+        else {
+            let child = if kind == "workflows" { "workflow" } else { key.clone() }
+            merge_layer(entry.value, next, child)
+        }
+        entries.push(toml.Entry { key: key.clone(), value: move value })
+    }
+    for entry in after {
+        if base.get(entry.key).is_none() { entries.push(entry.clone()) }
+    }
+    .Table(move entries)
+}
+
+priv fn merge_layer_jobs(base: toml.Value, over: toml.Value) -> toml.Value {
+    let .Array(before) = base else { return over.clone() }
+    let .Array(after) = over else { return over.clone() }
+    let jobs = before.clone()
+    let indices = Map.new<str, u64>()
+    for i in 0..before.len() { indices.insert(before[i].get_str("name") ?? "", i) }
+    for job in after {
+        if indices.lookup(job.get_str("name") ?? "") is .Some(i) {
+            jobs[i] = merge_layer(before[i], job, "job")
+        } else { jobs.push(job.clone()) }
+    }
+    .Array(move jobs)
+}

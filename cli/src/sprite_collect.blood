@@ -1,0 +1,168 @@
+namespace goodflows
+
+priv const SPRITE_EXPORT_LIMIT: u64 = 603_979_776 // 512 MiB payload plus inventory and tar overhead
+
+@derive(std.Json)
+priv struct SpriteBundleFile { path: str, size: u64, sha256: str, remote_path: str }
+
+@derive(std.Json)
+priv struct SpriteInventory {
+    schema: u64, run_id: str, complete: bool, phase: str, remote_root: str, files: Vec<SpriteBundleFile>,
+}
+
+priv fn sprite_relative(path: str) -> bool {
+    if path.is_empty() || path.len() > 4095 || path.contains("\0") || path.contains("\\") { return false }
+    for part in std.text.split(path, "/") {
+        if part.is_empty() || part == "." || part == ".." || part.len() > 255 { return false }
+    }
+    true
+}
+
+// The agent uses GNU long-name records, never PAX, links or directory entries.
+priv fn sprite_entry(tar: std.bytes.Bytes, mut at: u64) -> TarEntry fails { Invalid } {
+    let bad = Invalid { message: "invalid Sprite result tar entry" }
+    let name = ""
+    if at + 512 <= tar.len() && tar.byte(at + 156) == 76 {
+        let h = tar.view_range(at, at + 512)
+        let size = tar_number(h[124..136])?
+        if tar_sum(h) != tar_number(h[148..156])? || size < 102 || size > 4096 || (tar.to_str_range(at, at + 14) ?? "") != "././@LongLink\0" { fail bad }
+        at += 512
+        if at + tar_end(size) > tar.len() || tar.byte(at + size - 1) != 0 { fail bad }
+        name = tar.to_str_range(at, at + size - 1) ?? fail bad
+        at += tar_end(size)
+    }
+    let entry = tar_next(tar, mut at)?
+    if entry.directory { fail bad }
+    if !name.is_empty() {
+        if entry.name.is_empty() || !name.starts_with(entry.name) { fail bad }
+        entry.name = move name
+    }
+    entry
+}
+
+priv fn sprite_inventory(tar: std.bytes.Bytes, first: TarEntry, id: str) -> SpriteInventory fails { Invalid } {
+    let bad = Invalid { message: "invalid Sprite result inventory" }
+    if first.name != "bundle.json" || first.end - first.start > 16_777_216 { fail bad }
+    let doc = std.json.decode_bytes<SpriteInventory>(tar.view_range(first.start, first.end)) ?? fail bad
+    if doc.schema != 1 || doc.run_id != id || doc.files.len() > 10000 { fail bad }
+    if !doc.remote_root.starts_with("/") || !doc.remote_root.ends_with("/runs/$id") || !sprite_relative(doc.remote_root[1..]) { fail bad }
+    let terminal = match doc.phase {
+        "completed" | "preparation_failed" | "transfer_failed" | "cancelled" | "interrupted" => true,
+        "accepted" | "uploading" | "verifying" | "setup" | "resume" | "running" | "finalizing" => false,
+        _ => fail bad
+    }
+    if doc.complete != terminal { fail bad }
+    let remaining = 536_870_912u64
+    let seen = Map.new<str, bool>()
+    for file in doc.files {
+        let path = file.path
+        if !sprite_relative(path) || seen.contains(path) || file.remote_path != "${doc.remote_root}/$path" { fail bad }
+        match path {
+            "record.json" | "header.json" | "events.jsonl" | "workflow.jsonl" | "workflow.stderr" | "worker.stderr" => {},
+            _ => { if !path.starts_with("results/") && !path.starts_with("hooks/") { fail bad } }
+        }
+        if file.size > remaining || file.sha256.len() != 64 || !cr_sha(file.sha256) { fail bad }
+        remaining -= file.size
+        seen.insert(path.clone(), true)
+    }
+    if !seen.contains("record.json") { fail bad }
+    doc
+}
+
+priv fn sprite_stage_file(stage: str, entry: TarEntry, data: [u8]) needs { std.sys.Fs } fails { Invalid } {
+    let path = "$stage/${entry.name}"
+    let bad = Invalid { message: "cannot stage Sprite result file" }
+    let _ = cache_dir(std.path.parent(path) ?? fail bad, true)?
+    let fd = std.sys.Fs.open_mode_os(std.path.OsPath.from_str(path), .CreateNew, 384) ?? fail bad
+    defer std.sys.Fs.close_quiet(move fd)
+    std.sys.Fs.write_all(fd, data) ?? fail bad
+    std.sys.Fs.sync(fd, .Stable) ?? fail bad
+}
+
+priv fn sprite_extract(tar: std.bytes.Bytes, stage: str, id: str, digest: str) -> SpriteInventory needs { std.sys.Fs } fails { Invalid } {
+    let at = 0u64
+    let first = sprite_entry(tar, mut at)?
+    let doc = sprite_inventory(tar, first, id)?
+    sprite_stage_file(stage, first, tar.view_range(first.start, first.end))?
+    let expected = Map.new<str, u64>()
+    for i in 0..doc.files.len() { expected.insert(doc.files[i].path.clone(), i) }
+    for _ in 0..doc.files.len() {
+        let entry = sprite_entry(tar, mut at)?
+        let index = expected.remove(entry.name) ?? fail Invalid { message: "unexpected or duplicate Sprite result entry" }
+        let file = doc.files[index]
+        let data = tar.view_range(entry.start, entry.end)
+        if data.len() != file.size || std.enc.hex_32(std.crypto.sha256(data)) != file.sha256 { fail Invalid { message: "Sprite result size or hash mismatch" } }
+        if entry.name == "record.json" || entry.name == "header.json" {
+            let bad = Invalid { message: "Sprite result run or scope mismatch" }
+            if data.len() > 67_108_864 { fail bad }
+            let meta = std.json.Value.parse_bytes(data) ?? fail bad
+            let .Object { keys, .. } = meta else { fail bad }
+            let seen = Map.new<str, bool>()
+            for i in 0..keys.len() {
+                let key = keys[i]
+                if seen.contains(key) { fail bad }
+                seen.insert(key.clone(), true)
+            }
+            if field(meta, "run_id") != id || field(meta, "scope_digest") != digest { fail bad }
+            if entry.name == "record.json" && (field(meta, "phase") != doc.phase || (meta.get("schema") ?? .Null).as_u64() != .Some(1)) { fail bad }
+        }
+        sprite_stage_file(stage, entry, data)?
+    }
+    if at + 1024 > tar.len() || tar.len() % 512 != 0 { fail Invalid { message: "truncated Sprite result bundle" } }
+    for byte in tar.view_range(at, tar.len()) { if byte != 0 { fail Invalid { message: "trailing Sprite result entries" } } }
+    doc
+}
+
+// Compare the whole tree, including the inventory. Never descend through a link.
+priv fn sprite_same_result(stage: str, target: str) -> bool needs { std.sys.Fs } fails { Invalid } {
+    let pending: Vec<str> = [""]
+    while !pending.is_empty() {
+        let suffix = pending.pop() ?? return false
+        let items = std.sys.Fs.list("$stage$suffix") ?? return false
+        let prior = std.sys.Fs.list("$target$suffix") ?? return false
+        if prior.len() != items.len() { return false }
+        for item in items {
+            let rel = "$suffix/${item.name}"
+            let old = cache_stat("$target$rel")? ?? return false
+            if item.kind is .Dir && old.kind is .Dir { pending.push(rel); continue }
+            if !(item.kind is .File) || !(old.kind is .File) || old.nlink != 1 { return false }
+            let a = std.sys.Fs.read_regular_bounded_nofollow("$stage$rel", 536_870_912) ?? return false
+            let b = std.sys.Fs.read_regular_bounded_nofollow("$target$rel", a.len()) ?? return false
+            if a.view_of() != b.view_of() { return false }
+        }
+    }
+    true
+}
+
+priv fn sprite_collect(host: SpriteHost, archive: str, base: str, id: str) -> str needs { std.sys.Fs, std.sys.FsSys, std.sys.Clock, std.os.Libc, std.sys.Random } fails { Invalid } {
+    let digest = host_scope_digest(host)
+    let bad = Invalid { message: "cannot collect Sprite results" }
+    if !log_id(id) || digest.len() != 64 || !cr_sha(digest) || !archive.starts_with("/") || !base.starts_with("/") || !sprite_relative(base[1..]) { fail bad }
+    if !cache_dir(std.path.parent(archive) ?? fail bad, false)? || !cache_dir(base, true)? { fail bad }
+    let lock = std.sys.Fs.open(base, .ReadNonBlockNoFollow) ?? fail bad
+    defer std.sys.Fs.close_quiet(move lock)
+    std.sys.Fs.lock(lock, .Exclusive) ?? fail bad
+    let info = std.sys.Fs.stat_fd(lock) ?? fail bad
+    if !(info.kind is .Dir) || info.file_id() != (std.sys.Fs.lstat(base) ?? fail bad).file_id() { fail bad }
+    let gzip = std.sys.Fs.read_regular_bounded_nofollow(archive, SPRITE_EXPORT_LIMIT) ?? fail bad
+    let decoded = std.compress.gzip.decompress(gzip.view_of(), SPRITE_EXPORT_LIMIT) ?? fail Invalid { message: "invalid or oversized Sprite export" }
+    let tar = std.bytes.Bytes.from_vec(move decoded)
+    let items = std.sys.Fs.list(base) ?? fail bad
+    for item in items {
+        if item.kind is .Dir && item.name.starts_with(".collect-") && log_id(item.name[9..]) {
+            std.sys.Fs.remove_tree("$base/${item.name}") ?? fail bad
+        }
+    }
+    let uuid = std.Uuid.v4() ?? fail bad
+    let stage = "$base/.collect-${uuid.text()}"
+    std.sys.Fs.create_dir_mode(stage, 448) ?? fail bad
+    defer { let _ = try std.sys.Fs.remove_tree(stage) }
+    let doc = sprite_extract(tar, stage, id, digest)?
+    let target = if doc.complete { "$base/result" } else { "$base/partial-${std.sys.Clock.wall().ns / 1000000}" }
+    if cache_stat(target)? is .Some(existing) {
+        if doc.complete && existing.kind is .Dir && sprite_same_result(stage, target)? { return target }
+        fail Invalid { message: "$target already exists; not overwriting it" }
+    }
+    std.sys.Fs.rename(stage, target) ?? fail bad
+    target
+}

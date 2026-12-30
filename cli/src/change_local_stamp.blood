@@ -1,0 +1,169 @@
+namespace goodflows
+
+priv fn local_keys(row: std.json.Value, required: str, optional: str = "") fails { Invalid } {
+    let .Object { keys, .. } = row else { fail Invalid { message: "expected a mapping" } }
+    let allowed = std.text.split("$required $optional", " ")
+    for i in 0..keys.len() { if keys[i].is_empty() || !allowed.contains(keys[i]) { fail Invalid { message: "unknown field ${keys[i]}" } } }
+    for key in std.text.split(required, " ") {
+        if !key.is_empty() && (try row.get(key)).is_err() { fail Invalid { message: "$key is required" } }
+    }
+}
+
+priv fn local_list(fields: std.json.Value, key: str) -> std.json.Value fails { Invalid } {
+    let list = fields.get(key) ?? .Null
+    if !list.is_array() { fail Invalid { message: "$key must be a list" } }
+    list
+}
+
+priv fn local_strings(fields: std.json.Value, key: str) -> Vec<str> fails { Invalid } {
+    let list = local_list(fields, key)?
+    let result = Vec.new<str>()
+    for i in 0..list.len() {
+        let s = (list.at(i) ?? .Null).as_str() ?? ""
+        if s.trim().is_empty() { fail Invalid { message: "$key must list nonempty strings" } }
+        result.push(s.clone())
+    }
+    result
+}
+
+priv fn local_cap(cap: str) fails { Invalid } {
+    for part in std.text.split(cap, "/") {
+        if !cr_change_id(part) { fail Invalid { message: "invalid or unsupported capability $cap" } }
+    }
+    if cap.is_empty() || cap.ends_with("/") { fail Invalid { message: "invalid capability" } }
+}
+
+priv fn local_caps(dir: str) -> Vec<str> needs { std.sys.Fs } fails { Invalid } {
+    let paths = Vec.new<str>()
+    let caps = Vec.new<str>()
+    if cache_dir("$dir/specs", false)? { tree_walk(dir, "specs", 0, mut paths)? }
+    for path in paths {
+        if !path.ends_with("/spec.md") || path.len() <= 14 { fail Invalid { message: "unsupported delta path $path" } }
+        let cap = path[6..path.len()-8]
+        local_cap(cap)?
+        caps.push(cap.clone())
+    }
+    caps.sort()
+    caps
+}
+
+priv fn local_hash(path: str) -> str needs { std.sys.Fs } fails { Invalid } {
+    let bytes = std.sys.Fs.read_regular_bounded_nofollow(path, 67108864) ?? fail Invalid { message: "cannot hash regular file $path (64 MiB limit)" }
+    std.enc.hex_32(std.crypto.sha256(bytes))
+}
+
+priv fn local_hashes(top: str, dir: str, base: str) -> (std.json.Value,std.json.Value) needs { std.sys.Fs, std.sys.Process } fails { Invalid } {
+    let deltas = std.json.object()
+    for cap in local_caps(dir)? { deltas.push(cap, .Str(local_hash("$dir/specs/$cap/spec.md")?)) }
+    let tracked = cr_git(top, ["diff", "--name-only", "--no-renames", "--no-relative", "-z", base.clone(), "--"])?
+    let untracked = cr_git(top, ["ls-files", "--others", "--exclude-standard", "--full-name", "-z", "--", ":/"])?
+    let seen = Map.new<str,bool>()
+    let listings = [move tracked, move untracked]
+    for i in 0..listings.len() {
+        for path in std.text.split(listings[i], "\0") {
+            if path.is_empty() || path.starts_with("goodflows/changes/") { continue }
+            if !seen.contains(path) { seen.insert(path.clone(), i == 1) }
+        }
+    }
+    let paths = seen.keys()
+    paths.sort()
+    let files = std.json.object()
+    for path in paths {
+        let file = "$top/$path"
+        let parent = std.path.parent(file) ?? fail cr_bad()
+        if cache_dir(parent, false)? && cache_stat(file)?.is_some() {
+            let hash = local_hash(file)?
+            // Archive takes these locks before checking the stamp, even in repos without .gitignore.
+            if parent == "$top/.goodflows/changes" && path.ends_with(".lock") && (seen.get(path) ?? false) && hash == std.enc.hex_32(std.crypto.sha256("")) { continue }
+            files.push(path, .Str(hash))
+        }
+        else { files.push(path, .Null) }
+    }
+    (deltas.finish(), files.finish())
+}
+
+priv fn local_stamp(dir: str, id: str) -> (std.json.Value, str) needs { std.sys.Fs } fails { Invalid } {
+    let path = "$dir/verification.md"
+    if !cache_stat(path)?.is_some() { return (.Null, "") }
+    let text = read_markdown(path)?
+    let stamp = front_fields(text)?
+    local_keys(stamp, "format change base deltas files open")?
+    if field(stamp, "format") != "goodflows-verification/1" || field(stamp, "change") != id || !cr_sha(field(stamp, "base")) {
+        fail Invalid { message: "invalid verification.md format, change or base SHA" }
+    }
+    for key in ["deltas", "files"] {
+        let .Object { keys, values, .. } = stamp.get(key) ?? .Null else { fail Invalid { message: "$key must be a mapping" } }
+        for i in 0..keys.len() {
+            if key == "files" && values[i].is_null() { continue }
+            let sha = values[i].as_str() ?? ""
+            if sha.len() != 64 || !cr_sha(sha) { fail Invalid { message: "$key[${keys[i]}] must be a lowercase SHA-256" } }
+        }
+    }
+    let _ = local_strings(stamp, "open")?
+    let (_, _, start) = front_range(text)?
+    (stamp, text[start..].clone())
+}
+
+priv fn local_verified(top: str, id: str, target: str, json: bool) -> str needs { std.sys.Fs, std.sys.Process } fails { Invalid } {
+    let dir = "$top/goodflows/changes/$id"
+    if !cache_dir(dir, false)? { fail Invalid { message: "missing change.md for $id" } }
+    let _ = read_markdown("$dir/change.md")?
+    let commit = cr_commit(top, target) ?? fail Invalid { message: "pass --base with the branch this one merges into" }
+    let base = cr_git(top, ["merge-base", "HEAD", commit])?.trim().clone()
+    if !cr_sha(base) { fail Invalid { message: "invalid merge base" } }
+    let (old, body) = local_stamp(dir, id)?
+    let open = if old.is_null() { Vec.new<str>() } else { local_strings(old, "open")? }
+    let (deltas, files) = local_hashes(top, dir, base)?
+    let text = "---\nformat: goodflows-verification/1\nchange: $id\nbase: $base\n"
+    let event = std.json.object()
+    let path = "goodflows/changes/$id/verification.md"
+    event.push("type", .Str("change_verified"))
+    event.push("schema_version", as_value(1u64))
+    event.push("id", .Str(id.clone()))
+    event.push("path", .Str(path.clone()))
+    event.push("base", .Str(base.clone()))
+    let groups = [move deltas, move files]
+    for n in 0..groups.len() {
+        let key = if n == 0 { "deltas" } else { "files" }
+        let hashes = groups[n]
+        text.push(if hashes.len() == 0 { "$key: {}\n" } else { "$key:\n" })
+        if hashes is .Object { keys, values, .. } {
+            for i in 0..keys.len() { text.push("  ${std.json.encode(keys[i])}: ${values[i].as_str() ?? "null"}\n") }
+        }
+        event.push(key, hashes)
+    }
+    text.push(if open.is_empty() { "open: []\n" } else { "open:\n" })
+    for finding in open { text.push("  - ${std.json.encode(finding)}\n") }
+    text.push("---\n$body")
+    event.push("open", as_value(open))
+    let parsed = front_fields(text)?
+    if (parsed.get("files") ?? .Null) != groups[1] || (parsed.get("deltas") ?? .Null) != groups[0] || (parsed.get("open") ?? .Null) != as_value(open) {
+        fail Invalid { message: "cannot represent verification.md safely" }
+    }
+    std.sys.Fs.write_atomic("$top/$path", text) ?? fail Invalid { message: "cannot write $path" }
+    if json { std.json.encode(event.finish()) } else { "Verified change $id: $path" }
+}
+
+priv fn local_fresh(top: str, dir: str, stamp: std.json.Value, rerun: bool) needs { std.sys.Fs, std.sys.Process } fails { Invalid } {
+    if stamp.is_null() { fail Invalid { message: "change has no verification.md; run goodflows change verified" } }
+    for finding in local_strings(stamp, "open")? { fail Invalid { message: "open: $finding" } }
+    let (deltas, files) = local_hashes(top, dir, field(stamp, "base"))?
+    let groups = [move deltas, move files]
+    for n in 0..groups.len() {
+        let key = if n == 0 { "deltas" } else { "files" }
+        let before = stamp.get(key) ?? fail cr_bad()
+        let now = groups[n]
+        for hashes in [before.clone(), now.clone()] {
+            if hashes is .Object { keys, .. } {
+                for i in 0..keys.len() {
+                    let path = keys[i]
+                    if rerun && key == "files" && path.starts_with("goodflows/specs/") { continue }
+                    if (try before.get(path)).is_err() || (try now.get(path)).is_err() || (before.get(path) ?? .Null) != (now.get(path) ?? .Null) {
+                        let label = if key == "files" { path.clone() } else { "the $path delta" }
+                        fail Invalid { message: "verification.md does not match the checkout: $label changed after it was verified; nothing was archived" }
+                    }
+                }
+            }
+        }
+    }
+}

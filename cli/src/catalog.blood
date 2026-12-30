@@ -1,0 +1,1891 @@
+namespace goodflows
+
+priv fn schema_formats() -> str { r#"[
+  {
+    "accepted": [
+      "qa-scenarios/2"
+    ],
+    "file": "a QA scenario set: goodflows/changes/<id>/qa-scenarios.md (intent) or .goodflows/change-requests/<branch>/qa-scenarios.md (diff)",
+    "format": "qa-scenarios/2",
+    "name": "qa-scenarios",
+    "sources": [
+      "intent",
+      "diff"
+    ],
+    "syntax": "markdown",
+    "validate": "goodflows cr validate <file>",
+    "version": "2"
+  },
+  {
+    "accepted": [
+      "verify-run-notes/1"
+    ],
+    "file": "run.md in a .verify/<app>/<run-id>/ run folder",
+    "format": "verify-run-notes/1",
+    "name": "verify-run-notes",
+    "sources": [],
+    "syntax": "markdown",
+    "validate": "goodflows cr validate <run folder>",
+    "version": "1"
+  },
+  {
+    "accepted": [
+      "change-claims/2"
+    ],
+    "file": "a change request's claims file, .goodflows/change-requests/<branch>/cr.md",
+    "format": "change-claims/2",
+    "name": "change-claims",
+    "sources": [],
+    "syntax": "markdown",
+    "validate": "goodflows cr validate <file>",
+    "version": "2"
+  },
+  {
+    "accepted": [
+      "feature-file/1"
+    ],
+    "file": "a verify skill's feature file, <skills>/verify-<app>/features/<feature>.md (no format key)",
+    "format": "feature-file/1",
+    "name": "feature-file",
+    "sources": [],
+    "syntax": "markdown",
+    "validate": "goodflows features validate",
+    "version": "1"
+  },
+  {
+    "accepted": [
+      "review-policy/1"
+    ],
+    "file": "a project's review policy, kept at goodflows/review-policy.toml",
+    "format": "review-policy/1",
+    "name": "review-policy",
+    "sources": [],
+    "syntax": "toml",
+    "validate": "goodflows policy set <file> (the server checks it and stores a version only when it passes)",
+    "version": "1"
+  },
+  {
+    "accepted": [
+      "goodflows-change-summary/1"
+    ],
+    "file": "an archived change's summary, goodflows/changes/archive/<date>-<id>.md",
+    "format": "goodflows-change-summary/1",
+    "name": "goodflows-change-summary",
+    "sources": [],
+    "syntax": "markdown",
+    "validate": "goodflows cr validate <file>",
+    "version": "1"
+  }
+]"# }
+priv fn mcp_instructions() -> str { r#"Runs this project's goodflows checks. Use `run` to check your work and fix what it reports until `passed` is true (`execution_passed` alone is not enough: a nonzero exit, such as an unacknowledged delivery, is not a pass, and a partial run never clears a full one's failure); `last` shows the previous run again. For a run that may take more than a minute or two, call `run` with detach=true, then call `wait` with its run_id and a short timeout until it returns the run's result instead of "still running"; `status` shows progress and `cancel` stops it."# }
+priv fn mcp_tools() -> str { r#"[
+  {
+    "name": "cancel",
+    "description": "Cancel a detached goodflows run: its running and waiting jobs are cancelled. Returns its status once it stopped; was_running is false when it had already stopped.",
+    "inputSchema": {
+      "$schema": "https://json-schema.org/draft/2020-12/schema",
+      "properties": {
+        "config": {
+          "description": "Config file the run used (default: the server's --config, else goodflows.toml or .goodflows.toml in its working directory)",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "run_id": {
+          "description": "The run id a detached `run` returned",
+          "type": "string"
+        }
+      },
+      "required": [
+        "run_id"
+      ],
+      "type": "object"
+    }
+  },
+  {
+    "name": "last",
+    "description": "Show the last local goodflows run's results again without running anything: whether it passed, its summary counts and its failures with bounded output tails.",
+    "inputSchema": {
+      "$schema": "https://json-schema.org/draft/2020-12/schema",
+      "properties": {
+        "config": {
+          "description": "Config file (default: the server's --config, else goodflows.toml or .goodflows.toml in its working directory)",
+          "type": [
+            "string",
+            "null"
+          ]
+        }
+      },
+      "type": "object"
+    }
+  },
+  {
+    "name": "list",
+    "description": "List a workflow's jobs, their dependencies and the settings a run would use, or with workflows=true the available workflows and the default one.",
+    "inputSchema": {
+      "$schema": "https://json-schema.org/draft/2020-12/schema",
+      "properties": {
+        "config": {
+          "description": "Config file (default: the server's --config, else goodflows.toml or .goodflows.toml in its working directory)",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "env": {
+          "description": "Apply this environment profile (--env)",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "workflow": {
+          "description": "Workflow whose jobs to list (default: the workflow named `default`, or the config's top-level jobs)",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "workflows": {
+          "default": false,
+          "description": "List the workflows instead of one workflow's jobs (--workflows)",
+          "type": "boolean"
+        }
+      },
+      "type": "object"
+    }
+  },
+  {
+    "name": "run",
+    "description": "Run the project's goodflows checks and wait for them. Returns whether they passed (only with exit code 0), the exit code, whether the execution itself passed, the run record delivery, any unmet required jobs and partial scope, the run summary counts and, for each job that did not pass (including jobs of called workflows), its command, error and bounded stdout and stderr tails. Never returns full job output.",
+    "inputSchema": {
+      "$schema": "https://json-schema.org/draft/2020-12/schema",
+      "properties": {
+        "base_only": {
+          "default": false,
+          "description": "Ignore the config's .repo.toml and .local.toml layers (--base-only)",
+          "type": "boolean"
+        },
+        "config": {
+          "description": "Config file (default: the server's --config, else goodflows.toml or .goodflows.toml in its working directory)",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "detach": {
+          "default": false,
+          "description": "Start the run in the background and return its run id at once; follow it with `wait`, `status` and `cancel` (--detach)",
+          "type": "boolean"
+        },
+        "env": {
+          "description": "Apply this environment profile (--env)",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "fail_fast": {
+          "description": "true for --fail-fast, false for --no-fail-fast (default: the config's setting)",
+          "type": [
+            "boolean",
+            "null"
+          ]
+        },
+        "failed": {
+          "default": false,
+          "description": "Rerun only the jobs the last run named as failed, in its workflow and environment (--failed)",
+          "type": "boolean"
+        },
+        "jobs": {
+          "default": [],
+          "description": "Run only these jobs and the jobs they depend on (--jobs)",
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        },
+        "no_require_passed": {
+          "default": false,
+          "description": "Diagnostics: report required jobs without enforcing them (--no-require-passed; conflicts with require_passed and require_complete)",
+          "type": "boolean"
+        },
+        "parallelism": {
+          "description": "Maximum concurrent jobs; 0 uses the logical CPU count (--parallelism)",
+          "format": "uint64",
+          "minimum": 0,
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "reject_overrides": {
+          "default": false,
+          "description": "Fail before running if a .repo.toml or .local.toml layer would apply (--reject-overrides)",
+          "type": "boolean"
+        },
+        "require_complete": {
+          "default": false,
+          "description": "Fail unless this is a full, enforced run with required jobs, and never pass an incomplete one (--require-complete)",
+          "type": "boolean"
+        },
+        "require_passed": {
+          "default": [],
+          "description": "Also require these jobs to pass, on top of the workflow's require_passed (--require-passed; root workflow only)",
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        },
+        "require_reporting": {
+          "default": false,
+          "description": "Fail unless the server acknowledges every run record (--require-reporting)",
+          "type": "boolean"
+        },
+        "workflow": {
+          "description": "Workflow to run (default: the workflow named `default`, or the config's top-level jobs)",
+          "type": [
+            "string",
+            "null"
+          ]
+        }
+      },
+      "type": "object"
+    }
+  },
+  {
+    "name": "status",
+    "description": "Show a detached goodflows run's progress: its state (running, finished or lost), exit code once finished, and which jobs are running, passed, failed, timed out, skipped or cancelled.",
+    "inputSchema": {
+      "$schema": "https://json-schema.org/draft/2020-12/schema",
+      "properties": {
+        "config": {
+          "description": "Config file the run used (default: the server's --config, else goodflows.toml or .goodflows.toml in its working directory)",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "run_id": {
+          "description": "The run id a detached `run` returned",
+          "type": "string"
+        }
+      },
+      "required": [
+        "run_id"
+      ],
+      "type": "object"
+    }
+  },
+  {
+    "name": "validate",
+    "description": "Validate the goodflows config and a job selection without running commands. Returns the config_valid report, or the problems found.",
+    "inputSchema": {
+      "$schema": "https://json-schema.org/draft/2020-12/schema",
+      "properties": {
+        "config": {
+          "description": "Config file (default: the server's --config, else goodflows.toml or .goodflows.toml in its working directory)",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "env": {
+          "description": "Apply this environment profile (--env)",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "jobs": {
+          "default": [],
+          "description": "Check the selection these jobs make with their dependencies (--jobs; needs a workflow when the config has named workflows)",
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        },
+        "workflow": {
+          "description": "Workflow to check (default: every workflow)",
+          "type": [
+            "string",
+            "null"
+          ]
+        }
+      },
+      "type": "object"
+    }
+  },
+  {
+    "name": "wait",
+    "description": "Wait for a detached goodflows run for up to `timeout` seconds (default 60). Once it finished, returns the same result `run` gives. While it is still going, returns \"still running\" with its progress, which is not an error: call `wait` again.",
+    "inputSchema": {
+      "$schema": "https://json-schema.org/draft/2020-12/schema",
+      "properties": {
+        "config": {
+          "description": "Config file the run used (default: the server's --config, else goodflows.toml or .goodflows.toml in its working directory)",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "run_id": {
+          "description": "The run id a detached `run` returned",
+          "type": "string"
+        },
+        "timeout": {
+          "description": "Seconds to wait before returning \"still running\" (default 60)",
+          "format": "uint64",
+          "minimum": 0,
+          "type": [
+            "integer",
+            "null"
+          ]
+        }
+      },
+      "required": [
+        "run_id"
+      ],
+      "type": "object"
+    }
+  }
+]"# }
+priv fn command_help(path: str) -> str {
+    match path {
+        "" => r#"Run project checks with dependency-aware parallelism
+
+Usage: goodflows [OPTIONS] [COMMAND]
+
+Commands:
+  run       Run a workflow's jobs; also what bare `goodflows` does
+  status    Show a detached run's progress (from `run --detach`): running, passed and failed jobs
+  wait      Wait for a detached run, then print its report and exit with its exit code (75 when the timeout passes first)
+  cancel    Cancel a detached run: send it SIGTERM, then report it once it has stopped (75 when still stopping after 30 seconds)
+  last      Show the last local run's results and failure output again, without running anything, and exit with its exit code
+  validate  Check the config, and a workflow, --env and --jobs selection, without running anything (exit 2 on a problem)
+  list      List a workflow's jobs and their dependencies, or the workflows with --workflows
+  init      Write a starter config with jobs for the detected project type (Rust, Elixir, Node or Go)
+  reports   Retry uploading a run's saved test timing reports and run record to the [reporting] server
+  history   Read run records uploaded to the [reporting] server (for this checkout's last local run, use `last`)
+  config    Show the merged config from goodflows.toml, goodflows.repo.toml and goodflows.local.toml, and where each value came from
+  cr        Change requests: create one from a claims file (cr open), update it (cr claims), and report facts, scenario sets and verify runs
+  policy    Read and write the project's review policy, which decides change request verdicts
+  features  Sync the verify skill's feature files to the project's feature index
+  schema    Print the formats of the files goodflows reads: scenario sets, run notes, claims files and feature files (needs no server)
+  change    Check goodflows changes (goodflows/changes/<id>/), sync them with the GoodFlows server, record them as verified, and archive them into goodflows/specs/
+  events    Read the project's event feed: change request states, verdicts, scenario sets, answers and tasks
+  sprite    Inspect, recover, cancel or destroy a caller identity's Sprite
+  skills    Install or update goodflows's agent skills where coding agents load them
+  agents    Print the guide for coding agents: exit codes, error codes, reading a failure, detached runs and JSON fields
+  mcp       Serve goodflows to coding agents as an MCP server on stdin and stdout
+  help      Print this message or the help of the given subcommand(s)
+
+Options:
+  -c, --config <CONFIG>            Config file (default: goodflows.toml, else .goodflows.toml, in the current directory)
+      --env <NAME>                 Apply the [environments.<NAME>] profile's settings and partition counts (no profile applies without this flag)
+  -p, --parallelism <PARALLELISM>  Maximum concurrent jobs (default: the settings' parallelism, else the logical CPU count; 0 means the CPU count)
+      --fail-fast                  Stop launching jobs after a failure; running jobs finish (the default unless settings set fail_fast = false)
+      --no-fail-fast               Keep launching jobs that do not depend on a failed one (conflicts with --fail-fast)
+      --jobs <JOBS>                Run only these jobs, comma-separated or repeated, and the jobs they depend on (names from `goodflows list`)
+      --require-passed <JOB>       Also require these jobs to pass, comma-separated or repeated, on top of the workflow's require_passed (root workflow only)
+      --no-require-passed          Diagnostics: report required jobs without enforcing them anywhere in the run (conflicts with --require-passed and --require-complete)
+      --require-complete           Exit 2 unless this is a full, enforced run with a nonempty required list; never exit 0 on an incomplete execution
+      --require-reporting          Exit 2 without reporting credentials, and 1 unless the server acknowledges every invocation's run record
+      --base-only                  Ignore the config's .repo.toml and .local.toml layers (conflicts with --reject-overrides)
+      --reject-overrides           Exit 2 before running if a .repo.toml or .local.toml layer would apply
+      --json[=<EVENTS>]            Emit versioned JSON Lines events to stdout; `--json=summary` (with `=`) prints only a run's start, errors and summary [possible values: all, summary]
+      --output <MODE>              Run text output [default: failures when stdout is not a terminal or a coding agent runs goodflows, else stream] [possible values: failures, stream]
+      --log-dir <LOG_DIR>          Save raw per-job stdout/stderr files in a new per-run directory under this directory
+      --history                    Write a local run history file for this run, even when settings disable it (conflicts with --no-history)
+      --no-history                 Do not write the local run history file, even when settings enable it (does not stop [reporting] history uploads)
+      --history-dir <DIR>          Write the run history file under this directory (enables history)
+      --ticket <ID>                Link the run to this ticket ID in its history, besides the one in the branch name (repeatable, at most 32)
+      --thread-url <URL>           Link the run to this agent thread URL in its history, besides the current agent thread's (repeatable, at most 32)
+      --log-runs <N>               Log run directories to keep per workflow (default 10)
+      --history-runs <N>           History files to keep per workflow (default 1000)
+      --history-bytes <BYTES>      History bytes to keep per workflow (default 10485760)
+  -h, --help                       Print help
+  -V, --version                    Print version
+"#,
+        "run" => r#"Run a workflow's jobs; also what bare `goodflows` does
+
+Usage: goodflows run [OPTIONS] [WORKFLOW]
+
+Arguments:
+  [WORKFLOW]  Workflow to run (default: the workflow named `default`, or the config's top-level jobs)
+
+Options:
+      --sprite <IDENTITY>          Run the whole workflow on this caller identity's owned Sprite (see docs/sprites.md)
+      --output <MODE>              Text output [default: failures when stdout is not a terminal or a coding agent runs goodflows, else stream] [possible values: failures, stream]
+      --failed                     Rerun only the jobs the last local run's `Rerun failed:` hint names, in its workflow and environment (conflicts with --jobs and --sprite; a different WORKFLOW or --env exits 2)
+      --detach                     Start the run in the background and print its run id; follow it with `wait`, `status` and `cancel` (conflicts with --sprite)
+  -c, --config <CONFIG>            Config file (default: goodflows.toml, else .goodflows.toml, in the current directory)
+      --env <NAME>                 Apply the [environments.<NAME>] profile's settings and partition counts (no profile applies without this flag)
+  -p, --parallelism <PARALLELISM>  Maximum concurrent jobs (default: the settings' parallelism, else the logical CPU count; 0 means the CPU count)
+      --fail-fast                  Stop launching jobs after a failure; running jobs finish (the default unless settings set fail_fast = false)
+      --no-fail-fast               Keep launching jobs that do not depend on a failed one (conflicts with --fail-fast)
+      --jobs <JOBS>                Run only these jobs, comma-separated or repeated, and the jobs they depend on (names from `goodflows list`)
+      --require-passed <JOB>       Also require these jobs to pass, comma-separated or repeated, on top of the workflow's require_passed (root workflow only)
+      --no-require-passed          Diagnostics: report required jobs without enforcing them anywhere in the run (conflicts with --require-passed and --require-complete)
+      --require-complete           Exit 2 unless this is a full, enforced run with a nonempty required list; never exit 0 on an incomplete execution
+      --require-reporting          Exit 2 without reporting credentials, and 1 unless the server acknowledges every invocation's run record
+      --base-only                  Ignore the config's .repo.toml and .local.toml layers (conflicts with --reject-overrides)
+      --reject-overrides           Exit 2 before running if a .repo.toml or .local.toml layer would apply
+      --json[=<EVENTS>]            Emit versioned JSON Lines events to stdout; `--json=summary` (with `=`) prints only a run's start, errors and summary [possible values: all, summary]
+      --log-dir <LOG_DIR>          Save raw per-job stdout/stderr files in a new per-run directory under this directory
+      --history                    Write a local run history file for this run, even when settings disable it (conflicts with --no-history)
+      --no-history                 Do not write the local run history file, even when settings enable it (does not stop [reporting] history uploads)
+      --history-dir <DIR>          Write the run history file under this directory (enables history)
+      --ticket <ID>                Link the run to this ticket ID in its history, besides the one in the branch name (repeatable, at most 32)
+      --thread-url <URL>           Link the run to this agent thread URL in its history, besides the current agent thread's (repeatable, at most 32)
+      --log-runs <N>               Log run directories to keep per workflow (default 10)
+      --history-runs <N>           History files to keep per workflow (default 1000)
+      --history-bytes <BYTES>      History bytes to keep per workflow (default 10485760)
+  -h, --help                       Print help
+"#,
+        "status" => r#"Show a detached run's progress (from `run --detach`): running, passed and failed jobs
+
+Usage: goodflows status [OPTIONS] <RUN_ID>
+
+Arguments:
+  <RUN_ID>  The run id `run --detach` printed
+
+Options:
+  -c, --config <CONFIG>  Config file (default: goodflows.toml, else .goodflows.toml, in the current directory)
+      --json             Print the result as a JSON event
+  -h, --help             Print help
+"#,
+        "wait" => r#"Wait for a detached run, then print its report and exit with its exit code (75 when the timeout passes first)
+
+Usage: goodflows wait [OPTIONS] <RUN_ID>
+
+Arguments:
+  <RUN_ID>  The run id `run --detach` printed
+
+Options:
+      --timeout <SECS>   Stop waiting after this many seconds and exit 75 while the run goes on (default: no limit)
+  -c, --config <CONFIG>  Config file (default: goodflows.toml, else .goodflows.toml, in the current directory)
+      --json[=<EVENTS>]  Emit versioned JSON Lines events to stdout; `--json=summary` (with `=`) prints only a run's start, errors and summary [possible values: all, summary]
+  -h, --help             Print help
+"#,
+        "cancel" => r#"Cancel a detached run: send it SIGTERM, then report it once it has stopped (75 when still stopping after 30 seconds)
+
+Usage: goodflows cancel [OPTIONS] <RUN_ID>
+
+Arguments:
+  <RUN_ID>  The run id `run --detach` printed
+
+Options:
+  -c, --config <CONFIG>  Config file (default: goodflows.toml, else .goodflows.toml, in the current directory)
+      --json             Print the result as a JSON event
+  -h, --help             Print help
+"#,
+        "last" => r#"Show the last local run's results and failure output again, without running anything, and exit with its exit code
+
+Usage: goodflows last [OPTIONS]
+
+Options:
+  -c, --config <CONFIG>  Config file (default: goodflows.toml, else .goodflows.toml, in the current directory)
+      --json             Print the result as JSON events
+  -h, --help             Print help
+"#,
+        "validate" => r#"Check the config, and a workflow, --env and --jobs selection, without running anything (exit 2 on a problem)
+
+Usage: goodflows validate [OPTIONS] [WORKFLOW]
+
+Arguments:
+  [WORKFLOW]  Workflow to check (default: every workflow; --jobs needs one)
+
+Options:
+  -c, --config <CONFIG>            Config file (default: goodflows.toml, else .goodflows.toml, in the current directory)
+      --env <NAME>                 Apply the [environments.<NAME>] profile's settings and partition counts (no profile applies without this flag)
+  -p, --parallelism <PARALLELISM>  Maximum concurrent jobs (default: the settings' parallelism, else the logical CPU count; 0 means the CPU count)
+      --fail-fast                  Stop launching jobs after a failure; running jobs finish (the default unless settings set fail_fast = false)
+      --no-fail-fast               Keep launching jobs that do not depend on a failed one (conflicts with --fail-fast)
+      --jobs <JOBS>                Run only these jobs, comma-separated or repeated, and the jobs they depend on (names from `goodflows list`)
+      --require-passed <JOB>       Also require these jobs to pass, comma-separated or repeated, on top of the workflow's require_passed (root workflow only)
+      --no-require-passed          Diagnostics: report required jobs without enforcing them anywhere in the run (conflicts with --require-passed and --require-complete)
+      --require-complete           Exit 2 unless this is a full, enforced run with a nonempty required list; never exit 0 on an incomplete execution
+      --require-reporting          Exit 2 without reporting credentials, and 1 unless the server acknowledges every invocation's run record
+      --base-only                  Ignore the config's .repo.toml and .local.toml layers (conflicts with --reject-overrides)
+      --reject-overrides           Exit 2 before running if a .repo.toml or .local.toml layer would apply
+      --json[=<EVENTS>]            Emit versioned JSON Lines events to stdout; `--json=summary` (with `=`) prints only a run's start, errors and summary [possible values: all, summary]
+      --history                    Write a local run history file for this run, even when settings disable it (conflicts with --no-history)
+      --no-history                 Do not write the local run history file, even when settings enable it (does not stop [reporting] history uploads)
+      --history-dir <DIR>          Write the run history file under this directory (enables history)
+      --ticket <ID>                Link the run to this ticket ID in its history, besides the one in the branch name (repeatable, at most 32)
+      --thread-url <URL>           Link the run to this agent thread URL in its history, besides the current agent thread's (repeatable, at most 32)
+      --log-runs <N>               Log run directories to keep per workflow (default 10)
+      --history-runs <N>           History files to keep per workflow (default 1000)
+      --history-bytes <BYTES>      History bytes to keep per workflow (default 10485760)
+  -h, --help                       Print help
+"#,
+        "list" => r#"List a workflow's jobs and their dependencies, or the workflows with --workflows
+
+Usage: goodflows list [OPTIONS] [WORKFLOW]
+
+Arguments:
+  [WORKFLOW]  Workflow whose jobs to list (default: the workflow named `default`, or the config's top-level jobs)
+
+Options:
+      --workflows                  List available workflows rather than jobs (conflicts with WORKFLOW and --jobs)
+  -c, --config <CONFIG>            Config file (default: goodflows.toml, else .goodflows.toml, in the current directory)
+      --env <NAME>                 Apply the [environments.<NAME>] profile's settings and partition counts (no profile applies without this flag)
+  -p, --parallelism <PARALLELISM>  Maximum concurrent jobs (default: the settings' parallelism, else the logical CPU count; 0 means the CPU count)
+      --fail-fast                  Stop launching jobs after a failure; running jobs finish (the default unless settings set fail_fast = false)
+      --no-fail-fast               Keep launching jobs that do not depend on a failed one (conflicts with --fail-fast)
+      --jobs <JOBS>                Run only these jobs, comma-separated or repeated, and the jobs they depend on (names from `goodflows list`)
+      --require-passed <JOB>       Also require these jobs to pass, comma-separated or repeated, on top of the workflow's require_passed (root workflow only)
+      --no-require-passed          Diagnostics: report required jobs without enforcing them anywhere in the run (conflicts with --require-passed and --require-complete)
+      --require-complete           Exit 2 unless this is a full, enforced run with a nonempty required list; never exit 0 on an incomplete execution
+      --require-reporting          Exit 2 without reporting credentials, and 1 unless the server acknowledges every invocation's run record
+      --base-only                  Ignore the config's .repo.toml and .local.toml layers (conflicts with --reject-overrides)
+      --reject-overrides           Exit 2 before running if a .repo.toml or .local.toml layer would apply
+      --json[=<EVENTS>]            Emit versioned JSON Lines events to stdout; `--json=summary` (with `=`) prints only a run's start, errors and summary [possible values: all, summary]
+      --history                    Write a local run history file for this run, even when settings disable it (conflicts with --no-history)
+      --no-history                 Do not write the local run history file, even when settings enable it (does not stop [reporting] history uploads)
+      --history-dir <DIR>          Write the run history file under this directory (enables history)
+      --ticket <ID>                Link the run to this ticket ID in its history, besides the one in the branch name (repeatable, at most 32)
+      --thread-url <URL>           Link the run to this agent thread URL in its history, besides the current agent thread's (repeatable, at most 32)
+      --log-runs <N>               Log run directories to keep per workflow (default 10)
+      --history-runs <N>           History files to keep per workflow (default 1000)
+      --history-bytes <BYTES>      History bytes to keep per workflow (default 10485760)
+  -h, --help                       Print help
+"#,
+        "init" => r#"Write a starter config with jobs for the detected project type (Rust, Elixir, Node or Go)
+
+Usage: goodflows init [OPTIONS]
+
+Options:
+      --template <TEMPLATE>  The project type (default: detected from Cargo.toml, mix.exs, package.json or go.mod; generic when none is found) [possible values: rust, elixir, node, go, generic]
+      --force                Overwrite an existing config without prompting (without a terminal, init otherwise exits 2 with config_exists)
+      --workflow <WORKFLOW>  Generate jobs inside this named workflow (default: top-level jobs, the default workflow)
+  -c, --config <CONFIG>      Where to write the config (default: goodflows.toml)
+      --json                 Print the result as a JSON event
+  -h, --help                 Print help
+"#,
+        "reports" => r#"Retry uploading a run's saved test timing reports and run record to the [reporting] server
+
+Usage: goodflows reports [OPTIONS] <COMMAND>
+
+Commands:
+  upload  Retry publishing a saved invocation's finalized reports and run record without running jobs; exits 1 unless the server stored them all
+  help    Print this message or the help of the given subcommand(s)
+
+Options:
+      --json[=<EVENTS>]  Emit versioned JSON Lines events to stdout; `--json=summary` (with `=`) prints only a run's start, errors and summary [possible values: all, summary]
+  -h, --help             Print help
+"#,
+        "history" => r#"Read run records uploaded to the [reporting] server (for this checkout's last local run, use `last`)
+
+Usage: goodflows history [OPTIONS] <COMMAND>
+
+Commands:
+  list  List stored runs, newest first
+  show  Show one stored run with its results and linked test reports
+  help  Print this message or the help of the given subcommand(s)
+
+Options:
+  -c, --config <CONFIG>  Config file (default: goodflows.toml, else .goodflows.toml, in the current directory)
+      --json[=<EVENTS>]  Emit versioned JSON Lines events to stdout; `--json=summary` (with `=`) prints only a run's start, errors and summary [possible values: all, summary]
+  -h, --help             Print help
+"#,
+        "config" => r#"Show the merged config from goodflows.toml, goodflows.repo.toml and goodflows.local.toml, and where each value came from
+
+Usage: goodflows config [OPTIONS] <COMMAND>
+
+Commands:
+  show  Print the merged config; the local layer is skipped under CI, and --env profiles are not applied
+  help  Print this message or the help of the given subcommand(s)
+
+Options:
+  -c, --config <CONFIG>  Config file (default: goodflows.toml, else .goodflows.toml, in the current directory)
+      --json             Print the result as a JSON event
+  -h, --help             Print help
+"#,
+        "cr" => r#"Change requests: create one from a claims file (cr open), update it (cr claims), and report facts, scenario sets and verify runs
+
+Usage: goodflows cr [OPTIONS] <COMMAND>
+
+Commands:
+  open       CREATE a change request from a claims (description) file whose cr is null, or with --title before the file exists
+  claims     UPDATE a change request's description: report Git facts for HEAD, then upload the claims file
+  push       Run git push, then report Git facts for the new head (upload its claims with cr claims)
+  status     Show a change request with its verdict and state history
+  path       Print the default claims file path for the current branch (needs no server)
+  validate   Check claims files, scenario sets and run folders as the commands that upload them read them, and list every problem
+  verdict    Show the verdict: pending, blocked, needs_review or mergeable, with one reason per rule that fired
+  wait       Wait until the verdict reaches one of the given states (exit 75 when the timeout passes first)
+  ready      Move a draft change request to open
+  draft      Move an open change request back to draft
+  close      Close a draft or open change request
+  reopen     Reopen a closed change request in the state it had (default: the one closed change request of the current branch)
+  scenarios  Upload, list, approve, reject and compare QA scenario sets
+  runs       Upload verify runs that graded a scenario set, with their evidence
+  review     Show the review packet: what the policy flagged for a person, with the answers each item allows
+  answer     Answer a review packet item from cr review: approve, reject, request_change or choose, at the current head
+  reapply    Re-apply earlier answers at the head: the items named, or with --untouched every item whose paths and content did not change
+  tasks      List the change request's tasks, or mark one done with cr tasks done <TASK_ID>
+  merged     Report that the change request was merged on the Git host (goodflows never merges)
+  retarget   Change the target branch on the server (no Git ref changes); then report Git facts again with cr claims
+  parent     Set or clear the parent change request of a stacked change
+  webhooks   Register, list and delete webhooks the server POSTs the change request's events to
+  lease      Acquire, renew or release the merge slot lease of the target branch
+  queue      Join, read, leave or wait for a turn in the merge queue of the target branch
+  defect     Record a defect found after a merge, by change request number or commit
+  help       Print this message or the help of the given subcommand(s)
+
+Options:
+  -c, --config <CONFIG>  Config file (default: goodflows.toml, else .goodflows.toml, in the current directory)
+      --json             Print the result as a JSON event
+  -h, --help             Print help
+"#,
+        "policy" => r#"Read and write the project's review policy, which decides change request verdicts
+
+Usage: goodflows policy [OPTIONS] <COMMAND>
+
+Commands:
+  get          Show the project's review policy (TOML), its version and active settings
+  set          Write a new policy version from a review-policy/1 TOML file (owners and admins)
+  history      List policy versions, newest first
+  calibration  Show merged change requests and defects by lane, policy version, rule and path glob
+  help         Print this message or the help of the given subcommand(s)
+
+Options:
+  -c, --config <CONFIG>  Config file (default: goodflows.toml, else .goodflows.toml, in the current directory)
+      --json             Print the result as a JSON event
+  -h, --help             Print help
+"#,
+        "features" => r#"Sync the verify skill's feature files to the project's feature index
+
+Usage: goodflows features [OPTIONS] <COMMAND>
+
+Commands:
+  sync      Upload the verify skill's feature files (id, title, paths globs) as a new feature index version
+  validate  Check the feature files as features sync reads them, without a server, and list every problem
+  help      Print this message or the help of the given subcommand(s)
+
+Options:
+  -c, --config <CONFIG>  Config file (default: goodflows.toml, else .goodflows.toml, in the current directory)
+      --json             Print the result as a JSON event
+  -h, --help             Print help
+"#,
+        "schema" => r#"Print the formats of the files goodflows reads: scenario sets, run notes, claims files and feature files (needs no server)
+
+Usage: goodflows schema [OPTIONS] <COMMAND>
+
+Commands:
+  list  List every format this goodflows checks, with the file it applies to and its validator
+  show  Print what an agent needs to write a file: a template, the field, body and handling rules, and the validator
+  help  Print this message or the help of the given subcommand(s)
+
+Options:
+  -c, --config <CONFIG>            Config file (default: goodflows.toml, else .goodflows.toml, in the current directory)
+      --base-only                  Ignore the config's .repo.toml and .local.toml layers (conflicts with --reject-overrides)
+      --reject-overrides           Exit 2 before running if a .repo.toml or .local.toml layer would apply
+      --json[=<EVENTS>]            Emit versioned JSON Lines events to stdout; `--json=summary` (with `=`) prints only a run's start, errors and summary [possible values: all, summary]
+  -h, --help                       Print help
+"#,
+        "change" => r#"Check goodflows changes (goodflows/changes/<id>/), sync them with the GoodFlows server, record them as verified, and archive them into goodflows/specs/
+
+Usage: goodflows change [OPTIONS] <COMMAND>
+
+Commands:
+  validate  Check goodflows changes: change.md, the spec deltas, the intent scenario set, and how they cite each other
+  verified  Record the delta and file contents a built change was verified against, in its verification.md
+  archive   Push a verified change as its archived version, merge its deltas into goodflows/specs/ and leave a summary
+  move      Move a stored change on the board; moving it to ready_for_agent approves the synced version
+  set       Edit a stored change's title, assignee, priority, tags or board position in one request
+  tags      List, create, rename, recolor and delete the project's tags
+  moves     List every recorded move of a stored change, newest first
+  specs     Upload the specs the server validates changes against
+  push      Store the change's files on the GoodFlows server as a new version, merging in a newer version someone else pushed
+  new       Create a change on the GoodFlows server in Backlog and write its draft into goodflows/changes/<id>/
+  status    Show whether each local change is in step with the server, and the server's state for it
+  list      List the project's stored changes with their state, title, assignee, priority, tags, latest version and linked change requests
+  show      Show a stored change's state, approval, version, where it was pushed from, its linked change requests and its files
+  pull      Write a stored version into goodflows/changes/<id>/, merging local edits into it
+  versions  List every stored version of a change, newest first, with its approval, validity and where it was pushed from
+  delete    Delete a stored change and all its versions from the server; refused while a change request links it
+  help      Print this message or the help of the given subcommand(s)
+
+Options:
+  -c, --config <CONFIG>            Config file (default: goodflows.toml, else .goodflows.toml, in the current directory)
+      --base-only                  Ignore the config's .repo.toml and .local.toml layers (conflicts with --reject-overrides)
+      --reject-overrides           Exit 2 before running if a .repo.toml or .local.toml layer would apply
+      --json[=<EVENTS>]            Emit versioned JSON Lines events to stdout; `--json=summary` (with `=`) prints only a run's start, errors and summary [possible values: all, summary]
+  -h, --help                       Print help
+"#,
+        "events" => r#"Read the project's event feed: change request states, verdicts, scenario sets, answers and tasks
+
+Usage: goodflows events [OPTIONS]
+
+Options:
+      --after <CURSOR>   Return events after this cursor, an event id such as the next cursor printed (default: from the oldest kept)
+      --wait <SECS>      Seconds to wait for an event when none is ready, 0-30 (default: return at once; 30 with --follow)
+      --limit <N>        Events per page, 1-200
+      --follow           Keep reading with 30-second long-polls until interrupted
+  -n, --number <N>       Only this change request's events
+  -c, --config <CONFIG>  Config file (default: goodflows.toml, else .goodflows.toml, in the current directory)
+      --json             Print each page of events as a JSON event
+  -h, --help             Print help
+"#,
+        "sprite" => r#"Inspect, recover, cancel or destroy a caller identity's Sprite
+
+Usage: goodflows sprite [OPTIONS] <COMMAND>
+
+Commands:
+  status   Show ownership, preparation and runs; records confirmed process loss
+  logs     Print a run's saved lifecycle and workflow events (reads only)
+  collect  Download a run's saved results into a verified local bundle (never publishes)
+  cancel   Request cancellation of exactly this run (hooks or workflow)
+  destroy  Permanently destroy an owned, idle Sprite with its caches and results
+  help     Print this message or the help of the given subcommand(s)
+
+Options:
+  -c, --config <CONFIG>  Config file (default: goodflows.toml, else .goodflows.toml, in the current directory)
+      --json[=<EVENTS>]  Emit versioned JSON Lines events to stdout; `--json=summary` (with `=`) prints only a run's start, errors and summary [possible values: all, summary]
+  -h, --help             Print help
+"#,
+        "skills" => r#"Install or update goodflows's agent skills where coding agents load them
+
+Usage: goodflows skills [OPTIONS] <COMMAND>
+
+Commands:
+  install  Write create-ci-skill, maintain-ci-skill, gf-change-write, gf-change-build, gf-change-land, gf-change-merge and gf-change-request into the harness's skills directory, replacing earlier copies, and point AGENTS.md (and CLAUDE.md for Claude Code) at goodflows schema
+  update   Rewrite the bundled skills in every skills directory that already has goodflows skills (.agents/skills, .claude/skills, .grok/skills), adding new ones and deleting retired ones such as gf-change-explore, and refresh the AGENTS.md (and CLAUDE.md) block; fails when none are installed
+  help     Print this message or the help of the given subcommand(s)
+
+Options:
+      --json  Print the result as a JSON event
+  -h, --help  Print help
+"#,
+        "agents" => r#"Print the guide for coding agents: exit codes, error codes, reading a failure, detached runs and JSON fields
+
+Usage: goodflows agents
+
+Options:
+  -h, --help  Print help
+"#,
+        "mcp" => r#"Serve goodflows to coding agents as an MCP server on stdin and stdout
+
+Usage: goodflows mcp [OPTIONS]
+
+Options:
+  -c, --config <CONFIG>   Config file (default: goodflows.toml, else .goodflows.toml, in the current directory)
+      --base-only         Ignore the config's .repo.toml and .local.toml layers (conflicts with --reject-overrides)
+      --reject-overrides  Exit 2 before running if a .repo.toml or .local.toml layer would apply
+  -h, --help              Print help
+"#,
+        "reports upload" => r#"Retry publishing a saved invocation's finalized reports and run record without running jobs; exits 1 unless the server stored them all
+
+Usage: goodflows reports upload [OPTIONS] <RUN_DIRECTORY>
+
+Arguments:
+  <RUN_DIRECTORY>  Run directory under the reporting spool (default spool .goodflows/reports; it contains manifest.json)
+
+Options:
+      --budget <SECONDS>  Total publishing budget in seconds (default 30), for large reports on slow links
+      --json[=<EVENTS>]   Emit versioned JSON Lines events to stdout; `--json=summary` (with `=`) prints only a run's start, errors and summary [possible values: all, summary]
+  -h, --help              Print help
+"#,
+        "history list" => r#"List stored runs, newest first
+
+Usage: goodflows history list [OPTIONS]
+
+Options:
+      --workflow <NAME>      Only runs of this workflow
+      --environment <NAME>   Only runs that selected this environment profile
+      --outcome <OUTCOME>    Only runs with this outcome [possible values: passed, failed, cancelled]
+      --commit <SHA>         Only runs of this commit (40 or 64 lowercase hex characters)
+      --branch <NAME>        Only runs on this branch
+      --event <NAME>         Only runs started by this CI event, such as push
+      --graph-sha256 <HASH>  Only runs of this job graph (64 lowercase hex characters)
+      --ticket <ID>          Only runs linked to this ticket ID, ignoring ASCII case
+      --thread-url <URL>     Only runs linked to this agent thread URL
+      --limit <N>            Runs per page, 1-200 (server default 50)
+      --cursor <CURSOR>      The next page, as printed after the previous one
+  -c, --config <CONFIG>      Config file (default: goodflows.toml, else .goodflows.toml, in the current directory)
+      --json[=<EVENTS>]      Emit versioned JSON Lines events to stdout; `--json=summary` (with `=`) prints only a run's start, errors and summary [possible values: all, summary]
+  -h, --help                 Print help
+"#,
+        "history show" => r#"Show one stored run with its results and linked test reports
+
+Usage: goodflows history show [OPTIONS] <RUN_ID>
+
+Arguments:
+  <RUN_ID>  The run's id (a lowercase canonical UUID)
+
+Options:
+  -c, --config <CONFIG>  Config file (default: goodflows.toml, else .goodflows.toml, in the current directory)
+      --json[=<EVENTS>]  Emit versioned JSON Lines events to stdout; `--json=summary` (with `=`) prints only a run's start, errors and summary [possible values: all, summary]
+  -h, --help             Print help
+"#,
+        "config show" => r#"Print the merged config; the local layer is skipped under CI, and --env profiles are not applied
+
+Usage: goodflows config show [OPTIONS]
+
+Options:
+      --sources          Also list the layers, the layer that set each key, and where [reporting] takes its project and credentials from (variable names only)
+  -c, --config <CONFIG>  Config file (default: goodflows.toml, else .goodflows.toml, in the current directory)
+      --json             Print the result as a JSON event
+  -h, --help             Print help
+"#,
+        "cr open" => r#"CREATE a change request from a claims (description) file whose cr is null, or with --title before the file exists
+
+Usage: goodflows cr open [OPTIONS]
+
+Options:
+      --claims <FILE>    The change-claims/2 file, which must exist (default: the path cr path prints, used only when it exists)
+      --change <ID>      The id of the goodflows change (goodflows/changes/<id>/) this change request implements (a-z, 0-9 and -); set only when it is created, and it cannot change
+      --title <TITLE>    Title of a new change request (default: the claims file's # heading; required without a claims file)
+      --target <BRANCH>  Target branch of a new change request (default: the project's default branch on the server); to change it later, use cr retarget
+      --no-fetch         Skip git fetch origin <target> and use the target branch as this checkout has it
+  -c, --config <CONFIG>  Config file (default: goodflows.toml, else .goodflows.toml, in the current directory)
+      --json             Print the result as a JSON event
+  -h, --help             Print help
+"#,
+        "cr claims" => r#"UPDATE a change request's description: report Git facts for HEAD, then upload the claims file
+
+Usage: goodflows cr claims [OPTIONS] [FILE]
+
+Arguments:
+  [FILE]  The change-claims/2 file (default: .goodflows/change-requests/<branch>/cr.md)
+
+Options:
+  -n, --number <N>       The change request number, which must match the file's cr (default: the file's cr, else the one draft or open change request of the current branch)
+      --no-fetch         Skip git fetch origin <target> and use the target branch as this checkout has it
+  -c, --config <CONFIG>  Config file (default: goodflows.toml, else .goodflows.toml, in the current directory)
+      --json             Print the result as a JSON event
+  -h, --help             Print help
+"#,
+        "cr push" => r#"Run git push, then report Git facts for the new head (upload its claims with cr claims)
+
+Usage: goodflows cr push [OPTIONS] [-- <GIT_PUSH_ARGS>...]
+
+Arguments:
+  [GIT_PUSH_ARGS]...  Arguments for git push, after --, such as -u origin HEAD (default: none)
+
+Options:
+  -n, --number <N>       The change request number (default: the one draft or open change request of the current branch)
+      --no-fetch         Skip git fetch origin <target> and use the target branch as this checkout has it
+  -c, --config <CONFIG>  Config file (default: goodflows.toml, else .goodflows.toml, in the current directory)
+      --json             Print the result as a JSON event
+  -h, --help             Print help
+"#,
+        "cr status" => r#"Show a change request with its verdict and state history
+
+Usage: goodflows cr status [OPTIONS]
+
+Options:
+  -n, --number <N>       The change request number (default: the one draft or open change request of the current branch)
+  -c, --config <CONFIG>  Config file (default: goodflows.toml, else .goodflows.toml, in the current directory)
+      --json             Print the result as a JSON event
+  -h, --help             Print help
+"#,
+        "cr path" => r#"Print the default claims file path for the current branch (needs no server)
+
+Usage: goodflows cr path [OPTIONS]
+
+Options:
+  -c, --config <CONFIG>  Config file (default: goodflows.toml, else .goodflows.toml, in the current directory)
+      --json             Print the result as a JSON event
+  -h, --help             Print help
+"#,
+        "cr validate" => r#"Check claims files, scenario sets and run folders as the commands that upload them read them, and list every problem
+
+Usage: goodflows cr validate [OPTIONS] [PATHS]...
+
+Arguments:
+  [PATHS]...  Files or run folders to check (default: the change request files in the checkout)
+
+Options:
+  -c, --config <CONFIG>  Config file (default: goodflows.toml, else .goodflows.toml, in the current directory)
+      --json             Print the result as a JSON event
+  -h, --help             Print help
+"#,
+        "cr verdict" => r#"Show the verdict: pending, blocked, needs_review or mergeable, with one reason per rule that fired
+
+Usage: goodflows cr verdict [OPTIONS]
+
+Options:
+  -n, --number <N>       The change request number (default: the one draft or open change request of the current branch)
+  -c, --config <CONFIG>  Config file (default: goodflows.toml, else .goodflows.toml, in the current directory)
+      --json             Print the result as a JSON event
+  -h, --help             Print help
+"#,
+        "cr wait" => r#"Wait until the verdict reaches one of the given states (exit 75 when the timeout passes first)
+
+Usage: goodflows cr wait [OPTIONS] --until <UNTIL>
+
+Options:
+  -n, --number <N>       The change request number (default: the one draft or open change request of the current branch)
+      --until <UNTIL>    Verdict states to wait for, comma-separated or repeated; exits 0 once the verdict is one of them [possible values: pending, blocked, needs_review, mergeable]
+      --timeout <SECS>   Stop waiting after this many seconds and exit 75 (default: no limit)
+      --interval <SECS>  Seconds between checks, 1-3600 [default: 10]
+  -c, --config <CONFIG>  Config file (default: goodflows.toml, else .goodflows.toml, in the current directory)
+      --json             Print the result as a JSON event
+  -h, --help             Print help
+"#,
+        "cr ready" => r#"Move a draft change request to open
+
+Usage: goodflows cr ready [OPTIONS]
+
+Options:
+  -n, --number <N>       The change request number (default: the one draft or open change request of the current branch)
+  -c, --config <CONFIG>  Config file (default: goodflows.toml, else .goodflows.toml, in the current directory)
+      --json             Print the result as a JSON event
+  -h, --help             Print help
+"#,
+        "cr draft" => r#"Move an open change request back to draft
+
+Usage: goodflows cr draft [OPTIONS]
+
+Options:
+  -n, --number <N>       The change request number (default: the one draft or open change request of the current branch)
+  -c, --config <CONFIG>  Config file (default: goodflows.toml, else .goodflows.toml, in the current directory)
+      --json             Print the result as a JSON event
+  -h, --help             Print help
+"#,
+        "cr close" => r#"Close a draft or open change request
+
+Usage: goodflows cr close [OPTIONS]
+
+Options:
+  -n, --number <N>       The change request number (default: the one draft or open change request of the current branch)
+  -c, --config <CONFIG>  Config file (default: goodflows.toml, else .goodflows.toml, in the current directory)
+      --json             Print the result as a JSON event
+  -h, --help             Print help
+"#,
+        "cr reopen" => r#"Reopen a closed change request in the state it had (default: the one closed change request of the current branch)
+
+Usage: goodflows cr reopen [OPTIONS]
+
+Options:
+  -n, --number <N>       The change request number (default: the one closed change request of the current branch)
+  -c, --config <CONFIG>  Config file (default: goodflows.toml, else .goodflows.toml, in the current directory)
+      --json             Print the result as a JSON event
+  -h, --help             Print help
+"#,
+        "cr scenarios" => r#"Upload, list, approve, reject and compare QA scenario sets
+
+Usage: goodflows cr scenarios [OPTIONS] <COMMAND>
+
+Commands:
+  upload   Upload a qa-scenarios/2 set file exactly as written, as a new version of its intent or diff set
+  list     List the versions of the intent and diff sets, with approved and accepted
+  approve  Approve the intent set: the current version, a set file's digest or a given digest; diff sets are accepted through cr answer
+  reject   Reject the intent set with a note: the current version, a set file's digest or a given digest; diff sets are answered through cr answer
+  diff     Show what changed between set versions by scenario ID, weakening changes first
+  help     Print this message or the help of the given subcommand(s)
+
+Options:
+  -c, --config <CONFIG>  Config file (default: goodflows.toml, else .goodflows.toml, in the current directory)
+      --json             Print the result as a JSON event
+  -h, --help             Print help
+"#,
+        "cr runs" => r#"Upload verify runs that graded a scenario set, with their evidence
+
+Usage: goodflows cr runs [OPTIONS] <COMMAND>
+
+Commands:
+  upload  Upload a .verify/<app>/<run-id>/ run folder as a verify-run/1 document with its evidence
+  help    Print this message or the help of the given subcommand(s)
+
+Options:
+  -c, --config <CONFIG>  Config file (default: goodflows.toml, else .goodflows.toml, in the current directory)
+      --json             Print the result as a JSON event
+  -h, --help             Print help
+"#,
+        "cr review" => r#"Show the review packet: what the policy flagged for a person, with the answers each item allows
+
+Usage: goodflows cr review [OPTIONS]
+
+Options:
+  -n, --number <N>       The change request number (default: the one draft or open change request of the current branch)
+  -c, --config <CONFIG>  Config file (default: goodflows.toml, else .goodflows.toml, in the current directory)
+      --json             Print the result as a JSON event
+  -h, --help             Print help
+"#,
+        "cr answer" => r#"Answer a review packet item from cr review: approve, reject, request_change or choose, at the current head
+
+Usage: goodflows cr answer [OPTIONS] <ITEM_ID> <ANSWER>
+
+Arguments:
+  <ITEM_ID>  The item id from cr review, such as question:9c1b
+  <ANSWER>   The answer; cr review lists the answers each item allows [possible values: approve, reject, request_change, choose]
+
+Options:
+  -n, --number <N>       The change request number (default: the one draft or open change request of the current branch)
+      --option <OPTION>  The chosen option (required for choose, and only for choose)
+      --note <NOTE>      Why (required for reject and request_change)
+      --head <SHA>       The head the answer is for (default: the change request's current head)
+  -c, --config <CONFIG>  Config file (default: goodflows.toml, else .goodflows.toml, in the current directory)
+      --json             Print the result as a JSON event
+  -h, --help             Print help
+"#,
+        "cr reapply" => r#"Re-apply earlier answers at the head: the items named, or with --untouched every item whose paths and content did not change
+
+Usage: goodflows cr reapply [OPTIONS] [ITEM_ID]...
+
+Arguments:
+  [ITEM_ID]...  Item ids from cr review, up to 200, each named once
+
+Options:
+  -n, --number <N>       The change request number (default: the one draft or open change request of the current branch)
+      --untouched        Every re-applicable item whose paths and content did not change since its earlier answer
+      --head <SHA>       The head to store the answers at (default: the change request's current head; with --untouched, the review packet's head, which this must equal)
+  -c, --config <CONFIG>  Config file (default: goodflows.toml, else .goodflows.toml, in the current directory)
+      --json             Print the result as a JSON event
+  -h, --help             Print help
+"#,
+        "cr tasks" => r#"List the change request's tasks, or mark one done with cr tasks done <TASK_ID>
+
+Usage: goodflows cr tasks [OPTIONS] [COMMAND]
+
+Commands:
+  done  Mark a task done
+  help  Print this message or the help of the given subcommand(s)
+
+Options:
+  -n, --number <N>       The change request number (default: the one draft or open change request of the current branch)
+      --state <STATE>    Only tasks in this state (default: open and stale; not with done) [possible values: open, stale, done]
+  -c, --config <CONFIG>  Config file (default: goodflows.toml, else .goodflows.toml, in the current directory)
+      --json             Print the result as a JSON event
+  -h, --help             Print help
+"#,
+        "cr merged" => r#"Report that the change request was merged on the Git host (goodflows never merges)
+
+Usage: goodflows cr merged [OPTIONS] --commit <REV>
+
+Options:
+  -n, --number <N>        The change request number (default: the one draft or open change request of the current branch)
+      --commit <REV>      The merged commit on the target branch: a full SHA, or a Git revision this checkout resolves
+      --target <BRANCH>   The branch it was merged into (default: the change request's target branch)
+      --lease <LEASE_ID>  The id of the merge lease held for the merge, from cr lease acquire
+  -c, --config <CONFIG>   Config file (default: goodflows.toml, else .goodflows.toml, in the current directory)
+      --json              Print the result as a JSON event
+  -h, --help              Print help
+"#,
+        "cr retarget" => r#"Change the target branch on the server (no Git ref changes); then report Git facts again with cr claims
+
+Usage: goodflows cr retarget [OPTIONS] <BRANCH>
+
+Arguments:
+  <BRANCH>  The new target branch
+
+Options:
+  -n, --number <N>       The change request number (default: the one draft or open change request of the current branch)
+  -c, --config <CONFIG>  Config file (default: goodflows.toml, else .goodflows.toml, in the current directory)
+      --json             Print the result as a JSON event
+  -h, --help             Print help
+"#,
+        "cr parent" => r#"Set or clear the parent change request of a stacked change
+
+Usage: goodflows cr parent [OPTIONS] [PARENT]
+
+Arguments:
+  [PARENT]  The parent change request's number (required unless --clear)
+
+Options:
+  -n, --number <N>       The change request number (default: the one draft or open change request of the current branch)
+      --clear            Remove the parent (conflicts with PARENT)
+  -c, --config <CONFIG>  Config file (default: goodflows.toml, else .goodflows.toml, in the current directory)
+      --json             Print the result as a JSON event
+  -h, --help             Print help
+"#,
+        "cr webhooks" => r#"Register, list and delete webhooks the server POSTs the change request's events to
+
+Usage: goodflows cr webhooks [OPTIONS] <COMMAND>
+
+Commands:
+  add     Register the webhook URL read from stdin for a change request's events (again with the same URL replaces its types)
+  list    List the webhooks of a change request, or every webhook of the project with --all
+  delete  Delete a webhook by the id cr webhooks list prints
+  help    Print this message or the help of the given subcommand(s)
+
+Options:
+  -c, --config <CONFIG>  Config file (default: goodflows.toml, else .goodflows.toml, in the current directory)
+      --json             Print the result as a JSON event
+  -h, --help             Print help
+"#,
+        "cr lease" => r#"Acquire, renew or release the merge slot lease of the target branch
+
+Usage: goodflows cr lease [OPTIONS] <COMMAND>
+
+Commands:
+  acquire     Take the merge slot for HEAD of an open, mergeable change request and print the lease id
+  heartbeat   Extend a lease by the policy's lease TTL; run it before the lease expires
+  release     Release a lease and free the slot
+  resolution  Report the conflict resolution a merge commit holds, under the lease it was merged under
+  help        Print this message or the help of the given subcommand(s)
+
+Options:
+  -c, --config <CONFIG>  Config file (default: goodflows.toml, else .goodflows.toml, in the current directory)
+      --json             Print the result as a JSON event
+  -h, --help             Print help
+"#,
+        "cr queue" => r#"Join, read, leave or wait for a turn in the merge queue of the target branch
+
+Usage: goodflows cr queue [OPTIONS] <COMMAND>
+
+Commands:
+  join    Queue a change request at its reported head for its target branch
+  leave   Take a change request out of the merge queue; succeeds when it is not queued
+  status  Show a change request's merge queue entry, or that it is not queued
+  wait    Wait until the queued entry is ready to acquire the lease (exit 1 when it leaves the queue)
+  list    List the project's merge queues, in order within each target branch
+  help    Print this message or the help of the given subcommand(s)
+
+Options:
+  -c, --config <CONFIG>  Config file (default: goodflows.toml, else .goodflows.toml, in the current directory)
+      --json             Print the result as a JSON event
+  -h, --help             Print help
+"#,
+        "cr defect" => r#"Record a defect found after a merge, by change request number or commit
+
+Usage: goodflows cr defect [OPTIONS]
+
+Options:
+  -n, --number <N>           The change request that shipped the defect (conflicts with --commit; one of the two is required)
+      --commit <REV>         A commit that shipped the defect: a Git revision this checkout resolves (conflicts with --number)
+      --ticket <ID>          The ticket that tracks the defect, such as GOO-400
+      --severity <SEVERITY>  How bad the defect is (default: none recorded) [possible values: low, medium, high, critical]
+  -c, --config <CONFIG>      Config file (default: goodflows.toml, else .goodflows.toml, in the current directory)
+      --json                 Print the result as a JSON event
+  -h, --help                 Print help
+"#,
+        "policy get" => r#"Show the project's review policy (TOML), its version and active settings
+
+Usage: goodflows policy get [OPTIONS]
+
+Options:
+      --version <N>      A stored version (default: the current one)
+      --effective        Show every setting with defaults filled in, not the document as written
+  -c, --config <CONFIG>  Config file (default: goodflows.toml, else .goodflows.toml, in the current directory)
+      --json             Print the result as a JSON event
+  -h, --help             Print help
+"#,
+        "policy set" => r#"Write a new policy version from a review-policy/1 TOML file (owners and admins)
+
+Usage: goodflows policy set [OPTIONS] <FILE>
+
+Arguments:
+  <FILE>  The review-policy/1 TOML file (format defaults to review-policy/1); start from policy get
+
+Options:
+      --previous-version <N>  The version this one replaces; a write fails when another landed first (default: the current version)
+      --note <NOTE>           Why this version was written, stored with it
+  -c, --config <CONFIG>       Config file (default: goodflows.toml, else .goodflows.toml, in the current directory)
+      --json                  Print the result as a JSON event
+  -h, --help                  Print help
+"#,
+        "policy history" => r#"List policy versions, newest first
+
+Usage: goodflows policy history [OPTIONS]
+
+Options:
+      --limit <N>        Versions per page, 1-200 (server default 50)
+      --cursor <CURSOR>  The next page, as printed after the previous one
+  -c, --config <CONFIG>  Config file (default: goodflows.toml, else .goodflows.toml, in the current directory)
+      --json             Print the result as a JSON event
+  -h, --help             Print help
+"#,
+        "policy calibration" => r#"Show merged change requests and defects by lane, policy version, rule and path glob
+
+Usage: goodflows policy calibration [OPTIONS]
+
+Options:
+      --from <FROM>      Start of the window (ISO 8601; default 90 days before --to)
+      --to <TO>          End of the window (ISO 8601; default now)
+  -c, --config <CONFIG>  Config file (default: goodflows.toml, else .goodflows.toml, in the current directory)
+      --json             Print the result as a JSON event
+  -h, --help             Print help
+"#,
+        "features sync" => r#"Upload the verify skill's feature files (id, title, paths globs) as a new feature index version
+
+Usage: goodflows features sync [OPTIONS]
+
+Options:
+      --dir <DIR>        A features directory; repeat it to upload several as one index (default: the one verify-*/features directory in .agents/skills, .claude/skills or .cursor/skills)
+  -c, --config <CONFIG>  Config file (default: goodflows.toml, else .goodflows.toml, in the current directory)
+      --json             Print the result as a JSON event
+  -h, --help             Print help
+"#,
+        "features validate" => r#"Check the feature files as features sync reads them, without a server, and list every problem
+
+Usage: goodflows features validate [OPTIONS]
+
+Options:
+      --dir <DIR>        A features directory; repeat it to check several as one index (default: the one verify-*/features directory in a skills directory)
+  -c, --config <CONFIG>  Config file (default: goodflows.toml, else .goodflows.toml, in the current directory)
+      --json             Print the result as a JSON event
+  -h, --help             Print help
+"#,
+        "schema list" => r#"List every format this goodflows checks, with the file it applies to and its validator
+
+Usage: goodflows schema list [OPTIONS]
+
+Options:
+  -c, --config <CONFIG>            Config file (default: goodflows.toml, else .goodflows.toml, in the current directory)
+      --base-only                  Ignore the config's .repo.toml and .local.toml layers (conflicts with --reject-overrides)
+      --reject-overrides           Exit 2 before running if a .repo.toml or .local.toml layer would apply
+      --json[=<EVENTS>]            Emit versioned JSON Lines events to stdout; `--json=summary` (with `=`) prints only a run's start, errors and summary [possible values: all, summary]
+  -h, --help                       Print help
+"#,
+        "schema show" => r#"Print what an agent needs to write a file: a template, the field, body and handling rules, and the validator
+
+Usage: goodflows schema show [OPTIONS] <FORMAT>
+
+Arguments:
+  <FORMAT>  The format, such as qa-scenarios/2, or its name alone for the newest version
+
+Options:
+      --source <SOURCE>            The qa-scenarios/2 variant: intent, written from a goodflows change before code, or diff, written from the branch's change [possible values: intent, diff]
+  -c, --config <CONFIG>            Config file (default: goodflows.toml, else .goodflows.toml, in the current directory)
+      --base-only                  Ignore the config's .repo.toml and .local.toml layers (conflicts with --reject-overrides)
+      --reject-overrides           Exit 2 before running if a .repo.toml or .local.toml layer would apply
+      --json[=<EVENTS>]            Emit versioned JSON Lines events to stdout; `--json=summary` (with `=`) prints only a run's start, errors and summary [possible values: all, summary]
+  -h, --help                       Print help
+"#,
+        "change validate" => r#"Check goodflows changes: change.md, the spec deltas, the intent scenario set, and how they cite each other
+
+Usage: goodflows change validate [OPTIONS] [ID]...
+
+Arguments:
+  [ID]...  Change ids under goodflows/changes/ (default: every change there except archive/)
+
+Options:
+      --local                      Check offline without the server; sends no request and needs no config or key
+      --no-fetch                   Upload no specs snapshot; validate against the one the server has
+  -c, --config <CONFIG>            Config file (default: goodflows.toml, else .goodflows.toml, in the current directory)
+      --base-only                  Ignore the config's .repo.toml and .local.toml layers (conflicts with --reject-overrides)
+      --reject-overrides           Exit 2 before running if a .repo.toml or .local.toml layer would apply
+      --json[=<EVENTS>]            Emit versioned JSON Lines events to stdout; `--json=summary` (with `=`) prints only a run's start, errors and summary [possible values: all, summary]
+  -h, --help                       Print help
+"#,
+        "change verified" => r#"Record the delta and file contents a built change was verified against, in its verification.md
+
+Usage: goodflows change verified [OPTIONS] <ID>
+
+Arguments:
+  <ID>  The change id under goodflows/changes/
+
+Options:
+      --base <REV>                 The branch this one merges into; verification.md records its merge base with HEAD [default: origin/HEAD]
+  -c, --config <CONFIG>            Config file (default: goodflows.toml, else .goodflows.toml, in the current directory)
+      --base-only                  Ignore the config's .repo.toml and .local.toml layers (conflicts with --reject-overrides)
+      --reject-overrides           Exit 2 before running if a .repo.toml or .local.toml layer would apply
+      --json[=<EVENTS>]            Emit versioned JSON Lines events to stdout; `--json=summary` (with `=`) prints only a run's start, errors and summary [possible values: all, summary]
+  -h, --help                       Print help
+"#,
+        "change archive" => r#"Push a verified change as its archived version, merge its deltas into goodflows/specs/ and leave a summary
+
+Usage: goodflows change archive [OPTIONS] <ID>
+
+Arguments:
+  <ID>  The change id under goodflows/changes/
+
+Options:
+      --local                      Skip the server; checks the change offline, sends no request and needs no config or key
+      --no-fetch                   Upload no specs snapshot; validate against the one the server has
+  -c, --config <CONFIG>            Config file (default: goodflows.toml, else .goodflows.toml, in the current directory)
+      --base-only                  Ignore the config's .repo.toml and .local.toml layers (conflicts with --reject-overrides)
+      --reject-overrides           Exit 2 before running if a .repo.toml or .local.toml layer would apply
+      --json[=<EVENTS>]            Emit versioned JSON Lines events to stdout; `--json=summary` (with `=`) prints only a run's start, errors and summary [possible values: all, summary]
+  -h, --help                       Print help
+"#,
+        "change move" => r#"Move a stored change on the board; moving it to ready_for_agent approves the synced version
+
+Usage: goodflows change move [OPTIONS] <ID> <STATE>
+
+Arguments:
+  <ID>     The stored change's id
+  <STATE>  The state to move it to [possible values: backlog, ready_for_human, ready_for_agent, in_progress, abandoned]
+
+Options:
+      --note <TEXT>                Why, kept with the move: at most 4,000 characters
+      --version <N>                The version to approve, whatever the local copy's sync state
+      --no-fetch                   Upload no specs snapshot; the server checks against the one it has
+  -c, --config <CONFIG>            Config file (default: goodflows.toml, else .goodflows.toml, in the current directory)
+      --base-only                  Ignore the config's .repo.toml and .local.toml layers (conflicts with --reject-overrides)
+      --reject-overrides           Exit 2 before running if a .repo.toml or .local.toml layer would apply
+      --json[=<EVENTS>]            Emit versioned JSON Lines events to stdout; `--json=summary` (with `=`) prints only a run's start, errors and summary [possible values: all, summary]
+  -h, --help                       Print help
+"#,
+        "change set" => r#"Edit a stored change's title, assignee, priority, tags or board position in one request
+
+Usage: goodflows change set [OPTIONS] <--title <TEXT>|--assignee <EMAIL>|--priority <PRIORITY>|--tags <TAGS>|--before <ID>|--after <ID>> <ID>
+
+Arguments:
+  <ID>  The stored change's id
+
+Options:
+      --title <TEXT>               The new title
+      --assignee <EMAIL>           A member's email, or none to unassign
+      --priority <PRIORITY>        none, low, medium, high or urgent [possible values: none, low, medium, high, urgent]
+      --tags <TAGS>                Every tag the change should have, comma-separated
+      --before <ID>                Place it directly before this change on the board
+      --after <ID>                 Place it directly after this change on the board
+  -c, --config <CONFIG>            Config file (default: goodflows.toml, else .goodflows.toml, in the current directory)
+      --base-only                  Ignore the config's .repo.toml and .local.toml layers (conflicts with --reject-overrides)
+      --reject-overrides           Exit 2 before running if a .repo.toml or .local.toml layer would apply
+      --json[=<EVENTS>]            Emit versioned JSON Lines events to stdout; `--json=summary` (with `=`) prints only a run's start, errors and summary [possible values: all, summary]
+  -h, --help                       Print help
+"#,
+        "change tags" => r#"List, create, rename, recolor and delete the project's tags
+
+Usage: goodflows change tags [OPTIONS] <COMMAND>
+
+Commands:
+  list    List every tag of the project with its color
+  create  Create a tag
+  edit    Rename or recolor a tag; every change with it reads the new name and color
+  delete  Delete a tag and remove it from every change
+  help    Print this message or the help of the given subcommand(s)
+
+Options:
+  -c, --config <CONFIG>            Config file (default: goodflows.toml, else .goodflows.toml, in the current directory)
+      --base-only                  Ignore the config's .repo.toml and .local.toml layers (conflicts with --reject-overrides)
+      --reject-overrides           Exit 2 before running if a .repo.toml or .local.toml layer would apply
+      --json[=<EVENTS>]            Emit versioned JSON Lines events to stdout; `--json=summary` (with `=`) prints only a run's start, errors and summary [possible values: all, summary]
+  -h, --help                       Print help
+"#,
+        "change moves" => r#"List every recorded move of a stored change, newest first
+
+Usage: goodflows change moves [OPTIONS] <ID>
+
+Arguments:
+  <ID>  The stored change's id
+
+Options:
+  -c, --config <CONFIG>            Config file (default: goodflows.toml, else .goodflows.toml, in the current directory)
+      --base-only                  Ignore the config's .repo.toml and .local.toml layers (conflicts with --reject-overrides)
+      --reject-overrides           Exit 2 before running if a .repo.toml or .local.toml layer would apply
+      --json[=<EVENTS>]            Emit versioned JSON Lines events to stdout; `--json=summary` (with `=`) prints only a run's start, errors and summary [possible values: all, summary]
+  -h, --help                       Print help
+"#,
+        "change specs" => r#"Upload the specs the server validates changes against
+
+Usage: goodflows change specs [OPTIONS] <COMMAND>
+
+Commands:
+  push  Upload goodflows/specs/ at the tip of the project's default branch as the server's specs snapshot
+  help  Print this message or the help of the given subcommand(s)
+
+Options:
+  -c, --config <CONFIG>            Config file (default: goodflows.toml, else .goodflows.toml, in the current directory)
+      --base-only                  Ignore the config's .repo.toml and .local.toml layers (conflicts with --reject-overrides)
+      --reject-overrides           Exit 2 before running if a .repo.toml or .local.toml layer would apply
+      --json[=<EVENTS>]            Emit versioned JSON Lines events to stdout; `--json=summary` (with `=`) prints only a run's start, errors and summary [possible values: all, summary]
+  -h, --help                       Print help
+"#,
+        "change push" => r#"Store the change's files on the GoodFlows server as a new version, merging in a newer version someone else pushed
+
+Usage: goodflows change push [OPTIONS] <ID>
+
+Arguments:
+  <ID>  The change id under goodflows/changes/
+
+Options:
+  -c, --config <CONFIG>            Config file (default: goodflows.toml, else .goodflows.toml, in the current directory)
+      --base-only                  Ignore the config's .repo.toml and .local.toml layers (conflicts with --reject-overrides)
+      --reject-overrides           Exit 2 before running if a .repo.toml or .local.toml layer would apply
+      --json[=<EVENTS>]            Emit versioned JSON Lines events to stdout; `--json=summary` (with `=`) prints only a run's start, errors and summary [possible values: all, summary]
+  -h, --help                       Print help
+"#,
+        "change new" => r#"Create a change on the GoodFlows server in Backlog and write its draft into goodflows/changes/<id>/
+
+Usage: goodflows change new [OPTIONS] --title <TITLE> <ID>
+
+Arguments:
+  <ID>  The new change's id
+
+Options:
+      --title <TITLE>              The change's title on the server
+  -c, --config <CONFIG>            Config file (default: goodflows.toml, else .goodflows.toml, in the current directory)
+      --base-only                  Ignore the config's .repo.toml and .local.toml layers (conflicts with --reject-overrides)
+      --reject-overrides           Exit 2 before running if a .repo.toml or .local.toml layer would apply
+      --json[=<EVENTS>]            Emit versioned JSON Lines events to stdout; `--json=summary` (with `=`) prints only a run's start, errors and summary [possible values: all, summary]
+  -h, --help                       Print help
+"#,
+        "change status" => r#"Show whether each local change is in step with the server, and the server's state for it
+
+Usage: goodflows change status [OPTIONS] [ID]
+
+Arguments:
+  [ID]  The change id (default: every change under goodflows/changes/ except archive/)
+
+Options:
+  -c, --config <CONFIG>            Config file (default: goodflows.toml, else .goodflows.toml, in the current directory)
+      --base-only                  Ignore the config's .repo.toml and .local.toml layers (conflicts with --reject-overrides)
+      --reject-overrides           Exit 2 before running if a .repo.toml or .local.toml layer would apply
+      --json[=<EVENTS>]            Emit versioned JSON Lines events to stdout; `--json=summary` (with `=`) prints only a run's start, errors and summary [possible values: all, summary]
+  -h, --help                       Print help
+"#,
+        "change list" => r#"List the project's stored changes with their state, title, assignee, priority, tags, latest version and linked change requests
+
+Usage: goodflows change list [OPTIONS]
+
+Options:
+      --state <STATES>             Show only changes in these comma-separated states, such as backlog,ready_for_agent (default: all)
+      --assignee <EMAIL>           Show only changes assigned to this member's email, or none for unassigned ones
+      --tag <TAGS>                 Show only changes that have every one of these comma-separated tags
+      --priority <PRIORITIES>      Show only changes with one of these comma-separated priorities: none, low, medium, high, urgent
+      --sort <SORT>                The order: updated (newest first), rank (the board order) or priority [default: updated] [possible values: updated, rank, priority]
+  -c, --config <CONFIG>            Config file (default: goodflows.toml, else .goodflows.toml, in the current directory)
+      --base-only                  Ignore the config's .repo.toml and .local.toml layers (conflicts with --reject-overrides)
+      --reject-overrides           Exit 2 before running if a .repo.toml or .local.toml layer would apply
+      --json[=<EVENTS>]            Emit versioned JSON Lines events to stdout; `--json=summary` (with `=`) prints only a run's start, errors and summary [possible values: all, summary]
+  -h, --help                       Print help
+"#,
+        "change show" => r#"Show a stored change's state, approval, version, where it was pushed from, its linked change requests and its files
+
+Usage: goodflows change show [OPTIONS] <ID>
+
+Arguments:
+  <ID>  The stored change's id
+
+Options:
+      --version <N>                The version to show (default: the latest)
+      --file <PATH>                Print this file instead, such as qa-scenarios.md, or an artifact's bytes, such as artifacts/login.png (stdout must not be a terminal)
+  -c, --config <CONFIG>            Config file (default: goodflows.toml, else .goodflows.toml, in the current directory)
+      --base-only                  Ignore the config's .repo.toml and .local.toml layers (conflicts with --reject-overrides)
+      --reject-overrides           Exit 2 before running if a .repo.toml or .local.toml layer would apply
+      --json[=<EVENTS>]            Emit versioned JSON Lines events to stdout; `--json=summary` (with `=`) prints only a run's start, errors and summary [possible values: all, summary]
+  -h, --help                       Print help
+"#,
+        "change pull" => r#"Write a stored version into goodflows/changes/<id>/, merging local edits into it
+
+Usage: goodflows change pull [OPTIONS] <ID>
+
+Arguments:
+  <ID>  The stored change's id
+
+Options:
+      --version <N>                The version to write (default: the latest)
+      --force                      Write the version as it is, deleting local files it does not have
+  -c, --config <CONFIG>            Config file (default: goodflows.toml, else .goodflows.toml, in the current directory)
+      --base-only                  Ignore the config's .repo.toml and .local.toml layers (conflicts with --reject-overrides)
+      --reject-overrides           Exit 2 before running if a .repo.toml or .local.toml layer would apply
+      --json[=<EVENTS>]            Emit versioned JSON Lines events to stdout; `--json=summary` (with `=`) prints only a run's start, errors and summary [possible values: all, summary]
+  -h, --help                       Print help
+"#,
+        "change versions" => r#"List every stored version of a change, newest first, with its approval, validity and where it was pushed from
+
+Usage: goodflows change versions [OPTIONS] <ID>
+
+Arguments:
+  <ID>  The stored change's id
+
+Options:
+  -c, --config <CONFIG>            Config file (default: goodflows.toml, else .goodflows.toml, in the current directory)
+      --base-only                  Ignore the config's .repo.toml and .local.toml layers (conflicts with --reject-overrides)
+      --reject-overrides           Exit 2 before running if a .repo.toml or .local.toml layer would apply
+      --json[=<EVENTS>]            Emit versioned JSON Lines events to stdout; `--json=summary` (with `=`) prints only a run's start, errors and summary [possible values: all, summary]
+  -h, --help                       Print help
+"#,
+        "change delete" => r#"Delete a stored change and all its versions from the server; refused while a change request links it
+
+Usage: goodflows change delete [OPTIONS] <ID>
+
+Arguments:
+  <ID>  The stored change's id
+
+Options:
+      --yes                        Confirm the delete; without it nothing is sent and the command exits 2
+  -c, --config <CONFIG>            Config file (default: goodflows.toml, else .goodflows.toml, in the current directory)
+      --base-only                  Ignore the config's .repo.toml and .local.toml layers (conflicts with --reject-overrides)
+      --reject-overrides           Exit 2 before running if a .repo.toml or .local.toml layer would apply
+      --json[=<EVENTS>]            Emit versioned JSON Lines events to stdout; `--json=summary` (with `=`) prints only a run's start, errors and summary [possible values: all, summary]
+  -h, --help                       Print help
+"#,
+        "sprite status" => r#"Show ownership, preparation and runs; records confirmed process loss
+
+Usage: goodflows sprite status [OPTIONS] <IDENTITY>
+
+Arguments:
+  <IDENTITY>  The caller identity `run --sprite` used, such as an agent thread ID
+
+Options:
+  -c, --config <CONFIG>  Config file (default: goodflows.toml, else .goodflows.toml, in the current directory)
+      --json[=<EVENTS>]  Emit versioned JSON Lines events to stdout; `--json=summary` (with `=`) prints only a run's start, errors and summary [possible values: all, summary]
+  -h, --help             Print help
+"#,
+        "sprite logs" => r#"Print a run's saved lifecycle and workflow events (reads only)
+
+Usage: goodflows sprite logs [OPTIONS] --run <UUID> <IDENTITY>
+
+Arguments:
+  <IDENTITY>  The caller identity `run --sprite` used, such as an agent thread ID
+
+Options:
+      --run <UUID>       The run id (a lowercase canonical UUID), as sprite status lists it
+  -c, --config <CONFIG>  Config file (default: goodflows.toml, else .goodflows.toml, in the current directory)
+      --json[=<EVENTS>]  Emit versioned JSON Lines events to stdout; `--json=summary` (with `=`) prints only a run's start, errors and summary [possible values: all, summary]
+  -h, --help             Print help
+"#,
+        "sprite collect" => r#"Download a run's saved results into a verified local bundle (never publishes)
+
+Usage: goodflows sprite collect [OPTIONS] --run <UUID> <IDENTITY>
+
+Arguments:
+  <IDENTITY>  The caller identity `run --sprite` used, such as an agent thread ID
+
+Options:
+      --run <UUID>          The run id (a lowercase canonical UUID), as sprite status lists it
+      --output <DIRECTORY>  Bundle base directory (default .goodflows/sprites/<scope>/<run>)
+  -c, --config <CONFIG>     Config file (default: goodflows.toml, else .goodflows.toml, in the current directory)
+      --json[=<EVENTS>]     Emit versioned JSON Lines events to stdout; `--json=summary` (with `=`) prints only a run's start, errors and summary [possible values: all, summary]
+  -h, --help                Print help
+"#,
+        "sprite cancel" => r#"Request cancellation of exactly this run (hooks or workflow)
+
+Usage: goodflows sprite cancel [OPTIONS] --run <UUID> <IDENTITY>
+
+Arguments:
+  <IDENTITY>  The caller identity `run --sprite` used, such as an agent thread ID
+
+Options:
+      --run <UUID>       The run id (a lowercase canonical UUID), as sprite status lists it
+  -c, --config <CONFIG>  Config file (default: goodflows.toml, else .goodflows.toml, in the current directory)
+      --json[=<EVENTS>]  Emit versioned JSON Lines events to stdout; `--json=summary` (with `=`) prints only a run's start, errors and summary [possible values: all, summary]
+  -h, --help             Print help
+"#,
+        "sprite destroy" => r#"Permanently destroy an owned, idle Sprite with its caches and results
+
+Usage: goodflows sprite destroy [OPTIONS] <IDENTITY>
+
+Arguments:
+  <IDENTITY>  The caller identity `run --sprite` used, such as an agent thread ID
+
+Options:
+      --yes              Skip the interactive confirmation (required without a terminal)
+  -c, --config <CONFIG>  Config file (default: goodflows.toml, else .goodflows.toml, in the current directory)
+      --json[=<EVENTS>]  Emit versioned JSON Lines events to stdout; `--json=summary` (with `=`) prints only a run's start, errors and summary [possible values: all, summary]
+  -h, --help             Print help
+"#,
+        "skills install" => r#"Write create-ci-skill, maintain-ci-skill, gf-change-write, gf-change-build, gf-change-land, gf-change-merge and gf-change-request into the harness's skills directory, replacing earlier copies, and point AGENTS.md (and CLAUDE.md for Claude Code) at goodflows schema
+
+Usage: goodflows skills install [OPTIONS]
+
+Options:
+      --harness <HARNESS>  The harness to install for (default: detected from its environment variables; .agents/skills when none is) [possible values: amp, claude, codex, cursor, gemini, grok, opencode, t3]
+      --json               Print the result as a JSON event
+  -h, --help               Print help
+"#,
+        "skills update" => r#"Rewrite the bundled skills in every skills directory that already has goodflows skills (.agents/skills, .claude/skills, .grok/skills), adding new ones and deleting retired ones such as gf-change-explore, and refresh the AGENTS.md (and CLAUDE.md) block; fails when none are installed
+
+Usage: goodflows skills update [OPTIONS]
+
+Options:
+      --json  Print the result as a JSON event
+  -h, --help  Print help
+"#,
+        "cr scenarios upload" => r#"Upload a qa-scenarios/2 set file exactly as written, as a new version of its intent or diff set
+
+Usage: goodflows cr scenarios upload [OPTIONS] [FILE]
+
+Arguments:
+  [FILE]  The qa-scenarios/2 file; its front matter's source (intent or diff) names the set (default: .goodflows/change-requests/<branch>/qa-scenarios.md)
+
+Options:
+  -n, --number <N>       The change request number (default: the one draft or open change request of the current branch)
+  -c, --config <CONFIG>  Config file (default: goodflows.toml, else .goodflows.toml, in the current directory)
+      --json             Print the result as a JSON event
+  -h, --help             Print help
+"#,
+        "cr scenarios list" => r#"List the versions of the intent and diff sets, with approved and accepted
+
+Usage: goodflows cr scenarios list [OPTIONS]
+
+Options:
+  -n, --number <N>       The change request number (default: the one draft or open change request of the current branch)
+      --source <SOURCE>  Only this set [possible values: intent, diff]
+  -c, --config <CONFIG>  Config file (default: goodflows.toml, else .goodflows.toml, in the current directory)
+      --json             Print the result as a JSON event
+  -h, --help             Print help
+"#,
+        "cr scenarios approve" => r#"Approve the intent set: the current version, a set file's digest or a given digest; diff sets are accepted through cr answer
+
+Usage: goodflows cr scenarios approve [OPTIONS] [FILE]
+
+Arguments:
+  [FILE]  Approve the SHA-256 digest of this set file's bytes (default: the current intent version's digest)
+
+Options:
+  -n, --number <N>       The change request number (default: the one draft or open change request of the current branch)
+      --digest <SHA256>  Approve this digest, 64 lowercase hex characters (conflicts with FILE)
+  -c, --config <CONFIG>  Config file (default: goodflows.toml, else .goodflows.toml, in the current directory)
+      --json             Print the result as a JSON event
+  -h, --help             Print help
+"#,
+        "cr scenarios reject" => r#"Reject the intent set with a note: the current version, a set file's digest or a given digest; diff sets are answered through cr answer
+
+Usage: goodflows cr scenarios reject [OPTIONS] --note <NOTE> [FILE]
+
+Arguments:
+  [FILE]  Reject the SHA-256 digest of this set file's bytes (default: the current intent version's digest)
+
+Options:
+  -n, --number <N>       The change request number (default: the one draft or open change request of the current branch)
+      --digest <SHA256>  Reject this digest, 64 lowercase hex characters (conflicts with FILE)
+      --note <NOTE>      Why the set is wrong (required)
+  -c, --config <CONFIG>  Config file (default: goodflows.toml, else .goodflows.toml, in the current directory)
+      --json             Print the result as a JSON event
+  -h, --help             Print help
+"#,
+        "cr scenarios diff" => r#"Show what changed between set versions by scenario ID, weakening changes first
+
+Usage: goodflows cr scenarios diff [OPTIONS]
+
+Options:
+  -n, --number <N>       The change request number (default: the one draft or open change request of the current branch)
+      --source <SOURCE>  Which set to compare: intent, the set approved before code, or diff, the set written from the change [default: intent] [possible values: intent, diff]
+      --from <VERSION>   Compare from this version (default: the newest approved intent version, or the diff baseline: the newest accepted diff version, else v1)
+      --to <VERSION>     Compare to this version (default: the current one)
+  -c, --config <CONFIG>  Config file (default: goodflows.toml, else .goodflows.toml, in the current directory)
+      --json             Print the result as a JSON event
+  -h, --help             Print help
+"#,
+        "cr runs upload" => r#"Upload a .verify/<app>/<run-id>/ run folder as a verify-run/1 document with its evidence
+
+Usage: goodflows cr runs upload [OPTIONS] <FOLDER>
+
+Arguments:
+  <FOLDER>  The run folder, such as .verify/web/20261119T143000Z-a1b2c3d
+
+Options:
+  -n, --number <N>       The change request whose verdict to show after the upload (default: the one draft or open change request of the current branch, if any)
+  -c, --config <CONFIG>  Config file (default: goodflows.toml, else .goodflows.toml, in the current directory)
+      --json             Print the result as a JSON event
+  -h, --help             Print help
+"#,
+        "cr tasks done" => r#"Mark a task done
+
+Usage: goodflows cr tasks done [OPTIONS] <TASK_ID>
+
+Arguments:
+  <TASK_ID>  The task id cr tasks lists
+
+Options:
+  -n, --number <N>       The change request number (default: the one draft or open change request of the current branch)
+  -c, --config <CONFIG>  Config file (default: goodflows.toml, else .goodflows.toml, in the current directory)
+      --json             Print the result as a JSON event
+  -h, --help             Print help
+"#,
+        "cr webhooks add" => r#"Register the webhook URL read from stdin for a change request's events (again with the same URL replaces its types)
+
+Usage: goodflows cr webhooks add [OPTIONS]
+
+Options:
+  -n, --number <N>       The change request number (default: the one draft or open change request of the current branch)
+      --all              Every change request's events (conflicts with --number)
+      --type <TYPE>      Only events of this type; repeat for several (default: every type)
+  -c, --config <CONFIG>  Config file (default: goodflows.toml, else .goodflows.toml, in the current directory)
+      --json             Print the result as a JSON event
+  -h, --help             Print help
+"#,
+        "cr webhooks list" => r#"List the webhooks of a change request, or every webhook of the project with --all
+
+Usage: goodflows cr webhooks list [OPTIONS]
+
+Options:
+  -n, --number <N>       The change request number (default: the one draft or open change request of the current branch)
+      --all              Every webhook of the project (conflicts with --number)
+  -c, --config <CONFIG>  Config file (default: goodflows.toml, else .goodflows.toml, in the current directory)
+      --json             Print the result as a JSON event
+  -h, --help             Print help
+"#,
+        "cr webhooks delete" => r#"Delete a webhook by the id cr webhooks list prints
+
+Usage: goodflows cr webhooks delete [OPTIONS] <WEBHOOK_ID>
+
+Arguments:
+  <WEBHOOK_ID>  The webhook id cr webhooks list prints
+
+Options:
+  -c, --config <CONFIG>  Config file (default: goodflows.toml, else .goodflows.toml, in the current directory)
+      --json             Print the result as a JSON event
+  -h, --help             Print help
+"#,
+        "cr lease acquire" => r#"Take the merge slot for HEAD of an open, mergeable change request and print the lease id
+
+Usage: goodflows cr lease acquire [OPTIONS]
+
+Options:
+  -n, --number <N>       The change request number (default: the one draft or open change request of the current branch)
+      --base <REV>       The target branch commit to merge onto (default: origin/<target>, else <target>)
+      --no-fetch         Skip git fetch origin <target> when resolving the default base
+      --queue-entry <ID>  Acquire only while this merge queue entry (the entry_id cr queue wait printed) has the turn
+  -c, --config <CONFIG>  Config file (default: goodflows.toml, else .goodflows.toml, in the current directory)
+      --json             Print the result as a JSON event
+  -h, --help             Print help
+"#,
+        "cr queue join" => r#"Queue a change request at its reported head for its target branch
+
+Usage: goodflows cr queue join [OPTIONS]
+
+Options:
+  -n, --number <N>       The change request number (default: the one draft or open change request of the current branch)
+  -c, --config <CONFIG>  Config file (default: goodflows.toml, else .goodflows.toml, in the current directory)
+      --json             Print the result as a JSON event
+  -h, --help             Print help
+"#,
+        "cr queue leave" => r#"Take a change request out of the merge queue; succeeds when it is not queued
+
+Usage: goodflows cr queue leave [OPTIONS]
+
+Options:
+  -n, --number <N>       The change request number (default: the one draft or open change request of the current branch)
+  -c, --config <CONFIG>  Config file (default: goodflows.toml, else .goodflows.toml, in the current directory)
+      --json             Print the result as a JSON event
+  -h, --help             Print help
+"#,
+        "cr queue status" => r#"Show a change request's merge queue entry, or that it is not queued
+
+Usage: goodflows cr queue status [OPTIONS]
+
+Options:
+  -n, --number <N>       The change request number (default: the one draft or open change request of the current branch)
+  -c, --config <CONFIG>  Config file (default: goodflows.toml, else .goodflows.toml, in the current directory)
+      --json             Print the result as a JSON event
+  -h, --help             Print help
+"#,
+        "cr queue wait" => r#"Wait until the queued entry is ready to acquire the lease (exit 1 when it leaves the queue)
+
+Usage: goodflows cr queue wait [OPTIONS]
+
+Options:
+  -n, --number <N>       The change request number (default: the one draft or open change request of the current branch)
+  -c, --config <CONFIG>  Config file (default: goodflows.toml, else .goodflows.toml, in the current directory)
+      --json             Print the result as a JSON event
+  -h, --help             Print help
+
+Exits 0 with the entry only while the server shows that same entry ready
+and its claim_by has not passed; then acquire with
+goodflows cr lease acquire --queue-entry <entry_id>. Exits 1 with code
+queue_absent, queue_removed, queue_replaced or queue_expired when the turn
+is gone, and runtime when the server cannot be read. queue_removed carries
+reason only when the server's removal event supplies one. It never joins the
+queue again by itself.
+"#,
+        "cr queue list" => r#"List the project's merge queues, in order within each target branch
+
+Usage: goodflows cr queue list [OPTIONS]
+
+Options:
+  -c, --config <CONFIG>  Config file (default: goodflows.toml, else .goodflows.toml, in the current directory)
+      --json             Print the result as a JSON event
+  -h, --help             Print help
+"#,
+        "cr lease heartbeat" => r#"Extend a lease by the policy's lease TTL; run it before the lease expires
+
+Usage: goodflows cr lease heartbeat [OPTIONS] <LEASE_ID>
+
+Arguments:
+  <LEASE_ID>  The lease id cr lease acquire printed
+
+Options:
+  -c, --config <CONFIG>  Config file (default: goodflows.toml, else .goodflows.toml, in the current directory)
+      --json             Print the result as a JSON event
+  -h, --help             Print help
+"#,
+        "cr lease release" => r#"Release a lease and free the slot
+
+Usage: goodflows cr lease release [OPTIONS] <LEASE_ID>
+
+Arguments:
+  <LEASE_ID>  The lease id cr lease acquire printed
+
+Options:
+  -c, --config <CONFIG>  Config file (default: goodflows.toml, else .goodflows.toml, in the current directory)
+      --json             Print the result as a JSON event
+  -h, --help             Print help
+"#,
+        "cr lease resolution" => r#"Report the conflict resolution a merge commit holds, under the lease it was merged under
+
+Usage: goodflows cr lease resolution [OPTIONS] --commit <REV> <LEASE_ID>
+
+Arguments:
+  <LEASE_ID>  The lease id cr lease acquire printed
+
+Options:
+      --commit <REV>     The merge commit that holds the resolution
+  -c, --config <CONFIG>  Config file (default: goodflows.toml, else .goodflows.toml, in the current directory)
+      --json             Print the result as a JSON event
+  -h, --help             Print help
+"#,
+        "change tags list" => r#"List every tag of the project with its color
+
+Usage: goodflows change tags list [OPTIONS]
+
+Options:
+  -c, --config <CONFIG>            Config file (default: goodflows.toml, else .goodflows.toml, in the current directory)
+      --base-only                  Ignore the config's .repo.toml and .local.toml layers (conflicts with --reject-overrides)
+      --reject-overrides           Exit 2 before running if a .repo.toml or .local.toml layer would apply
+      --json[=<EVENTS>]            Emit versioned JSON Lines events to stdout; `--json=summary` (with `=`) prints only a run's start, errors and summary [possible values: all, summary]
+  -h, --help                       Print help
+"#,
+        "change tags create" => r#"Create a tag
+
+Usage: goodflows change tags create [OPTIONS] <NAME>
+
+Arguments:
+  <NAME>  The tag's name: 1 to 50 characters, no commas
+
+Options:
+      --color <COLOR>              The tag's color (default: gray)
+  -c, --config <CONFIG>            Config file (default: goodflows.toml, else .goodflows.toml, in the current directory)
+      --base-only                  Ignore the config's .repo.toml and .local.toml layers (conflicts with --reject-overrides)
+      --reject-overrides           Exit 2 before running if a .repo.toml or .local.toml layer would apply
+      --json[=<EVENTS>]            Emit versioned JSON Lines events to stdout; `--json=summary` (with `=`) prints only a run's start, errors and summary [possible values: all, summary]
+  -h, --help                       Print help
+"#,
+        "change tags edit" => r#"Rename or recolor a tag; every change with it reads the new name and color
+
+Usage: goodflows change tags edit [OPTIONS] <--name <NEW>|--color <COLOR>> <NAME>
+
+Arguments:
+  <NAME>  The tag's current name, matched ignoring case
+
+Options:
+      --name <NEW>                 The new name
+      --color <COLOR>              The new color
+  -c, --config <CONFIG>            Config file (default: goodflows.toml, else .goodflows.toml, in the current directory)
+      --base-only                  Ignore the config's .repo.toml and .local.toml layers (conflicts with --reject-overrides)
+      --reject-overrides           Exit 2 before running if a .repo.toml or .local.toml layer would apply
+      --json[=<EVENTS>]            Emit versioned JSON Lines events to stdout; `--json=summary` (with `=`) prints only a run's start, errors and summary [possible values: all, summary]
+  -h, --help                       Print help
+"#,
+        "change tags delete" => r#"Delete a tag and remove it from every change
+
+Usage: goodflows change tags delete [OPTIONS] <NAME>
+
+Arguments:
+  <NAME>  The tag's name, matched ignoring case
+
+Options:
+      --yes                        Confirm the delete; without it nothing is sent and the command exits 2
+  -c, --config <CONFIG>            Config file (default: goodflows.toml, else .goodflows.toml, in the current directory)
+      --base-only                  Ignore the config's .repo.toml and .local.toml layers (conflicts with --reject-overrides)
+      --reject-overrides           Exit 2 before running if a .repo.toml or .local.toml layer would apply
+      --json[=<EVENTS>]            Emit versioned JSON Lines events to stdout; `--json=summary` (with `=`) prints only a run's start, errors and summary [possible values: all, summary]
+  -h, --help                       Print help
+"#,
+        "change specs push" => r#"Upload goodflows/specs/ at the tip of the project's default branch as the server's specs snapshot
+
+Usage: goodflows change specs push [OPTIONS]
+
+Options:
+      --no-fetch                   Read refs/remotes/origin/<default branch> without fetching it
+  -c, --config <CONFIG>            Config file (default: goodflows.toml, else .goodflows.toml, in the current directory)
+      --base-only                  Ignore the config's .repo.toml and .local.toml layers (conflicts with --reject-overrides)
+      --reject-overrides           Exit 2 before running if a .repo.toml or .local.toml layer would apply
+      --json[=<EVENTS>]            Emit versioned JSON Lines events to stdout; `--json=summary` (with `=`) prints only a run's start, errors and summary [possible values: all, summary]
+  -h, --help                       Print help
+"#,
+        _ => "",
+    }
+}

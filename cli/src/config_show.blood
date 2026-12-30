@@ -1,0 +1,162 @@
+namespace goodflows
+
+// Match the TOML writer's preference for readable shell commands over escapes.
+priv fn config_string(value: str, key: bool = false) -> str {
+    let bare = key && !value.is_empty()
+    for i in 0..value.len() {
+        let b = value.byte(i)
+        if !std.text.is_ascii_alnum(b) && b != '_' && b != '-' { bare = false }
+        if (b < 32 && b != 9 && b != 10) || b == 127 { return std.json.encode(value).replace("\x7f", "\\u007F") }
+    }
+    if bare { return value.clone() }
+    let newline = value.contains("\n")
+    if !newline {
+        if !value.contains("\"") && !value.contains("\\") { return "\"$value\"" }
+        if !value.contains("'") { return "'$value'" }
+    }
+    let prefix = if newline { "\n" } else { "" }
+    if !key {
+        if !value.contains("\\") && !value.contains("\"\"\"") { return "\"\"\"$prefix$value\"\"\"" }
+        if !value.contains("'''") { return "'''$prefix$value'''" }
+    }
+    std.json.encode(value)
+}
+
+priv fn config_scalar(value: toml.Value) -> str {
+    if value is .Str(s) { return config_string(s) }
+    if value is .Array(items) {
+        let values = Vec.new<str>()
+        for item in items { values.push(config_scalar(item)) }
+        return "[${std.text.join(values, ", ")}]"
+    }
+    toml.encode_json(value, false)
+}
+
+// Emit sorted scalar fields before child sections. Parent tables with only
+// children are implicit, except for array elements and explicitly empty tables.
+priv fn config_sections(table: toml.Value, path: str, array: bool, mut sections: Vec<str>) {
+    let .Table(entries) = table else { return }
+    let fields = Vec.new<str>()
+    let children = Vec.new<str>()
+    for entry in entries {
+        if entry.value is .Table(_) { children.push(entry.key.clone()) }
+        else if entry.value is .Array(items) && !items.is_empty() && items[0] is .Table(_) { children.push(entry.key.clone()) }
+        else { fields.push(entry.key.clone()) }
+    }
+    let lines = Vec.new<str>()
+    if array { lines.push("[[$path]]") }
+    else if !path.is_empty() && (!fields.is_empty() || entries.is_empty()) { lines.push("[$path]") }
+    fields.sort()
+    for key in fields {
+        let .Some(value) = table.get(key) else { continue }
+        lines.push("${config_string(key, true)} = ${config_scalar(value)}")
+    }
+    if !lines.is_empty() { sections.push(std.text.join(lines, "\n")) }
+    children.sort()
+    for key in children {
+        let name = config_string(key, true)
+        let child = if path.is_empty() { name.clone() } else { "$path.$name" }
+        let .Some(value) = table.get(key) else { continue }
+        if value is .Array(items) {
+            for item in items { config_sections(item, child, true, mut sections) }
+        } else { config_sections(value, child, false, mut sections) }
+    }
+}
+
+priv fn config_variable(name: str, key: str, mut text: str) -> std.json.Value needs { std.sys.Env } {
+    let set = match try std.sys.Env.var_strict(name) {
+        .Ok(value) => !(value ?? "").is_empty(),
+        .Err(_) => true, // Non-UTF-8 values are set, too.
+    }
+    let state = if set { "set" } else { "unset" }
+    text.push("\n  $key: $name ($state)")
+    let variable = std.json.object()
+    variable.push("name", .Str(name.clone()))
+    variable.push("set", .Bool(set))
+    variable.finish()
+}
+
+priv fn config_reporting(remote: Reporting, mut text: str) -> std.json.Value needs { std.sys.Env } fails { Invalid } {
+    if !remote.enabled { return .Null }
+    let report = std.json.object()
+    text.push("\n\nReporting:\n  project: ")
+    if remote.project_key.is_empty() {
+        report.push("project_source", .Str("literal"))
+        report.push("project_env", .Null)
+        report.push("project", .Str(remote.project.clone()))
+        text.push("${remote.project} (literal)")
+    } else {
+        let name = remote.project_key
+        let invalid = Invalid { code: "config_invalid", message: "invalid reporting project variable" }
+        if name == "GOODFLOWS_SPRITE_CACHE" || name == "GOODFLOWS_SPRITE_SECRETS" { fail invalid }
+        let slug = (std.sys.Env.var_strict(name) ?? fail invalid) ?? ""
+        if !slug.is_empty() && !valid_project(slug) { fail invalid }
+        report.push("project_source", .Str("env"))
+        report.push("project_env", .Str(name.clone()))
+        report.push("project", if slug.is_empty() { .Null } else { .Str(slug.clone()) })
+        if slug.is_empty() { text.push("(none) from $$$name (unset)") }
+        else { text.push("$slug from $$$name (set)") }
+    }
+    report.push("url_env", config_variable(remote.url_key, "url_env", mut text))
+    report.push("token_env", config_variable(remote.token_key, "token_env", mut text))
+    report.finish()
+}
+
+priv fn config_show(base: str, mode: str, sources: bool, json: bool, raw: Option<std.path.OsPath>) -> str needs { std.sys.Fs, std.sys.FsSys, std.sys.Env, std.os.Libc } fails { Invalid } {
+    let layers = load_layers(base, mode, false, sources, false, raw)?
+    let dir = std.path.parent(base) ?? "."
+    let name = std.path.file_name(base) ?? ""
+    let plans = project(layers, mode, dir, "", 0, .None, .None, Selection {}, HistoryOptions {}, true)?
+    let text = "Mode: $mode\n\nLayers:"
+    let files = Vec.new<std.json.Value>()
+    let cwd = std.sys.cwd() ?? fail Invalid { message: "cannot determine current directory" }
+    for role in ["base", "repo", "local"] {
+        let path = std.path.join(dir, layer_file(name, role))
+        let state = field(layers.states, role)
+        let file = std.json.object()
+        file.push("role", .Str(role.clone()))
+        file.push("path", .Str(path.clone()))
+        file.push("state", .Str(state.clone()))
+        files.push(file.finish())
+        let shown = std.text.strip_prefix(path, if cwd == "/" { "/" } else { "$cwd/" }) ?? path.clone()
+        let pad = if role == "local" { "" } else { " " }
+        text.push("\n  $role$pad  $shown  $state")
+    }
+    if sources && !json {
+        text.push("\n\nSources:")
+        let keys = layers.sources.keys()
+        keys.sort()
+        if keys.is_empty() { text.push("\n  (none)") }
+        for key in keys {
+            let role = layers.sources.get(key) ?? ""
+            text.push("\n  $key → ${layer_file(name, role)}")
+        }
+    }
+    text.push("\n\nRequired:")
+    let required = std.json.object()
+    let workflows = plans.plans.keys()
+    workflows.sort()
+    for workflow in workflows {
+        let plan = plans.plans.get_view(workflow) ?? fail Invalid { message: "missing workflow" }
+        required.push(workflow.clone(), as_value(plan.required))
+        let names = if plan.required.is_empty() { "(none)" } else { std.text.join(plan.required, ", ") }
+        text.push("\n  $workflow: $names")
+    }
+    let report = config_reporting(plans.remote, mut text)?
+    if json {
+        let event = std.json.object()
+        event.push("type", .Str("config"))
+        event.push("schema_version", as_value(1u64))
+        event.push("config_mode", .Str(mode.clone()))
+        event.push("layers", as_value(files))
+        event.push("config", std.json.Value.parse(toml.encode_json(layers.root, false)) ?? fail Invalid { message: "cannot encode config" })
+        event.push("reporting", report)
+        event.push("require_passed", required.finish())
+        if sources { event.push("sources", as_value(layers.sources)) }
+        return std.json.encode(event.finish())
+    }
+    let sections = Vec.new<str>()
+    config_sections(layers.root, "", false, mut sections)
+    if sources { sections.push(move text) }
+    std.text.join(sections, "\n\n")
+}

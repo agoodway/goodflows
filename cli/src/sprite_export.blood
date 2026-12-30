@@ -1,0 +1,230 @@
+namespace goodflows
+
+// Resolve children relative to an open directory. A job replacing a directory
+// with a symlink must not redirect the walk outside the result tree.
+priv fn export_directory(path: str) -> std.os.Fd needs { std.sys.Fs } fails { Invalid, std.sys.IoError } {
+    let fd = std.sys.Fs.open(path, .ReadNonBlockNoFollow)?
+    errdefer std.sys.Fs.close_quiet(move fd)
+    let info = std.sys.Fs.stat_fd(fd)?
+    if !(info.kind is .Dir) { fail Invalid { message: "unsafe Sprite results directory" } }
+    move fd
+}
+
+priv fn export_run(run: str) -> str needs { std.sys.Fs } fails { Invalid } {
+    let bad = Invalid { message: "invalid Sprite run directory" }
+    let id = std.path.file_name(run) ?? fail bad
+    if !log_id(id) || !run.starts_with("/") || !run.ends_with("/.goodflows/runs/$id") || !sprite_relative(run[1..]) || !cache_dir(run, false)? { fail bad }
+    id
+}
+
+priv fn export_record(root: str, id: str, mut bytes: std.bytes.Bytes) -> AgentRecord needs { std.sys.Fs } fails { Invalid, std.sys.IoError } {
+    let bad = Invalid { message: "invalid Sprite run record" }
+    let fd = std.sys.Fs.open("$root/record.json", .ReadNonBlockNoFollow)?
+    defer std.sys.Fs.close_quiet(move fd)
+    let info = std.sys.Fs.stat_fd(fd)?
+    if !(info.kind is .File) || info.nlink > 1 { fail bad }
+    bytes = std.sys.Fs.read_regular_bounded_fd(fd, 67_108_864)?
+    let record = std.json.decode_bytes<AgentRecord>(bytes.view_of()) ?? fail bad
+    if record.run_id != id || record.schema != 1 || !log_id(record.generation) { fail bad }
+    record
+}
+
+priv fn export_terminal(record: AgentRecord) -> bool fails { Invalid } {
+    match record.phase {
+        "completed" | "preparation_failed" | "transfer_failed" | "cancelled" | "interrupted" => true,
+        "accepted" | "uploading" | "verifying" | "setup" | "resume" | "running" | "finalizing" => false,
+        _ => fail Invalid { message: "invalid Sprite run phase" }
+    }
+}
+
+// A worker can die before registering a child. Check generation arguments as
+// well as the recorded process groups and session, without signalling anyone.
+priv fn export_live(record: AgentRecord) -> bool needs { std.sys.Fs } {
+    let boot = if sprite_fault("boot-id-unreadable") { "" } else { (std.sys.Fs.read_text("/proc/sys/kernel/random/boot_id") ?? return true).trim() }
+    if boot.is_empty() || boot == "unknown" { return true }
+    let prior = field(record.worker, "boot_id")
+    let reboot = !prior.is_empty() && prior != "unknown" && prior != boot
+    let groups = Set.new<str>()
+    if (record.worker.get("pid") ?? .Null).as_u64() is .Some(pid) { let _ = groups.insert("$pid") }
+    for child in record.children {
+        let saved = field(child, "boot_id")
+        if saved != boot && saved != "unknown" { continue }
+        if (child.get("pgid") ?? .Null).as_u64() is .Some(pid) { let _ = groups.insert("$pid") }
+    }
+    let submitter = record.submitter
+    let saved = field(submitter, "boot_id")
+    let entries = std.sys.Fs.list("/proc") ?? return true
+    for entry in entries {
+        let pid = std.num.parse_u64(entry.name) ?? continue
+        if pid == std.os.current_pid().to_u64() { continue }
+        let stat = agent_stat(entry.name)
+        if stat.len() < 20 || stat[0] == "Z" { continue }
+        if !reboot && (groups.contains(stat[2]) || groups.contains(stat[3])) { return true }
+        let submitting = (saved == boot || saved == "unknown") && (submitter.get("pid") ?? .Null).as_u64() == .Some(pid) && (submitter.get("start_ticks") ?? .Null).as_u64() == .Some(std.num.parse_u64(stat[19]) ?? 0)
+        if !submitting && reboot { continue }
+        let cmd = std.sys.Fs.read("/proc/$pid/cmdline") ?? continue
+        for arg in std.text.split(std.text.from_utf8_lossy(cmd), "\0") {
+            if (!reboot && arg == record.generation) || (submitting && arg == field(submitter, "generation")) { return true }
+        }
+    }
+    false
+}
+
+// Commit the offset only through a newline. The running event splices the
+// workflow stream into the phase stream at the same point on every reconnect.
+priv fn export_lines(path: str, mut offset: u64, mut skip: u64, phases: bool) -> bool needs { std.sys.Fs, std.sys.Stdio } fails { Invalid, std.sys.IoError } {
+    if cache_stat(path)?.is_none() { return false }
+    let fd = std.sys.Fs.open(path, .ReadNonBlockNoFollow)?
+    defer std.sys.Fs.close_quiet(move fd)
+    let info = std.sys.Fs.stat_fd(fd)?
+    if !(info.kind is .File) || info.nlink != 1 || info.len < offset { fail Invalid { message: "unsafe or truncated Sprite events" } }
+    let pending = std.bytes.Bytes.new()
+    let at = offset
+    while at < info.len {
+        let scan = pending.len()
+        let n = std.sys.Fs.read_at(fd, at, std.num.min(info.len-at, 65536u64), mut pending)?
+        if n == 0 { fail Invalid { message: "truncated Sprite events" } }
+        at += n
+        let start = 0u64
+        while start < pending.len() {
+            let end = std.bytes.find_byte(pending.view_of(), scan, pending.len(), 10)
+            if end-start > 67_108_864 { fail Invalid { message: "Sprite event exceeds 64 MiB" } }
+            if end == pending.len() { break }
+            let line = pending.view_range(start, end+1)
+            if skip > 0 { skip -= 1 } else { std.sys.Stdio.write_out(line)? }
+            offset += line.len()
+            if phases {
+                let event = std.json.Value.parse_bytes(line) ?? .Null
+                if field(event, "type") == "sprite_phase" && field(event, "phase") == "running" { return true }
+            }
+            start = end+1
+            scan = start
+        }
+        pending.consume(start)
+    }
+    false
+}
+
+priv fn agent_logs(run: str, wait: bool, skip: u64) needs { std.sys.Fs, std.sys.Stdio, std.sys.Clock } fails { Invalid, std.sys.IoError } {
+    let id = export_run(run)?
+    let dir = export_directory(run)?
+    defer std.sys.Fs.close_quiet(move dir)
+    let root = "/proc/self/fd/${dir.borrow().raw_fd()}"
+    let remaining = skip
+    let events = 0u64
+    let workflow = 0u64
+    let inside = false
+    let checked = std.sys.Clock.now()
+    let gone = false
+    let first = true
+    loop {
+        let bytes = std.bytes.Bytes.new()
+        let record = export_record(root, id, mut bytes)?
+        let terminal = export_terminal(record)?
+        if first && skip > 0 { std.sys.Stdio.write_out("{\"type\":\"sprite_follow\",\"skip\":$skip}\n")? }
+        first = false
+        let before = events+workflow
+        if inside {
+            let _ = export_lines("$root/workflow.jsonl", mut workflow, mut remaining, false)?
+            if !wait || terminal || record.workflow_exited { inside = false; continue }
+        } else {
+            inside = export_lines("$root/events.jsonl", mut events, mut remaining, true)?
+        }
+        if events+workflow != before { continue }
+        let live = ""
+        if wait && !terminal {
+            let now = std.sys.Clock.now()
+            if now-checked >= 1_000_000_000 {
+                checked = now
+                if export_live(record) { gone = false }
+                else if gone { live = ",\"live\":false" }
+                else { gone = true }
+            }
+            if live.is_empty() { std.sys.Clock.sleep(std.time.millis(200)); continue }
+        }
+        std.sys.Stdio.write_out("{\"type\":\"sprite_record\",\"record\":${std.json.encode(record)}$live}\n")?
+        return
+    }
+}
+
+priv struct ExportStage {
+    run: str, tar: std.bytes.Bytes, files: Vec<SpriteBundleFile> = [], remaining: u64 = 536_870_912, entries: u64 = 0,
+}
+
+priv fn export_item(mut stage: ExportStage, parent: str, name: str, rel: str, depth: u64) needs { std.sys.Fs } fails { Invalid, std.sys.IoError } {
+    let path = "$parent/$name"
+    let info = cache_stat(path)? ?? return
+    let bad = Invalid { message: "unsafe or oversized Sprite results" }
+    stage.entries += 1
+    if stage.entries > 100_000 || depth > 64 || !sprite_relative(rel) { fail bad }
+    if info.kind is .Dir {
+        if depth == 0 && rel != "results" && rel != "hooks" { return }
+        let dir = export_directory(path)?
+        defer std.sys.Fs.close_quiet(move dir)
+        let root = "/proc/self/fd/${dir.borrow().raw_fd()}"
+        let items = std.sys.Fs.list(root)?
+        for item in items { export_item(mut stage, root, item.name, "$rel/${item.name}", depth+1)? }
+        return
+    }
+    if !(info.kind is .File) || info.nlink != 1 || rel == "results" || rel == "hooks" { return }
+    if stage.files.len() >= 10000 || info.len > stage.remaining || (rel == "header.json" && info.len > 67_108_864) {
+        fail Invalid { code: "collection_limit", message: "Sprite results exceed the collection limits" }
+    }
+    let fd = std.sys.Fs.open(path, .ReadNonBlockNoFollow)?
+    defer std.sys.Fs.close_quiet(move fd)
+    let opened = std.sys.Fs.stat_fd(fd)?
+    if opened.file_id() != info.file_id() || opened.nlink != 1 || !(opened.kind is .File) { fail bad }
+
+    // Build just the header with the snapshot writer. Results can exceed the
+    // snapshot cap, and the collector checks the short name is a real prefix.
+    let header = std.bytes.Bytes.new()
+    if rel.len() > 100 { snapshot_tar(mut header, "././@LongLink", 76, 384, "$rel\0")? }
+    let at = header.len()
+    snapshot_tar(mut header, if rel.len() > 100 { std.text.split(rel, "/")[0].clone() } else { rel.clone() }, 48, 384, "")?
+    tar_octal(mut header, at+124, 11, info.len)
+    let sum = tar_sum(header.view_range(at, at+512))
+    tar_octal(mut header, at+148, 6, sum)
+    if stage.tar.len()+header.len()+tar_end(info.len)+1024 > SPRITE_EXPORT_LIMIT { fail bad }
+    stage.tar.push_bytes(header.view_of())
+    let start = stage.tar.len()
+    let count = 0u64
+    while count < info.len {
+        let n = std.sys.Fs.read_at(fd, count, std.num.min(info.len-count, 1_048_576u64), mut stage.tar)?
+        if n == 0 { fail Invalid { message: "Sprite results changed during export" } }
+        count += n
+    }
+    let sha256 = std.enc.hex_32(std.crypto.sha256(stage.tar.view_range(start, start+count)))
+    stage.files.push(SpriteBundleFile { path: rel.clone(), size: count, sha256, remote_path: "${stage.run}/$rel" })
+    stage.remaining -= count
+    stage.tar.resize(start+tar_end(count), 0)
+}
+
+priv fn agent_export(run: str) needs { std.sys.Fs, std.sys.Stdio } fails { Invalid, std.sys.IoError } {
+    let id = export_run(run)?
+    let dir = export_directory(run)?
+    defer std.sys.Fs.close_quiet(move dir)
+    let root = "/proc/self/fd/${dir.borrow().raw_fd()}"
+    let bytes = std.bytes.Bytes.new()
+    let record = export_record(root, id, mut bytes)?
+    let complete = export_terminal(record)?
+    let stage = ExportStage { run: run.clone(), tar: std.bytes.Bytes.new() }
+    snapshot_tar(mut stage.tar, "record.json", 48, 384, bytes.view_of())?
+    stage.remaining -= bytes.len()
+    stage.files.push(SpriteBundleFile { path: "record.json", size: bytes.len(), sha256: std.enc.hex_32(std.crypto.sha256(bytes.view_of())), remote_path: "$run/record.json" })
+    for name in ["header.json", "events.jsonl", "workflow.jsonl", "workflow.stderr", "worker.stderr", "hooks", "results"] {
+        export_item(mut stage, root, name, name, 0)?
+    }
+    let manifest = std.json.encode(SpriteInventory { schema: 1, run_id: id, complete, phase: record.phase, remote_root: run.clone(), files: move stage.files })
+    let bad = Invalid { code: "collection_limit", message: "Sprite results exceed the collection limits" }
+    if manifest.len() > 16_777_216 { fail bad }
+    let prefix = std.bytes.Bytes.new()
+    snapshot_tar(mut prefix, "bundle.json", 48, 384, manifest)?
+    let size = stage.tar.len()
+    if size+prefix.len()+1024 > SPRITE_EXPORT_LIMIT { fail bad }
+    stage.tar.resize(size+prefix.len()+1024, 0)
+    stage.tar.copy_within(prefix.len(), 0, size)
+    stage.tar.copy_from_slice(0, prefix.view_of(), 0, prefix.len())
+    let gzip = std.compress.gzip.compress_level(stage.tar.view_of(), 1)
+    if gzip.len() > SPRITE_EXPORT_LIMIT { fail bad }
+    std.sys.Stdio.write_out(gzip)?
+}

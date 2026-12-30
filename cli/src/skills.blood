@@ -1,0 +1,175 @@
+namespace goodflows
+
+priv struct SkillFile { path: str, body: str }
+
+priv fn harness_names() -> str { "amp claude codex cursor gemini grok opencode t3" }
+
+priv fn skill_directory(name: str) -> str {
+    match name { "claude" => ".claude/skills", "grok" => ".grok/skills", _ => ".agents/skills" }
+}
+
+priv fn detect_harnesses() -> Vec<str> needs { std.sys.Env } fails { Invalid } {
+    let found = Map.new<str, Vec<str>>()
+    for pair in std.sys.Env.vars() {
+        let (key, value) = pair
+        if value.is_empty() { continue }
+        let name = match key {
+            "CLAUDECODE" => "claude",
+            "AMP_CURRENT_THREAD_ID" => "amp",
+            "CURSOR_AGENT" => "cursor",
+            "GEMINI_CLI" => "gemini",
+            "GROK_AGENT" | "GROK_SESSION_ID" => "grok",
+            "OPENCODE" => "opencode",
+            "T3CODE_PROJECT_ROOT" | "T3CODE_WORKTREE_PATH" => "t3",
+            _ => {
+                if (key == "AGENT" || key == "AI_AGENT") && value == "amp" { "amp" }
+                else if key == "AI_AGENT" && value.starts_with("claude-code") { "claude" }
+                else if key.starts_with("CODEX_") && key != "CODEX_HOME" { "codex" }
+                else { continue }
+            },
+        }
+        let keys = found.get(name) ?? Vec.new<str>()
+        keys.push(key.clone())
+        found.insert(name.clone(), move keys)
+    }
+    let names = Vec.new<str>()
+    let details = Vec.new<str>()
+    let ambiguous = false
+    for name in std.text.split(harness_names(), " ") {
+        let keys = found.get(name) ?? continue
+        keys.sort()
+        if !names.is_empty() && skill_directory(names[0]) != skill_directory(name) { ambiguous = true }
+        names.push(name.clone())
+        details.push("$name (${std.text.join(keys, ", ")})")
+    }
+    if ambiguous { fail Invalid { code: "ambiguous_harness", message: "the environment names more than one harness, which load different skill directories: ${std.text.join(details, ", ")}" } }
+    names
+}
+
+priv fn guidance_text(text: str) -> str {
+    let block = formats_block()
+    let start: Option<u64> = .None
+    let pos = 0u64
+    while pos < text.len() {
+        let end = pos + (std.text.find(text[pos..text.len()], "\n") ?? (text.len()-pos))
+        let next = std.num.min(end+1, text.len())
+        let line = if end > pos && text.byte(end-1) == 13 { text[pos..end-1] } else { text[pos..end] }
+        if line == "<!-- goodflows:formats -->" { start = .Some(pos) }
+        else if line == "<!-- /goodflows:formats -->" && start is .Some(begin) {
+            return "${text[0..begin]}$block${text[next..text.len()]}"
+        }
+        pos = next
+    }
+    if text.is_empty() { return block }
+    if text.ends_with("\n") { "$text\n$block" } else { "$text\n\n$block" }
+}
+
+priv fn skills_command(root: str, args: Vec<str>, json: bool) -> str needs { std.sys.Env, std.sys.Fs, std.sys.FsSys } fails { Invalid } {
+    let usage = Invalid { code: "usage", message: "expected skills install [--harness ${harness_names().replace(" ", "|")}] or skills update" }
+    let update = args == ["update"]
+    let files = skill_files()
+    let dirs = Vec.new<str>()
+    let names = Vec.new<str>()
+    let source = "default"
+    let retired = "gf-change-explore"
+    if update {
+        for dir in [".agents/skills", ".claude/skills", ".grok/skills"] {
+            if !cache_dir("$root/$dir", false)? { continue }
+            let installed = marker("$root/$dir/$retired/SKILL.md")
+            for file in files {
+                if file.path.ends_with("/SKILL.md") && marker("$root/$dir/${file.path}") { installed = true; break }
+            }
+            if installed { dirs.push(dir.clone()) }
+        }
+        if dirs.is_empty() { fail Invalid { code: "no_skills_installed", message: "no goodflows skills are installed in .agents/skills, .claude/skills or .grok/skills" } }
+    } else {
+        if args.is_empty() || args[0] != "install" { fail usage }
+        if args.len() == 1 {
+            names = detect_harnesses()?
+            if !names.is_empty() { source = "environment" }
+        } else {
+            let name = if args.len() == 3 && args[1] == "--harness" { args[2].clone() }
+                else if args.len() == 2 && args[1].starts_with("--harness=") { args[1][10..args[1].len()].clone() }
+                else { fail usage }
+            if !std.text.split(harness_names(), " ").contains(name) { fail usage }
+            names.push(name.clone())
+            source = "flag"
+        }
+        dirs.push(skill_directory(if names.is_empty() { "" } else { names[0] }))
+    }
+    let writes = Vec.new<SkillFile>()
+    let removed = Vec.new<str>()
+    for dir in dirs {
+        for file in files {
+            let path = "$dir/${file.path}"
+            if file.path.ends_with("/SKILL.md") { let _ = cache_dir(std.path.parent("$root/$path") ?? fail usage, false)? }
+            writes.push(SkillFile { path, body: file.body.clone() })
+        }
+        if update && cache_stat("$root/$dir/$retired")? is .Some(info) && info.kind is .Dir { removed.push("$dir/$retired") }
+    }
+    for path in ["AGENTS.md", "CLAUDE.md"] {
+        if path == "CLAUDE.md" && !dirs.contains(".claude/skills") { continue }
+        let old = ""
+        if cache_stat("$root/$path")? is .Some(info) {
+            if !(info.kind is .File) { fail Invalid { code: "runtime", message: "expected a regular file: $path" } }
+            old = std.sys.Fs.read_text("$root/$path") ?? fail Invalid { code: "runtime", message: "cannot read $path as UTF-8 text" }
+        }
+        if path == "CLAUDE.md" {
+            let imports = for line in std.text.split(old, "\n") { if line.trim() == "@AGENTS.md" { break true } } else { false }
+            if imports { continue }
+        }
+        let body = guidance_text(old)
+        if old != body { writes.push(SkillFile { path: path.clone(), body }) }
+    }
+    let written = Vec.new<str>()
+    for file in writes {
+        let path = "$root/${file.path}"
+        let _ = cache_dir(std.path.parent(path) ?? fail usage, true)?
+        std.sys.Fs.write_atomic(path, file.body) ?? fail Invalid { code: "runtime", message: "cannot write $path" }
+        written.push(file.path.clone())
+    }
+    for path in removed { std.sys.Fs.remove_tree("$root/$path") ?? fail Invalid { code: "runtime", message: "cannot remove $path" } }
+    let plugin = ".amp/plugins/goodflows.ts"
+    if names.contains("amp") || (update && (try std.sys.Fs.lstat("$root/$plugin")).is_ok()) {
+        // Resolve directory links one at a time. Replace a leaf link rather than following it.
+        let dir = root.clone()
+        for part in [".amp", "plugins"] {
+            dir = std.path.join(dir, part)
+            let component = if part == ".amp" { ".amp" } else { ".amp/plugins" }
+            let message = "could not write $root/$plugin: $component is"
+            if cache_stat(dir)? is .Some(info) {
+                if info.kind is .Symlink {
+                    dir = std.sys.Fs.resolve(dir) ?? fail Invalid { code: "runtime", message: "$message a symbolic link that does not resolve; replace it with a directory" }
+                    if dir != root && !dir.starts_with("$root/") { fail Invalid { code: "runtime", message: "$message a symbolic link out of this directory; replace it with a directory" } }
+                }
+                if !(cache_stat(dir)? is .Some(target) && target.kind is .Dir) { fail Invalid { code: "runtime", message: "$message not a directory; replace it with a directory" } }
+            }
+        }
+        let bad = Invalid { code: "runtime", message: "could not write $root/$plugin" }
+        let _ = cache_dir(dir, true) ?? fail bad
+        std.sys.Fs.write_atomic("$dir/goodflows.ts", amp_plugin()) ?? fail bad
+        written.push(plugin.clone())
+    }
+    if json {
+        let event = std.json.object()
+        event.push("schema_version", as_value(1u64))
+        event.push("files", as_value(written))
+        if update {
+            event.push("type", .Str("skills_updated"))
+            event.push("directories", as_value(dirs))
+            event.push("removed", as_value(removed))
+        } else {
+            event.push("type", .Str("skills_installed"))
+            event.push("directory", .Str(dirs[0].clone()))
+            event.push("harnesses", as_value(names))
+            event.push("source", .Str(source))
+        }
+        return std.json.encode(event.finish())
+    }
+    let text = if update { "Updated skills in ${std.text.join(dirs, ", ")}" }
+        else if names.is_empty() { "No coding agent harness detected; installed skills in ${dirs[0]} (pass --harness to choose)" }
+        else { "Installed skills for ${std.text.join(names, ", ")} in ${dirs[0]}" }
+    for path in written { text.push("\n  $path") }
+    for path in removed { text.push("\nRemoved retired skill $path") }
+    text
+}

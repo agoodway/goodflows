@@ -1,0 +1,433 @@
+namespace goodflows
+
+// Partial metadata and deltas are useful for diagnostics, never for writing specs.
+priv struct local_metadata {
+    caps: Vec<str> = [], deps: Vec<str> = [], ids: Map<str,str>, size: str = "",
+}
+
+// Only after strict parsing failed, recover a safe path. Never use this
+// duplicate-tolerant tree as metadata or interpolate an arbitrary YAML key.
+priv fn local_link_yaml_error(text: str, fallback: str) -> str {
+    let (start, end, _) = front_range(text) ?? return fallback.clone()
+    let doc = yaml.parse_with(text[start..end], yaml.Options { allow_duplicate_keys: true, max_depth: 64, max_nodes: 100000 }) ?? return fallback.clone()
+    let root = doc.root_id() ?? return fallback.clone()
+    let links = doc.get(root, "links") ?? return fallback.clone()
+    let problem = local_link_node_error(doc, links, "links", 0)
+    if problem.is_empty() { return fallback.clone() }
+    "the front matter is not valid YAML: $problem"
+}
+
+priv fn local_link_node_error(doc: yaml.Doc, node: yaml.NodeId, path: str, depth: u64) -> str {
+    let next = doc.first_child(node)
+    if doc.kind(node) is .Map {
+        let keys = Set.new<str>()
+        while next is .Some(key) {
+            let name = doc.as_str(key) ?? break
+            if keys.contains(name) { return "$path repeats a key; delete the duplicate" }
+            let _ = keys.insert(name.clone())
+            let problem = local_link_node_error(doc, key, path, depth)
+            if !problem.is_empty() { return problem }
+            let value = doc.next_child(node, key) ?? break
+            let error = if depth == 0 && (name == "tickets" || name == "threads") {
+                local_link_node_error(doc, value, "links.$name", depth+1)
+            } else { local_link_node_error(doc, value, path, depth+1) }
+            if !error.is_empty() { return error }
+            next = doc.next_child(node, value)
+        }
+    } else if doc.kind(node) is .Seq {
+        let i = 0u64
+        while next is .Some(child) {
+            let error = if depth == 1 && path != "links" {
+                local_link_node_error(doc, child, "$path[$i]", depth+1)
+            } else { local_link_node_error(doc, child, path, depth+1) }
+            if !error.is_empty() { return error }
+            next = doc.next_child(node, child)
+            i += 1
+        }
+    } else if doc.as_f64(node).is_some() && doc.as_i64(node).is_none() && doc.as_u64(node).is_none() {
+        let raw = doc.as_str(node) ?? return ""
+        let start = if raw.starts_with("+") || raw.starts_with("-") { 1u64 } else { 0u64 }
+        if !ci_digits(raw[start..]) || raw[start..].starts_with("0") { return "" }
+        if depth == 2 && path.starts_with("links.tickets[") {
+            return "$path holds a number too large to read; a ticket is a quoted string, such as \"291\""
+        }
+        return "$path cannot be read; fix the YAML there"
+    }
+    ""
+}
+
+priv fn local_fields(text: str, path: str, mut errors: Vec<std.json.Value>) -> std.json.Value {
+    try { return front_fields(text)? } catch {
+        Invalid { message, .. } => {
+            if (try front_range(text)).is_err() {
+                let prefix = if path == "qa-scenarios.md" { "a scenario set " } else { "" }
+                errors.push(local_problem(path, "${prefix}must start with YAML front matter between --- lines"))
+            } else if path == "change.md" {
+                errors.push(local_problem(path, local_link_yaml_error(text, message)))
+            } else { errors.push(local_problem(path, message)) }
+        }
+    }
+    .Null
+}
+
+priv fn local_field_errors(row: std.json.Value, path: str, prefix: str, mut errors: Vec<std.json.Value>, required: str, optional: str = "") {
+    let .Object { keys, .. } = row else { errors.push(local_problem(path, "${prefix}must be a mapping")); return }
+    let allowed = std.text.split("$required $optional", " ")
+    let names = Vec.new<str>()
+    for i in 0..keys.len() { names.push(keys[i].clone()) }
+    names.sort()
+    for key in names {
+        if !allowed.contains(key) { errors.push(local_problem(path, "${prefix}unknown field $key")) }
+    }
+    for key in std.text.split(required, " ") {
+        if prefix.is_empty() {
+            if (try row.get(key)).is_err() { errors.push(local_problem(path, "$key is required")) }
+        } else if key != "by" && field(row, key).trim().is_empty() {
+            errors.push(local_problem(path, "${prefix}$key must be a nonempty string"))
+        }
+    }
+}
+
+priv fn local_items(fields: std.json.Value, key: str, path: str, mut errors: Vec<std.json.Value>) -> std.json.Value {
+    let rows = fields.get(key) ?? .Null
+    if rows.is_array() { return rows }
+    if !rows.is_null() { errors.push(local_problem(path, "$key must be a list")) }
+    .Null
+}
+
+priv fn local_metadata_errors(fields: std.json.Value, id: str, mut errors: Vec<std.json.Value>, mut warnings: Vec<std.json.Value>) -> local_metadata {
+    let path = "change.md"
+    let meta = local_metadata { ids: Map.new<str,str>(), size: field(fields, "size") }
+    if fields.is_null() { return meta }
+    try { local_links(fields)? } catch { Invalid { message, .. } => errors.push(local_problem(path, message)), }
+    local_field_errors(fields, path, "", mut errors, "format id size door capabilities depends_on goals non_goals anti_goals decisions left_to_builder", "links status")
+    let advice = "drop status and set format: goodflows-change/2"
+    if (try fields.get("format")).is_ok() && field(fields, "format") != "goodflows-change/2" { errors.push(local_problem(path, "format must be goodflows-change/2; $advice")) }
+    if (try fields.get("status")).is_ok() { errors.push(local_problem(path, "status is not a goodflows-change/2 field, since the server holds the change's state; $advice")) }
+    if field(fields, "id") != id { errors.push(local_problem(path, "id must be $id, the change's directory name")) }
+    if (try fields.get("size")).is_ok() && meta.size != "small" && meta.size != "project" {
+        errors.push(local_problem(path, "size must be small or project"))
+        meta.size = ""
+    }
+    if (try fields.get("door")).is_ok() && field(fields, "door") != "one_way" && field(fields, "door") != "two_way" { errors.push(local_problem(path, "door must be one_way or two_way")) }
+    let caps = local_items(fields, "capabilities", path, mut errors)
+    for i in 0..caps.len() {
+        let cap = (caps.at(i) ?? .Null).as_str() ?? ""
+        if (try local_cap(cap)).is_err() { errors.push(local_problem(path, "capabilities must be names such as change-requests or area/name (a-z, 0-9 and -)")) }
+        else if meta.caps.contains(cap) { errors.push(local_problem(path, "capability $cap is listed twice")) }
+        else { meta.caps.push(cap.clone()) }
+    }
+    let deps = local_items(fields, "depends_on", path, mut errors)
+    for i in 0..deps.len() {
+        let dep = (deps.at(i) ?? .Null).as_str() ?? ""
+        if !cr_change_id(dep) || dep == "archive" { errors.push(local_problem(path, "depends_on must list change ids")) }
+        else { meta.deps.push(dep.clone()) }
+    }
+    for key in ["goals", "non_goals", "anti_goals", "decisions"] {
+        let items = local_items(fields, key, path, mut errors)
+        for i in 0..items.len() {
+            let row = items.at(i) ?? .Null
+            let at = "$key[$i]: "
+            let kind = key.clone()
+            if key == "decisions" {
+                local_field_errors(row, path, at, mut errors, "id question answer by why", "rejected")
+                kind = field(row, "by")
+                if kind != "user" && kind != "agent" { errors.push(local_problem(path, "${at}by must be user or agent")); kind = "agent" }
+                if (try row.get("rejected")).is_ok() && (try local_strings(row, "rejected")).is_err() { errors.push(local_problem(path, "${at}rejected must list the options not chosen")) }
+            } else { local_field_errors(row, path, at, mut errors, "id text") }
+            let label = (row.get("id") ?? .Null).as_str() ?? continue
+            if label.len() > 32 || !local_identifier(label) {
+                errors.push(local_problem(path, "${at}id must be up to 32 letters, digits, ., _ or -, such as G1 or D2"))
+                continue
+            }
+            if meta.ids.contains(label) { errors.push(local_problem(path, "id $label is used twice; goal and decision ids share one namespace")) }
+            meta.ids.insert(label.clone(), kind)
+        }
+    }
+    let left = local_items(fields, "left_to_builder", path, mut errors)
+    if left.len() > 0 && (try local_strings(fields, "left_to_builder")).is_err() { errors.push(local_problem(path, "left_to_builder must list nonempty strings")) }
+    if left.len() == 0 && (try fields.get("left_to_builder")).is_ok() { warnings.push(local_problem(path, "left_to_builder is empty; name what the builder decides, so silence never means forgotten")) }
+    meta
+}
+
+priv fn local_visit(root: str, stack: Vec<str>, deps: Vec<str>, mut order: Vec<str>, mut cycle: str) needs { std.sys.Fs } fails { Invalid } {
+    if stack.len() > 64 { fail Invalid { message: "dependency chain exceeds 64 changes" } }
+    let sorted = deps.clone()
+    sorted.sort()
+    for dep in sorted {
+        if dep == stack[0] && cycle.is_empty() { cycle = "depends_on makes a cycle: ${std.text.join(stack, " → ")} → $dep" }
+        if stack.contains(dep) || order.contains(dep) || !cache_dir("$root/$dep", false)? { continue }
+        let path = stack.clone()
+        path.push(dep.clone())
+        let text = read_markdown("$root/$dep/change.md") ?? ""
+        let fields = front_fields(text) ?? .Null
+        let rows = local_list(fields, "depends_on") ?? .Null
+        let next = Vec.new<str>()
+        for i in 0..rows.len() {
+            let name = (rows.at(i) ?? .Null).as_str() ?? continue
+            if cr_change_id(name) && name != "archive" { next.push(name.clone()) }
+        }
+        local_visit(root, path, next, mut order, mut cycle)?
+        order.push(dep.clone())
+    }
+}
+
+priv fn local_adders(root: str, id: str, order: Vec<str>, cap: str) -> Map<str,str> needs { std.sys.Fs } {
+    let result = Map.new<str,str>()
+    let others = Vec.new<str>()
+    let entries = std.sys.Fs.list(root) ?? return result
+    for entry in entries {
+        if entry.kind is .Dir && entry.name != id && entry.name != "archive" && !order.contains(entry.name) { others.push(entry.name.clone()) }
+    }
+    others.sort()
+    for other in others {
+        let folder = "$root/$other/specs/$cap"
+        if !(cache_dir(folder, false) ?? false) { continue }
+        let text = read_markdown("$folder/spec.md") ?? continue
+        let ignored = Vec.new<std.json.Value>()
+        for op in local_parse_delta(text, "specs/$cap/spec.md", mut ignored) ?? [] {
+            if op.kind != "ADDED" && op.kind != "RENAMED" { continue }
+            let name = if op.kind == "ADDED" { op.name.clone() } else { op.text.clone() }
+            if !result.contains(name) { result.insert(name, other.clone()) }
+        }
+    }
+    result
+}
+
+priv fn local_diagnostics(top: str, id: str, mut errors: Vec<std.json.Value>, mut warnings: Vec<std.json.Value>) needs { std.sys.Fs } fails { Invalid } {
+    let root = "$top/goodflows/changes"
+    let dir = "$root/$id"
+    if !cr_change_id(id) || id == "archive" || !cache_dir(dir, false)? { fail Invalid { message: "no such change directory" } }
+    let fields = std.json.Value.Null
+    if (try read_markdown("$dir/change.md")) is .Ok(text) {
+        if !text.is_empty() { fields = local_fields(text, "change.md", mut errors) }
+    } else { errors.push(local_problem("change.md", "missing or not UTF-8; every change needs a change.md")) }
+    let meta = local_metadata_errors(fields, id, mut errors, mut warnings)
+    let paths = Vec.new<str>()
+    tree_walk(dir, "", 0, mut paths)?
+    paths.sort()
+    let caps = Vec.new<str>()
+    let deltas = Map.new<str,Vec<local_op>>()
+    for path in paths {
+        if !path.starts_with("specs/") { continue }
+        if !path.ends_with("/spec.md") || path.len() <= 14 {
+            errors.push(local_problem(path, "specs/ holds only <capability>/spec.md deltas"))
+            continue
+        }
+        let cap = path[6..path.len()-8]
+        let .Ok(text) = try read_markdown("$dir/$path") else { errors.push(local_problem(path, "not UTF-8")); continue }
+        caps.push(cap.clone())
+        try { deltas.insert(cap.clone(), local_parse_delta(text, path, mut errors)?) }
+        catch { Invalid { message, .. } => errors.push(local_problem(path, message)), }
+    }
+    let archived = local_archived(root)?
+    let order = Vec.new<str>()
+    for dep in meta.deps {
+        if !cache_dir("$root/$dep", false)? && !archived.contains(dep) {
+            errors.push(local_problem("change.md", "depends_on names $dep, which is neither an active change nor archived in goodflows/changes/archive/"))
+        }
+    }
+    let cycle = ""
+    local_visit(root, [id.clone()], meta.deps, mut order, mut cycle)?
+    if !cycle.is_empty() { errors.push(local_problem("change.md", cycle)) }
+    for cap in meta.caps {
+        if !caps.contains(cap) { errors.push(local_problem("change.md", "capability $cap has no delta at goodflows/changes/$id/specs/$cap/spec.md")) }
+    }
+    for cap in caps {
+        if !fields.is_null() && !meta.caps.contains(cap) { errors.push(local_problem("specs/$cap/spec.md", "capability $cap is not listed in change.md's capabilities")) }
+    }
+    let merged = Map.new<str,str>()
+    for cap in caps {
+        let path = "specs/$cap/spec.md"
+        let ops = deltas.get(cap) ?? continue
+        try {
+            let base = local_base(top, cap, order, true)?
+            let before = errors.len()
+            let spec = local_apply(base, ops, false, path, local_adders(root, id, order, cap), mut errors)?
+            if errors.len() == before { merged.insert(cap.clone(), spec) }
+        } catch {
+            Invalid { message, .. } => {
+                if message == "spec has no ## Requirements heading" { errors.push(local_problem("", "goodflows/$path: has no \"## Requirements\" heading")) }
+                else { errors.push(local_problem(path, message)) }
+            }
+        }
+    }
+    let count = 0u64
+    let cited = Vec.new<str>()
+    for cap in caps {
+        let path = "specs/$cap/spec.md"
+        for op in deltas.get(cap) ?? [] {
+            if op.kind == "RENAMED" { continue }
+            count += 1
+            let at = "requirement \"${op.name}\""
+            if !op.has_refs { errors.push(local_problem(path, "$at has no Refs: line naming the goals or decisions it comes from")) }
+            for ref in op.refs {
+                if !fields.is_null() && !meta.ids.contains(ref) { errors.push(local_problem(path, "$at cites unknown id $ref")) }
+                cited.push(ref.clone())
+            }
+            if op.scenarios.len() > 3 { warnings.push(local_problem(path, "$at has ${op.scenarios.len()} scenarios; keep spec scenarios to the boundaries and put the rest in qa-scenarios.md")) }
+        }
+    }
+    let labels = meta.ids.keys()
+    labels.sort()
+    for label in labels {
+        if cited.contains(label) { continue }
+        match meta.ids.get(label) ?? "" {
+            "user" => errors.push(local_problem("change.md", "decision $label was made by the user, but no requirement cites it")),
+            "agent" => warnings.push(local_problem("change.md", "decision $label is cited by no requirement; it may decide something the builder could")),
+            "goals" => warnings.push(local_problem("change.md", "goal $label is cited by no requirement")),
+            _ => {},
+        }
+    }
+    let budget = if meta.size == "small" { 8u64 } else { 20u64 }
+    if !fields.is_null() && count > budget { warnings.push(local_problem("", "$count requirements is more than $budget for a ${meta.size} change; check for over-specification or split the change")) }
+    local_qa_errors(top, id, order, merged, caps, deltas, mut errors)
+    local_file_errors(dir, id, paths, mut errors)
+    if paths.contains("verification.md") { local_stamp_errors(dir, id, mut errors) }
+}
+
+priv fn local_qa_errors(top: str, id: str, order: Vec<str>, merged: Map<str,str>, caps: Vec<str>, deltas: Map<str,Vec<local_op>>, mut errors: Vec<std.json.Value>) needs { std.sys.Fs } {
+    let path = "qa-scenarios.md"
+    let .Ok(text) = try read_markdown("$top/goodflows/changes/$id/$path") else {
+        errors.push(local_problem(path, "missing; every change needs an intent scenario set"))
+        return
+    }
+    let fields = local_fields(text, path, mut errors)
+    if fields.is_null() { return }
+    let problems = Vec.new<str>()
+    let ids = scenario_ids(fields, mut problems)
+    if problems.is_empty() {
+        if field(fields, "source") != "intent" { errors.push(local_problem(path, "source must be intent")) }
+        try { let _ = collect_sections(text, ids, mut problems)? } catch { Invalid { message, .. } => problems.push(message), }
+    }
+    for message in problems { errors.push(local_problem(path, message)) }
+    if field(fields, "change") != id { errors.push(local_problem(path, "change must be $id, the id the change request links")) }
+    let rows = local_list(fields, "scenarios") ?? .Null
+    let covered = Vec.new<str>()
+    for i in 0..rows.len() {
+        let row = rows.at(i) ?? .Null
+        let covers = local_list(row, "covers") ?? continue
+        let at = "scenarios[$i]:"
+        for j in 0..covers.len() {
+            let cover = covers.at(j) ?? .Null
+            let cap = field(cover, "capability")
+            let name = field(cover, "requirement")
+            if (cover.get("capability") ?? .Null).as_str().is_none() || (cover.get("requirement") ?? .Null).as_str().is_none() {
+                errors.push(local_problem(path, "$at each covers entry names a capability and a requirement"))
+                continue
+            }
+            let spec = merged.get(cap) ?? (local_base(top, cap, order, true) ?? "")
+            let block = ""
+            if (try local_parse(spec)) is .Ok(parsed) { block = parsed.blocks.get(name) ?? "" }
+            if block.is_empty() {
+                errors.push(local_problem(path, "$at covers $cap: \"$name\", which neither this change nor goodflows/specs has"))
+                continue
+            }
+            if (cover.get("scenario") ?? .Null) is .Str(scenario) {
+                let found = false
+                for h in local_headings(block) ?? [] {
+                    if h.depth == 4 && h.title.starts_with("Scenario:") && h.title[9..].trim() == scenario { found = true }
+                }
+                for op in deltas.get(cap) ?? [] {
+                    if op.kind != "RENAMED" && op.name == name { found = op.scenarios.contains(scenario); break }
+                }
+                if !found { errors.push(local_problem(path, "$at covers scenario \"$scenario\", which requirement \"$name\" does not have; use implied: true")) }
+            } else if (cover.get("implied") ?? .Null) != std.json.Value.Bool(true) {
+                errors.push(local_problem(path, "$at each covers entry has a scenario name or implied: true"))
+            }
+            if field(row, "priority") == "must" { covered.push("$cap: $name") }
+        }
+    }
+    for cap in caps {
+        for op in deltas.get(cap) ?? [] {
+            if op.kind != "RENAMED" && op.kind != "REMOVED" && !covered.contains("$cap: ${op.name}") {
+                errors.push(local_problem("specs/$cap/spec.md", "requirement \"${op.name}\" is covered by no Must scenario in qa-scenarios.md"))
+            }
+        }
+    }
+}
+
+priv fn local_file_errors(dir: str, id: str, paths: Vec<str>, mut errors: Vec<std.json.Value>) needs { std.sys.Fs } {
+    let refused = Set.new<str>()
+    for reverse in [false, true] {
+        let tree = empty_tree()
+        for i in 0..paths.len() {
+            let path = paths[if reverse { paths.len()-1-i } else { i }]
+            if path.starts_with("artifacts/") && (try tree_path(mut tree, path, true)).is_err() { let _ = refused.insert(path.clone()) }
+        }
+    }
+    for path in paths {
+        if refused.contains(path) {
+            errors.push(local_problem(path, "push refuses this artifact path; each segment must match [A-Za-z0-9][A-Za-z0-9._-]*, and a path must be at most 512 bytes with artifacts/. Rename or remove it"))
+        }
+    }
+    let qa = read_markdown("$dir/qa-scenarios.md") ?? ""
+    if qa.contains("#sha256=") && (try front_range(qa)) is .Ok(range) {
+        let (_, _, body) = range
+        let number = std.text.split(qa[0..body].clone(), "\n").len()
+        for line in std.text.split(qa[body..].clone(), "\n") {
+            let tokens = line.clone()
+            for sep in ["\r", "\t", "(", ")", "[", "]", "<", ">", "`", "\"", "'"] { tokens = tokens.replace(sep, " ") }
+            for token in std.text.split(tokens, " ") {
+                if !token.starts_with("artifacts/") { continue }
+                let pair = std.text.split_once(token, "#sha256=") ?? continue
+                let file = pair.before
+                let at = "line $number: citation $token"
+                let check = empty_tree()
+                if (try tree_path(mut check, file, true)).is_err() || pair.after.len() != 64 || !cr_sha(pair.after) {
+                    errors.push(local_problem("qa-scenarios.md", "$at is not artifacts/<path>#sha256=<64 lowercase hex> with a path push accepts; put the citation alone in backticks and fix it"))
+                    continue
+                }
+                let hash = if paths.contains(file) { local_hash("$dir/$file") ?? "" } else { "" }
+                if hash.is_empty() { errors.push(local_problem("qa-scenarios.md", "$at names $file, which the change does not have; add the file under goodflows/changes/$id/ or fix the citation")) }
+                else if hash != pair.after { errors.push(local_problem("qa-scenarios.md", "$at does not match the file's bytes; the file is now $file#sha256=$hash. Cite that if the new file is the one to use, which needs the intent set approved again, or restore the cited file")) }
+            }
+            number += 1
+        }
+    }
+    for path in paths {
+        if path.starts_with("artifacts/") { continue }
+        let text = read_markdown("$dir/$path") ?? continue
+        let start = 0u64
+        let line = 1u64
+        let seen = false
+        for i in 0..text.len()+1 {
+            if i < text.len() && std.text.is_ascii_alnum(text.byte(i)) { continue }
+            if !seen && i > start && (text[start..i] == "TBD" || text[start..i] == "TODO") {
+                errors.push(local_problem(path, "line $line: TBD or TODO; decide it, or name it in left_to_builder"))
+                seen = true
+            }
+            if i < text.len() && text.byte(i) == 10 { line += 1; seen = false }
+            start = i+1
+        }
+    }
+}
+
+priv fn local_stamp_errors(dir: str, id: str, mut errors: Vec<std.json.Value>) needs { std.sys.Fs } {
+    let path = "verification.md"
+    let .Ok(text) = try read_markdown("$dir/$path") else { errors.push(local_problem(path, "not UTF-8")); return }
+    if text.is_empty() { errors.push(local_problem(path, "is empty; write it with goodflows change verified")); return }
+    let stamp = local_fields(text, path, mut errors)
+    if stamp.is_null() { return }
+    local_field_errors(stamp, path, "", mut errors, "format change base deltas files open")
+    if field(stamp, "format") != "goodflows-verification/1" { errors.push(local_problem(path, "format must be goodflows-verification/1")) }
+    if (try stamp.get("change")).is_ok() && field(stamp, "change") != id { errors.push(local_problem(path, "change must be $id, the change's directory name")) }
+    if (try stamp.get("base")).is_ok() && !cr_sha(field(stamp, "base")) { errors.push(local_problem(path, "base must be a full lowercase commit SHA")) }
+    for key in ["deltas", "files"] {
+        let map = stamp.get(key) ?? continue
+        let .Object { keys, .. } = map else { errors.push(local_problem(path, "$key must be a mapping")); continue }
+        let names = Vec.new<str>()
+        for i in 0..keys.len() { names.push(keys[i].clone()) }
+        names.sort()
+        for name in names {
+            if key == "files" && (map.get(name) ?? .Null).is_null() { continue }
+            let sha = field(map, name)
+            let suffix = if key == "files" { ", or null for a deleted file" } else { "" }
+            if sha.len() != 64 || !cr_sha(sha) { errors.push(local_problem(path, "$key[$name] must be a lowercase SHA-256$suffix")) }
+        }
+    }
+    let open = local_items(stamp, "open", path, mut errors)
+    for i in 0..open.len() {
+        if ((open.at(i) ?? .Null).as_str() ?? "").trim().is_empty() { errors.push(local_problem(path, "open must list nonempty strings")) }
+    }
+}

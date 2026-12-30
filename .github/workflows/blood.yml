@@ -1,0 +1,79 @@
+name: Blood release checks
+
+on:
+  workflow_call:
+    secrets:
+      GOODFLOWS_URL:
+        required: false
+      GOODFLOWS_API_KEY:
+        required: false
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  package:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: ubuntu-24.04
+            target: x86_64-unknown-linux-gnu
+          - os: ubuntu-24.04-arm
+            target: aarch64-unknown-linux-gnu
+          # Blood 0.0.26 only ships an ARM64 compiler for macOS.
+          - os: macos-15
+            target: x86_64-apple-darwin
+          - os: macos-15
+            target: aarch64-apple-darwin
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 40
+    env:
+      TARGET: ${{ matrix.target }}
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+      - name: Check release tag
+        if: github.ref_type == 'tag'
+        run: test "$GITHUB_REF_NAME" = "v$(cat cli/VERSION)"
+      - name: Install Blood 0.0.26
+        run: |
+          scripts/install-blood.sh "$RUNNER_TEMP/blood"
+          echo "$RUNNER_TEMP/blood" >> "$GITHUB_PATH"
+      - name: Build and smoke-test the packaged CLI
+        run: |
+          python3 cli/package_release.py "$TARGET" dist
+          version=$(cat cli/VERSION)
+          archive="goodflows-blood-v$version-$TARGET.tar.gz"
+          (cd dist && shasum -a 256 -c "$archive.sha256")
+          tar xzf "dist/$archive" -C cli goodflows
+          test "$(cli/goodflows --version)" = "goodflows $version"
+          cli/goodflows schema list --json
+      - name: Verify Linux runner downloads and cache reuse
+        if: runner.os == 'Linux'
+        run: python3 cli/check_sprite.py --release-dir dist
+      - uses: actions/setup-node@v6
+        if: matrix.target == 'x86_64-unknown-linux-gnu'
+        with:
+          node-version: '24'
+      - name: Check bundled resources, MCP and Sprite execution
+        if: matrix.target == 'x86_64-unknown-linux-gnu'
+        run: |
+          rustup toolchain install 1.88.0 --profile minimal
+          rustup override set 1.88.0
+          python3 cli/check_bundle.py
+          python3 cli/check_mcp.py
+          python3 cli/check_sprite.py
+      - name: Run integration and plugin tests through the packaged CLI
+        if: matrix.target == 'x86_64-unknown-linux-gnu'
+        env:
+          GOODFLOWS_URL: ${{ secrets.GOODFLOWS_URL }}
+          GOODFLOWS_API_KEY: ${{ secrets.GOODFLOWS_API_KEY }}
+        run: cli/goodflows
+      - uses: actions/upload-artifact@v7
+        with:
+          name: goodflows-blood-${{ matrix.target }}
+          path: dist/*
+          if-no-files-found: error

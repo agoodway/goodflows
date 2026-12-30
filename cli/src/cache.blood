@@ -1,0 +1,270 @@
+namespace goodflows
+
+priv struct Cache {
+    name: str, paths: Vec<str>, files: Vec<str>, values: Vec<str>, unique: Vec<str>,
+    fallback: bool, always: bool, timeout: u64,
+}
+
+@derive(std.Json)
+priv struct CacheReport {
+    name: str, result: str = "miss", tier: Option<str> = .None,
+    @std.Json(omit_empty) saved: Vec<str> = [],
+    @std.Json(omit_empty) skipped: Option<str> = .None,
+}
+
+priv fn cache_flag(table: toml.Value, key: str, fallback: bool) -> bool fails { Invalid } {
+    let .Some(value) = table.get(key) else { return fallback }
+    let .Bool(flag) = value else { fail Invalid { message: "$key must be a boolean" } }
+    flag
+}
+
+priv fn parse_caches(row: toml.Value, available: Map<str, std.json.Value>) -> Vec<Cache> fails { Invalid } {
+    let caches = Vec.new<Cache>()
+    let seen = Set.new<str>()
+    for table in row.get_array("caches") ?? [] {
+        let name = table.get_str("name") ?? ""
+        if !seen.insert(name.clone()) { fail Invalid { message: "cache '$name': duplicate cache name" } }
+        try { caches.push(parse_cache(table, name, available)?) } catch {
+            Invalid { message, .. } => fail Invalid { message: "cache '${std.text.escape_term_hazards(name)}': $message" }
+        }
+    }
+    caches
+}
+
+priv fn parse_cache(table: toml.Value, name: str, available: Map<str, std.json.Value>) -> Cache fails { Invalid } {
+    if !valid_name(name) { fail Invalid { message: "cache name must be nonempty, at most 64 UTF-8 bytes, and contain no control characters" } }
+    let paths = string_list(table, "paths")?
+    archive_paths(paths)?
+    let key = table.get_table("key") ?? toml.Value.Table([])
+    let files = string_list(key, "files")?
+    for i in 0..files.len() {
+        let file = files[i]
+        let components = std.text.split(file, "/")
+        if file.starts_with("~") || components.contains("..") { fail Invalid { message: "key.files '$file' must stay inside the workdir" } }
+        if file.is_empty() { fail Invalid { message: "key.files must not be empty" } }
+        if file.starts_with("/") || file.starts_with("\\") { fail Invalid { message: "key.files '$file' must be relative" } }
+        if file.contains("\0") { fail Invalid { message: "key.files contains invalid control characters" } }
+        let parts = Vec.new<str>()
+        for part in components {
+            if part == ".git" || part == ".goodflows" { fail Invalid { message: "unsafe cache key: $file" } }
+            if part.is_empty() || part == "." { continue }
+            if part == "**" && !parts.is_empty() && parts[parts.len()-1] == "**" { continue }
+            parts.push(part.clone())
+        }
+        files[i] = std.text.join(parts, "/")
+    }
+    let save = table.get_str("save") ?? "passed"
+    if save != "passed" && save != "always" { fail Invalid { message: "save '$save' is not supported (supported: passed, always)" } }
+    let timeout = table.get_int("timeout_secs") ?? 300
+    if timeout <= 0 { fail Invalid { message: "timeout_secs must be a positive integer" } }
+    let values = cache_expressions(key, "values", available)?
+    let unique = cache_expressions(key, "unique", available)?
+    Cache { name: name.clone(), paths, files, values, unique, fallback: cache_flag(table, "fallback", true)?, always: save == "always", timeout: timeout.to_u64() }
+}
+
+priv fn cache_expressions(key: toml.Value, field: str, available: Map<str, std.json.Value>) -> Vec<str> fails { Invalid } {
+    let expressions = string_list(key, field)?
+    for expr in expressions {
+        try { check_expression(expr, Map.new(), available, Map.new())? } catch {
+            Invalid { message, .. } => fail Invalid { message: "key.$field '$expr': $message" }
+        }
+    }
+    expressions
+}
+
+priv fn cache_inputs(expressions: Vec<str>, env: Map<str, str>, state: Instance) -> str fails { Invalid } {
+    let inputs = Vec.new<std.json.Value>()
+    for expr in expressions {
+        inputs.push(evaluate_scalar(expr, env, state.steps, state.needs_outputs, state.hits)?)
+    }
+    std.json.encode(inputs)
+}
+
+priv fn cache_event(mut live: Live, job: Job, report: CacheReport, kind: str, detail: str, start: u64, bytes: u64 = 0) needs { std.sys.Clock } {
+    if live.json {
+        let e = event_fields(live, kind)
+        e.insert("job", .Str(job.name.clone()))
+        e.insert("cache", .Str(report.name.clone()))
+        if kind == "cache_restored" || kind == "cache_saved" { e.insert("bytes", std.json.Value.from_u64(bytes)) }
+        if job.partition is .Some(p) { e.insert("partition", as_value(p)) }
+        e.insert("duration_ms", std.json.Value.from_u64((std.sys.Clock.now() - start) / 1000000))
+        if kind == "cache_restored" {
+            e.insert("result", .Str(report.result.clone()))
+            e.insert("tier", as_value(report.tier))
+        } else if kind == "cache_saved" { e.insert("tiers", as_value(report.saved)) }
+        else if kind == "cache_warning" { e.insert("message", .Str(detail.clone())) }
+        else {
+            e.insert("reason", .Str(detail.clone()))
+            if !report.saved.is_empty() { e.insert("tier", .Str("remote")) }
+        }
+        live.queue.push_str("${std.json.encode(e)}\n")
+    } else {
+        let size = "${(bytes + 524288) / 1048576} MiB"
+        let tenths = (std.sys.Clock.now() - start + 50000000) / 100000000
+        let status = if kind == "cache_saved" { "saved ($detail, $size)" }
+            else if kind == "cache_save_skipped" { "not saved ($detail)" }
+            else if kind == "cache_warning" { "warning: $detail" }
+            else if detail == "present" { "present (kept the existing tree)" }
+            else if detail == "miss" { "miss" }
+            else { "restored ($detail, ${report.tier ?? "none"}, $size, ${tenths/10}.${tenths%10}s)" }
+        let text = std.text.escape_term_hazards("${report.name}: $status")
+        live.queue.push_str("${label(job.name, job.partition)} cache $text\n")
+    }
+}
+
+priv fn cache_warning(mut live: Live, message: str) {
+    if live.json {
+        let e = event_fields(live, "cache_warning")
+        e.insert("message", .Str(message.clone()))
+        live.queue.push_str("${std.json.encode(e)}\n")
+    } else { live.queue.push_str("cache warning: $message\n") }
+}
+
+priv fn configure_cache(mut live: Live) needs { std.sys.Env } {
+    let compression = (std.sys.Env.var_strict("GOODFLOWS_CACHE_COMPRESSION") ?? .Some("invalid")) ?? ""
+    if compression != "" && compression != "zstd" {
+        live.cache.format = 1
+        if compression != "gzip" { cache_warning(mut live, "GOODFLOWS_CACHE_COMPRESSION must be empty, gzip or zstd; saving gzip archives") }
+    }
+    if !live.cache.disabled && publish_origin(live.cache.origin).starts_with("http://") {
+        live.cache.part = contract_part_size(live.cache.part)
+    }
+}
+
+priv fn configure_target(settings: Reporting, mut live: Live, forwarded: Option<RemoteCache>) needs { std.sys.Env, std.sys.Process, std.sys.Stdio } {
+    if forwarded is .Some(cache) {
+        if !cache.token.is_empty() && !live.masks.contains(cache.token) { live.masks.push(cache.token.clone()) }
+        live.cache = cache.clone()
+        return
+    }
+    let token = std.sys.Env.var(settings.cache_key) ?? ""
+    if token.is_empty() { token = settings.token.clone() }
+    if !token.is_empty() && !live.masks.contains(token) { live.masks.push(token.clone()) }
+    let reason = if settings.project.is_empty() { "project_unset" }
+        else if settings.origin.is_empty() || token.is_empty() { "credentials_unavailable" }
+        else if publish_origin(settings.origin).is_empty() { "invalid_url" }
+        else if token.starts_with("pk_") { "public_key" } else { "" }
+    if !reason.is_empty() {
+        if live.json {
+            let event = event_fields(live, "cache_remote_unavailable")
+            event.insert("reason", .Str(reason.clone()))
+            live.queue.push_str("${std.json.encode(event)}\n")
+        } else { std.sys.Stdio.eprintln("Warning: remote cache unavailable ($reason)") }
+        return
+    }
+    let (scope, warning) = resolve_cache_scope(settings, .None)
+    if !warning.is_empty() { cache_warning(mut live, warning) }
+    live.cache.scope = scope
+    live.cache.token = token
+    live.cache.disabled = false
+}
+
+priv fn valid_cache_scope(scope: str) -> bool {
+    if scope.len() > 256 { return false }
+    for c in std.text.chars(scope) { if c < 32 || (c >= 127 && c <= 159) { return false } }
+    true
+}
+
+priv fn cache_scope(settings: Reporting, branch: Option<str> = .None) -> str needs { std.sys.Env, std.sys.Process, std.sys.Stdio } {
+    let (scope, warning) = resolve_cache_scope(settings, branch)
+    if !warning.is_empty() { std.sys.Stdio.eprintln("Warning: $warning") }
+    scope
+}
+
+priv fn resolve_cache_scope(settings: Reporting, branch: Option<str>) -> (str, str) needs { std.sys.Env, std.sys.Process } {
+    let scope = ""
+    let warning = ""
+    if !settings.cache_scope.is_empty() {
+        let env = Map.new<str, str>()
+        let denied: Vec<str> = if branch.is_some() { sprite_reserved(settings) } else { [settings.cache_key.clone(), settings.token_key.clone()] }
+        for pair in std.sys.Env.vars() {
+            if !denied.contains(pair.0) { env.insert(pair.0.clone(), pair.1.clone()) }
+        }
+        let value = evaluate_scalar(settings.cache_scope, env, Map.new(), Map.new(), Map.new()) ?? .Bool(false)
+        scope = value.as_str() ?? ""
+        if (!value.is_str() && !value.is_null()) || !valid_cache_scope(scope) {
+            warning = "invalid cache scope (expected a string of at most 256 bytes without control characters); using Git branch"
+            scope = ""
+        }
+    }
+    if scope.is_empty() {
+        if branch is .Some(snapshot) { return (if valid_cache_scope(snapshot) { snapshot.clone() } else { "" }, warning) }
+        let git = std.sys.command("git")
+        git.args = ["symbolic-ref", "--quiet", "--short", "HEAD"]
+        git.env = .Some([])
+        git.stderr = .Null
+        git.timeout_ns = 2000000000
+        std.sys.in_dir(mut git, settings.dir)
+        if (try std.sys.run_bytes(git, 257)) is .Ok(out) && out.status is .Code(0) && !out.truncated {
+            let name = std.text.from_utf8(out.stdout) ?? ""
+            if valid_cache_scope(name.trim()) { scope = name.trim().clone() }
+        }
+    }
+    (scope, warning)
+}
+
+priv fn merge_cache_state(mut cache: RemoteCache, prior: RemoteCache) {
+    // A late reply must not re-enable a target another worker rejected.
+    cache.checked_read = cache.checked_read || prior.checked_read
+    cache.checked_write = cache.checked_write || prior.checked_write
+    cache.parts_refused = cache.parts_refused || prior.parts_refused
+    cache.disabled = cache.disabled || prior.disabled
+    cache.read_only = cache.read_only || prior.read_only
+    cache.scope_dropped = cache.scope_dropped || prior.scope_dropped
+    cache.zstd_refused = cache.zstd_refused || prior.zstd_refused
+}
+
+priv fn complete_cache(mut state: Instance, job: Job, work: CacheWork, mut live: Live) needs { std.sys.Clock } {
+    let i = work.id.index
+    let report = state.result.caches[i].clone()
+    report_cache(mut report, job, work, mut live)
+    if !work.save {
+        state.entries[i] = work.entry.clone()
+        state.hits.insert(report.name.clone(), report.result == "exact")
+        if state.hits.len() == job.caches.len() {
+            state.start += std.sys.Clock.now() - state.launched
+            state.result.status = "ready"
+        }
+    }
+    state.result.caches[i] = move report
+}
+
+priv fn report_cache(mut report: CacheReport, job: Job, work: CacheWork, mut live: Live) needs { std.sys.Clock } {
+    if !live.cache.disabled && work.remote.disabled {
+        if live.json {
+            let event = event_fields(live, "cache_remote_unavailable")
+            event.insert("reason", .Str(work.remote.unavailable.clone()))
+            live.queue.push_str("${std.json.encode(event)}\n")
+        } else { live.queue.push_str("Warning: remote cache unavailable (${work.remote.unavailable})\n") }
+    }
+    if !live.cache.scope_dropped && work.remote.scope_dropped {
+        cache_warning(mut live, "the cache key cannot read this run's scope; reading the default branch's caches only")
+    }
+    if !live.cache.parts_refused && work.remote.parts_refused {
+        cache_warning(mut live, "the cache server refused a multipart upload; uploading archives in one request")
+    }
+    if !live.cache.zstd_refused && work.remote.zstd_refused {
+        cache_warning(mut live, "the cache server does not accept Zstandard archives; skipping remote Zstandard saves for this run (set GOODFLOWS_CACHE_COMPRESSION=gzip for this server)")
+    }
+    if !live.cache.read_only && work.remote.read_only {
+        cache_warning(mut live, "the cache key is read-only; no further remote saves this run")
+    }
+    merge_cache_state(mut live.cache, work.remote)
+    if !work.warning.is_empty() && work.remote.unavailable.is_empty() { cache_event(mut live, job, report, "cache_warning", work.warning, work.start) }
+    if !work.save {
+        if work.entry is .Some(entry) {
+            report.result = entry.result.clone()
+            if !entry.tier.is_empty() { report.tier = .Some(entry.tier.clone()) }
+        }
+        cache_event(mut live, job, report, "cache_restored", report.result, work.start, work.bytes)
+    } else {
+        if !work.saved.is_empty() {
+            report.saved = work.saved.clone()
+            cache_event(mut live, job, report, "cache_saved", std.text.join(report.saved, ", "), work.start, work.bytes)
+        }
+        if work.skipped != "saved" {
+            report.skipped = .Some(work.skipped.clone())
+            cache_event(mut live, job, report, "cache_save_skipped", work.skipped, work.start)
+        }
+    }
+}

@@ -1,0 +1,291 @@
+namespace goodflows
+
+priv const MCP_FIELD_LIMIT: u64 = 4096
+priv const MCP_CALLED_LIMIT: u64 = 200
+priv const MCP_ERROR_LIMIT: u64 = 8192
+
+priv struct McpExecution {
+    report: std.json.Value = .Null,
+    called: Vec<std.json.Value> = [],
+    called_omitted: u64 = 0,
+    error: str = "",
+    failed: bool = false,
+}
+
+priv fn mcp_head(text: str, limit: u64 = MCP_FIELD_LIMIT, mark: bool = false) -> str {
+    if text.len() <= limit { return text.clone() }
+    let count = 0u64
+    for i in 0..text.len() {
+        if !text.is_char_boundary(i) { continue }
+        if count == limit {
+            if mark { return "${text[0..i]}\n[diagnostics truncated]" }
+            return text[0..i].clone()
+        }
+        count += 1
+    }
+    text.clone()
+}
+
+// Walk UTF-8 backwards. For log excerpts the budget counts UTF-16 units
+// after JSON escaping, including the enclosing quotes.
+priv fn mcp_tail(text: str, budget: u64, json: bool) -> str {
+    let size = if json { 2u64 } else { 0u64 }
+    let start = text.len()
+    while start > 0 {
+        let i = start - 1
+        while !text.is_char_boundary(i) { i -= 1 }
+        let b = text.byte(i)
+        size += if !json { 1 } else if b >= 240 || b == 34 || b == 92 || b == 8 || b == 9 || b == 10 || b == 12 || b == 13 { 2 }
+            else if b < 32 { 6 } else { 1 }
+        if size > budget { break }
+        start = i
+    }
+    text[start..text.len()].clone()
+}
+
+priv fn mcp_string(value: std.json.Value) -> str {
+    if value.is_null() { return "" }
+    value.as_str() ?? std.json.encode(value)
+}
+
+priv fn mcp_scalar(value: std.json.Value) -> std.json.Value {
+    if value.as_str() is .Some(text) { return .Str(mcp_head(text)) }
+    if value.is_number() { return value.clone() }
+    .Null
+}
+
+priv fn mcp_called(mut execution: McpExecution, event: std.json.Value) {
+    let jobs = event.get("results") ?? .Null
+    for i in 0..jobs.len() {
+        let job = jobs.at(i) ?? continue
+        if !job.is_object() || field(job, "status") == "passed" { continue }
+        if execution.called.len() >= MCP_CALLED_LIMIT { execution.called_omitted += 1; continue }
+        let entry = std.json.object()
+        let run = std.json.object()
+        for key in ["workflow", "run_id", "caller_job", "parent_run_id"] {
+            run.push(key, mcp_scalar(event.get(key) ?? .Null))
+        }
+        entry.push("called_run", run.finish())
+        for key in ["name", "status", "exit_code", "command", "error"] {
+            entry.push(key.clone(), mcp_scalar(job.get(key) ?? .Null))
+        }
+        for stream in ["stdout", "stderr"] {
+            let text = field(job, "${stream}_tail")
+            let tail = mcp_tail(text, MCP_FIELD_LIMIT, false)
+            let trimmed = tail.len() < text.len() || (job.get("${stream}_truncated") ?? .Null).as_bool() == .Some(true)
+            entry.push("${stream}_tail", .Str(move tail))
+            entry.push("${stream}_truncated", .Bool(trimmed))
+        }
+        execution.called.push(entry.finish())
+    }
+}
+
+priv fn mcp_failure(mut execution: McpExecution, message: str) {
+    execution.failed = true
+    execution.error = mcp_head("${execution.error}\n$message", MCP_ERROR_LIMIT, true)
+}
+
+priv fn mcp_consume(mut execution: McpExecution, line: str) {
+    if line.trim().is_empty() { return }
+    let event = std.json.Value.parse(line) ?? return mcp_failure(mut execution, "Invalid GoodFlows JSON output: ${mcp_head(line, 1024, true)}")
+    let kind = field(event, "type")
+    if (event.get("schema_version") ?? .Null).as_u64() != .Some(1) || kind.is_empty() {
+        return mcp_failure(mut execution, "Unsupported or invalid GoodFlows JSON event.")
+    }
+    if kind == "summary" && (try event.get("parent_run_id")).is_ok() { return mcp_called(mut execution, event) }
+    match kind {
+        "summary" | "workflows" | "jobs" | "config_valid" | "run_detached" | "run_status" => {
+            if !execution.report.is_null() { mcp_failure(mut execution, "Duplicate $kind event.") }
+            execution.report = move event
+        },
+        "error" => {
+            let message = (event.get("message") ?? .Null).as_str() ?? "GoodFlows reported an error."
+            let problems = event.get("problems") ?? .Null
+            for i in 0..problems.len() {
+                let problem = problems.at(i) ?? continue
+                message.push("\n- ${mcp_string(problem)}")
+            }
+            if (event.get("hint") ?? .Null).as_str() is .Some(hint) { message.push("\nhint: $hint") }
+            mcp_failure(mut execution, message)
+        },
+        _ => {},
+    }
+}
+
+priv fn mcp_code(exit: Option<i32>) -> str {
+    if exit is .Some(n) { return "$n" }
+    "none"
+}
+
+priv fn mcp_incomplete(exit: Option<i32>, error: str) -> mcp.Tool.Result {
+    mcp.Tool.Result.error("GoodFlows could not complete the command (exit code ${mcp_code(exit)}).\n${mcp_head(error.trim(), MCP_ERROR_LIMIT, true)}")
+}
+
+priv fn mcp_required(req: std.json.Value, key: str) -> Vec<str> {
+    let entries = req.get(key) ?? .Null
+    let names = Vec.new<str>()
+    for i in 0..entries.len() {
+        if i == MCP_CALLED_LIMIT { break }
+        let entry = entries.at(i) ?? continue
+        let job = mcp_string(entry.get("job") ?? .Null)
+        if key == "unmet" {
+            let part = entry.get("partition") ?? .Null
+            if (part.get("index") ?? .Null).as_u64() is .Some(index) {
+                if (part.get("count") ?? .Null).as_u64() is .Some(count) { job.push(" $index/$count") }
+            }
+            let reason = mcp_string(entry.get("reason") ?? .Null)
+            names.push("${mcp_head(job)} (${mcp_head(reason)})")
+        } else { names.push(mcp_head(job)) }
+    }
+    names
+}
+
+priv fn mcp_verdict(summary: std.json.Value, run: bool, passed: bool, failed: bool, exit: Option<i32>) -> str {
+    let subject = if run { "GoodFlows checks" } else { "The last GoodFlows run" }
+    let req = summary.get("requirements") ?? .Null
+    let code = exit ?? 0
+    let line = if passed { "$subject passed." }
+    else if (summary.get("success") ?? .Null).as_bool() == .Some(true) && !failed && code >= 1 && code <= 127 {
+        let delivery = (summary.get("delivery") ?? .Null).as_str() ?? "disabled"
+        let reasons = Vec.new<str>()
+        if delivery != "acknowledged" && delivery != "disabled" {
+            reasons.push("the server did not acknowledge every run record (delivery: ${mcp_head(delivery)})")
+        }
+        if (req.get("complete") ?? .Null).as_bool() == .Some(false) { reasons.push("the execution is incomplete (--require-complete)") }
+        if reasons.is_empty() { reasons.push("the run did not succeed") }
+        "$subject did not pass (exit code $code): the jobs passed, but ${std.text.join(reasons, " and ")}."
+    } else if run { "GoodFlows checks failed (exit code ${mcp_code(exit)})." }
+    else { "The last GoodFlows run failed." }
+    if !req.is_object() { return line }
+    if (req.get("enforced") ?? .Null).as_bool() == .Some(false) {
+        return "$line Requirements were not enforced (--no-require-passed), so this run proves nothing about them."
+    }
+    let unmet = mcp_required(req, "unmet")
+    if !unmet.is_empty() { line.push(" Required jobs not met: ${std.text.join(unmet, ", ")}.") }
+    let scope = field(summary.get("execution") ?? .Null, "scope")
+    if scope == "selected" || scope == "retry" {
+        let excluded = mcp_required(req, "out_of_scope")
+        line.push(" Partial run (scope: $scope)")
+        if !excluded.is_empty() {
+            let jobs = if excluded.len() == 1 { "job" } else { "jobs" }
+            line.push(": ${excluded.len()} required $jobs not selected (${std.text.join(excluded, ", ")})")
+        }
+        line.push("; it does not clear a full run's failure.")
+    }
+    line
+}
+
+priv fn mcp_checks(execution: McpExecution, run: bool, exit: Option<i32>, error: str) -> mcp.Tool.Result {
+    let summary = execution.report
+    let jobs = summary.get("results") ?? .Null
+    let success = (summary.get("success") ?? .Null).as_bool()
+    let outcome = (summary.get("outcome") ?? .Null).as_str() ?? "passed"
+    let passed = exit == .Some(0) && !execution.failed && success == .Some(true) && outcome == "passed"
+    let valid = field(summary, "type") == "summary" && success.is_some() && jobs.is_array()
+    let failures = Vec.new<std.json.Value>()
+    for i in 0..jobs.len() {
+        let job = jobs.at(i) ?? .Null
+        if (job.get("name") ?? .Null).as_str().is_none() || (job.get("status") ?? .Null).as_str().is_none() { valid = false; break }
+        let status = field(job, "status")
+        if status == "passed" { continue }
+        if status != "skipped" { passed = false }
+        failures.push(move job)
+    }
+    if !valid {
+        if error.trim().is_empty() { return mcp_incomplete(exit, "Missing or invalid GoodFlows summary.") }
+        return mcp_incomplete(exit, error)
+    }
+    let root_count = failures.len()
+    for job in execution.called { failures.push(job.clone()) }
+    // Keep metadata separate so noisy logs never displace a later failure.
+    let budget = if failures.len() < 3 { MCP_FIELD_LIMIT } else { 10000u64 / failures.len() }
+    let metadata = std.buf.new<std.json.Value>()
+    let logs = std.buf.new<std.json.Value>()
+    for i in 0..failures.len() {
+        let job = failures[i]
+        let entry = std.json.object()
+        let log = std.json.object()
+        if i >= root_count {
+            entry.push("called_run", job.get("called_run") ?? .Null)
+            log.push("called_run", job.get("called_run") ?? .Null)
+        }
+        for key in ["name", "status", "exit_code"] { entry.push(key.clone(), job.get(key) ?? .Null) }
+        entry.push("command", .Str(mcp_head(mcp_string(job.get("command") ?? .Null), 2048, true)))
+        let problem = job.get("error") ?? .Null
+        entry.push("error", if problem.is_null() { .Null } else { .Str(mcp_head(mcp_string(problem), 1024, true)) })
+        metadata.push(entry.finish())
+        log.push("name", job.get("name") ?? .Null)
+        let truncated = false
+        for stream in ["stdout", "stderr"] {
+            let text = field(job, "${stream}_tail")
+            let tail = mcp_tail(text, budget, true)
+            if tail.len() < text.len() || (job.get("${stream}_truncated") ?? .Null).as_bool() == .Some(true) { truncated = true }
+            log.push("${stream}_tail", .Str(move tail))
+        }
+        log.push("excerpts_truncated", .Bool(truncated))
+        logs.push(log.finish())
+    }
+    let diagnostics = std.json.object()
+    if summary is .Object { keys, values } {
+        for i in 0..keys.len() {
+            let key = keys[i]
+            if key == "results" || key == "passed" || key == "execution_passed" || key == "error" { continue }
+            if (run && key == "exit_code") || (execution.called_omitted > 0 && key == "called_failures_omitted") { continue }
+            diagnostics.push(key, values[i].clone())
+        }
+    }
+    diagnostics.push("passed", .Bool(passed))
+    diagnostics.push("execution_passed", .Bool(success == .Some(true)))
+    if run { diagnostics.push("exit_code", as_value(exit)) }
+    diagnostics.push("error", .Str(error.clone()))
+    if execution.called_omitted > 0 { diagnostics.push("called_failures_omitted", as_value(execution.called_omitted)) }
+    diagnostics.push("results", .List(move metadata))
+    let blocks: Vec<mcp.Content> = [
+        .Text(mcp_verdict(summary, run, passed, execution.failed, exit)),
+        .Text(mcp_head(std.json.encode(diagnostics.finish()), 30000, true)),
+    ]
+    if !failures.is_empty() {
+        let excerpts = std.json.encode(std.json.Value.List(move logs))
+        blocks.push(.Text("Failure log excerpts (JSON):\n${mcp_head(excerpts, 28000, true)}"))
+    }
+    mcp.Tool.Result { content: move blocks }
+}
+
+priv fn mcp_progress(status: std.json.Value, exit: Option<i32>) -> str {
+    match field(status, "state") {
+        "running" => if exit == .Some(75) { "The GoodFlows run is still running; call `wait` again." } else { "The GoodFlows run is still running." },
+        "finished" => {
+            let code = (status.get("exit_code") ?? .Null).as_i64()
+            let label = if code is .Some(n) { "$n" } else { "none" }
+            if (status.get("success") ?? .Null).as_bool() == .Some(true) && code != .Some(0) {
+                let delivery = (status.get("delivery") ?? .Null).as_str() ?? "unknown"
+                return "The GoodFlows run finished (exit code $label): its jobs passed, but the run did not (delivery: ${mcp_head(delivery)})."
+            }
+            "The GoodFlows run finished (exit code $label)."
+        },
+        _ => "The GoodFlows run stopped without a result.",
+    }
+}
+
+priv fn mcp_result(execution: McpExecution, tool: str, detached: bool, exit_code: Option<i32>, stderr: str) -> mcp.Tool.Result {
+    let error = if stderr.is_empty() { execution.error.clone() } else { mcp_head("${execution.error}\n$stderr", MCP_ERROR_LIMIT, true) }
+    let progress = tool == "status" || tool == "cancel" || (tool == "wait" && exit_code == .Some(75))
+    if tool == "last" || (tool == "run" && !detached) || (tool == "wait" && !progress) {
+        return mcp_checks(execution, tool != "last", exit_code, error)
+    }
+    let report = execution.report
+    if execution.failed || report.is_null() || (exit_code != .Some(0) && !(progress && exit_code == .Some(75))) {
+        return mcp_incomplete(exit_code, error)
+    }
+    let blocks = Vec.new<mcp.Content>()
+    if progress {
+        if field(report, "type") != "run_status" { return mcp_incomplete(exit_code, error) }
+        blocks.push(.Text(mcp_progress(report, exit_code)))
+    } else if detached && field(report, "type") == "run_detached" {
+        if (report.get("run_id") ?? .Null).as_str() is .Some(id) {
+            blocks.push(.Text("Started detached GoodFlows run $id. Call `wait` with this run_id until it returns the run's result; `status` shows progress and `cancel` stops it."))
+        }
+    }
+    blocks.push(.Text(mcp_head(std.json.encode(report), 60000, true)))
+    mcp.Tool.Result { content: move blocks }
+}

@@ -1,0 +1,174 @@
+namespace goodflows
+
+priv fn feature_dirs(args: Vec<str>) -> Vec<str> needs { std.sys.Fs, std.sys.Process } fails { Invalid } {
+    let dirs = Vec.new<str>()
+    let seen = Set.new<std.sys.FileId>()
+    let i = 1u64
+    while i < args.len() {
+        let arg = args[i]
+        i += 1
+        let dir = if arg.starts_with("--dir=") { arg[6..].clone() }
+            else if arg == "--dir" && i < args.len() && !args[i].starts_with("-") { i += 1; args[i-1].clone() }
+            else { fail Invalid { code: "usage", message: "expected --dir PATH" } }
+        if dir.is_empty() { fail Invalid { code: "usage", message: "expected --dir PATH" } }
+        if (try std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(dir))) is .Ok(info) && info.file_id() is .Some(id) {
+            if seen.contains(id) { continue }
+            let _ = seen.insert(id)
+        } else if dirs.contains(dir) { continue }
+        dirs.push(dir.clone())
+    }
+    if !dirs.is_empty() { return dirs }
+    let top = board_top()?
+    for skills in [".agents/skills", ".claude/skills", ".cursor/skills"] {
+        for entry in std.sys.Fs.list("$top/$skills") ?? [] {
+            if !entry.name.starts_with("verify-") { continue }
+            let dir = "$top/$skills/${entry.name}/features"
+            let info = std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(dir)) ?? continue
+            if info.kind is .Dir { dirs.push(dir) }
+        }
+    }
+    if dirs.is_empty() { fail Invalid { code: "runtime", message: "found no verify-*/features directory in .agents/skills, .claude/skills or .cursor/skills; pass --dir" } }
+    if dirs.len() > 1 {
+        dirs.sort()
+        fail Invalid { code: "runtime", message: "found several feature directories (${std.text.join(dirs, ", ")}); pass --dir" }
+    }
+    dirs
+}
+
+priv fn read_feature(file: str, stem: str, mut errors: Vec<str>) -> std.json.Value needs { std.sys.Fs } fails { Invalid } {
+    if (try std.sys.Fs.stat(file)) is .Ok(info) && !(info.kind is .File) { fail Invalid { message: "could not read $file: not a regular file; fix or remove the file" } }
+    let bytes = std.sys.Fs.read_regular_bounded(file, 16777216) ?? fail Invalid { message: "could not read $file: expected a readable regular file up to 16 MiB; fix or remove the file" }
+    let text = std.text.from_utf8_slice(bytes) ?? fail Invalid { message: "$file is not UTF-8" }
+    let fields = std.json.object().finish()
+    let start = 0u64
+    if (try front_range(text)) is .Ok(range) {
+        let (begin, end, body) = range
+        start = body
+        try { fields = yaml_mapping(text[begin..end], true)? } catch {
+            Invalid { message, .. } => fail Invalid { message: "$file: $message" }
+        }
+    }
+    let raw_id = fields.get("id") ?? .Null
+    let id = if raw_id.is_null() { stem.clone() } else { raw_id.as_str() ?? "" }
+    if !raw_id.is_null() && id.trim().is_empty() { errors.push("$file: id must be a nonempty string") }
+    let raw_title = fields.get("title") ?? .Null
+    let title = ""
+    if raw_title.is_null() {
+        for line in text[start..].lines() {
+            if line.starts_with("# ") { title = line[2..].trim().clone(); break }
+        }
+    } else if raw_title.as_str() is .Some(value) { title = value.trim().clone() }
+    else { errors.push("$file: title must be a string") }
+    let paths = fields.get("paths") ?? .Null
+    if paths.is_null() { paths = .List(std.buf.new<std.json.Value>()) }
+    let valid = paths.is_array()
+    for j in 0..paths.len() { if (paths.at(j) ?? .Null).as_str().is_none() { valid = false; break } }
+    if !valid { errors.push("$file: paths must be a list of globs") }
+    let feature = std.json.object()
+    feature.push("id", .Str(id.clone()))
+    feature.push("title", .Str(if title.is_empty() { id.clone() } else { title.clone() }))
+    feature.push("paths", paths)
+    feature.finish()
+}
+
+priv fn feature_command(remote: Reporting, args: Vec<str>, json: bool) -> (str, u8) needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Signals, std.os.Libc } fails { Invalid } {
+    if args.is_empty() || (args[0] != "validate" && args[0] != "sync") { fail Invalid { code: "usage", message: "expected features validate|sync [--dir PATH]..." } }
+    let sync = args[0] == "sync"
+    let dirs = feature_dirs(args)?
+    let problems = Vec.new<str>()
+    let file_errors = Vec.new<str>()
+    let features = std.buf.new<std.json.Value>()
+    let ids = Vec.new<str>()
+    let skipped = Vec.new<str>()
+    let files = std.buf.new<std.json.Value>()
+    let by_id = Map.new<str, Vec<str>>()
+    let failed = 0u64
+    let out = ""
+    for dir in dirs {
+        let names = Vec.new<str>()
+        let .Ok(entries) = try std.sys.Fs.list(dir) else {
+            problems.push("could not read $dir: directory unavailable; check that the directory exists and can be read")
+            continue
+        }
+        for entry in entries {
+            let name = entry.name
+            if name.len() <= 3 || !name.ends_with(".md") || std.text.ascii_lower_str(name) == "readme.md" { continue }
+            if (try std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(std.path.join(dir, name)))) is .Ok(info) && info.kind is .Dir { continue }
+            names.push(name.clone())
+        }
+        names.sort()
+        for name in names {
+            let file = std.path.join(dir, name)
+            let errors = Vec.new<str>()
+            let warnings = Vec.new<str>()
+            let feature = try { read_feature(file, name[0..name.len()-3], mut errors)? } catch { Invalid { message, .. } => { errors.push(message.clone()); std.json.Value.Null } }
+            let row = std.json.object()
+            row.push("file", .Str(file.clone()))
+            row.push("ok", .Bool(errors.is_empty()))
+            if errors.is_empty() {
+                let id = field(feature, "id")
+                row.push("id", .Str(id.clone()))
+                if (feature.get("paths") ?? .Null).len() == 0 {
+                    skipped.push(id.clone())
+                    warnings.push("$file: no paths globs in the front matter, so features sync skips it")
+                } else {
+                    let paths = by_id.get(id) ?? []
+                    paths.push(file.clone())
+                    by_id.insert(id.clone(), move paths)
+                    ids.push(id.clone())
+                    features.push(move feature)
+                }
+            } else {
+                failed += 1
+                row.push("id", .Null)
+                for message in errors { file_errors.push(message.clone()) }
+            }
+            if !json && !sync {
+                out.push("${if errors.is_empty() { "ok    " } else { "failed" }} ${std.text.escape_term_hazards(file)}\n")
+                for message in errors { out.push("  error: ${std.text.escape_term_hazards(message)}\n") }
+                for message in warnings { out.push("  warning: ${std.text.escape_term_hazards(message)}\n") }
+            }
+            row.push("warnings", as_value(warnings))
+            row.push("errors", as_value(errors))
+            files.push(row.finish())
+        }
+    }
+    if by_id.is_empty() && problems.is_empty() { problems.push("no feature file in ${std.text.join(dirs, " or ")} has paths globs in its front matter; nothing to sync") }
+    let keys = by_id.keys()
+    keys.sort()
+    for key in keys {
+        let paths = by_id.get(key) ?? continue
+        if paths.len() > 1 { problems.push("feature id $key is used by ${std.text.join(paths, " and ")}; give each file its own id") }
+    }
+    let ok = problems.is_empty() && failed == 0
+    let event = std.json.object()
+    event.push("schema_version", as_value(1u64))
+    event.push("dirs", as_value(dirs))
+    if dirs.len() == 1 { event.push("dir", .Str(dirs[0].clone())) }
+    event.push("features", as_value(ids))
+    event.push("skipped", as_value(skipped))
+    if sync {
+        if !ok {
+            for message in file_errors { problems.push(message.clone()) }
+            fail Invalid { code: "runtime", message: std.text.join(problems, "; ") }
+        }
+        let payload = std.json.object()
+        payload.push("features", .List(features))
+        let response = project_request(remote, "feature-index", "POST", std.json.encode(payload.finish()))?
+        let index = cr_object(response.body.get("data") ?? .Null)?
+        let version = index.get("version") ?? .Null
+        event.push("type", .Str("feature_index"))
+        event.push("version", version)
+        out = "Feature index version ${cr_value(version)}: ${ids.len()} features (${std.text.escape_term_hazards(std.text.join(ids, ", "))})"
+        if !skipped.is_empty() { out.push("\nSkipped, no paths in front matter: ${std.text.escape_term_hazards(std.text.join(skipped, ", "))}") }
+    } else {
+        for problem in problems { out.push("error: ${std.text.escape_term_hazards(problem)}\n") }
+        out.push("${files.len()} checked: ${files.len()-failed} ok, $failed failed")
+        if !problems.is_empty() { out.push("; the files together have errors") }
+        event.push("type", .Str("feature_validation"))
+        event.push("ok", .Bool(ok))
+        event.push("files", .List(files))
+        event.push("errors", as_value(problems))
+    }
+    (if json { std.json.encode(event.finish()) } else { out.clone() }, if ok { 0u8 } else { 1u8 })
+}

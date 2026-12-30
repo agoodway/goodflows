@@ -1,0 +1,200 @@
+namespace goodflows
+
+priv fn scenario_payload(text: str, sections: std.json.Value, approval: bool) -> str {
+    let body = std.json.object()
+    body.push("sections", sections)
+    body.push("content", .Str(text.clone()))
+    if approval { body.push("approval", .Str("change")) }
+    std.json.encode(body.finish())
+}
+
+priv fn upload_scenarios(remote: Reporting, number: u64, file: str, current: std.json.Value, json: bool) -> str needs { std.sys.Fs, std.sys.Process, std.sys.Signals, std.sys.Clock, std.os.Libc } fails { Invalid } {
+    let path = "change-requests/$number"
+    let shown = file.clone()
+    if shown.is_empty() {
+        let (top, folder) = cr_location(remote.dir, cr_branch(remote.dir))?
+        shown = "$top/$folder/qa-scenarios.md"
+    }
+    let text = read_markdown(shown)?
+    let set = scenario_set(text)?
+    if set.dirty { fail Invalid { message: "revision ends +dirty; commit the changes and regenerate the set" } }
+    let sections = scenario_sections(text, set.ids)?
+    let approval = false
+    if set.source == "intent" {
+        let row = if current.is_null() { project_request(remote, path)?.body.get("data") ?? fail cr_bad() } else { current.clone() }
+        cr_match_number(row, "number", number)?
+        approval = (row.get("change_id") ?? .Null).as_str().is_some()
+    }
+    let response = project_request(remote, "$path/scenario-sets", "POST", scenario_payload(text, sections, approval), true)?
+    let unsupported = approval && (response.status == "400" || response.status == "422")
+    if unsupported {
+        response = project_request(remote, "$path/scenario-sets", "POST", scenario_payload(text, sections, false), true)?
+    }
+    if response.status != "200" && response.status != "201" {
+        let error = cr_http_failure("scenarios upload", response)
+        if unsupported && response.status.starts_with("4") {
+            error.message = "the server refused ${diagnostic_text(shown)} with approval \"change\" and again without it, so the set is not stored; fix what the server's errors name and upload it again: ${error.message}"
+        }
+        fail error
+    }
+    let stored = response.body.get("data") ?? fail cr_bad()
+    let version = cr_count(stored, "version")?
+    let decision = stored.get("change_approval") ?? .Null
+    if unsupported {
+        let answer = std.json.object()
+        answer.push("recorded", .Bool(false))
+        answer.push("reason", .Str("server_unsupported"))
+        decision = answer.finish()
+    }
+    if !((stored.get("digest") ?? .Null).is_null()) && field(stored, "digest") != set.digest { fail Invalid { message: "stored scenario digest differs from local SHA-256" } }
+    if !json {
+        let verb = if response.status == "200" { "Already stored:" } else { "Uploaded" }
+        let out = "$verb ${set.source} set of change request #$number as version $version (digest ${set.digest})"
+        if approval && (decision.get("recorded") ?? .Null) == .Bool(false) {
+            let reason = cr_text(decision, "reason")?
+            out.push("\nChange approval not recorded ($reason); ")
+            if reason == "server_unsupported" { out.push("this server cannot record a change's approval of a set; the set still needs approval with goodflows cr scenarios approve") }
+            else if reason == "content_differs" { out.push("push the updated change and approve it by moving it to ready_for_agent with goodflows change move") }
+            else { out.push("review the set and approve it with goodflows cr scenarios approve") }
+        }
+        return out
+    }
+    let event = std.json.object()
+    event.push("type", .Str("scenario_set"))
+    event.push("schema_version", std.json.Value.from_u64(1))
+    event.push("number", std.json.Value.from_u64(number))
+    event.push("file", .Str(shown))
+    event.push("source", .Str(set.source))
+    event.push("digest", .Str(set.digest))
+    event.push("scenarios", as_value(set.ids))
+    event.push("version", std.json.Value.from_u64(version))
+    event.push("duplicate", .Bool(response.status == "200"))
+    if approval { event.push("change_approval", decision) }
+    event.push("stored", stored)
+    std.json.encode(event.finish())
+}
+
+priv fn compare_scenarios(remote: Reporting, number: u64, flags: Map<str, str>, json: bool) -> str needs { std.sys.Process, std.sys.Signals, std.sys.Clock, std.os.Libc } fails { Invalid } {
+    let source = flags.get("--source") ?? "intent"
+    let path = "change-requests/$number"
+    let from = flags.get("--from") ?? ""
+    let to = flags.get("--to") ?? ""
+    let baseline = false
+    if source == "diff" && from.is_empty() {
+        let verdict = project_request(remote, "$path/verdict")?.body.get("data") ?? fail cr_bad()
+        let diff = (verdict.get("scenarios") ?? .Null).get("diff") ?? .Null
+        let base = cr_count(diff, "baseline_version") ?? 0
+        let target = std.num.parse_u64(to) ?? (cr_count(diff, "version") ?? 0)
+        if base > 0 && base < target { baseline = true; from = "$base" }
+    }
+    path.push("/scenario-sets/$source/compare")
+    if !from.is_empty() { path.push("?from=$from") }
+    if !to.is_empty() { path.push(if from.is_empty() { "?to=$to" } else { "&to=$to" }) }
+    let comparison = project_request(remote, path)?.body.get("data") ?? fail cr_bad()
+    cr_object(comparison)?
+    if !json {
+        let suffix = if baseline { " (the baseline)" } else { "" }
+        return "$source set of change request #$number: version ${cr_count(comparison, "to")?} against ${cr_count(comparison, "from")?}$suffix\n${cr_value(cr_array(comparison, "changes")?)}"
+    }
+    let event = std.json.object()
+    event.push("type", .Str("scenario_changes"))
+    event.push("schema_version", std.json.Value.from_u64(1))
+    event.push("number", std.json.Value.from_u64(number))
+    event.push("source", .Str(source))
+    event.push("comparison", comparison)
+    event.push("from_baseline", .Bool(baseline))
+    std.json.encode(event.finish())
+}
+
+priv fn put_evidence(folder: str, files: std.json.Value, stored: std.json.Value) needs { std.sys.Fs, std.sys.Process, std.sys.Signals, std.sys.Clock, std.sys.Random, std.sys.Env, std.os.Libc } fails { Invalid } {
+    let bad = Invalid { code: "runtime", message: "invalid evidence upload reservation" }
+    let uploads = stored.get("uploads") ?? (stored.get("artifacts") ?? .Null)
+    if !uploads.is_array() { fail bad }
+    let targets = Map.new<str, u64>()
+    for i in 0..uploads.len() {
+        let target = uploads.at(i) ?? fail bad
+        let id = field(target, "artifact_id")
+        if id.is_empty() || targets.contains(id) { fail bad }
+        targets.insert(id, i)
+    }
+    let failed = Invalid { code: "runtime", message: "could not stage or transfer evidence" }
+    let uuid = std.Uuid.v4() ?? fail failed
+    let dir = "${std.sys.temp_dir()}/goodflows-upload-${uuid.text()}"
+    std.sys.Fs.create_dir_mode(dir, 448) ?? fail failed
+    defer { let _ = try std.sys.Fs.remove_tree(dir) }
+    for i in 0..files.len() {
+        let row = files.at(i) ?? fail bad
+        let index = targets.get(field(row, "id")) ?? fail bad
+        let target = uploads.at(index) ?? fail bad
+        let bytes = evidence_bytes(folder, field(row, "path"))?
+        if std.enc.hex_32(std.crypto.sha256(bytes.view_of())) != field(row, "sha256") { fail Invalid { message: "evidence changed during upload" } }
+        let config = upload_config(target, bytes.len(), field(row, "content_type")) ?? fail bad
+        // Give curl the verified bytes, never a second lookup of the original path.
+        let file = "$dir/$i"
+        let fd = std.sys.Fs.open_mode_os(std.path.OsPath.from_str(file), .CreateNew, 384) ?? fail failed
+        let written = try std.sys.Fs.write_all(fd, bytes.view_of())
+        std.sys.Fs.close(move fd) ?? fail failed
+        if written.is_err() { fail failed }
+        let watcher = std.sys.Signals.open([.Int, .Term]) ?? fail failed
+        let signal_fd = if std.sys.Signals.poll_fd(watcher) is .Some(signal) { signal.raw_fd() } else { -1i32 }
+        let budget = CacheBudget { start: std.sys.Clock.now(), seconds: 600, signal_fd }
+        let result = try http_request(config, file, 1048576, budget)
+        let interrupted = (std.sys.Signals.try_recv(watcher) ?? .None).is_some()
+        watcher.close() ?? fail failed
+        if interrupted { fail Invalid { message: "evidence upload interrupted" } }
+        let .Ok(reply) = result else { fail failed }
+        if !reply.status.starts_with("2") { fail Invalid { code: "runtime", message: "object store refused evidence (HTTP ${reply.status})" } }
+        std.sys.Fs.remove(file) ?? fail failed
+    }
+}
+
+priv fn upload_run(remote: Reporting, folder: str, pick: u64, json: bool) -> str needs { std.sys.Fs, std.sys.Process, std.sys.Signals, std.sys.Clock, std.sys.Random, std.sys.Env, std.os.Libc } fails { Invalid } {
+    let doc = verify_document(folder)?
+    let id = field(doc, "run_id")
+    let files = cr_array(doc, "artifacts")?
+    let response = project_request(remote, "verify-runs", "POST", std.json.encode(doc))?
+    let stored = response.body.get("data") ?? fail cr_bad()
+    if field(stored, "run_id") != "" && field(stored, "run_id") != id { fail cr_bad() }
+    if field(stored, "status") == "uploading" {
+        put_evidence(folder, files, stored)?
+        stored = project_request(remote, "verify-runs/$id/commit", "POST")?.body.get("data") ?? fail cr_bad()
+    }
+    if field(stored, "status") != "final" { fail cr_bad() }
+    let number = pick
+    if number == 0 {
+        let branch = cr_branch(remote.dir)
+        if !branch.is_empty() {
+            let row = branch_request(remote, branch, false)?
+            if !row.is_null() { number = cr_count(row, "number")? }
+        }
+    }
+    let verdict = if number == 0 { std.json.Value.Null } else { project_request(remote, "change-requests/$number/verdict")?.body.get("data") ?? fail cr_bad() }
+    let rows = cr_array(doc, "results")?
+    let counts = Map.new<str, u64>()
+    for key in ["passed", "failed", "not_run"] { counts.insert(key.clone(), 0) }
+    for i in 0..rows.len() {
+        let key = field(rows.at(i) ?? .Null, "result")
+        let count = counts.get(key) ?? fail cr_bad()
+        counts.insert(key, count+1)
+    }
+    if !json {
+        let out = "Verification run $id: final, ${files.len()} artifacts, ${std.json.encode(counts)}"
+        if number > 0 { out.push("\n#$number: ${cr_text(verdict, "state", true)?}") }
+        return out
+    }
+    let source = doc.get("source") ?? fail cr_bad()
+    let event = std.json.object()
+    event.push("type", .Str("verify_run"))
+    event.push("schema_version", std.json.Value.from_u64(1))
+    event.push("folder", .Str(folder.clone()))
+    event.push("run_id", .Str(id))
+    event.push("status", .Str("final"))
+    event.push("duplicate", .Bool(response.status == "200"))
+    event.push("scenario_set", doc.get("scenario_set") ?? .Null)
+    for key in ["commit", "dirty"] { event.push(key, source.get(key) ?? .Null) }
+    event.push("results", as_value(counts))
+    event.push("artifacts", std.json.Value.from_u64(files.len()))
+    event.push("number", if number == 0 { .Null } else { std.json.Value.from_u64(number) })
+    event.push("verdict", verdict)
+    std.json.encode(event.finish())
+}

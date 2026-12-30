@@ -1,0 +1,520 @@
+namespace goodflows
+
+priv struct CacheEntry {
+    result: str, tier: str, root: str, key: str, stamp: str, bytes: u64 = 0,
+    partial: str, warning: str = "",
+}
+
+@derive(Copy)
+priv struct CacheBudget { start: u64, seconds: u64, signal_fd: i32 }
+
+priv fn check_budget(budget: CacheBudget) needs { std.sys.Clock, std.os.Libc } fails { Invalid } {
+    if std.tasks.scope_cancelled() { fail Invalid { message: "cache operation abandoned: the run was cancelled" } }
+    if (std.sys.Clock.now() - budget.start) / 1000000000 >= budget.seconds { fail Invalid { message: "cache operation timed out (timeout_secs=${budget.seconds})" } }
+    if budget.signal_fd >= 0 && std.os.term_poll(budget.signal_fd, 1, 0) > 0 { fail Invalid { message: "cache operation cancelled" } }
+}
+
+priv fn check_cache_path(path: str) fails { Invalid } {
+    for forbidden in ["\\", "\0"] {
+        if path.contains(forbidden) { fail Invalid { message: "expected a literal workdir-relative cache path: $path" } }
+    }
+    for part in std.text.split(path, "/") {
+        if part.is_empty() || path.starts_with("~") || part == "." || part == ".." || part == ".git" || part == ".goodflows" {
+            fail Invalid { message: "unsafe cache path: $path" }
+        }
+        if path.starts_with("home/") && (part == ".ssh" || part == ".aws" || part == ".gnupg") { fail Invalid { message: "sensitive home cache path: $path" } }
+    }
+}
+
+priv fn cache_stat(path: str) -> Option<std.sys.Stat> needs { std.sys.Fs } fails { Invalid } {
+    try { .Some(std.sys.Fs.lstat(path)?) } catch {
+        std.sys.IoError { kind: .NotFound, .. } => .None,
+        _ => fail Invalid { message: "cannot inspect $path" }
+    }
+}
+
+// Check each component before descending, including dangling links.
+priv fn cache_dir(path: str, create: bool, anchor: str = "") -> bool needs { std.sys.Fs } fails { Invalid } {
+    if !path.starts_with("/") { fail Invalid { message: "expected an absolute cache root" } }
+    let current = anchor.clone()
+    let relative = std.text.strip_prefix(path, anchor) ?? fail Invalid { message: "invalid directory anchor" }
+    for part in std.text.split(relative, "/") {
+        if part.is_empty() { continue }
+        current = "$current/$part"
+        if cache_stat(current)? is .Some(info) {
+            if !(info.kind is .Dir) { fail Invalid { message: "not a directory or is a symlink: $current" } }
+        } else if create {
+            try { std.sys.Fs.create_dir_mode(current, 448)? } catch {
+                std.sys.IoError { kind: .Exists, .. } => {
+                    if !(cache_stat(current)? is .Some(info) && info.kind is .Dir) { fail Invalid { message: "not a directory: $current" } }
+                },
+                _ => fail Invalid { message: "cannot create $current" }
+            }
+        } else { return false }
+    }
+    true
+}
+
+priv fn cache_hash(text: str) -> str { std.enc.hex_32(std.hash.blake3(text)) }
+
+priv fn key_wildcard(part: str) -> bool { part.contains("*") || part.contains("?") || part.contains("[") }
+
+// An unclosed class matches a literal '['. Indices count Unicode scalars.
+priv fn key_class(p: Vec<std.text.Char>, start: u64, c: std.text.Char) -> (bool, u64) {
+    let i = start + 1
+    let negate = i < p.len() && (p[i] == 33 || p[i] == 94)
+    if negate { i += 1 }
+    let first = i
+    let hit = false
+    while i < p.len() {
+        if p[i] == 93 && i != first { return (hit != negate, i+1) }
+        if i+2 < p.len() && p[i+1] == 45 && p[i+2] != 93 {
+            hit = hit || (p[i] <= c && c <= p[i+2])
+            i += 3
+        } else {
+            hit = hit || p[i] == c
+            i += 1
+        }
+    }
+    (c == 91, start+1)
+}
+
+priv fn key_segment(pattern: str, name: str) -> bool {
+    if !key_wildcard(pattern) { return pattern == name }
+    let p = Vec.new<std.text.Char>()
+    let n = Vec.new<std.text.Char>()
+    for c in std.text.chars(pattern) { p.push(c) }
+    for c in std.text.chars(name) { n.push(c) }
+    let i = 0u64
+    let j = 0u64
+    let resume = 0u64
+    let consumed = 0u64
+    while j < n.len() {
+        if i < p.len() {
+            if p[i] == 42 {
+                i += 1
+                resume = i
+                consumed = j
+                continue
+            }
+            let (hit, next) = if p[i] == 91 { key_class(p, i, n[j]) } else { (p[i] == 63 || p[i] == n[j], i+1) }
+            if hit { i = next; j += 1; continue }
+        }
+        if resume == 0 { return false }
+        consumed += 1
+        j = consumed
+        i = resume
+    }
+    while i < p.len() && p[i] == 42 { i += 1 }
+    i == p.len()
+}
+
+// Carry all possible positions through a directory once, even for **/**/x.
+priv fn cache_matches(dir: str, base: str, parts: Vec<str>, positions: Vec<u64>, depth: u64, mut matches: Vec<str>, budget: CacheBudget, destinations: bool) needs { std.sys.Fs, std.sys.Clock, std.os.Libc } fails { Invalid } {
+    check_budget(budget)?
+    if depth > 64 { fail Invalid { message: "cache search too deep" } }
+    let items = std.sys.Fs.list("$dir/$base") ?? fail Invalid { message: "cannot list $base" }
+    for item in items {
+        check_budget(budget)?
+        if item.name == ".git" || item.name == ".goodflows" { continue }
+        if destinations && base.is_empty() && item.name.starts_with(".stage-") { continue }
+        let path = std.path.join(base, item.name)
+        let next = Vec.new<u64>()
+        let hit = false
+        for start in positions {
+            let i = start
+            while i < parts.len() && parts[i] == "**" {
+                if item.kind is .Dir && path != "goodflows/history" && !path.ends_with("/goodflows/history") && !next.contains(i) {
+                    if destinations && i+1 == parts.len() { hit = true } else { next.push(i) }
+                }
+                i += 1
+            }
+            if i == parts.len() || !key_segment(parts[i], item.name) { continue }
+            if i+1 == parts.len() && (destinations || item.kind is .File) { hit = true; break }
+            if destinations && i+2 == parts.len() && parts[i+1] == "**" { hit = true; break }
+            if i+1 < parts.len() && item.kind is .Dir && !next.contains(i+1) { next.push(i+1) }
+        }
+        if hit {
+            if !(item.kind is .Dir) && !(item.kind is .File) { fail Invalid { message: "unsafe cache match: $path" } }
+            matches.push(move path)
+        } else if !next.is_empty() { cache_matches(dir, path, parts, next, depth+1, mut matches, budget, destinations)? }
+    }
+}
+
+priv fn cache_files(dir: str, files: Vec<str>, budget: CacheBudget) -> (str, str) needs { std.sys.Fs, std.sys.Clock, std.os.Libc } fails { Invalid } {
+    let matches: Vec<str> = []
+    for pattern in files {
+        check_budget(budget)?
+        if pattern.is_empty() || pattern == "**" || pattern.ends_with("/**") { continue }
+        if key_wildcard(pattern) {
+            cache_matches(dir, "", std.text.split(pattern, "/"), [0], 0, mut matches, budget, false)?
+        } else {
+            let parent = std.path.parent(pattern) ?? ""
+            if !parent.is_empty() && !cache_dir("$dir/$parent", false)? { continue }
+            if cache_stat("$dir/$pattern")? is .Some(info) && !(info.kind is .Dir) { matches.push(pattern.clone()) }
+        }
+    }
+    // Rust sorts Path components, so a/b precedes a.lock.
+    matches.sort_by { a, b => std.bytes.cmp(a.replace("/", "\0"), b.replace("/", "\0")) }
+    let hash = std.hash.Blake3.new()
+    let wire = std.crypto.Sha256.new()
+    let previous = ""
+    for path in matches {
+        check_budget(budget)?
+        if previous == path { continue }
+        previous = path.clone()
+        let bad = Invalid { message: "cannot read cache key file $path" }
+        let fd = std.sys.Fs.open("$dir/$path", .ReadNonBlockNoFollow) ?? fail bad
+        defer std.sys.Fs.close_quiet(move fd)
+        let info = std.sys.Fs.stat_fd(fd) ?? fail bad
+        if !(info.kind is .File) { fail bad }
+        let local = std.hash.Blake3.new()
+        let remote = std.crypto.Sha256.new()
+        let buf = std.bytes.Bytes.new()
+        let at = 0u64
+        while at < info.len {
+            check_budget(budget)?
+            let size = std.num.min(info.len-at, 65536)
+            buf.clear()
+            if (std.sys.Fs.read_at(fd, at, size, mut buf) ?? fail bad) != size { fail bad }
+            local.update(buf.view_of())
+            remote.update(buf.view_of())
+            at += size
+        }
+        if (std.sys.Fs.stat_fd(fd) ?? fail bad).len != info.len { fail bad }
+        hash.update(std.hash.blake3(path))
+        hash.update(local.finish())
+        let length = std.bytes.Bytes.new()
+        length.push_u64_be(path.len())
+        wire.update(length.view_of())
+        wire.update(path)
+        wire.update(remote.finish())
+    }
+    (std.enc.hex_32(hash.finish()), std.enc.hex_32(wire.finish()))
+}
+
+priv fn cache_copy(source: str, target: str, depth: u64, budget: CacheBudget) -> u64 needs { std.sys.Fs, std.sys.Clock, std.os.Libc } fails { Invalid } {
+    let bytes: u64 = 0
+    if depth > 64 { fail Invalid { message: "cache tree too deep" } }
+    std.sys.Fs.create_dir_mode(target, 448) ?? fail Invalid { message: "cannot create $target" }
+    let items = std.sys.Fs.list(source) ?? fail Invalid { message: "cannot list $source" }
+    for item in items {
+        check_budget(budget)?
+        let from = "$source/${item.name}"
+        let to = "$target/${item.name}"
+        if item.kind is .Dir { bytes += cache_copy(from, to, depth + 1, budget)? }
+        else if item.kind is .File {
+            bytes += std.sys.Fs.copy_file_with(from, to, std.sys.CopyOptions { overwrite: .FailIfExists }) ?? fail Invalid { message: "cannot copy $from" }
+        } else { fail Invalid { message: "symlink or special file in cache: $from" } }
+    }
+    bytes
+}
+
+priv fn cache_stage(root: str) -> str needs { std.sys.Fs, std.sys.Clock } fails { Invalid } {
+    let stage = "$root/.stage-${std.sys.Clock.now()}"
+    std.sys.Fs.create_dir_mode(stage, 448) ?? fail Invalid { message: "cannot stage cache at $root" }
+    stage
+}
+
+priv fn cache_stamp(dir: str, stamp: str, key: str) needs { std.sys.Fs } fails { Invalid } {
+    let _ = cache_dir("$dir/.goodflows/cache-stamps", true)?
+    if cache_stat(stamp)? is .Some(info) {
+        if !(info.kind is .File) { fail Invalid { message: "invalid cache stamp" } }
+    }
+    std.sys.Fs.write_atomic(stamp, "$key\n") ?? fail Invalid { message: "cannot write cache stamp" }
+}
+
+// Keep each backup on the target's filesystem until every rename succeeds.
+priv struct CacheSwap { dest: str, stage: str, incoming: bool, old: bool = false, placed: bool = false }
+
+priv fn install_cache(dir: str, home: str, folder: str, paths: Vec<str>, budget: CacheBudget) needs { std.sys.Fs, std.sys.Clock, std.os.Libc } fails { Invalid } {
+    let incoming = Vec.new<str>()
+    let live = Vec.new<str>()
+    for path in paths {
+        let batch = cache_roots("$folder/workdir", "$folder/home", path, budget)?
+        if batch.is_empty() { continue }
+        for name in batch { incoming.push(name.clone()) }
+        for name in cache_roots(dir, home, path, budget)? { live.push(name.clone()) }
+    }
+    let selected = outer_roots(mut incoming)
+    let targets = selected.clone()
+    for name in live { targets.push(name.clone()) }
+    let all = outer_roots(mut targets)
+    let wanted = Set.new<str>()
+    for name in selected { let _ = wanted.insert(name.clone()) }
+    let swaps = Vec.new<CacheSwap>()
+    let bad = Invalid { message: "could not install cache paths" }
+    try {
+        let prepared = 0u64
+        for name in all {
+            check_budget(budget)?
+            let dest = cache_target(dir, home, name)
+            let parent = std.path.parent(dest) ?? fail bad
+            let _ = cache_dir(parent, true)?
+            let stage = cache_stage(parent)?
+            swaps.push(CacheSwap { dest, stage: stage.clone(), incoming: wanted.contains(name) })
+            if !wanted.contains(name) { continue }
+            prepared += 1
+            let source = "$folder/$name"
+            if (try std.sys.Fs.rename(source, "$stage/new")).is_err() {
+                if !name.starts_with("home/") { fail bad }
+                let _ = cache_copy(source, "$stage/new", 0, budget)?
+            }
+        }
+        if prepared != selected.len() { fail bad }
+        for i in 0..swaps.len() {
+            check_budget(budget)?
+            let stage = swaps[i].stage
+            let dest = swaps[i].dest
+            if cache_stat(dest)?.is_some() {
+                std.sys.Fs.rename(dest, "$stage/old") ?? fail bad
+                swaps[i].old = true
+            }
+            if swaps[i].incoming {
+                std.sys.Fs.rename("$stage/new", dest) ?? fail bad
+                swaps[i].placed = true
+            }
+        }
+    } catch {
+        Invalid { message, .. } => {
+            let problem = message.clone()
+            for swap in swaps {
+                if (swap.placed && (try std.sys.Fs.rename(swap.dest, "${swap.stage}/new")).is_err()) ||
+                    (swap.old && (try std.sys.Fs.rename("${swap.stage}/old", swap.dest)).is_err()) ||
+                    (try std.sys.Fs.remove_tree(swap.stage)).is_err() { problem.push("; check ${swap.stage}") }
+            }
+            fail Invalid { message: move problem }
+        },
+    }
+    let cleanup = ""
+    for swap in swaps {
+        if (try std.sys.Fs.remove_tree(swap.stage)).is_err() { cleanup.push(" ${swap.stage}") }
+    }
+    if !cleanup.is_empty() { fail Invalid { message: "could not clean cache staging directories:$cleanup" } }
+}
+
+// A killed Rust restore can leave the previous tree beside its destination.
+// Ignore uncertain owners, malformed names and systems without Linux procfs.
+priv fn prune_asides(dir: str, home: str, path: str, budget: CacheBudget) needs { std.sys.Fs, std.sys.Clock, std.os.Libc } fails { Invalid } {
+    let name = archive_path(path)?
+    let base = if name.starts_with("home/") { home.clone() } else { dir.clone() }
+    let parts = std.text.split(name, "/")
+    let last = parts.len()-1
+    parts[last] = ".${parts[last]}.goodflows-aside-*"
+    let matches = Vec.new<str>()
+    if !cache_dir(base, false)? { return }
+    cache_matches(base, "", parts, [1], 0, mut matches, budget, true)?
+    if matches.is_empty() { return }
+    let hostname = (std.sys.Fs.read_text("/proc/sys/kernel/hostname") ?? return).trim()
+    let boot = (std.sys.Fs.read_text("/proc/sys/kernel/random/boot_id") ?? return).trim()
+    if hostname.is_empty() || boot.is_empty() { return }
+    let host_tag = std.enc.hex_32(std.crypto.sha256(hostname))[0..8]
+    let boot_tag = std.enc.hex_32(std.crypto.sha256(boot))[0..8]
+    for item in matches {
+        let leaf = std.path.file_name(item) ?? continue
+        let fields = std.text.split((std.text.rsplit_once(leaf, ".goodflows-aside-") ?? continue).after, "-")
+        if fields.len() != 4 || fields[0] != host_tag || fields[1].len() != 8 || (fields[3].len() != 8 && fields[3].len() != 32) { continue }
+        let hex = "${fields[1]}${fields[3]}"
+        if for i in 0..hex.len() { if !std.text.is_ascii_hexdigit(hex.byte(i)) { break true } } else { false } { continue }
+        let pid = std.num.parse_u64(fields[2]) ?? continue
+        if pid == 0 || pid > 2147483647 || fields[2] != "$pid" { continue }
+        if fields[1] == boot_tag && cache_stat("/proc/$pid")?.is_some() { continue }
+        let target = "$base/$item"
+        if !cache_dir(std.path.parent(target) ?? continue, false)? { continue }
+        let .Some(info) = cache_stat(target)? else { continue }
+        if info.kind is .Dir { std.sys.Fs.remove_tree(target) ?? continue }
+        else if info.kind is .File { std.sys.Fs.remove(target) ?? continue }
+    }
+}
+
+priv fn restore_cache(plan: Plan, name: str, paths: Vec<str>, files: Vec<str>, values: str, unique: str, fallback: bool, budget: CacheBudget, mut remote: RemoteCache, host: CacheHost, project_id: str, probe: std.sync.Channel<RemoteCache>) -> CacheEntry needs { std.sys.Fs, std.sys.Clock, std.os.Libc, std.sys.Process } fails { Invalid } {
+    let dir = plan.dir
+    let cpu = host.cpu
+    if cpu.is_empty() { fail Invalid { message: "unknown cache architecture" } }
+    let (digest, wire) = cache_files(dir, files, budget)?
+    let local_group = cache_hash("${std.os.target_os()}:$cpu:${std.json.encode(name)}:${std.json.encode(paths)}:$values")
+    let old_key = cache_hash("$local_group:$digest:$unique")
+    // Both wire formats hash the same inputs, but have distinct lineages.
+    let os = if std.os.target() is .MacOs { "macos" } else { "linux" }
+    let partials = Vec.new<str>()
+    let keys = Vec.new<str>()
+    for version in [1u64, 2u64] {
+        let partial = std.enc.hex_32(std.crypto.sha256("[$version,${std.json.encode(name)},\"$os\",\"$cpu\",$values]"))
+        keys.push(std.enc.hex_32(std.crypto.sha256("[\"$partial\",\"$wire\",$unique]")))
+        partials.push(partial)
+    }
+    check_budget(budget)?
+    let store = ""
+    let old_store = ""
+    if plan.local && !plan.sprite_cache.is_empty() {
+        store = plan.sprite_cache.clone()
+        old_store = "$store/goodflows-blood-v1"
+    } else if plan.local {
+        if host.base.is_empty() || project_id.is_empty() { fail Invalid { message: "no user cache directory or project identity" } }
+        store = std.path.join(host.base, "goodflows/$project_id")
+        old_store = std.path.join(host.base, "goodflows-blood-v1/${cache_hash(dir)}")
+        for root in [store.clone(), old_store.clone()] {
+            if dir == "/" || root == dir || dir.starts_with("$root/") { fail Invalid { message: "cache store overlaps workdir" } }
+            if root.starts_with("$dir/") {
+                for path in paths {
+                    let target = cache_target(dir, host.home, archive_path(path)?)
+                    if key_wildcard(path) || target == root || target.starts_with("$root/") || root.starts_with("$target/") {
+                        fail Invalid { message: "cache path overlaps cache store" }
+                    }
+                }
+            }
+        }
+    }
+    let present = true
+    for path in paths {
+        if path.starts_with("~/") {
+            if !host.home.starts_with("/") || host.home == "/" { fail Invalid { message: "cache needs an absolute HOME directory" } }
+            let target = cache_target(dir, host.home, archive_path(path)?)
+            for root in [dir.clone(), store.clone(), old_store.clone()] {
+                if !root.is_empty() && (target == root || root.starts_with("$target/") || target.starts_with("$root/")) {
+                    fail Invalid { message: "home cache overlaps the workdir or cache store" }
+                }
+            }
+        }
+        if (try prune_asides(dir, host.home, path, budget)).is_err() { check_budget(budget)? }
+        if cache_roots(dir, host.home, path, budget)?.is_empty() { present = false }
+    }
+    let stamps = "$dir/.goodflows/cache-stamps"
+    let stamp = "$stamps/${path_component(name)}"
+    let old_stamp = "$stamps/blood-${cache_hash(name)}"
+    let entry = CacheEntry { result: "miss", tier: "", root: store, stamp, key: keys[remote.format-1].clone(), partial: partials[remote.format-1].clone() }
+    let stamped = cache_dir(stamps, false)? && cache_stat(entry.stamp)?.is_some()
+    if present {
+        entry.result = "present"
+        entry.tier = "workdir"
+        if stamped {
+            let data = std.sys.Fs.read_regular_bounded_nofollow(entry.stamp, 65) ?? fail Invalid { message: "cannot read cache stamp" }
+            let hit = (data.to_str() ?? "").trim()
+            if keys.contains(hit) { entry.result = "exact"; entry.key = hit.clone() }
+        } else if (try std.sys.Fs.read_regular_bounded_nofollow(old_stamp, 64)) is .Ok(data) && (data.to_str() ?? "") == old_key {
+            entry.result = "exact"
+        }
+        return entry
+    }
+    if stamped || cache_stat(old_stamp)?.is_some() { cache_stamp(dir, entry.stamp, "")? }
+    let available = plan.local && cache_dir(entry.root, !remote.disabled)?
+    let old_available = plan.local && cache_dir(old_store, false)?
+    let legacy = "$old_store/$local_group"
+    let source = "$legacy/$old_key"
+    if !available && !old_available && remote.disabled { return entry }
+    let stage = cache_stage(dir)?
+    defer { let _ = try std.sys.Fs.remove_tree(stage) }
+    let folder = "$stage/restore"
+    let archive = if available { "${entry.root}/.tmp-${std.sys.Clock.now()}" } else { "$stage/archive" }
+    defer { let _ = try std.sys.Fs.remove(archive) }
+    let remote_failed = false
+    let restored_key = ""
+    for exact in [true, false] {
+        if !exact && !fallback { break }
+        for (root, enabled) in [(entry.root.clone(), available), (old_store.clone(), old_available)] {
+            if !enabled { continue }
+            for version in [2u64, 1u64] {
+                let wanted = if exact { keys[version-1].clone() } else { "" }
+                entry.bytes = try { read_local(root, mut wanted, partials[version-1], version, paths, folder, budget)? } catch {
+                    Invalid { message, .. } => {
+                        entry.warning = message.clone()
+                        check_budget(budget)?
+                        if cache_stat(folder)?.is_some() { std.sys.Fs.remove_tree(folder) ?? fail Invalid { message: "cannot clear cache staging directory" } }
+                        0u64
+                    },
+                }
+                if entry.bytes > 0 { restored_key = wanted; break }
+            }
+            if entry.bytes > 0 {
+                entry.result = if exact { "exact" } else { "fallback" }
+                entry.tier = "local"
+                break
+            }
+        }
+        if entry.tier == "local" { break }
+        if old_available && exact && cache_dir(source, false)? { entry.result = "exact"; break }
+        if old_available && !exact && cache_dir(legacy, false)? {
+            let entries = std.sys.Fs.list(legacy) ?? fail Invalid { message: "cannot list cache entries" }
+            let latest = 0i64
+            for item in entries {
+                if !remote_digest(item.name) || !(item.kind is .Dir) { continue }
+                let path = "$legacy/${item.name}"
+                if cache_stat(path)? is .Some(info) {
+                    if info.modified.ns > latest { latest = info.modified.ns; source = path; entry.result = "fallback" }
+                }
+            }
+            if entry.result == "fallback" { break }
+        }
+        if remote.disabled || remote_failed { continue }
+        for version in [2u64, 1u64] {
+            let wanted = if exact { keys[version-1].clone() } else { "" }
+            let partial = partials[version-1]
+            let id = try { fetch_cache(mut remote, wanted, partial, archive, budget, probe)? } catch {
+                Invalid { message, .. } => { entry.warning = message.clone(); remote_failed = true; break },
+            }
+            if id.is_empty() { continue }
+            let _ = cache_dir(folder, true)?
+            unpack_cache(archive, paths, id, partial, folder, budget, version)?
+            entry.result = if exact { "exact" } else { "fallback" }
+            entry.tier = "remote"
+            restored_key = id.clone()
+            if cache_stat(archive)? is .Some(info) { entry.bytes = info.len }
+            if available {
+                try { let _ = publish_local(entry.root, name, version, id, partial, archive, plan.local_bytes, budget)? } catch {
+                    Invalid { message, .. } => { entry.warning = message.clone() },
+                }
+            }
+            break
+        }
+        if entry.tier == "remote" { break }
+    }
+    if entry.result == "miss" { return entry }
+    if entry.tier.is_empty() {
+        entry.tier = "local"
+        if entry.result == "exact" { restored_key = entry.key.clone() }
+        let _ = cache_dir(folder, true)?
+        for i in 0..paths.len() {
+            if !cache_dir("$source/$i", false)? { fail Invalid { message: "incomplete cache entry" } }
+            let dest = "$folder/${archive_path(paths[i])?}"
+            let _ = cache_dir(std.path.parent(dest) ?? folder, true)?
+            entry.bytes += cache_copy("$source/$i", dest, 0, budget)?
+        }
+    }
+    install_cache(dir, host.home, folder, paths, budget)?
+    if entry.result == "exact" { entry.key = restored_key.clone() }
+    if !restored_key.is_empty() { cache_stamp(dir, entry.stamp, restored_key)? }
+    entry
+}
+
+priv fn save_cache(plan: Plan, cache: Cache, entry: CacheEntry, home: str, mut remote: RemoteCache, budget: CacheBudget, mut bytes: u64, mut saved: Vec<str>, probe: std.sync.Channel<RemoteCache>) -> str needs { std.sys.Fs, std.sys.Clock, std.sys.Process, std.os.Libc } fails { Invalid } {
+    check_budget(budget)?
+    cache_stamp(plan.dir, entry.stamp, entry.key)?
+    if entry.result == "exact" { return "hit" }
+    if !plan.write { return "read_only" }
+    if plan.local && archive_meta(entry.root, entry.key).is_some() &&
+        cache_stat("${entry.root}/${entry.key}${local_suffix(remote.format)}")? is .Some(info) && info.kind is .File { return "exists" }
+    if !remote.disabled && entry.warning.is_empty() {
+        let lookup = try lookup_cache(mut remote, entry.key, entry.partial, budget)
+        if lookup is .Ok(.Some(_)) { return "exists" }
+        if lookup is .Err(error) && !remote.disabled { fail error }
+    }
+    let skip = if remote.disabled || !entry.warning.is_empty() || remote.zstd_refused { "error" }
+        else if remote.scope.is_empty() { "no_scope" } else if remote.read_only { "read_only" } else { "" }
+    if !plan.local && !skip.is_empty() { return skip }
+    let root = if plan.local { entry.root.clone() } else { cache_stage(plan.dir)? }
+    defer { if !plan.local { let _ = try std.sys.Fs.remove_tree(root) } }
+    let _ = cache_dir(root, true)?
+    let file = "$root/.tmp-${std.sys.Clock.now()}"
+    defer { let _ = try std.sys.Fs.remove(file) }
+    pack_cache(plan.dir, home, cache.paths, entry.key, entry.partial, file, budget, remote.format)?
+    if cache_stat(file)? is .Some(info) { bytes = info.len }
+    if plan.local {
+        let _ = publish_local(root, cache.name, remote.format, entry.key, entry.partial, file, plan.local_bytes, budget)?
+        saved.push("local")
+        if remote.disabled { return "saved" }
+        if !skip.is_empty() { return skip }
+    }
+    let status = upload_cache(mut remote, cache.name, entry, file, budget, probe)?
+    if status == "saved" { saved.push("remote") }
+    status
+}

@@ -14,6 +14,12 @@ skill's default format:
 After writing, run the validator the schema names and fix every error it lists.
 <!-- /goodflows:formats -->
 
+## CLI development
+
+- Implement CLI changes in Blood under `cli/src/`. Build from the repository root with `bash scripts/build.sh` and use `./cli/goodflows` for this checkout. See [development setup](docs/development.md) for the compiler and checks.
+- Edit bundled skills in `skills/`, not their installed copies. Run `python3 cli/refresh_bundle.py` before rebuilding when embedded resources change.
+- Run `./cli/goodflows` for the default checks. Rust is only for the contract tests (`tests/contracts/Cargo.toml`) and the nextest reporter, not the CLI.
+
 ## Verification drivers
 
 Drive verification runs on the first of these models the harness reaches:

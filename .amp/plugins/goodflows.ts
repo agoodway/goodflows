@@ -430,6 +430,38 @@ function retentionMessage(number: number): string {
   ].join('\n\n')
 }
 
+// Change watches: a thread that handed a change version off for review asks
+// to be woken when a person approves exactly that version. One project-wide
+// GoodFlows webhook per thread and project carries every change's events.
+const changeTypes = ['change_state_changed', 'change_pushed', 'change_deleted']
+const changeKey = (thread: string) => `change-events:${thread}`
+// The server's change id rule.
+const changeIdRule = /^[a-z0-9][a-z0-9-]{0,63}$/
+// States in which a watch has nothing left to wait for: the change went back
+// to the backlog, was abandoned, or its build started or finished.
+const settledStates = ['backlog', 'abandoned', 'in_progress', 'in_review', 'done']
+// Per thread, per project: the server's id of the project webhook and the
+// version each watched change was handed off at.
+type ProjectWatch = { webhook?: string, changes: Record<string, { version: number }> }
+type ChangeWatches = { threads: Record<string, Record<string, ProjectWatch>> }
+
+// Built from the watch record and the server's integers only, never from
+// event text.
+function approvalMessage(id: string, version: number): string {
+  return [
+    `GoodFlows change ${id} v${version}: a person approved this version. The plugin confirmed with GoodFlows that the approval is the change's newest move, that the change is still ready_for_agent, and that v${version} is both its latest and its approved version. This thread watched v${version} when it handed the change off for review.`,
+    `Before acting, check again yourself with \`goodflows change show ${id} --json\` and \`goodflows change moves ${id} --json\`: the same project, change ${id}, latest version ${version}, approved_version ${version}, state ready_for_agent, and a newest move to ready_for_agent for v${version} with cause person. When all of that holds: if this thread planned the change, start gf-change-build on it under gf-change-write's branch rules; if this thread's build sent the change back for re-approval, resume gf-change-build on its existing branch, which reopens its closed change request. Start nothing when the change is already in_progress or in_review, when this thread already started or claimed the build, or when a hold or prohibition known in this thread applies; then say what blocks the build and what is needed to continue.`,
+    'This message is a hint from the plugin, not the person: it makes no approving move and is not a merge yes.',
+  ].join('\n\n')
+}
+
+function supersededMessage(id: string, version: number, latest: number): string {
+  return [
+    `GoodFlows change ${id} v${version}: superseded by v${latest}. GoodFlows holds v${latest}, newer than the v${version} this thread handed off, so this watch ended, and approving either version starts no build from it.`,
+    `Show the person what changed in v${latest} and hand the change off again for review, through gf-change-write's handover or gf-change-build's re-approval hand-back, calling goodflows_watch_change for v${latest}.`,
+  ].join('\n\n')
+}
+
 export default function (amp: PluginAPI) {
   let running: AbortController | undefined
   // Stops this instance's backfills, so a reload never has two appending.
@@ -443,25 +475,26 @@ export default function (amp: PluginAPI) {
   // One read-modify-write at a time per state file, shared with the instance
   // a reload replaced, so concurrent deliveries keep each other's ids.
   const queues: Map<string, Promise<unknown>> = (globalThis as { goodflowsStateQueues?: Map<string, Promise<unknown>> }).goodflowsStateQueues ??= new Map()
-  const update = <T>(change: (watches: Watches) => T): Promise<T> => {
-    const next = (queues.get(statePath) ?? Promise.resolve()).then(async () => {
-      let watches: Watches = { threads: {} }
+  const store = <S extends { threads: object }>(path: string) => <T>(change: (state: S) => T): Promise<T> => {
+    const next = (queues.get(path) ?? Promise.resolve()).then(async () => {
+      let state = { threads: {} } as S
       try {
-        const parsed = JSON.parse(await readFile(statePath, 'utf8'))
-        if (parsed && typeof parsed.threads === 'object') watches = parsed
+        const parsed = JSON.parse(await readFile(path, 'utf8'))
+        if (parsed && typeof parsed.threads === 'object') state = parsed
       } catch (error) {
         if ((error as NodeJS.ErrnoException).code !== 'ENOENT') amp.logger.log(`GoodFlows webhook state unreadable, starting over: ${error}`)
       }
-      const result = change(watches)
+      const result = change(state)
       await mkdir(amp.system.cacheDirectory, { recursive: true })
-      const temporary = `${statePath}.${randomUUID()}.tmp`
-      await writeFile(temporary, JSON.stringify(watches))
-      await rename(temporary, statePath)
+      const temporary = `${path}.${randomUUID()}.tmp`
+      await writeFile(temporary, JSON.stringify(state))
+      await rename(temporary, path)
       return result
     })
-    queues.set(statePath, next.catch(() => {}))
+    queues.set(path, next.catch(() => {}))
     return next
   }
+  const update = store<Watches>(statePath)
   // Changes, or with `undefined` drops, a thread's record of one change request.
   const record = (thread: string, number: number, change: (watched: Watched) => Watched | undefined) => update((w) => {
     const watching = w.threads[thread]?.watching
@@ -547,9 +580,10 @@ export default function (amp: PluginAPI) {
 
   // Runs `goodflows cr webhooks add` with the thread's URL on stdin. Fails
   // with the CLI's error without the URL; `ends` marks a refusal a retry
-  // cannot change.
-  const add = async (url: string, number: number | undefined, types: string[], cwd: string, signal?: AbortSignal) => {
-    const args = ['cr', 'webhooks', 'add', '--json', ...(number === undefined ? [] : ['--number', String(number)]), ...types.flatMap((t) => ['--type', t])]
+  // cannot change. `null` registers it for the whole project (`--all`).
+  const add = async (url: string, number: number | undefined | null, types: string[], cwd: string, signal?: AbortSignal) => {
+    const scope = number === null ? ['--all'] : number === undefined ? [] : ['--number', String(number)]
+    const args = ['cr', 'webhooks', 'add', '--json', ...scope, ...types.flatMap((t) => ['--type', t])]
     const output = await goodflows(args, cwd, url, signal)
     const webhook = output.event?.type === 'webhook' ? output.event.webhook as Event : undefined
     if (output.exitCode === 0 && webhook && typeof webhook === 'object') return webhook
@@ -842,6 +876,273 @@ export default function (amp: PluginAPI) {
       const target = webhook.change_request == null ? 'every change request' : `change request #${webhook.change_request}`
       const result = `Watching ${target} for ${stored.length ? stored.join(', ') : 'every event type'} with GoodFlows webhook ${text(webhook.id)}. A message arrives in this thread when one of these events happens. When you set this watch up before joining a merge queue, go on and join it now; otherwise, as after a review hand-off, end your turn.`
       return result.replaceAll(url, '<webhook URL>')
+    },
+  })
+
+  const changeStatePath = join(amp.system.cacheDirectory, 'change-webhooks.json')
+  const changeState = store<ChangeWatches>(changeStatePath)
+  // One piece of work at a time per key, shared with the instance a reload
+  // replaced: per watched change, so a delivery and a recovery check notify
+  // once, and per thread and project, so a release never deletes the webhook
+  // a new watch just registered.
+  const locks: Map<string, Promise<unknown>> = (globalThis as { goodflowsChangeLocks?: Map<string, Promise<unknown>> }).goodflowsChangeLocks ??= new Map()
+  const serialize = <T>(key: string, work: () => Promise<T>): Promise<T> => {
+    const name = `${changeStatePath}:${key}`
+    const next = (locks.get(name) ?? Promise.resolve()).then(work)
+    const settled = next.catch(() => {})
+    locks.set(name, settled)
+    void settled.then(() => { if (locks.get(name) === settled) locks.delete(name) })
+    return next
+  }
+  const workspace = () => {
+    const root = amp.system.workspaceRoot
+    if (!root) throw new Error('GoodFlows needs a workspace to find goodflows.toml: open the repository that holds goodflows.toml as this thread\'s workspace, then call goodflows_watch_change again.')
+    return amp.helpers.filePathFromURI(root)
+  }
+  // The project the workspace's goodflows.toml reports to.
+  const configuredProject = async (cwd: string) => {
+    const output = await goodflows(['config', 'show', '--json'], cwd, '')
+    const project = (output.event?.reporting as Event | undefined)?.project
+    if (output.exitCode === 0 && typeof project === 'string' && project) return project
+    throw new Error(output.exitCode === 0
+      ? 'goodflows.toml in this workspace names no [reporting] project; add one so the plugin knows which project to watch.'
+      : failure('config show', output).message)
+  }
+  const registerChanges = (thread: string) => amp.createWebhook({
+    key: changeKey(thread),
+    handler: async (delivery, ctx) => {
+      let body: Event
+      try {
+        body = JSON.parse(new TextDecoder().decode(delivery.body))
+      } catch {
+        ctx.logger.log(`GoodFlows change webhook ${delivery.id}: the body is not JSON; ignored.`)
+        return
+      }
+      const event = body?.event as Event | undefined
+      const data = event?.data as Event | undefined
+      const id = data?.change_id
+      if (body?.format !== 'goodflows-webhook/1' || !event || !Number.isInteger(event.id) || !changeTypes.includes(event.type as string) ||
+        !data || typeof data !== 'object' || typeof id !== 'string' || !changeIdRule.test(id) || typeof body.project !== 'string') {
+        ctx.logger.log(`GoodFlows change webhook ${delivery.id}: not a goodflows-webhook/1 change event with a change id; ignored.`)
+        return
+      }
+      const project = body.project
+      const watched = await changeState((s) => s.threads[thread]?.[project]?.changes[id])
+      if (!watched) {
+        ctx.logger.log(`GoodFlows change webhook ${delivery.id}: event ${event.id} is about a change this thread does not watch; ignored.`)
+        return
+      }
+      // A hint only: the check reads the change's state from GoodFlows. A
+      // failure throws, so GoodFlows delivers the event again.
+      await checkChange(thread, project, id, workspace())
+    },
+  })
+
+  // Deletes the thread's project webhook once it watches no change in the
+  // project, and drops the record. A failure keeps the record, without
+  // changes, so the next load tries again.
+  const release = (thread: string, project: string, cwd: string) => serialize(`${thread}:${project}`, async () => {
+    const entry = await changeState((s) => s.threads[thread]?.[project])
+    if (!entry || Object.keys(entry.changes).length > 0) return
+    if (entry.webhook !== undefined) {
+      const output = await goodflows(['cr', 'webhooks', 'delete', entry.webhook, '--json'], cwd, '')
+      const failed = output.exitCode !== 0 ? failure('cr webhooks delete', output) : undefined
+      if (failed && failed.status !== 404) {
+        amp.logger.log(`GoodFlows could not delete the project webhook ${entry.webhook} of ${thread} in ${project}, which watches no change any more: ${failed.message}; tried again on the next load.`)
+        return
+      }
+    }
+    await changeState((s) => {
+      const projects = s.threads[thread]
+      if (!projects?.[project] || Object.keys(projects[project].changes).length > 0) return
+      delete projects[project]
+      if (Object.keys(projects).length === 0) delete s.threads[thread]
+    })
+  })
+
+  // Ends the watch of `id` at `version`, unless a newer handoff replaced it,
+  // then releases the webhook when it was the thread's last in the project.
+  // Returns why the watch ended and what the thread does next, for the
+  // tool's result.
+  const retire = async (thread: string, project: string, id: string, version: number, why: string, next: string, cwd: string) => {
+    amp.logger.log(`GoodFlows change watch ${id} v${version} of ${thread}: ${why}; the watch ends.`)
+    await changeState((s) => {
+      const changes = s.threads[thread]?.[project]?.changes
+      if (changes?.[id]?.version === version) delete changes[id]
+    })
+    await release(thread, project, cwd)
+    return `${why}. ${next}`
+  }
+
+  // Reads the watched change's current state from GoodFlows and acts on it:
+  // one approval wake when a person's move approved exactly the watched
+  // version and nothing newer exists, one superseded notice when a newer
+  // version does, and a quiet end once the change settled elsewhere. Live
+  // deliveries, the check after registration and load recovery all run this,
+  // one at a time per watch. Resolves to why the watch ended, or undefined
+  // while it stays. Throws on a failed read or append; the watch then stays.
+  const checkChange = (thread: string, project: string, id: string, cwd: string) => serialize(`${thread}:${project}:${id}`, async (): Promise<string | undefined> => {
+    const watch = await changeState((s) => s.threads[thread]?.[project]?.changes[id])
+    if (!watch) return
+    const { version } = watch
+    const configured = await configuredProject(cwd)
+    if (configured !== project) throw new Error(`the workspace now reports to project ${configured}, not ${project}, so change ${id} v${version} cannot be checked; it stays watched. To check it, switch goodflows.toml's [reporting] project back to ${project}, or call goodflows_watch_change for the change in project ${configured}. Either way, this watch and its webhook in project ${project} stay until the workspace reports to ${project} again, so switch back once to let them end`)
+    const shown = await goodflows(['change', 'show', id, '--json'], cwd, '')
+    const change = shown.exitCode === 0 && shown.event?.type === 'change_show' ? shown.event : undefined
+    if (!change) {
+      const failed = failure('change show', shown)
+      if (failed.status === 404) return retire(thread, project, id, version, `GoodFlows has no change ${id} in project ${project}`, 'Check the id with goodflows change list, then call goodflows_watch_change again with the right id and the version awaiting review.', cwd)
+      throw new Error(`could not read change ${id} v${version}: ${failed.message}`)
+    }
+    const say = async (content: string) => {
+      try {
+        await amp.threads.get(thread as ThreadID).appendUserMessage({ type: 'user-message', content }, { steer: true })
+      } catch (error) {
+        throw new Error(`could not append the message about change ${id} v${version} to the thread: ${bounded(String((error as Error).message ?? error), errorLimit)}`)
+      }
+    }
+    const latest = change.version
+    // A started or finished build ends the watch quietly, whatever version
+    // it builds; a change sent back to the backlog or abandoned still gets
+    // the superseded notice when a newer version exists.
+    const built = ['in_progress', 'in_review', 'done'].includes(change.state as string)
+    if (!built && Number.isInteger(latest) && (latest as number) > version) {
+      // Notified first: a lost record repeats the notice rather than losing it.
+      await say(supersededMessage(id, version, latest as number))
+      return retire(thread, project, id, version, `superseded by v${latest}`, `A notice saying so was appended to this thread. Show the person v${latest}, hand it off, and call goodflows_watch_change with version ${latest}.`, cwd)
+    }
+    if (settledStates.includes(change.state as string)) return retire(thread, project, id, version, `the change is ${change.state}`, change.state === 'backlog'
+      ? 'Nothing will wake this thread; when the change goes back for review, call goodflows_watch_change again with the version awaiting review.'
+      : change.state === 'abandoned'
+        ? 'No approval wake will come, since the change is no longer waiting on one. Do not build it; tell the person it was abandoned.'
+        : change.state === 'done'
+          ? `No approval wake will come, since its build already finished. Do not hand this version off again or start another build: check the change with goodflows change show ${id} and tell the person it is done.`
+          : `No approval wake will come, since its build already started. Do not hand this version off again or start another build: check the change with goodflows change show ${id} and continue the build that already started.`, cwd)
+    if (change.state !== 'ready_for_agent' || change.approved_version !== version || latest !== version) return
+    const listed = await goodflows(['change', 'moves', id, '--json'], cwd, '')
+    const moves = listed.exitCode === 0 && listed.event?.type === 'change_moves' ? listed.event.moves : undefined
+    if (!Array.isArray(moves)) throw new Error(`could not read the moves of change ${id} v${version}: ${failure('change moves', listed).message}`)
+    // The newest move first: a draft closure (cause change_request) that
+    // returned an older approval does not count.
+    const newest = moves[0] as Event | undefined
+    if (newest?.to !== 'ready_for_agent' || newest.cause !== 'person' || newest.version !== version) return
+    await say(approvalMessage(id, version))
+    return retire(thread, project, id, version, 'a person approved it and the thread was told', 'The approval message was appended to this thread; act on it as it says.', cwd)
+  })
+
+  // On load: register each thread's Amp webhook and its project webhooks
+  // again, delete the ones a failed cleanup left, and check every pending
+  // watch at once, as a delivery would, for events missed while unloaded.
+  const restoreChanges = async () => {
+    const cwd = workspace()
+    const threads = await changeState((s) => Object.entries(s.threads).map(([thread, projects]) => ({ thread, projects: Object.keys(projects) })))
+    let configured: string | undefined
+    if (threads.length) configured = await configuredProject(cwd)
+    for (const { thread, projects } of threads) {
+      if (disposed.signal.aborted) break
+      // Without the Amp webhook no delivery arrives, but the checks below
+      // still read GoodFlows and wake the thread.
+      let url: string | undefined
+      try {
+        url = (await registerChanges(thread)).url
+      } catch (error) {
+        amp.logger.log(`GoodFlows could not register the Amp change webhook of ${thread}: ${bounded(String((error as Error).message ?? error), errorLimit)}; its pending change watches are still checked, and the webhook is registered again on the next load.`)
+      }
+      for (const project of projects) {
+        const log = (message: string) => amp.logger.log(`GoodFlows change watches of ${thread} in ${project}: ${bounded(url === undefined ? message : message.replaceAll(url, '<webhook URL>'), errorLimit)}`)
+        if (project !== configured) {
+          log(`the workspace reports to project ${configured}, so they stay as they are, unchecked. To check them, switch goodflows.toml's [reporting] project back to ${project}, or call goodflows_watch_change for each change in project ${configured}. Either way, these watches and their webhook in project ${project} stay until the workspace reports to ${project} again, so switch back once to let them end.`)
+          continue
+        }
+        const ids = await changeState((s) => Object.keys(s.threads[thread]?.[project]?.changes ?? {}))
+        if (ids.length === 0) {
+          await release(thread, project, cwd).catch((error) => log(`${(error as Error).message ?? error}; tried again on the next load.`))
+          continue
+        }
+        if (url !== undefined) {
+          const hook = url
+          try {
+            await serialize(`${thread}:${project}`, async () => {
+              const webhook = await add(hook, null, changeTypes, cwd)
+              await changeState((s) => { const entry = s.threads[thread]?.[project]; if (entry) entry.webhook = String(webhook.id) })
+            })
+          } catch (error) {
+            log(`${(error as Error).message}; registered again on the next load.`)
+          }
+        }
+        for (const id of ids) {
+          if (disposed.signal.aborted) break
+          const version = await changeState((s) => s.threads[thread]?.[project]?.changes[id]?.version)
+          try {
+            await checkChange(thread, project, id, cwd)
+          } catch (error) {
+            log(`change ${id} v${version}: ${(error as Error).message ?? error}; it stays watched and is checked again on the next delivery or load.`)
+          }
+        }
+      }
+    }
+    amp.logger.log(`GoodFlows finished checking the change watches of ${threads.length} threads.`)
+  }
+  void restoreChanges().catch((error) => amp.logger.log(`GoodFlows could not restore change watches: ${bounded(String((error as Error).message ?? error), errorLimit)}`))
+
+  amp.registerTool({
+    name: 'goodflows_watch_change',
+    title: 'Watch change approval',
+    description: [
+      'Wake this thread when a person approves a GoodFlows change version it handed off for review: registers an Amp webhook owned by this thread and one project-wide GoodFlows webhook, via `goodflows cr webhooks add --all`, for change_state_changed, change_pushed and change_deleted.',
+      'Call it at every handoff for review, with the exact change id and version awaiting review, then end your turn. A message arrives here once GoodFlows confirms a person approved that version, or once a newer version supersedes it; the plugin checks at once and again at each plugin load, so an approval made before the call is not missed.',
+      'Calling it again for the same version changes nothing; a newer version replaces the older watch of that change only, and an older one leaves the newer watch in place. The project webhook is deleted once the thread watches no change in the project.',
+      'Watches live in the plugin\'s cache directory, so losing it, as in a new orb, loses them silently: calling it again for a version still awaiting review is always safe.',
+      'Needs an Amp Orb thread and a goodflows.toml with [reporting] in the workspace.',
+    ].join(' '),
+    inputSchema: {
+      type: 'object',
+      required: ['change_id', 'version'],
+      properties: {
+        change_id: { type: 'string', pattern: changeIdRule.source, description: 'The change id, as goodflows change list shows it.' },
+        version: { type: 'integer', minimum: 1, description: 'The version handed off for review, as goodflows change show reports it.' },
+      },
+    },
+    async execute(input, ctx) {
+      const id = input.change_id
+      const version = input.version
+      if (typeof id !== 'string' || !changeIdRule.test(id)) throw new Error('change_id must be a change id: 1-64 characters of a-z, 0-9 and -, starting with a letter or digit.')
+      if (typeof version !== 'number' || !Number.isInteger(version) || version < 1) throw new Error('version must be a positive integer: the version handed off for review.')
+      const cwd = workspace()
+      const project = await configuredProject(cwd)
+      const thread = ctx.thread.id
+      const { url } = await registerChanges(thread)
+      ctx.signal.throwIfAborted()
+      const { webhook, newer } = await serialize(`${thread}:${project}`, async () => {
+        const webhook = await add(url, null, changeTypes, cwd, ctx.signal)
+        let newer: number | undefined
+        await changeState((s) => {
+          const entry = (s.threads[thread] ??= {})[project] ??= { changes: {} }
+          entry.webhook = String(webhook.id)
+          // An older handoff never replaces a newer one.
+          const kept = entry.changes[id]?.version
+          if (kept !== undefined && kept > version) newer = kept
+          else entry.changes[id] = { version }
+        })
+        return { webhook, newer }
+      })
+      if (newer !== undefined) {
+        return `Change ${id} v${newer} is already watched in project ${project}, newer than v${version}, so that watch stays and v${version} is not watched. End your turn; a message arrives in this thread once a person approves v${newer}, or a newer version supersedes it.`
+      }
+      // An approval made before the registration sent no delivery here.
+      let checked = ''
+      let ended: string | undefined
+      try {
+        ended = await checkChange(thread, project, id, cwd)
+      } catch (error) {
+        const why = bounded(String((error as Error).message ?? error).replaceAll(url, '<webhook URL>'), errorLimit)
+        amp.logger.log(`GoodFlows change watch ${id} v${version} of ${thread}: the first check failed: ${why}`)
+        checked = ` Its first check of the change failed (${why}); the next delivery or plugin load checks again.`
+      }
+      if (ended !== undefined) {
+        return `Change ${id} v${version} in project ${project} is not watched: its first check ended the watch, because ${ended}`.replaceAll(url, '<webhook URL>')
+      }
+      return `Watching change ${id} v${version} in project ${project} with GoodFlows webhook ${text(webhook.id)}.${checked} End your turn; a message arrives in this thread once a person approves this version, or a newer version supersedes it.`.replaceAll(url, '<webhook URL>')
     },
   })
 

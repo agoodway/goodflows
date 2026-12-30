@@ -1,0 +1,1062 @@
+namespace goodflows
+
+@derive(std.Json)
+priv struct Record {
+    config: Option<str>,
+    exit_code: Option<u8>,
+    enforcement: Option<std.json.Value>,
+    summaries: Vec<Summary>,
+}
+
+@derive(std.Json)
+priv struct Summary {
+    workflow: str,
+    environment: Option<str>,
+    invocation: Option<Invocation>,
+    interrupted: bool,
+    event: Map<str, std.json.Value>,
+}
+
+@derive(std.Json)
+priv struct Invocation {
+    id: str,
+    parent: Option<Vec<str>>,
+}
+
+priv fn last_record_path(saved: str, fallback: str) -> (str, bool) needs { std.sys.Fs } fails { std.sys.IoError } {
+    try {
+        let _ = std.sys.Fs.lstat(saved)?
+        (saved.clone(), true)
+    } catch {
+        std.sys.IoError { kind: .NotFound, .. } => {
+            if (try std.sys.Fs.lstat(fallback)).is_ok() { (fallback.clone(), false) } else { (saved.clone(), true) }
+        },
+        _ => ?
+    }
+}
+
+priv fn quote(s: str) -> str {
+    let safe = !s.is_empty()
+    for i in 0..s.len() {
+        let b = s.byte(i)
+        if b >= 128 || (!std.text.is_ascii_alnum(b) && !"_.:/-".contains(s[i..i+1])) { safe = false; break }
+    }
+    if safe { return s.clone() }
+    let escaped = s.replace("'", "'\"'\"'")
+    "'$escaped'"
+}
+
+priv fn field(v: std.json.Value, key: str) -> str {
+    (v.get(key) ?? std.json.Value.Null).as_str() ?? ""
+}
+
+priv fn retry_jobs(summary: Summary, results: std.json.Value) -> Vec<str> {
+    let jobs = Vec.new<str>()
+    let required = Set.new<str>()
+    let req = summary.event.get("requirements") ?? .Null
+    if (summary.event.get("outcome") ?? .Null).as_str() is .Some("failed") && (req.get("enforced") ?? .Null).as_bool() == .Some(true) {
+        let unmet = req.get("unmet") ?? .Null
+        for i in 0..unmet.len() { let _ = required.insert(field(unmet.at(i) ?? .Null, "job")) }
+    }
+    let failed = !required.is_empty()
+    for i in 0..results.len() {
+        let row = results.at(i) ?? std.json.Value.Null
+        let name = field(row, "name")
+        let status = field(row, "status")
+        if status == "failed" || status == "timed_out" { failed = true }
+        else if !required.contains(name) && field(row, "error") != "dependency did not pass" { continue }
+        if !jobs.contains(name) { jobs.push(move name) }
+    }
+    if failed { jobs } else { [] }
+}
+
+priv fn rerun(summary: Summary, config: Option<str>, enforcement: Option<std.json.Value>, jobs: Vec<str>, sprite: Option<str>) -> str {
+    let selective = !jobs.is_empty()
+    let cmd = "goodflows run"
+    if !summary.workflow.starts_with("-") { cmd.push(" ${quote(summary.workflow)}") }
+    if config is .Some(path) { cmd.push(" --config=${quote(path)}") }
+    if summary.environment is .Some(env) { cmd.push(" --env=${quote(env)}") }
+    if sprite is .Some(identity) { cmd.push(" --sprite=${quote(identity)}") }
+    if selective {
+        let names = std.text.join(jobs, ",")
+        cmd.push(" --jobs=${quote(names)}")
+    }
+    let execution = summary.event.get("execution") ?? std.json.Value.Null
+    if field(execution, "scope") == "diagnostic" { cmd.push(" --no-require-passed") }
+    else {
+        let requirements = summary.event.get("requirements") ?? std.json.Value.Null
+        let sources = requirements.get("sources") ?? std.json.Value.Null
+        let cli = sources.get("cli") ?? std.json.Value.Null
+        let required = Vec.new<str>()
+        for i in 0..cli.len() {
+            let job = (cli.at(i) ?? std.json.Value.Null).as_str() ?? ""
+            if !selective || jobs.contains(job) { required.push(move job) }
+        }
+        if !required.is_empty() {
+            let names = std.text.join(required, ",")
+            cmd.push(" --require-passed=${quote(names)}")
+        }
+        if enforcement is .Some(flags) {
+            if !selective && ((flags.get("require_complete") ?? std.json.Value.Null).as_bool() ?? false) { cmd.push(" --require-complete") }
+        }
+    }
+    if enforcement is .Some(flags) {
+        if (flags.get("require_reporting") ?? std.json.Value.Null).as_bool() ?? false { cmd.push(" --require-reporting") }
+    }
+    let mode = field(execution, "config_mode")
+    if mode == "base_only" { cmd.push(" --base-only") }
+    if mode == "reject_overrides" { cmd.push(" --reject-overrides") }
+    if summary.workflow.starts_with("-") { cmd.push(" -- ${quote(summary.workflow)}") }
+    cmd
+}
+
+priv fn replay(move record: Record, json: bool, rust: bool, hints: bool = true, sprite: Option<str> = .None) -> u8 needs { std.sys.Stdio } fails { std.sys.IoError, std.Malformed } {
+    let count = record.summaries.len()
+    if count == 0 { fail std.Malformed { at: 0 } }
+    let root = record.summaries[count - 1]
+    let success = (root.event.get("success") ?? std.json.Value.Null).as_bool() ?? false
+    let fallback: u8 = if success && !root.interrupted { 0 } else { 1 }
+    let code = record.exit_code ?? ((root.event.get("exit_code") ?? std.json.Value.Null).as_u64() ?? fallback.to_u64()).to_u8()
+    for summary in record.summaries {
+        if summary.invocation is .Some(call) {
+            if call.parent is .Some(pair) {
+                if pair.len() != 2 { fail std.Malformed { at: 0 } }
+            }
+        }
+    }
+    let index: u64 = 0
+    for s in move record.summaries {
+        index = index + 1
+        let results = s.event.get("results") ?? std.json.Value.Null
+        if rust && (s.event.get("log_dir") ?? .Null).as_str() is .Some(dir) {
+            results = replay_logs(dir, results)
+            s.event.insert("results", results.clone())
+        }
+        let jobs = if hints && index == count { retry_jobs(s, results) } else { [] }
+        let comma = for name in jobs { if name.contains(",") { break name.clone() } } else { "" }
+        if !jobs.is_empty() {
+            let flags = record.enforcement ?? .Null
+            if comma.is_empty() {
+                s.event.insert("rerun_command", .Str(rerun(s, record.config, record.enforcement, jobs, sprite)))
+                if (flags.get("require_complete") ?? .Null).as_bool() == .Some(true) {
+                    s.event.insert("rerun_workflow_command", .Str(rerun(s, record.config, record.enforcement, [], sprite)))
+                }
+            } else { s.event.insert("rerun_command", .Str(rerun(s, record.config, record.enforcement, [], sprite))) }
+        }
+        if json {
+            s.event.insert("schema_version", std.json.Value.from_u64(1))
+            s.event.insert("workflow", .Str(s.workflow.clone()))
+            if s.environment is .Some(env) { s.event.insert("environment", .Str(env.clone())) }
+            if s.invocation is .Some(call) {
+                s.event.insert("invocation_id", .Str(call.id.clone()))
+                if call.parent is .Some(pair) {
+                    s.event.insert("parent_run_id", .Str(pair[0].clone()))
+                    s.event.insert("caller_job", .Str(pair[1].clone()))
+                }
+            }
+            std.sys.Stdio.write_out("${std.json.encode(s.event)}\n")?
+        } else {
+            std.sys.Stdio.write_out(report(s, results, comma, record.enforcement))?
+        }
+    }
+    code
+}
+
+priv fn error(json: bool, code: str, message: str, hint: str, problems: Vec<str> = [], workflow: str = "", profile: Option<str> = .None, secret: str = "", reason: Option<str> = .None) -> u8 needs { std.sys.Stdio } fails { std.sys.IoError } {
+    let grouped = problems.len() > 1 && (code == "config_invalid" || code == "invalid_config")
+    let detail = if grouped { "${problems.len()} config problems:\n  - ${std.text.join(problems, "\n  - ")}" } else { message.clone() }
+    if json {
+        let event = Map.new<str, std.json.Value>()
+        event.insert("code", .Str(code.clone()))
+        if reason is .Some(value) { event.insert("reason", .Str(value.clone())) }
+        if !secret.is_empty() { event.insert("secret", .Str(secret.clone())) }
+        if !workflow.is_empty() { event.insert("workflow", .Str(workflow.clone())) }
+        if profile is .Some(name) { event.insert("environment", .Str(name.clone())) }
+        if !problems.is_empty() { event.insert("problems", as_value(problems)) }
+        if !hint.is_empty() { event.insert("hint", .Str(hint.clone())) }
+        event.insert("message", .Str(detail))
+        event.insert("schema_version", std.json.Value.from_u64(1))
+        event.insert("type", .Str("error"))
+        std.sys.Stdio.write_out("${std.json.encode(event)}\n")?
+    } else if grouped {
+        std.sys.Stdio.eprintln("Error: ${problems.len()} config problems:")
+        for problem in problems { std.sys.Stdio.eprintln("  - ${std.text.escape_term_hazards(problem)}") }
+    } else {
+        std.sys.Stdio.eprintln("Error: ${std.text.escape_term_hazards(message)}")
+    }
+    if !json && !hint.is_empty() { std.sys.Stdio.eprintln("Hint: ${std.text.escape_term_hazards(hint)}") }
+    if code == "secret_unavailable" || code == "upload_failed" || code == "runtime" || code.starts_with("queue_") { 1 } else { 2 }
+}
+
+priv fn run(args: Vec<str>, worker: str = "") -> u8 needs { PrivateProcess, std.tasks.Tasks, std.sys.Stdio, std.sys.Fs, std.sys.FsSys, std.sys.Process, std.sys.Clock, std.sys.Signals, std.sys.Env, std.sys.Random, std.os.Libc } fails { std.sys.IoError } {
+    let usage = "Usage: goodflows last [--json] [--config PATH]\n       goodflows run [WORKFLOW] [--jobs A,B|--failed] [--require-passed A,B|--no-require-passed] [--require-complete] [--require-reporting] [--env NAME] [--parallelism N] [--no-fail-fast] [--output stream|failures] [--log-dir DIR] [--log-runs N] [--json] [--config PATH] [--base-only|--reject-overrides]\n       goodflows reports upload RUN_DIR [--budget SECONDS] [--config PATH] [--json]\n       goodflows timings REPORT.jsonl... [--json]"
+    usage.push("\n       run options: [--ticket ID] [--thread-url HTTPS_URL] [--history|--no-history] [--history-dir DIR] [--history-runs N] [--history-bytes N]\n       goodflows history [WORKFLOW] [--config PATH] [--env NAME] [--history-dir DIR] [--regression-percent N] [--min-delta-ms N] [--fail-on-regression] [--json]")
+    usage.push("\n       goodflows run [WORKFLOW] --detach [run options]\n       goodflows status|wait|cancel RUN_ID [--config PATH] [--json] (wait accepts --timeout SECONDS)")
+    usage.push("\n       goodflows validate [WORKFLOW] [--jobs A,B] [--env NAME] [--config PATH] [--json]\n       goodflows list [WORKFLOW | --workflows] [--jobs A,B] [--env NAME] [--config PATH] [--json]\n       goodflows run [WORKFLOW] --dry-run [run options]")
+    let init_usage = "goodflows init [--interactive] [--template rust|elixir|node|go|generic] [--workflow NAME] [--config PATH] [--force] [--json]"
+    let migrate_usage = "goodflows migrate [--storage [--config PATH] [--log-dir DIR]] [--dry-run] [--json]"
+    let shell_usage = "goodflows completions bash|zsh|fish"
+    usage.push("\n       $init_usage\n       $migrate_usage\n       $shell_usage")
+    let schema_usage = "goodflows schema list [--json]\n       goodflows schema show FORMAT [--source intent|diff] [--json]"
+    let skills_usage = "goodflows skills install [--harness ${harness_names().replace(" ", "|")}] [--json]\n       goodflows skills update [--json]"
+    usage.push("\n       $schema_usage\n       goodflows agents\n       $skills_usage")
+    let mcp_usage = "goodflows mcp [--config PATH] [--base-only|--reject-overrides]"
+    usage.push("\n       $mcp_usage")
+    usage.push("\n       $SPRITE_USAGE")
+    usage.push("\n       goodflows history list|stats [--workflow NAME] [--environment NAME] [--outcome passed|failed|cancelled] [--branch NAME] [--commit SHA] [--event NAME] [--graph-sha256 HASH] [--ticket ID] [--thread-url URL] [--scope SCOPE] [--limit 1..200] [--cursor TOKEN] [--config PATH] [--json]")
+    usage.push("\n       goodflows history show RUN_ID [--config PATH] [--json]\n       goodflows history logs RUN_ID [--job NAME] [--config PATH] [--json]\n       goodflows logs RUN_ID --log-dir DIR [--workflow NAME] [--job NAME] [--stream stdout|stderr|both] [--tail N] [--json]\n       goodflows policy calibration [--from RFC3339] [--to RFC3339] [--config PATH] [--json]")
+    let query = ReadQuery { filters: Map.new() }
+    usage.push("\n       goodflows config show [--sources] [-c PATH] [--base-only|--reject-overrides] [--json]\n       goodflows events [--after CURSOR] [--limit 1..200] [--wait 0..30] [--follow] [-n NUMBER] [-c PATH] [--json]\n       Bare goodflows runs the default workflow. Run options: -c PATH, -p N (0 uses CPU count), --fail-fast, --json=all|summary")
+    usage.push("\n       goodflows change new ID --title TITLE | push ID | pull ID [--version N] [--force]\n       goodflows change list|show|status|versions|delete|move|moves|set|tags|specs|validate|verified|archive\n       goodflows features validate|sync [--dir PATH]...\n       goodflows policy get [--effective] [--version N] | set FILE [--previous-version N] [--note TEXT] | history [--limit N] [--cursor TOKEN]")
+    usage.push("\n       ${cr_usage()}")
+    let cr_args = Vec.new<str>()
+    let interactive = false
+    let template = ""
+    let force = false
+    let all = false
+    let dry = false
+    let storage = false
+    let detach = false
+    let sprite = ""
+    let parallelism: Option<u64> = .None
+    let timeout: Option<u64> = .None
+    let history = HistoryOptions {}
+    let percent: Option<u64> = .None
+    let minimum: Option<u64> = .None
+    let gate = false
+    let logs = LogOptions {}
+    let selection = Selection {}
+    let links = RunLinks {}
+    let mode = "layered"
+    let profile: Option<str> = .None
+    let retry = ""
+    let budget: Option<u64> = .None
+    let summary_only = false
+    let json = !worker.is_empty()
+    for arg in args {
+        if arg == "--" { break }
+        if arg == "--json" || arg == "--json=all" || arg == "--json=summary" {
+            json = true
+            summary_only = arg == "--json=summary"
+        }
+    }
+    if args == ["--version"] || args == ["-V"] {
+        std.sys.Stdio.write_out("goodflows ${bundle_version()}\n")?
+        return 0
+    }
+    if !args.is_empty() && args[0] == "__complete" {
+        let suggestions = complete_args(args) ?? return 0
+        std.sys.Stdio.write_out(suggestions)?
+        return 0
+    }
+    if !args.is_empty() && !args.contains("--") {
+        let last = args[args.len()-1]
+        let help = args[0] == "help"
+        if help || last == "--help" || last == "-h" {
+            let words = args.clone()
+            if help { let _ = words.remove(0) ?? "" }
+            if last == "--help" || last == "-h" { let _ = words.pop() ?? "" }
+            let key = std.text.join(words, " ")
+            let text = command_help(key)
+            match key {
+                "sprite destroy" => text.push("\nDestroy requires confirmation. Use --yes to skip the prompt. All Sprite data is lost permanently.\nOwnership checks prevent accidental deletion but do not isolate hostile jobs.\n"),
+                "" => text.push("\nBlood also supports migrate, completions, timings, logs, history stats, history logs and run --dry-run.\n"),
+                "run" => text.push("      --dry-run  Show the job plan without executing it\n"),
+                "init" => text.push("\nBlood also supports init --interactive to preview the config before writing.\n"),
+                "history" => text.push("\nBlood also supports local history [WORKFLOW], history stats and history logs.\n"),
+                "reports upload" => text.push("  -c, --config <CONFIG>  Authorize a collected Sprite bundle or legacy Blood spool only\n"),
+                "migrate" => { text = "Usage: $migrate_usage\nCopy .goodflows.toml and its overrides to visible names without replacing files.\n" },
+                "completions" => { text = "Usage: $shell_usage\n" },
+                "timings" => { text = "Usage: goodflows timings REPORT.jsonl... [--json]\n" },
+                "logs" => { text = "Usage: goodflows logs RUN_ID --log-dir DIR [--workflow NAME] [--job NAME] [--stream stdout|stderr|both] [--tail N] [--json]\n" },
+                "history stats" => { text = "Usage: goodflows history stats [--workflow NAME] [--limit N] [--json]\n" },
+                "history logs" => { text = "Usage: goodflows history logs RUN_ID [--job NAME] [--config PATH] [--json]\n" },
+                _ => {},
+            }
+            if !text.is_empty() { std.sys.Stdio.write_out(text)?; return 0 }
+            if help { return error(json, "usage", "unknown help topic", "")? }
+        }
+    }
+    if !args.is_empty() && args[0] == "completions" {
+        if args.len() != 2 { return error(json, "usage", shell_usage, "")? }
+        let script = completions(args[1]) ?? return error(json, "usage", shell_usage, "")?
+        std.sys.Stdio.write_out("$script\n")?
+        return 0
+    }
+    if !args.is_empty() && args[0] == "timings" && !args.contains("--help") && !args.contains("-h") {
+        let paths = Vec.new<str>()
+        for i in 1..args.len() {
+            if args[i] == "--json" || args[i] == "--json=all" { continue }
+            if args[i].starts_with("-") { return error(json, "usage", usage, "")? }
+            paths.push(args[i].clone())
+        }
+        if paths.is_empty() { return error(json, "usage", usage, "")? }
+        let analysis = try { analyze_timings(paths)? } catch {
+            Invalid { message, .. } => return error(json, "invalid_timings", message, "")?,
+        }
+        std.sys.Stdio.write_out("${show_timings(analysis, json)}\n")?
+        return 0
+    }
+    let action = ""
+    let workflow = ""
+    let limit: u64 = 0
+    let fail_fast: Option<bool> = .None
+    let output = ""
+    let config = ""
+    let raw_config: Option<std.path.OsPath> = .None
+    let raw_logs: Option<std.path.OsPath> = .None
+    // clap checks duplicates within each command, then propagates the deepest
+    // explicit value of each global (including an entire repeated list).
+    let nested = ""
+    let single = Set.new<str>()
+    let i: u64 = 0
+    loop {
+        if i == args.len() { break }
+        let scope = "$action:$nested"
+        let raw = args[i]
+        let arg = if raw.len() > 2 && (raw.starts_with("-c") || raw.starts_with("-p")) {
+            let flag = if raw.starts_with("-c") { "--config" } else { "--parallelism" }
+            let start = if raw.byte(2) == 61 { 3u64 } else { 2u64 }
+            "$flag=${raw[start..]}"
+        } else { raw.clone() }
+        i = i + 1
+        if action == "cr" && arg == "--" {
+            for j in i-1..args.len() { cr_args.push(args[j].clone()) }
+            break
+        }
+        if arg == "--" && (action == "run" || action == "validate" || action == "list" || action == "status" || action == "wait" || action == "cancel") {
+            if i == args.len() { break }
+            if !workflow.is_empty() || i+1 != args.len() || args[i].is_empty() { return error(json, "usage", "expected a single name after --", "")? }
+            workflow = args[i].clone()
+            break
+        }
+        if arg == "--help" || arg == "-h" {
+            if action == "init" { std.sys.Stdio.write_out("Usage: $init_usage\nDetect the current project and write goodflows.toml. Use --interactive to preview the config before saving or --force to skip the normal overwrite prompt.\n")? }
+            else if action == "migrate" { std.sys.Stdio.write_out("Usage: $migrate_usage\nCopy .goodflows.toml and its overrides to visible names without replacing files.\n")? }
+            else if action == "cr" { std.sys.Stdio.write_out("Usage: ${cr_usage()}\n")? }
+            else if action == "schema" { std.sys.Stdio.write_out("Usage: $schema_usage\nUse a format name or name/version. Scenario sets require --source.\n")? }
+            else if action == "skills" { std.sys.Stdio.write_out("Usage: $skills_usage\nInstall into this project or update all existing GoodFlows installations and remove retired skills.\n")? }
+            else if action == "agents" { std.sys.Stdio.write_out("Usage: goodflows agents\nPrint the bundled guide to running checks and reading failures.\n")? }
+            else if action == "mcp" { std.sys.Stdio.write_out("Usage: $mcp_usage\nServe run, last, validate, list, status, wait and cancel over MCP on stdin and stdout.\n")? }
+            else if action == "sprite" { std.sys.Stdio.write_out("Usage: $SPRITE_USAGE\n")? }
+            else { std.sys.Stdio.write_out("$usage\n")? }
+            return 0
+        }
+        if arg == "--json" || arg == "--json=summary" || arg == "--json=all" {
+            if !single.insert("$scope:json") { return error(json, "usage", "--json specified twice", "")? }
+            if arg != "--json" {
+                match action {
+                    "init" | "cr" | "policy" | "config" | "features" | "events" | "last" | "status" | "cancel" | "skills" => return error(json, "usage", "--json takes no value here", "")?,
+                    _ => {},
+                }
+            }
+            continue
+        }
+        if arg == "--config" || arg == "-c" || arg.starts_with("--config=") {
+            if !single.insert("$scope:config") { return error(json, "usage", "--config specified twice", "")? }
+            config = if arg.starts_with("--config=") { arg[9..].clone() } else {
+                if i == args.len() || args[i].starts_with("-") { return error(json, "usage", "expected a config path", "")? }
+                i += 1
+                args[i-1].clone()
+            }
+            if config.is_empty() { return error(json, "usage", "expected a config path", "")? }
+            raw_config = raw_path(i-1, args[i-1], config)?
+            continue
+        }
+        if arg == "--base-only" || arg == "--reject-overrides" {
+            let next = if arg == "--base-only" { "base_only" } else { "reject_overrides" }
+            if !single.insert("$scope:$arg") { return error(json, "usage", "repeated $arg", "")? }
+            if mode != "layered" && mode != next { return error(json, "usage", "--base-only cannot be used with --reject-overrides", "")? }
+            mode = move next
+            continue
+        }
+        if action.is_empty() && arg == "mcp" { action = "mcp"; continue }
+        if action.is_empty() && arg == "sprite" { action = "sprite"; continue }
+        if action.is_empty() && (arg == "schema" || arg == "agents" || arg == "skills") { action = arg.clone(); continue }
+        if action.is_empty() && (arg == "cr" || arg == "change" || arg == "features" || arg == "policy" || arg == "config" || arg == "events") {
+            action = arg.clone()
+            continue
+        }
+        if action == "policy" && cr_args.is_empty() && arg == "calibration" {
+            query.action = "calibration"
+            action = "read"
+            continue
+        }
+        let project = action == "cr" || action == "change" || action == "features" || action == "policy" || action == "config" || action == "events" || action == "sprite"
+        let cr_ticket = action == "cr" && nested.is_empty() && (arg == "--ticket" || arg.starts_with("--ticket="))
+        if (project && !cr_ticket) || action == "schema" || action == "agents" || action == "skills" {
+            if !arg.starts_with("-") && action != "events" {
+                if cr_args.is_empty() { nested = arg.clone() }
+                else if (action == "cr" && (nested == "scenarios" || nested == "runs" || nested == "webhooks" || nested == "lease" || nested == "queue" || (nested == "tasks" && arg == "done"))) ||
+                    (action == "change" && (nested == "tags" || nested == "specs")) { nested.push(" $arg") }
+            }
+            cr_args.push(arg.clone())
+            continue
+        }
+        if action == "history" && workflow.is_empty() && (arg == "list" || arg == "show" || arg == "logs" || arg == "stats") {
+            query.action = arg.clone()
+            action = "read"
+            continue
+        }
+        if action == "history" && workflow.is_empty() && arg == "--workflow" && i < args.len() && valid_name(args[i]) {
+            workflow = args[i].clone()
+            i += 1
+            continue
+        }
+        if action.is_empty() && arg == "logs" { query.action = "local_logs"; action = "read"; continue }
+        if action == "read" {
+            if !arg.starts_with("-") {
+                if !query.id.is_empty() || !log_id(arg) { return error(json, "usage", "expected one lowercase canonical UUID", "")? }
+                query.id = arg.clone()
+                continue
+            }
+            let pair = std.text.splitn(arg, "=", 2)
+            if pair[0] == "--no-history" || pair[0] == "--history" || pair[0] == "--env" || pair[0] == "--jobs" {
+                return error(json, "usage", "${pair[0]} cannot be used with history commands", "")?
+            }
+            let value = if pair.len() == 2 { pair[1].clone() } else {
+                if i == args.len() || args[i].starts_with("--") { return error(json, "usage", "missing filter value", "")? }
+                i += 1
+                args[i-1].clone()
+            }
+            if query.action != "list" && (pair[0] == "--ticket" || pair[0] == "--thread-url") {
+                return error(json, "usage", "${pair[0]} cannot be used with history commands", "")?
+            }
+            if pair[0] == "--log-dir" { raw_logs = raw_path(i-1, args[i-1], value)? }
+            try { add_filter(mut query, pair[0], value)? } catch {
+                Invalid { message, .. } => return error(json, "usage", message, "")?,
+            }
+            continue
+        }
+        if action.is_empty() && arg == "migrate" { action = "migrate"; continue }
+        if action == "migrate" && arg == "--storage" && !storage { storage = true; continue }
+        if action.is_empty() && arg == "init" { action = "init"; continue }
+        if action == "init" {
+            if arg == "--interactive" && !interactive { interactive = true; continue }
+            if arg == "--force" && !force { force = true; continue }
+            let option = std.text.splitn(arg, "=", 2)
+            if option[0] == "--workflow" || option[0] == "--template" {
+                let value = if option.len() == 2 { option[1].clone() } else {
+                    if i == args.len() || args[i].starts_with("-") { return error(json, "usage", init_usage, "")? }
+                    i += 1
+                    args[i-1].clone()
+                }
+                if option[0] == "--workflow" && workflow.is_empty() && valid_name(value) { workflow = move value }
+                else if option[0] == "--template" && template.is_empty() && !value.is_empty() { template = move value }
+                else { return error(json, "usage", init_usage, "")? }
+                continue
+            }
+            if arg.starts_with("-") { return error(json, "usage", "${option[0]} cannot be used with init", "")? }
+            return error(json, "usage", init_usage, "")?
+        }
+        if action.is_empty() && (arg == "status" || arg == "wait" || arg == "cancel") { action = arg.clone(); continue }
+        if action == "run" && (arg == "--sprite" || arg.starts_with("--sprite=")) {
+            if !sprite.is_empty() { return error(json, "usage", SPRITE_USAGE, "")? }
+            if arg == "--sprite" {
+                if i == args.len() || args[i].starts_with("-") { return error(json, "usage", SPRITE_USAGE, "")? }
+                sprite = args[i].clone()
+                i += 1
+            } else { sprite = arg[9..arg.len()].clone() }
+            try { sprite_check_identity(sprite)? } catch { Invalid { message, .. } => return error(json, "usage", message, "")? }
+            continue
+        }
+        if arg == "--detach" && !detach { detach = true; continue }
+        if arg == "--dry-run" && !dry { dry = true; continue }
+        if arg == "--workflows" && !all { all = true; continue }
+        if arg == "--timeout" || arg.starts_with("--timeout=") {
+            if timeout.is_some() { return error(json, "usage", usage, "")? }
+            let value = if arg == "--timeout" {
+                if i == args.len() { return error(json, "usage", usage, "")? }
+                i += 1
+                args[i-1].clone()
+            } else { arg[10..arg.len()].clone() }
+            timeout = .Some(std.num.parse_u64(value) ?? return error(json, "usage", "expected timeout seconds", "")?)
+            continue
+        }
+        if action.is_empty() && (arg == "last" || arg == "run" || arg == "history" || arg == "list" || arg == "validate") { action = arg.clone(); continue }
+        if action.is_empty() && arg == "reports" { action = "reports"; continue }
+        if action == "reports" && nested.is_empty() {
+            if arg != "upload" { return error(json, "usage", usage, "")? }
+            nested = "upload"
+            continue
+        }
+        if action == "reports" && (arg == "--budget" || arg.starts_with("--budget=")) {
+            let hint = "--budget needs 1 to 3600 seconds"
+            if budget.is_some() { return error(json, "usage", "repeated --budget", "")? }
+            let value = if arg == "--budget" {
+                if i == args.len() { return error(json, "usage", hint, "")? }
+                i += 1
+                args[i-1].clone()
+            } else { arg[9..arg.len()].clone() }
+            let seconds = std.num.parse_u64(value) ?? 0
+            if seconds == 0 || seconds > 3600 { return error(json, "usage", hint, "")? }
+            budget = .Some(seconds)
+            continue
+        }
+        if action == "reports" && retry.is_empty() && !arg.starts_with("-") { retry = arg.clone(); continue }
+        if arg == "--env" || arg.starts_with("--env=") {
+            if !single.insert("$scope:env") { return error(json, "usage", usage, "")? }
+            let name = if arg == "--env" {
+                if i == args.len() || args[i].starts_with("-") { return error(json, "usage", usage, "")? }
+                i += 1
+                args[i - 1].clone()
+            } else { arg[6..arg.len()].clone() }
+            profile = .Some(move name)
+            continue
+        }
+        if arg == "--jobs" || arg.starts_with("--jobs=") || arg == "--require-passed" || arg.starts_with("--require-passed=") || arg == "--ticket" || arg.starts_with("--ticket=") || arg == "--thread-url" || arg.starts_with("--thread-url=") {
+            let parts = std.text.splitn(arg, "=", 2)
+            let value = if parts.len() == 2 { parts[1].clone() } else {
+                if i == args.len() || args[i].starts_with("-") { return error(json, "usage", usage, "")? }
+                i += 1
+                args[i-1].clone()
+            }
+            let first = single.insert("$scope:${parts[0]}")
+            if parts[0] == "--ticket" || parts[0] == "--thread-url" {
+                if first && ((parts[0] == "--ticket" && !links.tickets.is_empty()) || (parts[0] == "--thread-url" && !links.threads.is_empty())) {
+                    return error(json, "usage", "${parts[0]} must be given on one side of the subcommand", "")?
+                }
+                try { link_flag(mut links, parts[0], value)? } catch {
+                    Invalid { message, .. } => return error(json, "usage", message, "")?,
+                }
+                continue
+            }
+            if parts[0] == "--require-passed" && single.contains("$scope:--no-require-passed") { return error(json, "usage", usage, "")? }
+            if first {
+                if parts[0] == "--jobs" { selection.jobs = [] } else { selection.cli = [] }
+            }
+            for name in std.text.split(value, ",") {
+                if parts[0] == "--jobs" { selection.jobs.push(name.clone()) } else { selection.cli.push(name.clone()) }
+            }
+            continue
+        }
+        if action == "run" && arg == "--failed" && single.insert("$scope:$arg") { selection.retry = true; continue }
+        if arg == "--no-require-passed" && single.insert("$scope:$arg") {
+            if single.contains("$scope:--require-passed") || single.contains("$scope:--require-complete") { return error(json, "usage", usage, "")? }
+            selection.diagnostic = true
+            continue
+        }
+        if arg == "--require-complete" && single.insert("$scope:$arg") {
+            if single.contains("$scope:--no-require-passed") { return error(json, "usage", usage, "")? }
+            selection.complete = true
+            continue
+        }
+        if arg == "--require-reporting" && single.insert("$scope:$arg") { selection.reporting = true; continue }
+        if arg == "--no-fail-fast" || arg == "--fail-fast" {
+            if !single.insert("$scope:fail-fast") { return error(json, "usage", "--fail-fast cannot be used with --no-fail-fast", "")? }
+            fail_fast = .Some(arg == "--fail-fast" || fail_fast == .Some(true))
+            continue
+        }
+        if arg == "--output" || arg.starts_with("--output=") {
+            if !action.is_empty() && action != "run" { return error(json, "usage", usage, "")? }
+            if !single.insert("$scope:output") { return error(json, "usage", "--output specified twice", "")? }
+            if arg == "--output" {
+                if i == args.len() { return error(json, "usage", usage, "")? }
+                output = args[i].clone()
+                i = i + 1
+            } else { output = arg[9..arg.len()].clone() }
+            if output != "stream" && output != "failures" { return error(json, "usage", usage, "")? }
+            continue
+        }
+        if arg == "--history" || arg == "--no-history" {
+            if !single.insert("$scope:history") { return error(json, "usage", usage, "")? }
+            history.enabled = .Some(arg == "--history" && history.enabled != .Some(false))
+            continue
+        }
+        if arg == "--fail-on-regression" { gate = true; continue }
+        let parts = std.text.splitn(arg, "=", 2)
+        let flag = parts[0]
+        if flag == "--log-dir" || flag == "--log-runs" || flag == "--history-dir" || flag == "--history-runs" || flag == "--history-bytes" || flag == "--regression-percent" || flag == "--min-delta-ms" {
+            if !single.insert("$scope:$flag") { return error(json, "usage", "repeated $flag", "")? }
+            let value = if parts.len() == 2 { parts[1].clone() } else {
+                if i == args.len() || args[i].starts_with("-") { return error(json, "usage", usage, "")? }
+                i += 1
+                args[i-1].clone()
+            }
+            if flag == "--log-dir" || flag == "--history-dir" {
+                if value.trim().is_empty() { return error(json, "usage", usage, "")? }
+                let path = std.path.normalize(std.path.join(std.sys.cwd()?, value))
+                let os_path = raw_path(i-1, args[i-1], value)?
+                if flag == "--log-dir" {
+                    raw_logs = move os_path
+                    logs.base = move path
+                    logs.display = std.path.normalize(value)
+                } else { history.dir = move path; history.raw = move os_path }
+            } else {
+                let n = std.num.parse_u64(value) ?? return error(json, "usage", "expected an integer for $flag", "")?
+                if flag == "--regression-percent" && percent.is_none() && n <= 1000000 { percent = .Some(n) }
+                else if flag == "--min-delta-ms" && minimum.is_none() { minimum = .Some(n) }
+                else if flag == "--log-runs" && n > 0 { logs.keep = n }
+                else if flag == "--history-runs" && n > 0 { history.runs = n }
+                else if flag == "--history-bytes" && n > 0 { history.bytes = n }
+                else { return error(json, "usage", "invalid or repeated $flag", "")? }
+            }
+            continue
+        }
+        if arg == "--parallelism" || arg.starts_with("--parallelism=") || arg == "-p" {
+            if !single.insert("$scope:parallelism") { return error(json, "usage", "parallelism specified twice", "")? }
+            let value = if arg == "--parallelism" || arg == "-p" {
+                if i == args.len() { return error(json, "usage", usage, "")? }
+                i = i + 1
+                args[i - 1].clone()
+            } else { arg[14..arg.len()].clone() }
+            limit = std.num.parse_u64(value) ?? return error(json, "usage", "expected a nonnegative integer for parallelism", "")?
+            parallelism = .Some(limit)
+            if limit == 0 { limit = std.os.cpu_count() }
+            continue
+        }
+        if !action.is_empty() && action != "last" && action != "reports" && workflow.is_empty() && !arg.starts_with("-") { workflow = arg.clone(); continue }
+        return error(json, "usage", usage, "")?
+    }
+    if profile is .Some(name) && name.trim().is_empty() { return error(json, "usage", usage, "")? }
+    for name in selection.cli { if name.trim().is_empty() { return error(json, "usage", "expected a job name", "")? } }
+    // These subcommands share the run flags' names, but accept just one filter.
+    if action == "read" && query.action == "list" {
+        for (flag, n) in [("--ticket", links.tickets.len()), ("--thread-url", links.threads.len())] {
+            if n > 1 || (n == 1 && query.filters.contains(flag)) { return error(json, "usage", "$flag cannot be used with history commands", "")? }
+        }
+        try {
+            for ticket in links.tickets { add_filter(mut query, "--ticket", ticket)? }
+            for url in links.threads { add_filter(mut query, "--thread-url", url)? }
+        } catch { Invalid { message, .. } => return error(json, "usage", message, "")? }
+        links = RunLinks {}
+    }
+    if action == "cr" && nested == "defect" && links.tickets.len() == 1 {
+        cr_args.push("--ticket=${links.tickets[0]}")
+        links.tickets = []
+    }
+    let run_logs = !storage && !logs.base.is_empty()
+    let selecting = !selection.jobs.is_empty() || !selection.cli.is_empty() || selection.retry || selection.complete || selection.diagnostic || selection.reporting || run_logs || logs.keep != 0
+    if action.is_empty() && !detach && !dry && !selection.retry { action = "run" }
+    let planning = action == "list" || action == "validate" || action == "run"
+    let offline = action == "list" || action == "validate" || dry
+    let plan_flags = selecting || limit != 0 || fail_fast.is_some() || history.enabled.is_some() || history.runs != 0 || history.bytes != 0 || !output.is_empty() || !links.tickets.is_empty() || !links.threads.is_empty()
+    let run_only = selection.retry || run_logs || (dry && action != "migrate") || detach
+    let control = action == "status" || action == "wait" || action == "cancel"
+    if raw_config.is_some() && action != "config" { return error(json, "usage", "this command requires a UTF-8 config path", "")? }
+    if detach && (raw_logs.is_some() || history.raw.is_some()) { return error(json, "usage", "--detach requires UTF-8 log and history paths", "")? }
+    if !planning && !selection.jobs.is_empty() {
+        let target = if action == "read" { "history commands" } else if action == "reports" { "reports upload" } else { action.clone() }
+        return error(json, "usage", "--jobs cannot be used with $target", "")?
+    }
+    if action == "reports" {
+        let parent = std.path.parent(std.path.normalize(retry)) ?? ""
+        let portable = !parent.ends_with("/results/reports") && !parent.ends_with("/blood-reports")
+        for (flag, present) in [("--config", portable && !config.is_empty()), ("--env", profile.is_some()), ("--parallelism", limit != 0), ("--fail-fast", fail_fast.is_some()), ("--log-dir", run_logs)] {
+            if present { return error(json, "usage", "$flag cannot be used with reports upload", "")? }
+        }
+        for (flag, present) in [("--history", history.enabled == .Some(true)), ("--no-history", history.enabled == .Some(false)), ("--history-dir", !history.dir.is_empty()), ("--history-runs", history.runs != 0), ("--history-bytes", history.bytes != 0), ("--log-runs", logs.keep != 0)] {
+            if present { return error(json, "usage", "$flag cannot be used with reports upload", "")? }
+        }
+    }
+    if !planning && (!links.tickets.is_empty() || !links.threads.is_empty()) {
+        let flag = if links.tickets.is_empty() { "--thread-url" } else { "--ticket" }
+        return error(json, "usage", "$flag cannot be used with $action", "")?
+    }
+    if action != "run" && run_logs { return error(json, "usage", "--log-dir cannot be used with $action", "")? }
+    if !sprite.is_empty() && (detach || selection.retry || dry) { return error(json, "usage", "--sprite conflicts with --detach, --failed and --dry-run", "")? }
+    if action == "sprite" && mode != "layered" { return error(json, "usage", SPRITE_USAGE, "")? }
+    if (action == "reports" && retry.is_empty()) || (control && (mode != "layered" || !log_id(workflow))) || (timeout.is_some() && action != "wait") ||
+        (all && (action != "list" || !workflow.is_empty())) || (dry && detach) || (!planning && plan_flags) ||
+        (!worker.is_empty() && !detach) ||
+        action.is_empty() || (action != "run" && run_only) || (action != "history" && (percent.is_some() || minimum.is_some() || gate)) ||
+        (!planning && action != "history" && (profile.is_some() || !history.dir.is_empty())) || (action == "last" && mode != "layered") { return error(json, "usage", usage, "")? }
+    if action == "mcp" {
+        if json || !workflow.is_empty() { return error(json, "usage", mcp_usage, "")? }
+        return try { mcp_serve(config, mode)? } catch {
+            mcp.Error { message, .. } => error(false, "runtime", message, "")?,
+            _ => ?
+        }
+    }
+    if action == "schema" || action == "agents" || action == "skills" {
+        if !config.is_empty() || mode != "layered" { return error(json, "usage", "$action does not use a config", "")? }
+        if action == "agents" {
+            if json { return error(true, "usage", "--json cannot be used with agents", "")? }
+            if !cr_args.is_empty() { return error(false, "usage", "expected goodflows agents", "")? }
+            std.sys.Stdio.write_out("goodflows ${bundle_version()}: running checks and reading a failure\n\n${agent_guide()}")?
+            return 0
+        }
+        let text = try {
+            if action == "schema" { schema_command(cr_args, json)? }
+            else { skills_command(std.sys.cwd()?, cr_args, json)? }
+        } catch {
+            Invalid { code, message, .. } => {
+                let hint = match code {
+                    "ambiguous_harness" => "pass --harness to choose one",
+                    "no_skills_installed" => "run goodflows skills install to install them",
+                    _ => "",
+                }
+                return error(json, code, message, hint)?
+            },
+            _ => ?
+        }
+        std.sys.Stdio.write_out("$text\n")?
+        return 0
+    }
+    if action == "read" {
+        let needs_id = query.action == "show" || query.action == "logs" || query.action == "local_logs"
+        if needs_id == query.id.is_empty() { return error(json, "usage", "expected a run UUID only for show and logs", "")? }
+        if query.action == "local_logs" {
+            let base = query.filters.get("--log-dir") ?? ""
+            if !config.is_empty() || mode != "layered" || base.is_empty() { return error(json, "usage", "logs requires --log-dir and does not use a config", "")? }
+            let path = std.path.normalize(std.path.join(std.sys.cwd()?, base))
+            let result = try {
+                let handle = raw_directory(raw_logs, false)?
+                defer { if move handle is .Some(fd) { fd.close_quiet() } }
+                if handle is .Some(fd) { read_logs("/proc/self/fd/${fd.borrow().raw_fd()}", query, json, true)? }
+                else { read_logs(path, query, json)? }
+            } catch {
+                Invalid { code, message, .. } => return error(json, code, message, "")?,
+            }
+            std.sys.Stdio.write_out("$result\n")?
+            return 0
+        }
+    }
+    if action == "migrate" && (!workflow.is_empty() || (!storage && !config.is_empty()) || mode != "layered") { return error(json, "usage", migrate_usage, "")? }
+    if action == "migrate" && !storage {
+        let result = try { migrate(dry, json)? } catch {
+            Invalid { code, message, problems } => return error(json, code, message, "", problems)?,
+        }
+        std.sys.Stdio.write_out("$result\n")?
+        return 0
+    }
+    if action == "init" {
+        if mode != "layered" { return error(json, "usage", init_usage, "")? }
+        if config.is_empty() { config = "goodflows.toml" }
+        let result = try { init_config(config, template, workflow, force, json, interactive)? } catch {
+            Invalid { code, message, .. } => return error(json, code, message, "")?,
+            _ => ?
+        }
+        std.sys.Stdio.write_out("$result\n")?
+        return 0
+    }
+    if action == "change" || action == "features" || action == "policy" {
+        if cr_args.is_empty() { return error(json, "usage", usage, "")? }
+        if (action == "change" && (cr_args[0] == "verified" || cr_args.contains("--local"))) || (action == "features" && cr_args[0] == "validate") {
+            if action == "change" && !config.is_empty() { return error(json, "usage", "--config cannot be used with change commands", "")? }
+            let (text, code) = try {
+                if action == "change" { change_local(cr_args, json)? }
+                else { feature_command(reporting(toml.Value.Table([]), ".", true)?, cr_args, json)? }
+            } catch {
+                Invalid { code, message, .. } => return error(json, code, message, "")?,
+            }
+            if !text.is_empty() { std.sys.Stdio.write_out("$text\n")? }
+            return code
+        }
+    }
+    if action == "cr" && !cr_args.is_empty() && (cr_args[0] == "path" || cr_args[0] == "validate") {
+        let (text, code) = try {
+            if cr_args[0] == "validate" { cr_validate(cr_args, json)? }
+            else if cr_args.len() == 1 { (cr_path(".", json)?, 0u8) }
+            else { fail Invalid { code: "usage", message: cr_usage() } }
+        } catch {
+            Invalid { code, message, .. } => return error(json, code, message, "")?,
+        }
+        std.sys.Stdio.write_out("$text\n")?
+        return code
+    }
+    let management = SpriteCommand {}
+    if action == "sprite" {
+        management = try { sprite_parse(cr_args)? } catch { Invalid { code, message, .. } => return error(json, code, message, "")? }
+    }
+    if action == "reports" {
+        let path = std.path.normalize(std.path.join(std.sys.cwd()?, retry))
+        let parent = std.path.parent(path) ?? ""
+        let bundle = parent.ends_with("/results/reports")
+        let checkout = !config.is_empty() || std.sys.Fs.exists("goodflows.toml")? || std.sys.Fs.exists(".goodflows.toml")?
+        if (!bundle || !checkout) && !parent.ends_with("/blood-reports") {
+            let remote = try { replay_settings(path)? } catch {
+                Invalid { message, .. } => return error(json, "upload_failed", message, "")?,
+            }
+            return retry_reports(remote, path, json, .None, budget ?? 30)?
+        }
+    }
+    let explicit: Option<str> = if config.is_empty() { .None } else { .Some(config.clone()) }
+    if config.is_empty() {
+        if std.sys.Fs.exists("goodflows.toml")? { config = "goodflows.toml" }
+        else if std.sys.Fs.exists(".goodflows.toml")? { config = ".goodflows.toml" }
+        else { config = "goodflows.toml" }
+    }
+    if raw_config.is_none() && !std.sys.Fs.exists(config)? && (planning || explicit.is_none()) {
+        let message = if explicit.is_some() { "cannot read $config" } else { "no config found (looked for goodflows.toml and .goodflows.toml)" }
+        let hint = "create one with `goodflows init`, or pass --config PATH"
+        if action == "change" && cr_args[0] == "validate" { hint = "create one with `goodflows init`, or use --local for offline validation" }
+        let bases: Vec<str> = [config.clone()]
+        if explicit.is_none() { bases.push(".goodflows.toml") }
+        for base in bases {
+            for role in ["repo", "local"] {
+                let file = layer_file(base, role)
+                if std.sys.Fs.exists(file)? {
+                    return error(json, "missing_config", message, "found $file, but a layer only applies on top of $base beside it; create $base with `goodflows init`, or pass --config PATH")?
+                }
+            }
+        }
+        return error(json, "missing_config", message, hint)?
+    }
+    let full = if raw_config is .Some(path) { path.to_str_lossy() }
+        else { std.sys.Fs.resolve(config) ?? return error(json, "missing_config", "cannot read $config", "")? }
+    let dir = std.path.parent(full) ?? "."
+    if storage {
+        let text = try { migrate_storage(load_layers(full, mode)?.root, full, dir, logs.base, dry, json)? } catch {
+            Invalid { code, message, .. } => return error(json, code, message, "")?,
+        }
+        std.sys.Stdio.write_out("$text\n")?
+        return 0
+    }
+    if action == "sprite" {
+        try {
+            let root = load_layers(full, mode, false, false, true)?.root
+            let host = sprite_host(sprite_prefix(root)?, management.identity)?
+            return sprite_manage(root, host, management.action, management.id, management.output, management.yes, json)?
+        } catch {
+            Invalid { code, message, .. } => return sprite_error(json, Invalid { code, message }, management.identity, management.id)?,
+            _ => ?
+        }
+    }
+    if action == "events" {
+        try {
+            project_events(reporting(load_layers(full, mode)?.root, dir)?, cr_args, json)?
+        } catch {
+            Invalid { code, message, .. } => return error(json, code, message, "")?,
+            _ => ?
+        }
+        return 0
+    }
+    if action == "config" {
+        if cr_args != ["show"] && cr_args != ["show", "--sources"] { return error(json, "usage", "expected config show [--sources]", "")? }
+        let text = try { config_show(full, mode, cr_args.len() == 2, json, raw_config)? } catch {
+            Invalid { code, message, problems } => return error(json, code, message, "", problems)?,
+        }
+        std.sys.Stdio.write_out(text)?
+        if !text.ends_with("\n") { std.sys.Stdio.write_out("\n")? }
+        return 0
+    }
+    if action == "change" || action == "features" || action == "policy" {
+        let (text, code) = try {
+            let remote = reporting(load_layers(full, mode)?.root, dir)?
+            if action == "features" { feature_command(remote, cr_args, json)? }
+            else if action == "policy" { policy_command(remote, cr_args, json)? }
+            else { match cr_args[0] {
+                "new" | "push" | "pull" | "archive" => change_store(remote, cr_args, json)?,
+                "list" | "show" | "status" | "versions" | "delete" => change_read(remote, cr_args, json)?,
+                _ => change_board(remote, cr_args, json)?,
+            } }
+        } catch {
+            Invalid { code, message, .. } => return error(json, code, message, "")?,
+        }
+        if !text.is_empty() { std.sys.Stdio.write_out("$text\n")? }
+        return code
+    }
+    if action == "cr" {
+        let (text, code) = try {
+            let remote = reporting(load_layers(full, mode)?.root, dir)?
+            if cr_args.is_empty() { fail Invalid { code: "usage", message: cr_usage() } }
+            match cr_args[0] {
+                "open" | "claims" | "push" => (cr_sync(remote, cr_args, json)?, 0u8),
+                "webhooks" | "reapply" | "parent" | "defect" => (cr_actions(remote, cr_args, json)?, 0u8),
+                _ => run_cr(remote, parse_cr(cr_args)?, json)?,
+            }
+        } catch {
+            Invalid { code: "sigint", .. } => return 130,
+            Invalid { code: "sigterm", .. } => return 143,
+            Invalid { code, message, hint, reason, .. } => return error(json, code, message, hint, [], "", .None, "", reason)?,
+        }
+        std.sys.Stdio.write_out("$text\n")?
+        return code
+    }
+    if action == "read" {
+        let result = try {
+            let remote = reporting(load_layers(full, mode)?.root, dir)?
+            history_get(remote, query, json)?
+        } catch {
+            Invalid { code, message, .. } => return error(json, code, message, "")?,
+        }
+        std.sys.Stdio.write_out("$result\n")?
+        return 0
+    }
+    let name = std.path.file_name(full) ?? ""
+    let saved = std.path.join(dir, ".goodflows/last/$name.json")
+    let groups = detached_groups(dir, name)
+    let group = groups[0]
+    if control {
+        try { return control_run(action, "$group/$workflow", workflow, timeout, json, "${groups[1]}/$workflow", explicit)? } catch {
+            Invalid { code, message } => return error(json, code, message, "")?,
+            _ => ?
+        }
+    }
+    if action == "history" {
+        if workflow.is_empty() { workflow = "default" }
+        let (text, regressed) = try {
+            let options = history_options(load_layers(full, mode)?.root, dir, workflow, profile, history)?
+            let records = read_history(options, workflow, profile)?
+            analyze_history(records, percent ?? 20, minimum ?? 100, json)?
+        } catch {
+            Invalid { code, message } => return error(json, code, message, "")?,
+        }
+        std.sys.Stdio.write_out("$text\n")?
+        return if gate && regressed { 1 } else { 0 }
+    }
+    if action == "reports" {
+        let path = std.path.normalize(std.path.join(std.sys.cwd()?, retry))
+        let sprite_bundle = (std.path.parent(path) ?? "").ends_with("/results/reports")
+        let layers = try { load_layers(full, mode, false, false, sprite_bundle)? } catch {
+            Invalid { code, message } => return error(json, code, message, "")?,
+        }
+        if sprite_bundle {
+            let (remote, manifest) = try { sprite_recover_reports(path, layers, dir, mode)? } catch {
+                Invalid { message, .. } => return error(json, "upload_failed", message, "")?,
+            }
+            return retry_reports(remote, "${remote.spool}/${manifest.run_id}", json, .Some(move manifest), budget ?? 30)?
+        }
+        let settings = try { reporting(layers.root, dir)? } catch {
+            Invalid { code, message } => return error(json, code, message, "")?,
+        }
+        return retry_reports(settings, path, json, .None, budget ?? 30)?
+    }
+    if action == "last" || selection.retry {
+        if selection.retry && (!selection.jobs.is_empty() || selection.complete) {
+            return error(json, "usage", "--failed conflicts with --jobs and --require-complete", "")?
+        }
+        let (path, rust) = last_record_path(saved, std.path.join(dir, ".goodflows/blood-last/$name.json"))?
+        if rust {
+            try {
+                let _ = std.sys.Fs.lstat(path)?
+            } catch {
+                std.sys.IoError { kind: .NotFound, .. } => return error(json, "no_last_run", "no previous local run of $full (looked for $path)", "run `goodflows run` first")?,
+                _ => ?
+            }
+        }
+        let bytes = std.sys.Fs.read_regular_bounded_nofollow(path, 67108864) ?? return error(json, "invalid_record", "invalid last run: $path", "")?
+        let record = std.json.decode_bytes<Record>(bytes) ?? return error(json, "invalid_record", "invalid last run: $path", "")?
+        if !valid_last_record(record, rust) { return error(json, "invalid_record", "invalid last run: $path", "")? }
+        if action == "last" {
+            return try { replay(move record, json, rust)? } catch {
+                std.Malformed { .. } => error(json, "invalid_record", "invalid last run: $path", "")?,
+                _ => ?
+            }
+        }
+        try { retry_selection(record, rust, mut selection, mut workflow, mut profile, mut mode)? } catch {
+            Invalid { code, message, .. } => return error(json, code, message, "")?,
+        }
+    }
+    if planning {
+        let layers = try {
+            load_layers(full, mode, false, false, !sprite.is_empty())?
+        } catch {
+            Invalid { code, message, problems, hint } => return error(json, code, message, hint, problems, workflow, profile)?,
+        }
+        logs.flat = layers.root.get("jobs").is_some()
+        let aggregate = all || (action == "validate" && workflow.is_empty() && layers.root.get("workflows").is_some())
+        if aggregate && (!selection.jobs.is_empty() || !selection.cli.is_empty() || selection.complete || selection.diagnostic || selection.reporting) {
+            return error(json, "usage", "job selection and requirements need a single workflow", "")?
+        }
+        let plan = try {
+            if !aggregate && workflow.is_empty() { workflow = "default" }
+            if aggregate && action == "validate" && profile.is_none() && layers.root.get("environments") is .Some(.Table(entries)) {
+                for entry in entries {
+                    let _ = project(layers, mode, dir, workflow, limit, fail_fast, .Some(entry.key.clone()), selection, history, true)?
+                }
+            }
+            project(layers, mode, dir, workflow, limit, fail_fast, profile, selection, history, offline)?
+        } catch {
+            Invalid { code, message, problems, hint } => {
+                let advice = hint.clone()
+                if code == "config_invalid" && advice.is_empty() {
+                    let files: Vec<str> = [name.clone()]
+                    for role in ["repo", "local"] {
+                        if field(layers.states, role) == "applied" { files.push(layer_file(name, role)) }
+                    }
+                    if files.len() > 1 { advice = "merged from ${std.text.join(files, ", ")}; check the overrides in these files" }
+                }
+                return error(json, code, message, advice, problems, workflow, profile)?
+            },
+        }
+        if offline {
+            let kind = if dry { "dry_run" } else if all { "workflows" } else if action == "validate" { "config_valid" } else { "jobs" }
+            let result = try { inspect_plan(plan, workflow, layers.root, kind, selection.jobs, logs, json)? } catch {
+                Invalid { code, message, problems } => return error(json, code, message, "", problems)?,
+            }
+            std.sys.Stdio.write_out("$result\n")?
+            return 0
+        }
+        let sensitive = !plan.refs.is_empty() || !plan.remote.token.is_empty() || (plan.remote.shared && std.sys.Env.var(plan.remote.cache_key).is_some())
+        if sensitive && !protect_process() { return error(json, "runtime", "Cannot protect run credentials", "")? }
+        if !detach || !worker.is_empty() {
+            let local_history = for name in plan.plans.keys_view() {
+                if plan.plans.get_view(name) is .Some(p) && p.history.enabled == .Some(true) { break true }
+            } else { false }
+            if sprite.is_empty() && (local_history || plan.remote.enabled) && plan.plans.get_view(workflow) is .Some(selected) {
+                plan.remote.source = checkout_source(selected.dir)
+            }
+            let recording = local_history || (plan.remote.history && !plan.remote.project.is_empty() && !plan.remote.token.is_empty() && !plan.remote.origin.is_empty())
+            if recording && plan.plans.get_view(workflow) is .Some(selected) {
+                let settings = layers.root.get_table("settings") ?? toml.Value.Table([])
+                let prefixes = string_list(settings, "ticket_prefixes") ?? []
+                plan.remote.links = run_links(links, prefixes, selected.dir)
+            }
+        }
+        let stream = output == "stream"
+        if output.is_empty() && std.sys.Stdio.is_tty(1) {
+            stream = true
+            let agents: Vec<str> = ["AGENT", "AI_AGENT", "CLAUDECODE", "CURSOR_AGENT", "GEMINI_CLI", "OPENCODE"]
+            for pair in std.sys.Env.vars() {
+                let (key, value) = pair
+                if value.is_empty() { continue }
+                if agents.contains(key) || (key.starts_with("CODEX_") && key != "CODEX_HOME") { stream = false; break }
+            }
+        }
+        if !sprite.is_empty() {
+            if selection.reporting && publish_origin(plan.remote.origin).is_empty() {
+                return error(json, "reporting_unavailable", "--require-reporting needs a valid reporting origin", "")?
+            }
+            let uuid = std.Uuid.v4() ?? return error(json, "runtime", "cannot generate Sprite run id", "")?
+            let id = uuid.text()
+            try {
+                return sprite_run(full, layers.root, plan, workflow, sprite, id, selection, parallelism, fail_fast, logs, history, json, summary_only, stream, explicit)?
+            } catch {
+                Invalid { code, message, .. } => return sprite_error(json, Invalid { code, message }, sprite, id)?,
+                _ => ?
+            }
+        }
+        if detach && worker.is_empty() {
+            try { return start_detached(args, group, name, workflow, plan, json, explicit)? } catch {
+                Invalid { code, message } => return error(json, code, message, "")?,
+                _ => ?
+            }
+        }
+        if !worker.is_empty() && (std.path.parent(worker) ?? "") != group { return error(json, "usage", usage, "")? }
+        let handle = try { raw_directory(raw_logs, true)? } catch {
+            Invalid { message, .. } => return error(json, "runtime", message, "")?,
+        }
+        defer { if move handle is .Some(fd) { fd.close_quiet() } }
+        if handle is .Some(fd) { logs.anchor = "/proc/self/fd/${fd.borrow().raw_fd()}" }
+        return execute(mut plan, workflow, saved, json, summary_only, stream, logs, worker, explicit)?
+    }
+    2
+}
+
+extern service PrivateProcess {
+    fn prctl(option: i32, a: u64, b: u64, c: u64, d: u64) -> i32 = "prctl"
+}
+
+priv fn protect_process() -> bool needs { PrivateProcess } {
+    if !(std.os.target() is .Linux) { return true }
+    // PR_SET_DUMPABLE blocks core dumps and same-user reads of /proc/<pid>/environ.
+    PrivateProcess.prctl(4, 0, 0, 0, 0) == 0
+}
+
+pub fn main() -> u8 fails { std.sys.IoError } {
+    provide { PrivateProcess, std.sys.Host, std.sys.FsSys, std.os.Libc, std.tasks.PoolTasks } {
+        let args = std.os.args()
+        if args.len() > 1 && args[0] == "__sprite-agent" {
+            let private: Vec<str> = ["submit", "serve", "worker", "exec-workflow"]
+            if private.contains(args[1]) && !protect_process() { std.sys.Stdio.eprintln("Cannot protect Sprite credentials"); return 1 }
+            try { return sprite_dispatch(args)? } catch {
+                Invalid { message, .. } => { std.sys.Stdio.eprintln(std.text.escape_term_hazards(message)); return 1 },
+                _ => ?
+            }
+        }
+        if args.len() > 2 && args[0] == "--blood-worker" { return detached_worker(args)? }
+        run(args)?
+    }
+}

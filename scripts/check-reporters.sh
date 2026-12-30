@@ -14,13 +14,13 @@
 # Prerequisites: Elixir (reporters/fixtures/exunit), the Jest fixture's
 # dependencies (`npm ci` in reporters/fixtures/jest) and cargo-nextest. The
 # nextest reporter is built from this checkout.
-# Set GOODFLOWS_BIN to use an already built CLI instead of `cargo build`.
+# Set GOODFLOWS_BIN to use an already built CLI.
 set -euo pipefail
 
 root="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 if [ -z "${GOODFLOWS_BIN:-}" ]; then
-  cargo build --locked --quiet --manifest-path "$root/Cargo.toml"
-  GOODFLOWS_BIN="$root/target/debug/goodflows"
+  "$root/scripts/build.sh"
+  GOODFLOWS_BIN="$root/cli/goodflows"
 fi
 cargo build --locked --quiet --manifest-path "$root/reporters/nextest/Cargo.toml"
 

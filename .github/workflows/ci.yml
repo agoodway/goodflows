@@ -11,65 +11,14 @@ permissions:
 
 jobs:
   check:
-    strategy:
-      fail-fast: false
-      matrix:
-        os: [ubuntu-24.04, macos-15]
-        rust: ["1.88.0", stable]
-    runs-on: ${{ matrix.os }}
-    timeout-minutes: 25
-    steps:
-      - uses: actions/checkout@v6
-      - name: Install Rust
-        env:
-          TOOLCHAIN: ${{ matrix.rust }}
-        run: |
-          rustup toolchain install "$TOOLCHAIN" --profile minimal --component rustfmt --component clippy
-          rustup override set "$TOOLCHAIN"
-      - name: Install cargo-nextest
-        run: |
-          case "$RUNNER_OS-$RUNNER_ARCH" in
-            Linux-X64) platform=linux ;;
-            Linux-ARM64) platform=linux-arm ;;
-            macOS-*) platform=mac ;;
-          esac
-          # macOS runners have no ~/.cargo/bin (rustup comes from Homebrew).
-          bin="$RUNNER_TEMP/nextest-bin"
-          mkdir -p "$bin"
-          # Download to a file so a failed or retried download stops the step
-          # instead of feeding tar a partial stream.
-          archive="$RUNNER_TEMP/nextest.tar.gz"
-          curl -LsSf --retry 5 --retry-delay 5 --retry-all-errors -o "$archive" \
-            "https://get.nexte.st/latest/$platform"
-          tar zxf "$archive" -C "$bin"
-          "$bin/cargo-nextest" nextest --version
-          echo "$bin" >> "$GITHUB_PATH"
-      - run: cargo fmt --check
-      - run: cargo clippy --locked --all-targets -- -D warnings
-      - run: cargo build --release --locked
-      - uses: actions/setup-node@v6
-        with:
-          node-version: "24"
-      - name: Build CLI for plugin integration tests
-        run: cargo build --locked
-      - name: Test Amp plugin
-        run: node --test tests/amp-plugin.test.mjs
-      # Runs goodflows.toml, whose test job is this workflow's only test run.
-      # Uploads the test-timings report and run record when both secrets are set.
-      - name: Run goodflows's own checks
-        env:
-          GOODFLOWS_URL: ${{ secrets.GOODFLOWS_URL }}
-          GOODFLOWS_API_KEY: ${{ secrets.GOODFLOWS_API_KEY }}
-        run: ./target/release/goodflows
+    uses: ./.github/workflows/blood.yml
+    secrets:
+      GOODFLOWS_URL: ${{ secrets.GOODFLOWS_URL }}
+      GOODFLOWS_API_KEY: ${{ secrets.GOODFLOWS_API_KEY }}
 
-  # Drift guard for the bundled reporters (see reporters.yml, which Release
-  # also runs before publishing).
   reporters:
     uses: ./.github/workflows/reporters.yml
 
-  # The release scripts: the CLI and both reporter versions are set on every
-  # commit (no tag needed), and the version, key and mirror checks behave as
-  # documented against local bare repositories.
   release-scripts:
     runs-on: ubuntu-24.04
     timeout-minutes: 10

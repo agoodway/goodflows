@@ -1,0 +1,227 @@
+namespace goodflows
+
+priv struct local_heading { offset: u64, depth: u64, title: str }
+priv struct local_op { kind: str, name: str, text: str, refs: Vec<str>, has_refs: bool = false, scenarios: Vec<str> = [] }
+priv struct local_spec { head: str, names: Vec<str>, blocks: Map<str,str>, tail: str }
+
+// Preserve original offsets for unchanged blocks, including whitespace and CRLF.
+priv fn local_headings(text: str) -> Vec<local_heading> fails { Invalid } {
+    let result = Vec.new<local_heading>()
+    let pos = 0u64
+    let fence = ""
+    while pos < text.len() {
+        let offset = pos
+        let end = std.text.find_from(text, "\n", pos) ?? text.len()
+        let line = text[pos..end]
+        pos = end+1
+        let clean = line.trim()
+        if clean.starts_with("```") || clean.starts_with("~~~") {
+            if fence.is_empty() { fence = clean[0..3].clone() }
+            else if clean.starts_with(fence) { fence = "" }
+            continue
+        }
+        if !fence.is_empty() { continue }
+        let depth = 0u64
+        while depth < line.len() && line.byte(depth) == '#' { depth += 1 }
+        if depth > 0 && depth <= 4 && depth < line.len() && line.byte(depth) == ' ' {
+            result.push(local_heading { offset, depth, title: line[depth..].trim().clone() })
+        }
+    }
+    if !fence.is_empty() { fail Invalid { message: "unclosed code fence" } }
+    result.push(local_heading { offset: text.len(), depth: 0, title: "" })
+    result
+}
+
+priv fn local_requirement(title: str) -> str fails { Invalid } {
+    if !title.starts_with("Requirement:") || title[12..].trim().is_empty() { fail Invalid { message: "expected ### Requirement: <name>" } }
+    title[12..].trim().clone()
+}
+
+priv fn local_delta(text: str) -> Vec<local_op> fails { Invalid } {
+    let errors = Vec.new<std.json.Value>()
+    let ops = local_parse_delta(text, "", mut errors)?
+    if !errors.is_empty() { fail Invalid { message: field(errors[0], "message") } }
+    ops
+}
+
+priv fn local_parse_delta(text: str, path: str, mut errors: Vec<std.json.Value>) -> Vec<local_op> fails { Invalid } {
+    let cuts = local_headings(text)?
+    let ops = Vec.new<local_op>()
+    let kind = ""
+    for i in 0..cuts.len()-1 {
+        let cut = cuts[i]
+        if cut.depth == 4 { continue }
+        if cut.depth == 1 { kind = ""; continue }
+        let j = i+1
+        while cuts[j].depth == 4 { j += 1 }
+        let block = text[cut.offset..cuts[j].offset].clone()
+        let body = ""
+        if (try std.text.split_once(block, "\n")) is .Ok(pair) { body = pair.after.clone() }
+        else if path.is_empty() { fail Invalid { message: "incomplete delta" } }
+        if cut.depth == 2 {
+            kind = match cut.title {
+                "ADDED Requirements" => "ADDED",
+                "MODIFIED Requirements" => "MODIFIED",
+                "REMOVED Requirements" => "REMOVED",
+                "RENAMED Requirements" => "RENAMED",
+                _ => "",
+            }
+            if kind.is_empty() { errors.push(local_problem(path, "unknown section \"## ${cut.title}\"; a delta has ADDED, MODIFIED, REMOVED and RENAMED Requirements sections")) }
+            if kind == "RENAMED" {
+                let old = ""
+                let bad = Invalid { message: "expected paired RENAMED - FROM: and - TO: lines" }
+                for line in std.text.split(body, "\n") {
+                    let item = line.trim()
+                    if item.is_empty() { continue }
+                    if item.starts_with("- ") || item.starts_with("* ") { item = item[2..].trim() }
+                    if !item.starts_with("FROM:") && !item.starts_with("TO:") {
+                        if path.is_empty() { fail bad }
+                        continue
+                    }
+                    let pair = std.text.split_once(item, ":") ?? fail bad
+                    let title = pair.after.trim()
+                    if title.len() >= 2 && title.starts_with("`") && title.ends_with("`") { title = title[1..title.len()-1].trim() }
+                    if title.starts_with("### ") { title = title[4..].trim() }
+                    let name = local_requirement(title) ?? ""
+                    if pair.before == "FROM" {
+                        if !old.is_empty() { errors.push(local_problem(path, "a RENAMED FROM: line has no TO: line")) }
+                        if name.is_empty() { errors.push(local_problem(path, "RENAMED lines read - FROM: `### Requirement: <old name>`")) }
+                        old = name.clone()
+                    } else {
+                        if old.is_empty() || name.is_empty() {
+                            errors.push(local_problem(path, "each RENAMED - TO: `### Requirement: <new name>` line follows its - FROM: line"))
+                        } else { ops.push(local_op { kind: kind.clone(), name: old.clone(), text: name, refs: [] }) }
+                        old = ""
+                    }
+                }
+                if !old.is_empty() { errors.push(local_problem(path, "a RENAMED FROM: line has no TO: line")) }
+            }
+            continue
+        }
+        if kind.is_empty() {
+            errors.push(local_problem(path, "\"### ${cut.title}\" is outside an ADDED, MODIFIED or REMOVED Requirements section"))
+            continue
+        }
+        if kind == "RENAMED" {
+            errors.push(local_problem(path, "RENAMED Requirements lists - FROM: and - TO: lines, not ### headings"))
+            continue
+        }
+        let name = local_requirement(cut.title) ?? ""
+        if name.is_empty() {
+            errors.push(local_problem(path, "\"### ${cut.title}\" must be \"### Requirement: <name>\""))
+            continue
+        }
+        let scenarios = Vec.new<str>()
+        for k in i+1..j {
+            if cuts[k].title.starts_with("Scenario:") { scenarios.push(cuts[k].title[9..].trim().clone()) }
+        }
+        let has_refs = false
+        let refs = Vec.new<str>()
+        let merged = ""
+        let first = true
+        for raw in std.text.split(block.replace("\r\n", "\n"), "\n") {
+            let line = raw.trim()
+            if !merged.is_empty() && first && !line.is_empty() {
+                first = false
+                if line.starts_with("Refs:") {
+                    has_refs = true
+                    for ref in std.text.split(line[5..].clone(), ",") { if !ref.trim().is_empty() { refs.push(ref.trim().clone()) } }
+                    continue
+                }
+            }
+            merged.push("$raw\n")
+        }
+        ops.push(local_op { kind: kind.clone(), name, text: "${merged.trim_end()}\n", refs, has_refs, scenarios })
+    }
+    if ops.is_empty() { errors.push(local_problem(path, "the delta changes no requirement")) }
+    ops
+}
+
+priv fn local_parse(text: str) -> local_spec fails { Invalid } {
+    let spec = local_spec { head: "", names: [], blocks: Map.new<str,str>(), tail: "" }
+    let cuts = local_headings(text)?
+    let start = false
+    for i in 0..cuts.len() {
+        let cut = cuts[i]
+        if !start { start = cut.depth == 2 && cut.title == "Requirements"; continue }
+        if cut.depth == 4 { continue }
+        if spec.names.is_empty() { spec.head = text[0..cut.offset].clone() }
+        if cut.depth <= 2 { spec.tail = text[cut.offset..].clone(); return spec }
+        let j = i+1
+        while cuts[j].depth == 4 { j += 1 }
+        let name = local_requirement(cut.title)?
+        if spec.blocks.contains(name) { fail Invalid { message: "duplicate durable requirement $name" } }
+        spec.names.push(name.clone())
+        spec.blocks.insert(name, text[cut.offset..cuts[j].offset].clone())
+    }
+    fail Invalid { message: "spec has no ## Requirements heading" }
+}
+
+priv fn local_merge(text: str, ops: Vec<local_op>, rerun: bool) -> str fails { Invalid } {
+    let errors = Vec.new<std.json.Value>()
+    let result = local_apply(text, ops, rerun, "", Map.new<str,str>(), mut errors)?
+    if !errors.is_empty() { fail Invalid { message: field(errors[0], "message") } }
+    result
+}
+
+priv fn local_apply(text: str, ops: Vec<local_op>, rerun: bool, path: str, adders: Map<str,str>, mut errors: Vec<std.json.Value>) -> str fails { Invalid } {
+    let spec = local_parse(text)?
+    if rerun {
+        let holds = true
+        for op in ops {
+            let present = spec.blocks.contains(op.name)
+            if op.kind == "RENAMED" { holds = holds && !present && spec.blocks.contains(op.text) }
+            else if op.kind == "REMOVED" { holds = holds && !present }
+            else { holds = holds && (spec.blocks.get(op.name) ?? "").trim_end() == op.text.trim_end() }
+        }
+        if holds { return text.clone() }
+    }
+    for kind in ["RENAMED", "REMOVED", "MODIFIED", "ADDED"] {
+        for op in ops {
+            if op.kind != kind { continue }
+            let name = op.name
+            if kind == "ADDED" {
+                if spec.blocks.contains(name) {
+                    if path.is_empty() { fail Invalid { message: "ADDED requirement \"$name\" already exists; use MODIFIED" } }
+                    errors.push(local_problem(path, "ADDED requirement \"$name\" is already in goodflows/$path (or added twice); use MODIFIED"))
+                    continue
+                }
+                spec.names.push(name.clone())
+                spec.blocks.insert(name.clone(), op.text.clone())
+                continue
+            }
+            if !spec.blocks.contains(name) {
+                if path.is_empty() { fail Invalid { message: "$kind requirement \"$name\" is not in the spec" } }
+                let hint = ""
+                if (try adders.get(name)) is .Ok(other) { hint = "; active change $other adds this requirement; add $other to depends_on" }
+                errors.push(local_problem(path, "$kind requirement \"$name\" is not in goodflows/$path$hint"))
+                continue
+            }
+            if kind == "RENAMED" && spec.blocks.contains(op.text) {
+                if path.is_empty() { fail Invalid { message: "RENAMED target already exists" } }
+                errors.push(local_problem(path, "RENAMED requirement \"$name\" to \"${op.text}\", which goodflows/$path already has"))
+                continue
+            }
+            let before = spec.blocks.remove(name) ?? fail cr_bad()
+            let index = 0u64
+            while spec.names[index] != name { index += 1 }
+            if kind == "REMOVED" { let _ = spec.names.remove(index) ?? fail cr_bad() }
+            else if kind == "MODIFIED" { spec.blocks.insert(name.clone(), op.text.clone()) }
+            else {
+                let end = std.text.find_from(before, "\n", 0) ?? before.len()
+                spec.names[index] = op.text.clone()
+                spec.blocks.insert(op.text.clone(), "### Requirement: ${op.text}${before[end..]}")
+            }
+        }
+    }
+    let out = spec.head.clone()
+    spec.names.push("")
+    for name in spec.names {
+        let block = spec.blocks.get(name) ?? spec.tail.clone()
+        if block.is_empty() { continue }
+        if !out.ends_with("\n") { out.push("\n") }
+        if !out.ends_with("\n\n") { out.push("\n") }
+        out.push(block)
+    }
+    out
+}

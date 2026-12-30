@@ -1,0 +1,260 @@
+namespace goodflows
+
+priv fn inspect_settings(plan: Plan, logs: LogOptions) -> std.json.Value {
+    let settings = std.json.object()
+    settings.push("workdir", .Str(plan.dir.clone()))
+    settings.push("parallelism", as_value(plan.limit))
+    settings.push("fail_fast", .Bool(plan.fail_fast))
+    settings.push("env", as_value(plan.env))
+    settings.push("history", .Bool(plan.history.enabled ?? false))
+    settings.push("history_dir", .Str(std.path.parent(plan.history.dir) ?? "."))
+    settings.push("history_runs", as_value(plan.history.runs))
+    settings.push("history_bytes", as_value(plan.history.bytes))
+    settings.push("log_runs", as_value(if logs.keep > 0 { logs.keep } else { plan.log_runs }))
+    settings.finish()
+}
+
+priv fn inspect_unit(unit: Unit, source: toml.Value, mut row: Map<str, std.json.Value>) fails { Invalid } {
+    let env = Map.new<str, str>()
+    strings(source, "env", mut env, true)?
+    row.insert("env", as_value(env))
+    row.insert("command", if unit.command.is_empty() { .Null } else { .Str(unit.command.clone()) })
+    row.insert("shell", as_value(unit.shell))
+    if !unit.id.is_empty() { row.insert("id", .Str(unit.id.clone())) }
+    match unit.condition {
+        .Always => row.insert("condition", .Null),
+        .Shell(script) => {
+            if source.get_str("condition").is_some() { row.insert("condition", .Str(script.clone())) }
+            else {
+                let condition = std.json.object()
+                condition.push("shell", .Str(script.clone()))
+                row.insert("condition", condition.finish())
+            }
+        },
+        .Expression(expr) => {
+            let condition = std.json.object()
+            condition.push("expression", .Str(expr.clone()))
+            row.insert("condition", condition.finish())
+        },
+    }
+}
+
+priv fn inspect_jobs(plan: Plan, source: toml.Value, dry: bool, mut text: str) -> std.json.Value fails { Invalid } {
+    let rows = source.get_array("jobs") ?? []
+    let jobs = Vec.new<std.json.Value>()
+    let at = 0u64
+    for job in plan.jobs {
+        if !dry && job.partition is .Some(p) && p.index > 1 { continue }
+        // Selection keeps declaration order. Read only explicitly declared env overrides.
+        while at < rows.len() && (rows[at].get_str("name") ?? "") != job.name { at += 1 }
+        if at == rows.len() { fail Invalid { message: "missing job declaration" } }
+        let row = Map.new<str, std.json.Value>()
+        row.insert("name", .Str(job.name.clone()))
+        inspect_unit(job.units[0], rows[at], mut row)?
+        let deps = Vec.new<str>()
+        for index in job.deps {
+            let dep = plan.jobs[index]
+            if !dry && dep.partition is .Some(p) && p.index > 1 { continue }
+            deps.push(if dry { label(dep.name, dep.partition) } else { dep.name.clone() })
+        }
+        row.insert("depends_on", as_value(deps))
+        row.insert("timeout_secs", if job.timeout > 0 { as_value(job.timeout) } else { .Null })
+        let name = if dry { label(job.name, job.partition) } else { job.name.clone() }
+        let after = if deps.is_empty() { "none" } else { std.text.join(deps, ", ") }
+        text.push("\n  $name  depends_on: $after")
+        if job.target is .Some(target) { row.insert("workflow", .Str(target.clone())); text.push("\n    workflow: $target") }
+        else { text.push("\n    ${std.text.escape_term_hazards(job.units[0].command)}") }
+        let timeout = if job.timeout > 0 { "${job.timeout}" } else { "none" }
+        let shell = job.units[0].shell ?? true
+        text.push("\n    timeout_secs=$timeout shell=$shell env=${std.json.encode(row.get("env") ?? .Null)}")
+        let condition = row.get("condition") ?? .Null
+        if !condition.is_null() { text.push("\n    condition: ${std.text.escape_term_hazards(condition.as_str() ?? std.json.encode(condition))}") }
+        if !job.outputs.is_empty() { row.insert("outputs", as_value(job.outputs)); text.push("\n    outputs: ${std.json.encode(job.outputs)}") }
+        if job.partition is .Some(p) {
+            if dry { row.insert("partition", as_value(p)) }
+            else {
+                let strategy = if job.assignment.is_some() { "timings" } else { "index" }
+                let parts = std.json.object()
+                parts.push("count", as_value(p.count))
+                parts.push("strategy", .Str(strategy.clone()))
+                row.insert("partitions", parts.finish())
+                text.push("\n    partitions: ${p.count} (strategy=$strategy)")
+            }
+        }
+        if dry && job.assignment is .Some(bin) {
+            row.insert("assignment", as_value(bin))
+            text.push("\n    files: ${std.json.encode(bin.files)}")
+        }
+        for key in ["reports", "secrets"] {
+            let values = string_list(rows[at], key)?
+            if !values.is_empty() { row.insert(key.clone(), as_value(values)); text.push("\n    $key: ${std.text.join(values, ", ")}") }
+        }
+        let caches = Vec.new<std.json.Value>()
+        for cache in job.caches {
+            let c = std.json.object()
+            c.push("name", .Str(cache.name.clone()))
+            c.push("paths", as_value(cache.paths))
+            c.push("fallback", .Bool(cache.fallback))
+            c.push("save", .Str(if cache.always { "always" } else { "passed" }))
+            c.push("timeout_secs", as_value(cache.timeout))
+            let key = std.json.object()
+            key.push("files", as_value(cache.files))
+            key.push("values", as_value(cache.values))
+            key.push("unique", as_value(cache.unique))
+            let inputs = key.finish()
+            text.push("\n    cache ${cache.name}: paths: ${std.text.escape_term_hazards(std.text.join(cache.paths, ", "))}")
+            text.push("\n      key.files: ${std.text.escape_term_hazards(std.text.join(cache.files, ", "))}  key.values: ${std.text.escape_term_hazards(std.text.join(cache.values, ", "))}  key.unique: ${std.text.escape_term_hazards(std.text.join(cache.unique, ", "))}")
+            text.push("\n      fallback=${cache.fallback} save=${if cache.always { "always" } else { "passed" }} timeout_secs=${cache.timeout}")
+            c.push("key", inputs)
+            caches.push(c.finish())
+        }
+        if !caches.is_empty() { row.insert("caches", as_value(caches)) }
+        let steps = Vec.new<std.json.Value>()
+        let raw = rows[at].get_array("steps") ?? []
+        for i in 1..job.units.len() {
+            let step = Map.new<str, std.json.Value>()
+            let part = job.units[i]
+            inspect_unit(part, raw[i-1], mut step)?
+            text.push("\n    step ${part.id}: ${std.text.escape_term_hazards(part.command)}")
+            text.push("\n      shell=${part.shell ?? shell} env=${std.json.encode(step.get("env") ?? .Null)} condition=${std.json.encode(step.get("condition") ?? .Null)}")
+            steps.push(as_value(step))
+        }
+        if !steps.is_empty() { row.insert("steps", as_value(steps)) }
+        jobs.push(as_value(row))
+    }
+    as_value(jobs)
+}
+
+priv fn inspect_plan(project: Project, workflow: str, root: toml.Value, kind: str, requested: Vec<str>, logs: LogOptions, json: bool) -> str fails { Invalid } {
+    let event = Map.new<str, std.json.Value>()
+    event.insert("type", .Str(kind.clone()))
+    event.insert("schema_version", as_value(1u64))
+    let dry = kind == "dry_run"
+    let aggregate = workflow.is_empty()
+    let text = if dry { "Dry run: no commands or conditions executed." } else { "" }
+    if project.profile is .Some(profile) {
+        event.insert("environment", .Str(profile.clone()))
+        if dry { text.push("\nEnvironment: $profile") }
+    }
+    let names: Vec<str> = [workflow.clone()]
+    if aggregate {
+        names = project.plans.keys()
+        names.sort()
+        if kind == "workflows" {
+            let has_default = names.contains("default")
+            event.insert("default_workflow", if has_default { .Str("default") } else { .Null })
+            text.push(if has_default { "\nWorkflows (default: default)" } else { "\nWorkflows (default: none)" })
+        }
+    } else { event.insert("workflow", .Str(workflow.clone())) }
+    if dry {
+        event.insert("scope", .Str(project.scope.clone()))
+        event.insert("config_mode", .Str(project.mode.clone()))
+        event.insert("config_layers", project.layers.clone())
+        event.insert("require_reporting", .Bool(project.require_reporting))
+        event.insert("require_complete", .Bool(project.require_complete))
+        text.push("\nScope: ${project.scope}  config: ${project.mode} ${std.json.encode(project.layers)}")
+    }
+    let workflows = Vec.new<std.json.Value>()
+    let total = 0u64
+    let i = 0u64
+    while i < names.len() {
+        let name = names[i].clone()
+        i += 1
+        let plan = project.plans.get_view(name) ?? fail Invalid { message: "missing workflow" }
+        let settings = inspect_settings(plan, logs)
+        let selected = Vec.new<str>()
+        let calls = Vec.new<std.json.Value>()
+        for job in plan.jobs {
+            if job.partition is .Some(p) && p.index > 1 { continue }
+            selected.push(job.name.clone())
+            if job.target is .Some(target) {
+                let call = std.json.object()
+                call.push("job", .Str(job.name.clone()))
+                call.push("workflow", .Str(target.clone()))
+                calls.push(call.finish())
+                if dry && !names.contains(target) { names.push(target.clone()) }
+            }
+        }
+        total += plan.defined
+        if kind == "config_valid" {
+            if aggregate { text.push("\n  $name: ${selected.len()} jobs") }
+            else {
+                text.push("Config valid (${selected.len()} selected / ${plan.defined} defined jobs)")
+                text.push("\n  requested: ${if requested.is_empty() { "(all)" } else { std.text.join(requested, ", ") }}\n  selected: ${std.text.join(selected, ", ")}")
+                for call in calls { text.push("\n  call: ${field(call, "job")} -> workflow ${field(call, "workflow")}") }
+            }
+        } else {
+            let indent = if aggregate { "    " } else { "" }
+            if aggregate { text.push("\n  $name: ${selected.len()} jobs  parallelism=${plan.limit} fail_fast=${plan.fail_fast}") }
+            else { text.push("\nWorkflow: $name\nSettings: fail_fast=${plan.fail_fast} parallelism=${plan.limit}") }
+            let keys = plan.env.keys()
+            keys.sort()
+            let env = std.json.object()
+            for key in keys { env.push(key, .Str(plan.env.get(key) ?? "")) }
+            text.push(" env=${std.json.encode(env.finish())}\n${indent}workdir: ${std.text.escape_term_hazards(plan.dir)}")
+            text.push("\n${indent}History: history=${plan.history.enabled ?? false} history_runs=${plan.history.runs} history_bytes=${plan.history.bytes} log_runs=${if logs.keep > 0 { logs.keep } else { plan.log_runs }}")
+            text.push("\n${indent}history_dir: ${std.text.escape_term_hazards(std.path.parent(plan.history.dir) ?? ".")}")
+        }
+        let detail = Map.new<str, std.json.Value>()
+        detail.insert("settings", settings)
+        if kind != "jobs" {
+            detail.insert("requested_jobs", if workflow == name { as_value(requested) } else { as_value(Vec.new<str>()) })
+            detail.insert("selected_jobs", as_value(selected))
+            detail.insert("total_defined_jobs", as_value(plan.defined))
+        }
+        if kind == "config_valid" || aggregate { detail.insert("jobs", as_value(selected.len())) }
+        if !aggregate {
+            if !calls.is_empty() && kind == "config_valid" { detail.insert("calls", as_value(calls)) }
+            let required = plan.required.clone()
+            for key in plan.cli { if !required.contains(key) { required.push(key.clone()) } }
+            if !required.is_empty() || project.scope == "diagnostic" {
+                text.push("\n  require_passed: ${std.json.encode(required)}")
+                if kind == "jobs" { detail.insert("require_passed", as_value(required)) }
+                else {
+                    let sources = std.json.object()
+                    sources.push("config", as_value(plan.required))
+                    sources.push("cli", as_value(plan.cli))
+                    let policy = std.json.object()
+                    policy.push("sources", sources.finish())
+                    policy.push("required", as_value(required))
+                    policy.push("enforced", .Bool(project.scope != "diagnostic"))
+                    policy.push("scope", .Str(if workflow == name { project.scope.clone() } else { "full" }))
+                    detail.insert("requirements", policy.finish())
+                }
+            }
+            if kind == "jobs" || dry {
+                let source = workflow_source(root, name)?
+                text.push("\nJobs")
+                detail.insert("jobs", inspect_jobs(plan, source, dry, mut text)?)
+            }
+        }
+        if aggregate || name != workflow {
+            detail.insert("name", .Str(name.clone()))
+            workflows.push(as_value(detail))
+        } else {
+            for key in detail.keys_view() { event.insert(key.clone(), detail.get(key) ?? .Null) }
+        }
+    }
+    if aggregate && kind == "config_valid" {
+        text = "Config valid (${names.len()} workflows / $total defined jobs)$text"
+        event.insert("jobs", as_value(total))
+        event.insert("total_defined_jobs", as_value(total))
+        event.insert("requested_jobs", as_value(Vec.new<str>()))
+        event.insert("selected_jobs", as_value(Vec.new<str>()))
+    }
+    if aggregate || dry { event.insert("workflows", as_value(workflows)) }
+    if (kind == "jobs" || dry) && project.remote.enabled {
+        let remote = project.remote
+        let reporting = std.json.object()
+        if remote.project_key.is_empty() { reporting.push("project", .Str(remote.project.clone())) }
+        else { reporting.push("project_env", .Str(remote.project_key.clone())) }
+        reporting.push("token_env", .Str(remote.token_key.clone()))
+        reporting.push("url_env", .Str(remote.url_key.clone()))
+        if remote.history { reporting.push("history", .Bool(true)) }
+        let selector = if remote.project_key.is_empty() { "project=${remote.project}" } else { "project_env=${remote.project_key}" }
+        text.push("\nReporting: $selector url_env=${remote.url_key} token_env=${remote.token_key}")
+        reporting.push("spool_dir", .Str(remote.spool.clone()))
+        event.insert("reporting", reporting.finish())
+    }
+    if json { std.json.encode(event) } else { text.trim().clone() }
+}

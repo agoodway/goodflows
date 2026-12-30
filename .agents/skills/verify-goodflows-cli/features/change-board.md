@@ -1,10 +1,10 @@
 ---
 paths:
-  - "src/change_requests/board.rs"
-  - "src/change_requests/stored.rs"
-  - "src/change_requests/changes.rs"
-  - "src/change_requests/git.rs"
-  - "src/output/change_requests.rs"
+  - "cli/src/change_board*.blood"
+  - "cli/src/change_store.blood"
+  - "cli/src/change_tree.blood"
+  - "cli/src/change_sync.blood"
+  - "cli/src/cr_sync.blood"
 ---
 
 # Change board

@@ -1,0 +1,39 @@
+namespace goodflows
+
+// The parser sees lossy text. Only the flag prefix is guaranteed to be ASCII.
+priv fn raw_path(index: u64, word: str, value: str) -> Option<std.path.OsPath> needs { std.sys.Env, std.sys.FsSys } fails { std.sys.IoError } {
+    if !value.contains("�") { return .None }
+    let bytes = std.os.arg_bytes(index) ?? return .None
+    let start = word.len()-value.len()
+    if start >= bytes.len() { return .None }
+    let raw = bytes.view_range(start, bytes.len())
+    if (try std.text.from_utf8_slice(raw)).is_ok() || std.text.from_utf8_lossy(raw) != value { return .None }
+    .Some(std.path.OsPath.from_str(std.sys.cwd()?).join(raw).normalize())
+}
+
+// Hold the directory open while the string-based log and history writers
+// work beneath it. Never traverse a symlink in a user-supplied component.
+priv fn raw_directory(path: Option<std.path.OsPath>, create: bool) -> Option<std.os.DirFd> needs { std.os.Libc } fails { Invalid } {
+    let .Some(target) = path else { return .None }
+    let bad = Invalid { message: "cannot open directory ${target.to_str_lossy()}" }
+    if !(std.os.target() is .Linux) { fail bad }
+    let dir = std.os.DirFd.open_dir_nofollow_bytes("/") ?? fail bad
+    errdefer dir.close_quiet()
+    let bytes = target.view_of()
+    let start = 1u64
+    for i in 1..bytes.len()+1 {
+        if i < bytes.len() && bytes[i] != 47 { continue }
+        let part = bytes[start..i]
+        let next = try { dir.open_dir_at_nofollow_bytes(part)? } catch {
+            std.os.Errno { code: 2 } if create => {
+                if (try dir.mkdir_at_bytes(part, 448)) is .Err(err) && err.code != 17 { fail bad }
+                dir.open_dir_at_nofollow_bytes(part) ?? fail bad
+            },
+            _ => fail bad,
+        }
+        dir.close_quiet()
+        dir = move next
+        start = i+1
+    }
+    .Some(move dir)
+}

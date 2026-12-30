@@ -1,0 +1,158 @@
+namespace goodflows
+
+priv struct HistoryOptions {
+    enabled: Option<bool> = .None, dir: str = "", runs: u64 = 0, bytes: u64 = 0,
+    raw: Option<std.path.OsPath> = .None,
+}
+
+priv fn history_options(root: toml.Value, dir: str, workflow: str, profile: Option<str>, cli: HistoryOptions) -> HistoryOptions fails { Invalid } {
+    let named = root.get_table("workflows") ?? toml.Value.Table([])
+    let selected = named.get_table(workflow) ?? toml.Value.Table([])
+    let profiles = root.get_table("environments") ?? toml.Value.Table([])
+    let env = if profile is .Some(name) { profiles.get_table(name) ?? fail Invalid { message: "unknown environment '$name'" } } else { toml.Value.Table([]) }
+    let enabled = false
+    let base = "goodflows/history"
+    let runs = 1000i64
+    let bytes = 10485760i64
+    for source in [root.get_table("settings"), selected.get_table("settings"), env.get_table("settings")] {
+        let .Some(settings) = source else { continue }
+        enabled = settings.get_bool("history") ?? enabled
+        base = settings.get_str("history_dir") ?? base
+        runs = settings.get_int("history_runs") ?? runs
+        bytes = settings.get_int("history_bytes") ?? bytes
+    }
+    if runs < 1 || bytes < 1 || base.trim().is_empty() || base.contains("\0") { fail Invalid { message: "invalid history directory or retention limit" } }
+    let target = if cli.dir.is_empty() { std.path.normalize(std.path.join(dir, base)) } else { cli.dir.clone() }
+    HistoryOptions { enabled: .Some(cli.enabled ?? (enabled || !cli.dir.is_empty())), dir: std.path.join(target, path_component(workflow)),
+        raw: if cli.raw is .Some(path) { .Some(path.join(path_component(workflow))) } else { .None },
+        runs: if cli.runs == 0 { runs.to_u64() } else { cli.runs }, bytes: if cli.bytes == 0 { bytes.to_u64() } else { cli.bytes } }
+}
+
+priv struct HistoryFile { path: str, stem: str, id: str, modified: i64, size: u64 }
+
+priv fn history_files(dir: str, reading: bool) -> Vec<HistoryFile> needs { std.sys.Fs } fails { Invalid } {
+    let files = Vec.new<HistoryFile>()
+    let items = std.sys.Fs.list(dir) ?? fail Invalid { message: "cannot list local history" }
+    for item in items {
+        if !(item.kind is .File) { continue }
+        let stem = std.text.strip_suffix(item.name, ".json") ?? continue
+        let id = if is_run_stem(stem) { stem[17..].clone() } else {
+            if !reading || !stem.starts_with("blood-") || !log_id(stem[6..]) { continue }
+            stem[6..].clone()
+        }
+        let path = std.path.join(dir, item.name)
+        let .Some(info) = cache_stat(path)? else { continue }
+        if info.kind is .File { files.push(HistoryFile { path, stem: stem.clone(), id, modified: info.modified.ns, size: info.len }) }
+    }
+    // Analytics follows completion order. Rust retention uses descending run names instead.
+    if reading {
+        files.sort_by { a, b => if a.modified == b.modified { std.bytes.cmp(b.id, a.id) } else { b.modified.cmp(a.modified) } }
+    } else {
+        files.sort_by { a, b => std.bytes.cmp(b.stem, a.stem) }
+    }
+    files
+}
+
+priv fn prune_history(options: HistoryOptions, older: Vec<HistoryFile>, size: u64) needs { std.sys.Fs } fails { Invalid } {
+    let left = options.runs - 1
+    let remaining = options.bytes - std.num.min(options.bytes, size)
+    for file in older {
+        if left > 0 && file.size <= remaining { left -= 1; remaining -= file.size; continue }
+        left = 0
+        try { std.sys.Fs.remove(file.path)? } catch {
+            std.sys.IoError { kind: .NotFound, .. } => continue,
+            _ => fail Invalid { message: "cannot prune local history" }
+        }
+        try { std.sys.Fs.remove("${file.path}.shape")? } catch {
+            std.sys.IoError { kind: .NotFound, .. } => continue,
+            _ => fail Invalid { message: "cannot prune history fingerprint" }
+        }
+    }
+}
+
+priv fn save_history(mut summary: Summary, plan: Plan, masks: Vec<str>, remote: Reporting, mut fingerprints: Map<str, str>) needs { std.sys.Fs, std.sys.Stdio, std.os.Libc } fails { Invalid } {
+    let options = plan.history
+    let id = (summary.event.get("run_id") ?? .Null).as_str() ?? ""
+    // Summaries arrive child first, even when only the parent keeps history.
+    let bytes = std.bytes.Bytes.new()
+    bytes.push_str(remote.hashes.get(summary.workflow) ?? fail Invalid { message: "missing workflow graph" })
+    let dynamic = false
+    bytes.push_str(":${plan.limit}:")
+    for job in plan.jobs {
+        if job.assignment is .Some(bin) { dynamic = true; bytes.push_str(std.json.encode(bin.files)) }
+    }
+    let results = summary.event.get_view("results") ?? fail Invalid { message: "missing history results" }
+    for i in 0..results.len() {
+        let row = results.at_view(i) ?? fail Invalid { message: "invalid history result" }
+        bytes.push_str("#$i:")
+        if row.get_view("child_run_id").is_some() {
+            dynamic = true
+            bytes.push_str(fingerprints.get(field(row, "child_run_id")) ?? fail Invalid { message: "missing child history fingerprint" })
+        }
+        if row.get_view("commands") is .Some(commands) {
+            for j in 0..commands.len() {
+                let cost = commands.at_view(j) ?? continue
+                let unit: Vec<str> = [field(cost, "kind"), field(cost, "step")]
+                bytes.push_str(std.json.encode(unit))
+            }
+        }
+    }
+    let fingerprint = std.enc.hex_32(std.crypto.sha256(bytes.view_of()))
+    fingerprints.insert(id.clone(), fingerprint.clone())
+    if options.enabled != .Some(true) { return }
+    let body = history_body(summary, plan, masks, remote, true)?
+    let handle = raw_directory(options.raw, true)?
+    defer { if move handle is .Some(fd) { fd.close_quiet() } }
+    let dir = if handle is .Some(fd) { "/proc/self/fd/${fd.borrow().raw_fd()}" }
+        else { let _ = cache_dir(options.dir, true)?; options.dir.clone() }
+    let start = (summary.event.get("started_at") ?? .Null).as_str() ?? ""
+    let file = "${run_stem(start, id)}.json"
+    let path = std.path.join(dir, file)
+    if cache_stat(path)?.is_some() { fail Invalid { message: "history record already exists" } }
+    let older = try history_files(dir, false)
+    freeze(path, "$body\n")?
+    summary.event.insert("history_file", .Str(std.path.join(options.dir, file)))
+    if dynamic { freeze("$path.shape", fingerprint)? }
+    if older is .Ok(files) && (try prune_history(options, files, body.len()+1)).is_ok() { return }
+    std.sys.Stdio.eprintln("Warning: could not prune local history")
+}
+
+priv fn read_history(options: HistoryOptions, workflow: str, profile: Option<str>) -> Vec<std.json.Value> needs { std.sys.Fs, std.os.Libc } fails { Invalid } {
+    let handle = raw_directory(options.raw, false)?
+    defer { if move handle is .Some(fd) { fd.close_quiet() } }
+    let dir = if handle is .Some(fd) { "/proc/self/fd/${fd.borrow().raw_fd()}" } else {
+        if !cache_dir(options.dir, false)? { fail Invalid { code: "no_history", message: "no local history for this workflow and environment" } }
+        options.dir.clone()
+    }
+    let records = Vec.new<std.json.Value>()
+    let remaining = 67108864u64
+    for file in history_files(dir, true)? {
+        let data = std.sys.Fs.read_regular_bounded_nofollow(file.path, 4194305) ?? fail Invalid { message: "cannot read history file ${file.path}" }
+        let doc = std.json.Value.parse_bytes(data.view_of()) ?? fail Invalid { message: "invalid history file ${file.path}" }
+        if field(doc, "run_id") != file.id || field(doc, "workflow") != workflow || (doc.get("schema_version") ?? .Null).as_u64() != .Some(1) {
+            fail Invalid { message: "history record identity mismatch: ${file.path}" }
+        }
+        if !file.stem.starts_with("blood-") {
+            let start = field(doc, "started_at")
+            if start.len() != 20 || !start.ends_with("Z") || (try std.time.parse_rfc3339(start)).is_err() || run_stem(start, file.id) != file.stem {
+                fail Invalid { message: "history record timestamp mismatch: ${file.path}" }
+            }
+        }
+        if (doc.get("environment") ?? .Null).as_str() != profile { continue }
+        if data.len() > remaining { fail Invalid { message: "local history analysis exceeds 64 MiB" } }
+        remaining -= data.len()
+        if (try std.sys.Fs.read_regular_bounded_nofollow("${file.path}.shape", 64)) is .Ok(data) {
+            let shape = std.text.from_utf8_lossy(data.view_of())
+            if remote_digest(shape) && doc is .Object { keys, values } {
+                let record = std.json.object()
+                for i in 0..keys.len() { record.push(keys[i], values[i]) }
+                record.push("runtime_shape", .Str(shape))
+                records.push(record.finish())
+                continue
+            }
+        }
+        records.push(move doc)
+    }
+    if records.is_empty() { fail Invalid { code: "no_history", message: "no local history for this workflow and environment" } }
+    records
+}

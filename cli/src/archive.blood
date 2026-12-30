@@ -1,0 +1,418 @@
+namespace goodflows
+
+// Both formats use one 512-byte tar header per entry, no extension records.
+priv const ARCHIVE_LIMIT: u64 = 5_000_000_000
+priv const ARCHIVE_CHUNK: u64 = 1_048_576
+priv const CACHE_HEADER_LIMIT: u64 = 1_048_576
+
+@derive(std.Json)
+priv struct CacheHeader { format: u64, key: str, partial: str, paths: Vec<str>, size: u64 }
+
+// Preserve the original spelling in the archive header. Only the expansion
+// uses normalized components and the wire format's two root names.
+priv fn archive_path(path: str) -> str fails { Invalid } {
+    let home = path.starts_with("~/")
+    let rest = if home { path[2..].clone() } else { path.clone() }
+    let components = std.text.split(rest, "/")
+    if home {
+        if components.contains("..") { fail Invalid { message: "path '$path' must not climb out of the home directory" } }
+        if rest.starts_with("/") || rest.starts_with("\\") || rest.contains("\0") { fail Invalid { message: "path '$path' must name a directory below the home directory" } }
+        if key_wildcard(rest) { fail Invalid { message: "path '$path' must name one directory; globs are allowed only in workdir paths" } }
+    } else {
+        if path.starts_with("~") { fail Invalid { message: "path '$path' must be relative to the workdir or start with ~/" } }
+        if components.contains("..") { fail Invalid { message: "path '$path' must stay inside the workdir" } }
+        if path.is_empty() { fail Invalid { message: "path must not be empty" } }
+        if path.starts_with("/") || path.starts_with("\\") { fail Invalid { message: "path '$path' must be relative" } }
+        if path.contains("\0") { fail Invalid { message: "path contains invalid control characters" } }
+    }
+    let parts = Vec.new<str>()
+    for part in components {
+        if home && (part == ".ssh" || part == ".aws" || part == ".gnupg") { fail Invalid { message: "path '$path' must not be or contain $part" } }
+        if part == "." || part.is_empty() { continue }
+        if part == "**" && !parts.is_empty() && parts[parts.len()-1] == "**" { continue }
+        parts.push(part.clone())
+    }
+    let root = if home { "home" } else { "workdir" }
+    if parts.is_empty() {
+        if home { fail Invalid { message: "path '$path' must name a directory below the home directory, not ~/ itself" } }
+        fail Invalid { message: "path '$path' must name a path below the workdir, not the workdir itself" }
+    }
+    let name = "$root/${std.text.join(parts, "/")}"
+    check_cache_path(name)?
+    name
+}
+
+priv fn archive_paths(paths: Vec<str>) fails { Invalid } {
+    if paths.is_empty() { fail Invalid { message: "paths must not be empty" } }
+    for path in paths { let _ = archive_path(path)? }
+}
+
+priv fn cache_target(dir: str, home: str, name: str) -> str {
+    if name.starts_with("home/") { return "$home/${name[5..]}" }
+    "$dir/${name[8..]}"
+}
+
+priv fn cache_roots(dir: str, home: str, path: str, budget: CacheBudget) -> Vec<str> needs { std.sys.Fs, std.sys.Clock, std.os.Libc } fails { Invalid } {
+    check_budget(budget)?
+    let name = archive_path(path)?
+    if key_wildcard(name) {
+        let found = Vec.new<str>()
+        if cache_dir(dir, false)? {
+            cache_matches(dir, "", std.text.split(name, "/"), [1], 0, mut found, budget, true)?
+            for i in 0..found.len() { found[i] = "workdir/${found[i]}" }
+        }
+        return found
+    }
+    let target = cache_target(dir, home, name)
+    if !cache_dir(std.path.parent(target) ?? "", false)? { return [] }
+    let .Some(info) = cache_stat(target)? else { return [] }
+    if !(info.kind is .Dir) && (name.starts_with("home/") || !(info.kind is .File)) { fail Invalid { message: "unsafe cache target: $path" } }
+    [move name]
+}
+
+priv fn outer_roots(mut names: Vec<str>) -> Vec<str> {
+    names.sort_by { a, b => std.bytes.cmp(a.replace("/", "\0"), b.replace("/", "\0")) }
+    let roots = Vec.new<str>()
+    for name in names {
+        if !roots.is_empty() {
+            let last = roots[roots.len()-1]
+            if name == last || name.starts_with("$last/") { continue }
+        }
+        roots.push(name.clone())
+    }
+    roots
+}
+
+priv fn tar_end(size: u64) -> u64 { (size + 511) / 512 * 512 }
+
+priv fn tar_sum(data: [u8]) -> u64 {
+    let sum: u64 = 0
+    for i in 0..512 {
+        if i >= 148 && i < 156 { sum += 32 } else { sum += data[i].to_u64() }
+    }
+    sum
+}
+
+priv fn tar_octal(mut out: std.bytes.Bytes, at: u64, digits: u64, value: u64) {
+    let n = value
+    for i in 0..digits {
+        out.set(at + digits - i - 1, (48 + n % 8).to_u8())
+        n = n / 8
+    }
+}
+
+priv fn tar_header(mut out: std.bytes.Bytes, name: str, directory: bool, mode: u64, size: u64) fails { Invalid } {
+    let at = out.len()
+    if name.len() > 100 || size >= 8_589_934_592 { fail Invalid { message: "cache file or tar name too large" } }
+    out.resize(at + 512, 0)
+    out.copy_from_str(at, name, 0, name.len())
+    tar_octal(mut out, at + 100, 7, mode)
+    tar_octal(mut out, at + 108, 7, 0)
+    tar_octal(mut out, at + 116, 7, 0)
+    tar_octal(mut out, at + 124, 11, size)
+    tar_octal(mut out, at + 136, 11, 0)
+    out.set(at + 155, 32)
+    out.set(at + 156, if directory { 53 } else { 48 })
+    out.copy_from_str(at + 257, "ustar\000", 0, 8)
+    let sum = tar_sum(out.view_range(at, at + 512))
+    tar_octal(mut out, at + 148, 6, sum)
+}
+
+priv struct CacheWriter {
+    zstd: std.compress.zstd.Encoder, gzip: bool, crc: u32 = 0, total: u64 = 0,
+    written: u64 = 0, pending: std.bytes.Bytes,
+}
+
+// Rust reads one gzip member, but Blood only encodes complete DEFLATE streams.
+// Clear BFINAL on a single block, then byte-align with an empty stored block.
+// Its three zero header bits either fit in the encoder's padding or spill into
+// one extra byte. Verify the alignment with a temporary final empty block.
+priv fn gzip_blocks(data: [u8], mut out: Vec<u8>) {
+    let scratch = std.compress.deflate.CompressScratch.new()
+    let block: Vec<u8> = []
+    let at: u64 = 0
+    while at < data.len() {
+        let n = std.num.min(std.compress.deflate.BLOCK, data.len() - at)
+        block.truncate(0)
+        let len = std.compress.deflate.deflate_level_with_scratch_into(data[at..at+n], 1, mut scratch, mut block)
+        if (block[0] & 1) == 0 {
+            // Multiple blocks: use one stored block instead.
+            block.truncate(0)
+            std.compress.deflate.deflate_level_into(data[at..at+n], 0, mut block)
+        }
+        block[0] = block[0] & 254
+        if (block[0] & 6) != 0 {
+            block.push_bytes(b"\x00\x00\xff\xff\x03\x00")
+            let aligned = (try std.compress.deflate.inflate_raw(block, n)).is_ok()
+            block.truncate(len)
+            if !aligned { block.push(0) }
+            block.push_bytes(b"\x00\x00\xff\xff")
+        }
+        out.push_bytes(block)
+        at += n
+    }
+}
+
+priv fn cache_flush(mut writer: CacheWriter, fd: std.os.Fd, last: bool) needs { std.sys.Fs } fails { Invalid } {
+    let data = writer.pending.view_of()
+    let out: Vec<u8> = []
+    if writer.gzip {
+        if writer.total == 0 { out.push_bytes(b"\x1f\x8b\x08\x00\x00\x00\x00\x00\x04\x03") }
+        writer.crc = std.hash.crc32_from(writer.crc, data)
+        if last {
+            std.compress.deflate.deflate_level_into(data, 1, mut out)
+            let trailer = std.bytes.Bytes.new()
+            trailer.push_u32_le(writer.crc)
+            trailer.push_u32_le(((writer.total + data.len()) % 4_294_967_296).to_u32())
+            out.push_bytes(trailer.view_of())
+        } else { gzip_blocks(data, mut out) }
+    } else {
+        writer.zstd.push(data, mut out)
+        if last { writer.zstd.finish_reuse(mut out) ?? fail Invalid { message: "cannot compress cache" } }
+    }
+    writer.total += data.len()
+    writer.pending.clear()
+    writer.written += out.len()
+    if writer.written > ARCHIVE_LIMIT { fail Invalid { message: "compressed cache too large" } }
+    std.sys.Fs.write_all(fd, out) ?? fail Invalid { message: "cannot write cache archive" }
+}
+
+// The first walk counts data bytes for the JSON header. The second streams
+// those bytes from no-follow descriptors, never retaining the tree or a file.
+priv fn tar_tree(source: str, path: str, mut writer: CacheWriter, fd: std.os.Fd, count: bool, budget: CacheBudget) -> u64 needs { std.sys.Fs, std.sys.Clock, std.os.Libc } fails { Invalid } {
+    check_budget(budget)?
+    check_cache_path(path)?
+    let info = cache_stat(source)? ?? fail Invalid { message: "missing cache source" }
+    if !count {
+        if writer.pending.len() >= ARCHIVE_CHUNK { cache_flush(mut writer, fd, false)? }
+        tar_header(mut writer.pending, path, info.kind is .Dir, info.mode.to_u64() % 512, if info.kind is .File { info.len } else { 0 })?
+    }
+    if info.kind is .File {
+        if count { return info.len }
+        let bad = Invalid { message: "cannot read cache file $source" }
+        let input = std.sys.Fs.open(source, .ReadNonBlockNoFollow) ?? fail bad
+        defer std.sys.Fs.close_quiet(move input)
+        let current = std.sys.Fs.stat_fd(input) ?? fail bad
+        if !(current.kind is .File) || current.len != info.len || current.inode != info.inode { fail bad }
+        let at: u64 = 0
+        while at < info.len {
+            check_budget(budget)?
+            if writer.pending.len() >= ARCHIVE_CHUNK { cache_flush(mut writer, fd, false)? }
+            let n = std.num.min(info.len - at, ARCHIVE_CHUNK - writer.pending.len())
+            if (std.sys.Fs.read_at(input, at, n, mut writer.pending) ?? fail bad) != n { fail bad }
+            at += n
+        }
+        writer.pending.resize(writer.pending.len() + tar_end(info.len) - info.len, 0)
+        return info.len
+    }
+    if !(info.kind is .Dir) { fail Invalid { message: "symlink or special file in cache" } }
+    if path.len() > 100 { fail Invalid { message: "cache tar name too large" } }
+    let items = std.sys.Fs.list(source) ?? fail Invalid { message: "cannot list cache directory" }
+    let size: u64 = 0
+    for item in items { size += tar_tree("$source/${item.name}", "$path/${item.name}", mut writer, fd, count, budget)? }
+    size
+}
+
+priv fn pack_cache(dir: str, home: str, paths: Vec<str>, key: str, partial: str, file: str, budget: CacheBudget, format: u64) needs { std.sys.Fs, std.sys.Clock, std.os.Libc } fails { Invalid } {
+    if format != 1 && format != 2 { fail Invalid { message: "unsupported cache format" } }
+    let found = Vec.new<str>()
+    for path in paths {
+        for name in cache_roots(dir, home, path, budget)? { found.push(name.clone()) }
+    }
+    let roots = outer_roots(mut found)
+    let scratch = cache_stage(std.path.parent(file) ?? ".")?
+    defer { let _ = try std.sys.Fs.remove_tree(scratch) }
+    let bad = Invalid { message: "cannot write cache archive" }
+    let fd = std.sys.Fs.open("$scratch/archive", .CreateNew) ?? fail bad
+    let encoder = std.compress.zstd.Encoder.with_options(std.compress.zstd.EncodeOptions { window_log: 19, checksum: true })
+    let writer = CacheWriter { zstd: move encoder, gzip: format == 1, pending: std.bytes.Bytes.new() }
+    let size: u64 = 0
+    {
+        errdefer std.sys.Fs.close_quiet(move fd)
+        for count in [true, false] {
+            let total: u64 = 0
+            for path in roots {
+                let source = cache_target(dir, home, path)
+                if !cache_dir(std.path.parent(source) ?? "", false)? { fail bad }
+                total += tar_tree(source, path, mut writer, fd, count, budget)?
+            }
+            if count {
+                size = total
+                let json = std.json.encode(CacheHeader { format, key: key.clone(), partial: partial.clone(), paths: paths.clone(), size })
+                if json.len() > CACHE_HEADER_LIMIT { fail Invalid { message: "cache header too large" } }
+                tar_header(mut writer.pending, "goodflows-cache.json", false, 420, json.len())?
+                writer.pending.push_bytes(json)
+                writer.pending.resize(512 + tar_end(json.len()), 0)
+            } else if total != size { fail Invalid { message: "cache changed while packing" } }
+        }
+        writer.pending.resize(writer.pending.len() + 1024, 0)
+        cache_flush(mut writer, fd, true)?
+    }
+    std.sys.Fs.close(move fd) ?? fail bad
+    check_budget(budget)?
+    std.sys.Fs.rename("$scratch/archive", file) ?? fail bad
+}
+
+priv fn tar_number(data: [u8]) -> u64 fails { Invalid } {
+    let value: u64 = 0
+    let ended = false
+    for byte in data {
+        if byte == 0 || byte == 32 { ended = true }
+        else if ended || byte < 48 || byte > 55 { fail Invalid { message: "invalid tar number" } }
+        else { value = value * 8 + byte.to_u64() - 48 }
+    }
+    value
+}
+
+priv struct TarEntry { name: str, directory: bool, mode: u32, start: u64, end: u64 }
+
+priv fn tar_next(tar: std.bytes.Bytes, mut at: u64) -> TarEntry fails { Invalid } {
+    let entry = parse_tar_header(tar, at)?
+    at = entry.start + tar_end(entry.end - entry.start)
+    if at > tar.len() { fail Invalid { message: "truncated tar entry" } }
+    entry
+}
+
+priv fn parse_tar_header(tar: std.bytes.Bytes, at: u64) -> TarEntry fails { Invalid } {
+    if at + 512 > tar.len() { fail Invalid { message: "truncated tar" } }
+    let h = tar.view_range(at, at + 512)
+    if tar_sum(h) != tar_number(h[148..156])? || (h[156] != 48 && h[156] != 53) { fail Invalid { message: "invalid or unsupported tar entry" } }
+    // Both GNU and ustar headers written without extensions have an empty prefix.
+    for byte in h[345..500] { if byte != 0 { fail Invalid { message: "unsupported tar prefix" } } }
+    let len: u64 = 0
+    while len < 100 && h[len] != 0 { len += 1 }
+    for byte in h[len..100] { if byte != 0 { fail Invalid { message: "invalid tar name" } } }
+    let name = tar.to_str_range(at, at + len) ?? fail Invalid { message: "non-UTF8 tar name" }
+    let size = tar_number(h[124..136])?
+    let directory = h[156] == 53
+    if directory && name.ends_with("/") { name = name[0..len-1].clone() }
+    if directory && size != 0 { fail Invalid { message: "nonempty tar directory record" } }
+    let start = at + 512
+    let mode = (tar_number(h[100..108])? % 512).to_u32()
+    TarEntry { name, directory, mode, start, end: start + size }
+}
+
+priv struct CacheReader {
+    zstd: std.compress.zstd.Decoder, gzip: std.compress.gzip.Decoder, format: u64,
+    input: std.bytes.Bytes, at: u64 = 0, read: u64 = 0, len: u64, done: bool = false,
+}
+
+// Pull only the tar bytes allowed by the current record. Drain the decoder
+// before supplying more input: gzip can consume a chunk but retain its output.
+priv fn cache_pull(mut reader: CacheReader, fd: std.os.Fd, count: u64, budget: CacheBudget) -> std.bytes.Bytes needs { std.sys.Fs, std.sys.Clock, std.os.Libc } fails { Invalid } {
+    let out: Vec<u8> = []
+    let bad = Invalid { message: "invalid compressed cache archive" }
+    while out.len() < count && !reader.done {
+        check_budget(budget)?
+        let chunk = reader.input.view_range(reader.at, reader.input.len())
+        let room = count - out.len()
+        let (used, made) = if reader.format == 1 {
+            reader.gzip.push_bounded(chunk, room, mut out) ?? fail bad
+        } else { reader.zstd.push_bounded(chunk, room, mut out) ?? fail bad }
+        reader.at += used
+        if used != 0 || made != 0 { continue }
+        if reader.at != reader.input.len() { fail bad }
+        if reader.read < reader.len {
+            reader.input.clear()
+            reader.at = 0
+            let n = std.num.min(reader.len - reader.read, 65536u64)
+            if (std.sys.Fs.read_at(fd, reader.read, n, mut reader.input) ?? fail bad) != n { fail bad }
+            reader.read += n
+        } else if reader.format == 1 {
+            let _ = reader.gzip.finish_bounded(room, mut out) ?? fail bad
+            reader.done = reader.gzip.is_finished()
+            if reader.done && reader.gzip.members() != 1 { fail bad }
+        } else {
+            let _ = reader.zstd.finish_reuse(mut out) ?? fail bad
+            reader.done = true
+        }
+    }
+    std.bytes.Bytes.from_vec(move out)
+}
+
+priv fn cache_read(mut reader: CacheReader, fd: std.os.Fd, count: u64, budget: CacheBudget) -> std.bytes.Bytes needs { std.sys.Fs, std.sys.Clock, std.os.Libc } fails { Invalid } {
+    let out = cache_pull(mut reader, fd, count, budget)?
+    if out.len() != count { fail Invalid { message: "truncated tar entry" } }
+    move out
+}
+
+priv fn unpack_cache(file: str, paths: Vec<str>, key: str, partial: str, stage: str, budget: CacheBudget, format: u64) needs { std.sys.Fs, std.sys.Clock, std.os.Libc } fails { Invalid } {
+    check_budget(budget)?
+    archive_paths(paths)?
+    if format != 1 && format != 2 { fail Invalid { message: "unsupported cache format" } }
+    let bad = Invalid { message: "unreadable or oversized cache archive" }
+    let input = std.sys.Fs.open(file, .ReadNonBlockNoFollow) ?? fail bad
+    defer std.sys.Fs.close_quiet(move input)
+    let info = std.sys.Fs.stat_fd(input) ?? fail bad
+    if !(info.kind is .File) || info.len > ARCHIVE_LIMIT { fail bad }
+    let reader = CacheReader {
+        zstd: std.compress.zstd.Decoder.with_options(std.compress.zstd.DecodeOptions.strict_window(std.u64.MAX, 134_217_728)),
+        gzip: std.compress.gzip.Decoder.with_options(std.compress.gzip.Options { max_out: std.u64.MAX }),
+        format, input: std.bytes.Bytes.new(), len: info.len,
+    }
+    let first = parse_tar_header(cache_read(mut reader, input, 512, budget)?, 0)?
+    let length = first.end - first.start
+    if first.name != "goodflows-cache.json" || first.directory || length > CACHE_HEADER_LIMIT { fail Invalid { message: "missing cache header" } }
+    let json = cache_read(mut reader, input, tar_end(length), budget)?
+    let header = std.json.decode_bytes<CacheHeader>(json.view_range(0, length)) ?? fail Invalid { message: "invalid cache header" }
+    if header.format != format || header.key != key || header.partial != partial || header.paths != paths { fail Invalid { message: "cache header mismatch" } }
+
+    // Stage only regular files and directories. Compare the explicit roots
+    // with the declarations expanded against this tree, never the live tree.
+    if !cache_dir(stage, false)? { fail Invalid { message: "missing cache stage" } }
+    let items = std.sys.Fs.list(stage) ?? fail Invalid { message: "cannot list cache stage" }
+    if !items.is_empty() { fail Invalid { message: "cache stage is not empty" } }
+    let scratch = cache_stage(std.path.parent(stage) ?? fail bad)?
+    defer { let _ = try std.sys.Fs.remove_tree(scratch) }
+    let left = header.size
+    let directories = Set.new<str>()
+    let roots = Vec.new<str>()
+    loop {
+        let block = cache_read(mut reader, input, 512, budget)?
+        if block.byte(0) == 0 {
+            for byte in block.view_of() { if byte != 0 { fail Invalid { message: "invalid tar terminator" } } }
+            break
+        }
+        let entry = parse_tar_header(block, 0)?
+        let size = entry.end - entry.start
+        if size > left { fail Invalid { message: "cache expands past declared size" } }
+        left -= size
+        check_cache_path(entry.name)?
+        let parent = std.path.parent(entry.name) ?? fail bad
+        if !directories.contains(parent) {
+            let _ = cache_dir("$scratch/$parent", true)?
+            roots.push(entry.name.clone())
+        }
+        let dest = "$scratch/${entry.name}"
+        if entry.directory {
+            std.sys.Fs.create_dir_mode(dest, 448) ?? fail Invalid { message: "cannot stage cache directory" }
+            let _ = directories.insert(entry.name.clone())
+        } else {
+            let fd = std.sys.Fs.open_mode_os(std.path.OsPath.from_str(dest), .CreateNew, entry.mode) ?? fail Invalid { message: "cannot create staged file" }
+            {
+                errdefer std.sys.Fs.close_quiet(move fd)
+                let remaining = size
+                while remaining > 0 {
+                    let n = std.num.min(remaining, ARCHIVE_CHUNK)
+                    let bytes = cache_read(mut reader, input, tar_end(n), budget)?
+                    std.sys.Fs.write_all(fd, bytes.view_range(0, n)) ?? fail Invalid { message: "cannot write staged file" }
+                    remaining -= n
+                }
+            }
+            std.sys.Fs.close(move fd) ?? fail Invalid { message: "cannot close staged file" }
+        }
+    }
+    let tail = cache_pull(mut reader, input, 16_385, budget)?
+    if !reader.done || tail.len() < 512 || tail.len() % 512 != 0 { fail Invalid { message: "invalid tar terminator" } }
+    for byte in tail.view_of() { if byte != 0 { fail Invalid { message: "trailing tar data" } } }
+    let declared = Vec.new<str>()
+    for path in paths {
+        for name in cache_roots("$scratch/workdir", "$scratch/home", path, budget)? { declared.push(name.clone()) }
+    }
+    let allowed = outer_roots(mut declared)
+    if outer_roots(mut roots) != allowed { fail Invalid { message: "undeclared or missing cache root" } }
+    // Rust counts overlapping path declarations before deduplicating entries.
+    if left != 0 && declared.len() == allowed.len() { fail Invalid { message: "incorrect cache size" } }
+    check_budget(budget)?
+    std.sys.Fs.rename(scratch, stage) ?? fail Invalid { message: "cannot stage cache" }
+}

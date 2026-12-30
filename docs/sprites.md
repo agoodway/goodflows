@@ -28,8 +28,10 @@ Sprite CLI.
   config.
 - A Linux runner for the Sprite's architecture. A Linux controller of the same
   architecture installs itself. Other controllers (for example macOS) download
-  the exact version's checksummed Linux release
-  (`goodflows-v<version>-<arch>-unknown-linux-gnu.tar.gz`).
+  the exact version's checksummed Linux release. Blood requests
+  `goodflows-blood-v<version>-<arch>-unknown-linux-gnu.tar.gz` first.
+  Only an HTTP 404 for that archive permits a fallback to the Rust archive,
+  `goodflows-v<version>-<arch>-unknown-linux-gnu.tar.gz`.
 
   A Linux controller's own executable can install but fail to run on the
   Sprite, for example because it needs a newer glibc than the Sprite image has.
@@ -37,8 +39,9 @@ Sprite CLI.
   `sprite_runner_fallback` event and installs the exact version's release
   instead. The event gives the reason, the release runner id, and whether the
   release came from the cache. Once GoodFlows verifies the release's published
-  checksum, it caches the release and its digest on the controller in
-  `.goodflows/sprites/runners/v<version>-<arch>/`. That directory sits under the
+  checksum, it caches the release and its digest on the controller under
+  `.goodflows/sprites/runners/`, in `blood-v<version>-<arch>/` for Blood or
+  `v<version>-<arch>/` for Rust. That directory sits under the
   Git root of the selected config, so each project has one cache, whichever
   directory you run from.
 
@@ -816,21 +819,28 @@ depends on when it arrives:
 
 ## Dogfooding GoodFlows
 
-`examples/sprites/goodflows.toml` runs this repository's own checks on a
-Sprite with two scripts. `scripts/sprite-setup.sh` installs rustup and Rust
-1.88.0 into `$GOODFLOWS_SPRITE_STATE_DIR`, and it detects a rustup wrapper
-that is not a real installation. `scripts/sprite-resume.sh` verifies the
-toolchain and reuses the persistent Cargo cache without rebuilding the
-environment. Run it remotely with:
+`examples/sprites/goodflows.toml` builds `cli/goodflows`, lints the Blood sources
+and runs the integration suites. Sprite snapshots exclude `.amp/`, so the remote
+build restores the plugin from the committed bundle before checking the other
+resources. The local build checks the plugin against its source. Run remotely with:
 
 ```bash
 goodflows run --config examples/sprites/goodflows.toml --sprite "$THREAD_ID" --json
 ```
 
-The same file also runs locally
-(`goodflows run --config examples/sprites/goodflows.toml`). Without
-`GOODFLOWS_SPRITE_STATE_DIR`, the jobs use the installed toolchain. Remotely,
-runs reuse the Cargo registry and dependency builds in the state directory.
-Each run has a new source path, though, so Cargo rebuilds the workspace crate
-itself every time. Expect subsequent remote runs to be slower than a warm
-local tree.
+On first use, `scripts/sprite-setup.sh` installs Blood 0.0.26 and Rust 1.88.0
+in `$GOODFLOWS_SPRITE_STATE_DIR`. It uses `sudo apt-get` for missing system
+tools. Rust, Cargo and `jq` are for the integration harness, not the CLI.
+On later runs, `scripts/sprite-resume.sh` checks the tools and fetches locked
+dependencies for `tests/contracts/Cargo.toml`. Jobs source `toolchain-env.sh`
+from the state directory to reuse the tools and Cargo caches. Use a fresh
+identity if your existing Sprite only has the old Rust setup.
+
+To run locally, put Blood, Clang, Git, Python 3, Rust, Cargo and `jq` on `PATH`.
+The local jobs use your environment instead of running either hook:
+
+```bash
+scripts/install-blood.sh "$HOME/.local/bin"
+export PATH="$HOME/.local/bin:$PATH"
+goodflows run --config examples/sprites/goodflows.toml
+```
