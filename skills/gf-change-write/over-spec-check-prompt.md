@@ -3,7 +3,7 @@
 Give this prompt to a fresh subagent after the review check's fixes are applied and the change validates again, at the same time as the builder check, and once more for the text added since then (SKILL.md, section 4, step 5). Replace `<CHANGE_DIR>` with the change's directory, such as `goodflows/changes/add-review-answer-reapply`, and `<SCOPE>` with the text for the pass. Send nothing else from the conversation.
 
 - First pass: `Judge the whole change.`
-- Second pass, followed by the output of step 5's diff: `An earlier check already judged the rest of this change. Propose cuts only to the text the word diff below marks as added, {+like this+}, not to the rest of a line that holds it. Read the rest of the change to see what the added text repeats. When the older text is the one to cut, quote both and propose no cut.`
+- Second pass, followed by the output of step 5's diff exactly as printed: `An earlier check already judged the rest of this change. Propose cuts only to the text the word diff below marks as added, {+like this+}, not to the rest of a line that holds it. Read the rest of the change to see what the added text repeats. When the older text is the one to cut, quote both and propose no cut.`
 
 ```text
 You review a change to this repository before anyone implements it. The change should hold every decision the implementer cannot make alone, and nothing else. Your job is the "nothing else": find the lines that do not earn their place. Judge a line by whether it decides something, not by its length.

@@ -3326,6 +3326,7 @@ fn installed_gf_change_write_checks_late_additions_once() {
             "after the answers are applied, or when there was nothing to ask",
             "git --no-pager diff --no-index --word-diff <copy> goodflows/changes/<id>",
             "run the over-spec check once more, as step 3 does, with the second-pass scope and that diff",
+            "Put the diff into the prompt with a command, such as by appending its output to the prompt's file, and never retype it",
             "Apply its cuts without asking",
             "keep the behavior that the user or the builder check settled",
             "When a finding needs the user's view, keep the line and name it in the handover",
