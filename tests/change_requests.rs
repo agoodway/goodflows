@@ -4773,6 +4773,23 @@ fn lease_heartbeat_refused_for_review_says_the_server_released_the_lease() {
         event["message"],
         "cr lease heartbeat failed: the verdict of lease 7c0e's change request needs review (needs_review), so the server released the lease; answer the review (goodflows cr review), then acquire again with goodflows cr lease acquire"
     );
+    // Only a 409 is the review refusal: a 503 that quotes needs_review stays a server error.
+    let down = Mock::start(|_, _| {
+        Reply::Status(
+            503,
+            vec![("retry-after".into(), "0".into())],
+            json!({"errors": {"error": "needs_review", "detail": "The verdict needs review"}})
+                .to_string(),
+        )
+    });
+    let output = run(&p, &down, &["cr", "lease", "heartbeat", "7c0e", "--json"]);
+    assert_eq!(output.status.code(), Some(1));
+    let message = last_event(&output)["message"].as_str().unwrap().to_owned();
+    assert!(
+        message.starts_with("cr heartbeat failed: ") && message.contains("HTTP 503"),
+        "{message}"
+    );
+    assert!(!message.contains("cr lease heartbeat failed"), "{message}");
 }
 
 #[test]
@@ -5563,6 +5580,84 @@ fn lease_acquire_without_a_holder_names_the_next_turn() {
             && !neither.contains("until"),
         "{neither}"
     );
+}
+
+#[test]
+fn lease_acquire_reports_other_refusals_as_server_errors() {
+    let p = checkout();
+    let acquire = |status: u16, errors: Value| {
+        let body = json!({"errors": errors}).to_string();
+        let reply = body.clone();
+        let mock = Mock::start(move |_, _| Reply::Status(status, vec![], reply.clone()));
+        let output = run(
+            &p,
+            &mock,
+            &["cr", "lease", "acquire", "-n", "42", "--base", "main", "--json"],
+        );
+        assert_eq!(output.status.code(), Some(1), "{body}");
+        assert_eq!(mock.requests().len(), 1, "{body}");
+        let event = last_event(&output);
+        assert_eq!(event["code"], "runtime", "{body}");
+        (event["message"].as_str().unwrap().to_owned(), body)
+    };
+    let conflict = "cr acquire failed: conflict (HTTP 409): ";
+    let head = "d".repeat(40);
+    for (errors, parts) in [
+        (json!({"error": "not_open"}), vec!["not_open"]),
+        (
+            json!({"error": "not_mergeable", "state": "needs_review"}),
+            vec!["not_mergeable", "needs_review"],
+        ),
+        (
+            json!({"error": "stale_head", "head": head}),
+            vec!["stale_head", head.as_str()],
+        ),
+    ] {
+        let (message, body) = acquire(409, errors);
+        assert!(message.starts_with(conflict), "{message}");
+        for part in parts {
+            assert!(message.contains(part), "{part}: {message}");
+        }
+        assert!(!message.contains("lease acquire failed"), "{body}: {message}");
+    }
+    let (message, body) = acquire(409, json!({"detail": "x", "error": "something_new"}));
+    assert_eq!(message, format!("{conflict}{body}"));
+    // Only a 409 names a taken slot: a 503 that quotes one stays a server error.
+    let (message, _) = acquire(
+        503,
+        json!({"error": "slot_taken", "holder": {"change_request": 3, "expires_at": "2026-11-21T10:10:00Z"}}),
+    );
+    assert!(
+        message.starts_with("cr acquire failed: request failed (HTTP 503): "),
+        "{message}"
+    );
+}
+
+#[test]
+fn lease_heartbeat_and_release_report_an_inactive_lease_as_a_conflict() {
+    let p = checkout();
+    for (verb, prefix) in [
+        ("release", "cr release failed: conflict (HTTP 409): "),
+        ("heartbeat", "cr heartbeat failed: conflict (HTTP 409): "),
+    ] {
+        let mock = Mock::start(|_, _| {
+            Reply::Status(
+                409,
+                vec![],
+                json!({"errors": {"error": "lease_not_active", "detail": "x"}}).to_string(),
+            )
+        });
+        let output = run(&p, &mock, &["cr", "lease", verb, "7c0e", "--json"]);
+        assert_eq!(output.status.code(), Some(1), "{verb}");
+        assert_eq!(mock.requests().len(), 1, "{verb}");
+        let event = last_event(&output);
+        assert_eq!(event["code"], "runtime", "{verb}");
+        let message = event["message"].as_str().unwrap();
+        assert!(
+            message.starts_with(prefix) && message.contains("lease_not_active"),
+            "{verb}: {message}"
+        );
+    }
 }
 
 #[test]

@@ -34,6 +34,24 @@ decisions:
     by: agent
     why: An array cannot persist named thread keys. Guessing which thread owns damaged data risks waking the wrong agent.
     rejected: [Accept arrays, Stop all watches]
+  - id: D4
+    question: Does a slot_taken code outside a 409 name a taken slot?
+    answer: No. Only a 409 gets the slot_taken message. Any other status that quotes slot_taken prints as a normal server error.
+    by: agent
+    why: "Found while building: acquire rewrote slot_taken under any status, so a 503 that quoted it read as contention instead of a server failure that gf-change-merge retries."
+    rejected: [Rewrite slot_taken under any status]
+  - id: D5
+    question: What does a watch store do when its file exists but cannot be read?
+    answer: The plugin handles it like invalid JSON. It warns which store needs re-registration without logging cache contents, starts that store empty, replaces whatever is at the path, including a directory, and keeps later registrations across reload.
+    by: agent
+    why: "Found while building: the plugin already warns and starts empty on a read error such as EACCES or EIO, and its next write replaces the file, but the requirement covered only invalid JSON, invalid containers and a missing file. A directory at the path failed every later write, because a rename cannot replace a directory."
+    rejected: [Fail the registration until the file can be read]
+  - id: D6
+    question: Does a needs_review code outside a 409 name the review refusal?
+    answer: No. Only a 409 heartbeat failure gets the review message. Any other status that quotes needs_review prints as a normal server error.
+    by: agent
+    why: "Found while building: the durable requirement already defines the review refusal as a 409, but heartbeat rewrote needs_review under any status, so a 503 that quoted it read as a review stop. This is the same gate D4 records for slot_taken."
+    rejected: [Rewrite needs_review under any status]
 left_to_builder:
   - How to parse errors and validate cache containers without changing valid data.
   - Warning wording that identifies the affected store and tells the owner to register again without exposing cached data.

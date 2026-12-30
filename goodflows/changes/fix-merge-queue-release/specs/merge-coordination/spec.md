@@ -25,15 +25,15 @@ For `409` `not_mergeable`, `stale_head` or `not_open`, goodflows SHALL exit 1 an
 - **THEN** the acquire conflict includes `not_open` and exits 1
 
 ### Requirement: Other acquire failures print as server errors
-Refs: D1, G1
-For `409 stale_queue_entry`, goodflows SHALL exit 1 with a `cr lease acquire failed:` message identifying the lost turn, directing the caller to wait and acquire with the queue entry. Apart from that conflict and `slot_taken`, acquire failures SHALL use the normal server error rules naming `cr acquire` and exit 1.
+Refs: D1, G1, D4
+For `409 stale_queue_entry`, goodflows SHALL exit 1 with a `cr lease acquire failed:` message identifying the lost turn, directing the caller to wait and acquire with the queue entry. Apart from that conflict and `409 slot_taken`, acquire failures SHALL use the normal server error rules naming `cr acquire` and exit 1. This includes a `slot_taken` code under any other status.
 
 #### Scenario: Unknown conflict code
 - **WHEN** acquire responds `409` with `{"errors": {"detail": "x", "error": "something_new"}}`
 - **THEN** goodflows prints `cr acquire failed: conflict (HTTP 409): ` followed by the response body, and exits 1
 
 ### Requirement: A lease that is no longer active says so
-Refs: D1, G1
+Refs: D1, G1, D6
 When heartbeat or release fails with `409` and `errors.error` `lease_not_active`, goodflows SHALL exit 1 and report `cr heartbeat failed: conflict (HTTP 409): ` or `cr release failed: conflict (HTTP 409): ` respectively with the server detail identifying `lease_not_active`. Other failures SHALL follow the change-requests server error rules except for the dedicated heartbeat review refusal.
 
 #### Scenario: Releasing twice

@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict'
 import { execFile } from 'node:child_process'
 import { createHash } from 'node:crypto'
-import { mkdtemp, readFile, rm, writeFile } from 'node:fs/promises'
+import { mkdir, mkdtemp, readFile, rm, stat, writeFile } from 'node:fs/promises'
 import { createServer } from 'node:http'
 import { tmpdir } from 'node:os'
 import { join, resolve } from 'node:path'
@@ -2164,4 +2164,201 @@ test('merge queue scenario 1, step 4: a resync or retention message also checks 
   assert.match(messages[0], noPermission)
   loaded = await reload(t, s)
   assert.equal(messagesOf(loaded, 'T-1').length, 0)
+})
+
+// Damaged watch caches: each is invalid JSON or not an object whose `threads`
+// is a map. The marker must never reach a log.
+const marker = 'MARKER-5c1f'
+const damaged = {
+  'an array of threads': '{"threads":[]}',
+  'null threads': '{"threads":null}',
+  'a string of threads': `{"threads":"${marker}"}`,
+  'a number of threads': '{"threads":7}',
+  'no threads key': `{"note":"${marker}"}`,
+  'an array root': `["${marker}"]`,
+  'a null root': 'null',
+  'broken JSON': `{"threads": {"T-1": "${marker}"`,
+}
+const storeWarning = {
+  'change-request-webhooks.json': /change request watches[\s\S]*change-request-webhooks\.json[\s\S]*goodflows_watch_change_request again/,
+  'change-webhooks.json': /change watches[\s\S]*change-webhooks\.json[\s\S]*goodflows_watch_change again/,
+}
+const warnings = (amp) => amp.logs.filter((l) => Object.values(storeWarning).some((w) => w.test(l)))
+// Loads the plugin and waits until both kinds of watch are restored.
+async function loadBoth(t, s) {
+  const amp = plugin(t, s.cache, s.cwd)
+  await until(() => finished(amp) && changesChecked(amp))
+  return amp
+}
+const crCache = async (s) => JSON.parse(await readFile(join(s.cache, 'change-request-webhooks.json'), 'utf8'))
+
+test('watch recovery: a missing cache starts both stores empty without a warning', async (t) => {
+  const s = await watching(t)
+  const amp = await loadBoth(t, s)
+  assert.deepEqual(warnings(amp), [])
+  assert.ok(!amp.logs.some((l) => /cache|unreadable/i.test(l)), amp.logs.join('\n'))
+})
+
+for (const [label, content] of Object.entries(damaged)) {
+  test(`watch recovery: a change request store with ${label} warns, starts empty, and keeps new registrations across reload`, async (t) => {
+    const s = await watching(t)
+    awaiting(s.world, 'gamma', 3)
+    let amp = plugin(t, s.cache, s.cwd)
+    await watchChange(amp, { change_id: 'gamma', version: 3 }, 'T-9')
+    amp.dispose()
+    await writeFile(join(s.cache, 'change-request-webhooks.json'), content)
+
+    amp = await loadBoth(t, s)
+    const warned = warnings(amp)
+    assert.equal(warned.length, 1, amp.logs.join('\n'))
+    assert.match(warned[0], storeWarning['change-request-webhooks.json'])
+    assert.ok(!amp.logs.some((l) => l.includes(marker)), amp.logs.join('\n'))
+    assert.equal(amp.appended.size, 0)
+
+    // Two owners register at once through the same host, then it reloads.
+    await Promise.all([call(amp, { number: 42 }, 'T-1'), call(amp, { number: 42 }, 'T-2')])
+    amp.dispose()
+    amp = await loadBoth(t, s)
+    assert.deepEqual(warnings(amp), [])
+    assert.deepEqual(Object.keys((await crCache(s)).threads).sort(), ['T-1', 'T-2'])
+    const event = s.world.add(42)
+    const { ctx } = handlerContext()
+    for (const thread of ['T-1', 'T-2']) {
+      await amp.webhooks.get(`change-request-events:${thread}`)(delivery(event), ctx)
+      await amp.webhooks.get(`change-request-events:${thread}`)(delivery(event), ctx)
+    }
+    assert.deepEqual(idsOf(amp, 'T-1'), [event.id])
+    assert.deepEqual(idsOf(amp, 'T-2'), [event.id])
+
+    // The change store was left intact and still wakes its owner.
+    assert.deepEqual(Object.keys((await changeCache(s)).threads), ['T-9'])
+    const body = approve(s.world, 'gamma', 3)
+    await deliverChange(amp, 'T-9', body)
+    await deliverChange(amp, 'T-9', body)
+    assert.equal(messagesOf(amp, 'T-9').length, 1)
+    assert.match(messagesOf(amp, 'T-9')[0], /^GoodFlows change gamma v3: /)
+    assert.deepEqual([...amp.appended.keys()].sort(), ['T-1', 'T-2', 'T-9'])
+  })
+
+  test(`watch recovery: a change store with ${label} warns, starts empty, and keeps new registrations across reload`, async (t) => {
+    const s = await watching(t)
+    let amp = plugin(t, s.cache, s.cwd)
+    await call(amp, { number: 42 }, 'T-9')
+    amp.dispose()
+    await writeFile(join(s.cache, 'change-webhooks.json'), content)
+
+    amp = await loadBoth(t, s)
+    const warned = warnings(amp)
+    assert.equal(warned.length, 1, amp.logs.join('\n'))
+    assert.match(warned[0], storeWarning['change-webhooks.json'])
+    assert.ok(!amp.logs.some((l) => l.includes(marker)), amp.logs.join('\n'))
+    assert.equal(amp.appended.size, 0)
+
+    awaiting(s.world, 'alpha', 1)
+    awaiting(s.world, 'beta', 2)
+    await Promise.all([watchChange(amp, { change_id: 'alpha', version: 1 }, 'T-1'), watchChange(amp, { change_id: 'beta', version: 2 }, 'T-2')])
+    amp.dispose()
+    amp = await loadBoth(t, s)
+    assert.deepEqual(warnings(amp), [])
+    assert.deepEqual(Object.keys((await changeCache(s)).threads).sort(), ['T-1', 'T-2'])
+    for (const [thread, id, version] of [['T-1', 'alpha', 1], ['T-2', 'beta', 2]]) {
+      const body = approve(s.world, id, version)
+      await deliverChange(amp, thread, body)
+      await deliverChange(amp, thread, body)
+      assert.equal(messagesOf(amp, thread).length, 1)
+      assert.match(messagesOf(amp, thread)[0], new RegExp(`^GoodFlows change ${id} v${version}: `))
+    }
+
+    // The change request store was left intact and still wakes its owner.
+    assert.deepEqual(Object.keys((await crCache(s)).threads), ['T-9'])
+    const event = s.world.add(42)
+    const { ctx } = handlerContext()
+    await amp.webhooks.get('change-request-events:T-9')(delivery(event), ctx)
+    await amp.webhooks.get('change-request-events:T-9')(delivery(event), ctx)
+    assert.deepEqual(idsOf(amp, 'T-9'), [event.id])
+    assert.deepEqual([...amp.appended.keys()].sort(), ['T-1', 'T-2', 'T-9'])
+  })
+}
+
+test('watch recovery: a change request store that cannot be read warns with the code, starts empty, and keeps new registrations across reload', async (t) => {
+  const s = await watching(t)
+  awaiting(s.world, 'gamma', 3)
+  let amp = plugin(t, s.cache, s.cwd)
+  await watchChange(amp, { change_id: 'gamma', version: 3 }, 'T-9')
+  amp.dispose()
+  // A directory in place of the file makes the read fail with EISDIR.
+  const path = join(s.cache, 'change-request-webhooks.json')
+  await rm(path, { force: true })
+  await mkdir(path)
+  await writeFile(join(path, marker), marker)
+
+  amp = await loadBoth(t, s)
+  const warned = warnings(amp)
+  assert.equal(warned.length, 1, amp.logs.join('\n'))
+  assert.match(warned[0], storeWarning['change-request-webhooks.json'])
+  assert.match(warned[0], /EISDIR/)
+  assert.ok(!amp.logs.some((l) => l.includes(marker)), amp.logs.join('\n'))
+  assert.equal(amp.appended.size, 0)
+  // The directory and the file inside it were removed and replaced by the store.
+  assert.ok((await stat(path)).isFile())
+  await assert.rejects(stat(join(path, marker)), { code: 'ENOTDIR' })
+
+  await call(amp, { number: 42 }, 'T-1')
+  amp.dispose()
+  amp = await loadBoth(t, s)
+  assert.deepEqual(warnings(amp), [])
+  assert.deepEqual(Object.keys((await crCache(s)).threads), ['T-1'])
+  const event = s.world.add(42)
+  const { ctx } = handlerContext()
+  await amp.webhooks.get('change-request-events:T-1')(delivery(event), ctx)
+  assert.deepEqual(idsOf(amp, 'T-1'), [event.id])
+
+  // The change store was left intact and still wakes its owner.
+  assert.deepEqual(Object.keys((await changeCache(s)).threads), ['T-9'])
+  const body = approve(s.world, 'gamma', 3)
+  await deliverChange(amp, 'T-9', body)
+  assert.equal(messagesOf(amp, 'T-9').length, 1)
+  assert.deepEqual([...amp.appended.keys()].sort(), ['T-1', 'T-9'])
+})
+
+test('watch recovery: a change store that cannot be read warns with the code, starts empty, and keeps new registrations across reload', async (t) => {
+  const s = await watching(t)
+  let amp = plugin(t, s.cache, s.cwd)
+  await call(amp, { number: 42 }, 'T-9')
+  amp.dispose()
+  // A directory in place of the file makes the read fail with EISDIR.
+  const path = join(s.cache, 'change-webhooks.json')
+  await rm(path, { force: true })
+  await mkdir(path)
+  await writeFile(join(path, marker), marker)
+
+  amp = await loadBoth(t, s)
+  const warned = warnings(amp)
+  assert.equal(warned.length, 1, amp.logs.join('\n'))
+  assert.match(warned[0], storeWarning['change-webhooks.json'])
+  assert.match(warned[0], /EISDIR/)
+  assert.ok(!amp.logs.some((l) => l.includes(marker)), amp.logs.join('\n'))
+  assert.equal(amp.appended.size, 0)
+  // The directory and the file inside it were removed and replaced by the store.
+  assert.ok((await stat(path)).isFile())
+  await assert.rejects(stat(join(path, marker)), { code: 'ENOTDIR' })
+
+  awaiting(s.world, 'gamma', 3)
+  await watchChange(amp, { change_id: 'gamma', version: 3 }, 'T-1')
+  amp.dispose()
+  amp = await loadBoth(t, s)
+  assert.deepEqual(warnings(amp), [])
+  assert.deepEqual(Object.keys((await changeCache(s)).threads), ['T-1'])
+  const body = approve(s.world, 'gamma', 3)
+  await deliverChange(amp, 'T-1', body)
+  assert.equal(messagesOf(amp, 'T-1').length, 1)
+  assert.match(messagesOf(amp, 'T-1')[0], /^GoodFlows change gamma v3: /)
+
+  // The change request store was left intact and still wakes its owner.
+  assert.deepEqual(Object.keys((await crCache(s)).threads), ['T-9'])
+  const event = s.world.add(42)
+  const { ctx } = handlerContext()
+  await amp.webhooks.get('change-request-events:T-9')(delivery(event), ctx)
+  assert.deepEqual(idsOf(amp, 'T-9'), [event.id])
+  assert.deepEqual([...amp.appended.keys()].sort(), ['T-1', 'T-9'])
 })

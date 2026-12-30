@@ -1,8 +1,8 @@
 import type { PluginAPI, ThreadID } from '@ampcode/plugin'
 import { spawn } from 'node:child_process'
 import { createHash, randomUUID } from 'node:crypto'
-import { mkdir, readFile, rename, stat, writeFile } from 'node:fs/promises'
-import { join } from 'node:path'
+import { mkdir, readFile, rename, rm, stat, writeFile } from 'node:fs/promises'
+import { basename, join } from 'node:path'
 
 type Event = Record<string, unknown>
 type Execution = {
@@ -475,26 +475,41 @@ export default function (amp: PluginAPI) {
   // One read-modify-write at a time per state file, shared with the instance
   // a reload replaced, so concurrent deliveries keep each other's ids.
   const queues: Map<string, Promise<unknown>> = (globalThis as { goodflowsStateQueues?: Map<string, Promise<unknown>> }).goodflowsStateQueues ??= new Map()
-  const store = <S extends { threads: object }>(path: string) => <T>(change: (state: S) => T): Promise<T> => {
+  // `watches` names what a damaged file held and `again` how their owners get
+  // them back. The warning never quotes the file, as a JSON error would.
+  const store = <S extends { threads: object }>(path: string, watches: string, again: string) => <T>(change: (state: S) => T): Promise<T> => {
     const next = (queues.get(path) ?? Promise.resolve()).then(async () => {
       let state = { threads: {} } as S
+      let problem: string | undefined
+      let unreadable = false
       try {
         const parsed = JSON.parse(await readFile(path, 'utf8'))
-        if (parsed && typeof parsed.threads === 'object') state = parsed
+        const map = (value: unknown) => typeof value === 'object' && value !== null && !Array.isArray(value)
+        if (map(parsed) && map(parsed.threads)) state = parsed
+        else problem = 'it is not an object whose threads are a map'
       } catch (error) {
-        if ((error as NodeJS.ErrnoException).code !== 'ENOENT') amp.logger.log(`GoodFlows webhook state unreadable, starting over: ${error}`)
+        const code = (error as NodeJS.ErrnoException).code
+        if (error instanceof SyntaxError) problem = 'it is not valid JSON'
+        else if (code !== 'ENOENT') {
+          problem = `it could not be read (${code ?? 'unknown error'})`
+          unreadable = true
+        }
       }
+      if (problem) amp.logger.log(`GoodFlows ${watches} could not be restored from ${basename(path)} in the plugin cache, because ${problem}, so they start empty: ${again}`)
       const result = change(state)
       await mkdir(amp.system.cacheDirectory, { recursive: true })
       const temporary = `${path}.${randomUUID()}.tmp`
       await writeFile(temporary, JSON.stringify(state))
+      // A rename cannot replace a directory left where the file belongs.
+      if (unreadable) await rm(path, { recursive: true, force: true })
       await rename(temporary, path)
       return result
     })
     queues.set(path, next.catch(() => {}))
     return next
   }
-  const update = store<Watches>(statePath)
+  const update = store<Watches>(statePath, 'change request watches',
+    'each thread that watched a change request must call goodflows_watch_change_request again to be woken by its events.')
   // Changes, or with `undefined` drops, a thread's record of one change request.
   const record = (thread: string, number: number, change: (watched: Watched) => Watched | undefined) => update((w) => {
     const watching = w.threads[thread]?.watching
@@ -880,7 +895,8 @@ export default function (amp: PluginAPI) {
   })
 
   const changeStatePath = join(amp.system.cacheDirectory, 'change-webhooks.json')
-  const changeState = store<ChangeWatches>(changeStatePath)
+  const changeState = store<ChangeWatches>(changeStatePath, 'change watches',
+    'each thread that watched a change version must call goodflows_watch_change again for each version still awaiting review.')
   // One piece of work at a time per key, shared with the instance a reload
   // replaced: per watched change, so a delivery and a recovery check notify
   // once, and per thread and project, so a release never deletes the webhook
