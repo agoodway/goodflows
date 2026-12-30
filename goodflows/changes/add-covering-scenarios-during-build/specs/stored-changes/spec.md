@@ -1,0 +1,5 @@
+## MODIFIED Requirements
+
+### Requirement: change archive pushes the archived version before it changes the checkout
+Refs: D1, D5
+`goodflows change archive <id>` without `--local` SHALL, when every check passes and every delta merges into the checkout's `goodflows/specs/`, send an archive push of `goodflows/changes/<id>/` as it is on disk, every file and artifact included, with `archive: true` and as `base_version` the server's latest version read just before sending, uploading and committing artifacts as `change push` does, with its timeouts and retries. An archive push answered `503` with `retry-after` SHALL be sent again up to 3 times, `retry-after` seconds apart and at most 10. A refusal, including `version_conflict`, `archive_not_allowed`, `change_invalid` (listing its errors), a `qa-scenarios.md` that differs from the approved version's other than by only adding scenarios, as a server at API 1.7.0 or later decides, or that differs at all on an older server, or a failed artifact upload, SHALL exit 1 naming the server's reason and change nothing in the checkout. `change archive` SHALL NOT compare `qa-scenarios.md` with the approved version's itself.
