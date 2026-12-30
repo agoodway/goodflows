@@ -17,7 +17,8 @@ priv fn cr_usage() -> str {
   reapply ITEM... | reapply --untouched [--head SHA]
   parent NUMBER | parent --clear | defect (-n NUMBER | --commit REV) [--severity LEVEL] [--ticket ID]
   webhooks add [--type EVENT] [--all] | webhooks list [--all] | webhooks delete ID
-  lease acquire [--base REV | --no-fetch] | lease heartbeat ID | lease release ID | lease resolution ID --commit REV
+  queue join|leave|status|wait|list
+  lease acquire [--base REV | --no-fetch] [--queue-entry ID] | lease heartbeat ID | lease release ID | lease resolution ID --commit REV
   merged --commit REV [--target BRANCH] [--lease ID]
 Without -n, use the one matching request on the current branch. Git performs the merge separately."#
 }
@@ -154,9 +155,10 @@ priv fn parse_cr(args: Vec<str>) -> CrArgs fails { Invalid } {
         flags.insert(move key, move value)
     }
     let action = words.remove(0) ?? fail invalid
-    if action == "lease" || action == "scenarios" || action == "runs" || (action == "tasks" && !words.is_empty()) {
+    if action == "queue" || action == "lease" || action == "scenarios" || action == "runs" || (action == "tasks" && !words.is_empty()) {
         let sub = words.remove(0) ?? fail invalid
         action = match "$action $sub" {
+            "queue join" | "queue leave" | "queue status" | "queue wait" | "queue list" => "queue $sub",
             "lease acquire" | "lease heartbeat" | "lease release" | "lease resolution" | "tasks done" | "scenarios approve" | "scenarios reject" | "scenarios upload" | "scenarios diff" => sub.clone(),
             "runs upload" => "runs",
             "scenarios list" => "scenarios",
@@ -179,14 +181,14 @@ priv fn parse_cr(args: Vec<str>) -> CrArgs fails { Invalid } {
         "answer" => "--head --note --option",
         "approve" => "--digest",
         "reject" => "--digest --note",
-        "acquire" => "--base --no-fetch",
+        "acquire" => "--base --no-fetch --queue-entry",
         "merged" => "--commit --target --lease",
         "wait" => "--until --timeout --interval",
         _ => "",
     }
     let keys = std.text.split(allowed, " ")
     for key in flags.keys_view() {
-        if key == "--number" && !std.text.split("list resolution heartbeat release", " ").contains(action) { continue }
+        if key == "--number" && action != "queue list" && !std.text.split("list resolution heartbeat release", " ").contains(action) { continue }
         if !keys.contains(key) { fail invalid }
     }
     let number = std.num.parse_u64(flags.get("--number") ?? "0") ?? fail invalid
@@ -267,6 +269,7 @@ priv fn run_cr(remote: Reporting, req: CrArgs, json: bool) -> (str, u8) needs { 
     if remote.origin.is_empty() || remote.token.is_empty() { fail cr_failure(action, "set ${remote.url_key} and ${remote.token_key}") }
     if action == "resolution" { return (cr_resolution(remote, item, flags.get("--commit") ?? fail cr_bad(), json)?, 0) }
     if action == "runs" { return (upload_run(remote, item, number, json)?, 0) }
+    if action == "queue list" { return (queue_view("list", cr_array(project_request(remote, "merge-queue")?.body, "data")?, json)?, 0) }
     let payload = Map.new<str, str>()
     let current = std.json.Value.Null
     if number == 0 && action != "list" && action != "heartbeat" && action != "release" {
@@ -275,6 +278,7 @@ priv fn run_cr(remote: Reporting, req: CrArgs, json: bool) -> (str, u8) needs { 
         if !found.is_null() { number = cr_count(found, "number")?; current = move found }
         else { fail Invalid { code: "runtime", message: "no matching change request for $branch; specify -n NUMBER" } }
     }
+    if (try std.text.strip_prefix(action, "queue ")) is .Ok(verb) { return (cr_queue(remote, number, verb, json)?, 0) }
     let path = "change-requests/$number"
     let method = "POST"
     if (action == "answer" && !flags.contains("--head")) || (action == "merged" && !flags.contains("--target")) || (action == "acquire" && !flags.contains("--base")) {
@@ -359,6 +363,7 @@ priv fn run_cr(remote: Reporting, req: CrArgs, json: bool) -> (str, u8) needs { 
                 else { cr_base(dir, field(current, "target_branch"), flags.contains("--no-fetch"))? }
             payload.insert("head", cr_commit(dir, "HEAD")?)
             payload.insert("base", move base)
+            if (try flags.get("--queue-entry")) is .Ok(entry) { payload.insert("queue_entry", entry.clone()) }
         },
         "heartbeat" => path = "merge-leases/$item/heartbeat",
         "release" => { method = "DELETE"; path = "merge-leases/$item" },
@@ -388,9 +393,18 @@ priv fn run_cr(remote: Reporting, req: CrArgs, json: bool) -> (str, u8) needs { 
             }
             fail cr_change_failure(action, response, field(current, "change_id"), number)
         }
+        if action == "acquire" && response.status == "409" && field(errors, "error") == "stale_queue_entry" {
+            fail cr_failure("lease acquire", "the entry no longer has the turn (stale_queue_entry); nothing was acquired; run goodflows cr queue wait -n $number, then acquire with --queue-entry <entry_id>")
+        }
         if action == "acquire" && field(errors, "error") == "slot_taken" {
             let holder = errors.get("holder") ?? .Null
-            fail cr_failure("lease acquire", "another lease holds the merge slot; change request #${cr_value(holder.get("change_request") ?? .Null)} holds it until ${field(holder, "expires_at")}")
+            if holder.is_null() {
+                let message = "the merge slot of the target branch is not available"
+                if (errors.get("next_change_request") ?? .Null).as_u64() is .Some(next) { message.push("; change request #$next is next in its merge queue") }
+                if (errors.get("position") ?? .Null).as_u64() is .Some(position) { message.push("; change request #$number is at position $position") }
+                fail cr_failure("lease acquire", "$message; if not queued, run goodflows cr queue join -n $number; then goodflows cr queue wait -n $number and acquire with --queue-entry <entry_id>")
+            }
+            fail cr_failure("lease acquire", "another lease holds the merge slot; change request #${cr_value(holder.get("change_request") ?? .Null)} holds it until ${field(holder, "expires_at")}; wait for it to merge or expire, then acquire again")
         }
         if action == "heartbeat" && field(errors, "error") == "needs_review" {
             fail cr_failure("lease heartbeat", "the verdict of lease $item's change request needs review (needs_review), so the server released the lease; answer the review (goodflows cr review), then acquire again with goodflows cr lease acquire")
@@ -422,7 +436,7 @@ priv fn run_cr(remote: Reporting, req: CrArgs, json: bool) -> (str, u8) needs { 
         if field(lease, "state") != "active" { fail cr_bad() }
         if action == "acquire" {
             for key in ["head", "base"] {
-                if field(lease, key) != (payload.get(key) ?? fail cr_bad()) { fail Invalid { code: "runtime", message: "lease covers a different head or base; do not merge" } }
+                if lease.get_view(key).is_some() && field(lease, key) != (payload.get(key) ?? fail cr_bad()) { fail Invalid { code: "runtime", message: "lease covers a different head or base; do not merge" } }
             }
         }
     }

@@ -1,0 +1,136 @@
+namespace goodflows
+
+priv fn queue_fields(entry: std.json.Value, indent: str) -> str fails { Invalid } {
+    let .Object { keys, values } = entry else { fail cr_bad() }
+    let lines = Vec.new<str>()
+    for j in 0..keys.len() { lines.push("$indent${diagnostic_text(keys[j])}: ${cr_value(values[j])}") }
+    std.text.join(lines, "\n")
+}
+
+priv fn queue_view(verb: str, data: std.json.Value, json: bool) -> str fails { Invalid } {
+    if json {
+        let event = std.json.object()
+        event.push("type", .Str("merge_queue"))
+        event.push("schema_version", as_value(1u64))
+        event.push("action", .Str(verb.clone()))
+        event.push("data", data)
+        return std.json.encode(event.finish())
+    }
+    if data.is_null() { return "Not in the merge queue." }
+    if !data.is_array() { return queue_fields(data, "")? }
+    if data.len() == 0 { return "No change request is queued." }
+    let lines = Vec.new<str>()
+    for i in 0..data.len() {
+        lines.push("-")
+        lines.push(queue_fields(data.at(i) ?? fail cr_bad(), "  ")?)
+    }
+    std.text.join(lines, "\n")
+}
+
+priv fn cr_queue(remote: Reporting, number: u64, verb: str, json: bool) -> str needs { std.sys.Clock, std.sys.Process, std.sys.Signals, std.os.Libc } fails { Invalid } {
+    let path = "change-requests/$number/merge-queue"
+    if verb == "leave" {
+        let _ = project_request(remote, path, "DELETE")?
+        return queue_view(verb, .Null, json)?
+    }
+    if verb == "join" {
+        let cr = project_request(remote, "change-requests/$number")?.body.get("data") ?? fail cr_bad()
+        let head = (cr.get("head") ?? .Null).as_str() ?? fail cr_failure("queue join", "change request #$number has no reported head; run goodflows cr push -n $number from its source branch, then join again")
+        let target = (cr.get("target_branch") ?? .Null).as_str() ?? fail cr_failure("queue join", "change request #$number has no target branch; run goodflows cr retarget <branch> -n $number, then join again")
+        let body = std.json.object()
+        body.push("head", .Str(head))
+        body.push("target_branch", .Str(target))
+        let reply = project_request(remote, path, "POST", std.json.encode(body.finish()), true)?
+        if reply.status == "409" {
+            let errors = reply.body.get("errors") ?? .Null
+            let code = field(errors, "error")
+            let message = match code {
+                "not_open" => "is not open; run goodflows cr ready -n $number, then join again",
+                "stale_head" => "has a new head ${cr_value(errors.get("head") ?? .Null)}; check goodflows cr status -n $number, then join again",
+                "target_changed" => "has a new target; check goodflows cr status -n $number, then join again",
+                "not_mergeable" => "is not mergeable (${field(errors, "state")}); see goodflows cr verdict -n $number",
+                "already_leased" => "already holds the lease; merge under it or run goodflows cr lease release <lease_id>, then join again",
+                _ => fail cr_http_failure("queue join", reply),
+            }
+            fail cr_failure("queue join", "change request #$number ($code) $message")
+        }
+        if !reply.status.starts_with("2") { fail cr_http_failure("queue join", reply) }
+        return queue_view(verb, cr_object(reply.body.get("data") ?? fail cr_bad())?, json)?
+    }
+
+    let original = std.json.Value.Null
+    let after = ""
+    let removed = false
+    let reason = Option<str>.None
+    loop {
+        let entry = project_request(remote, path)?.body.get("data") ?? fail cr_bad()
+        if !entry.is_null() && !entry.is_object() { fail cr_bad() }
+        if verb == "status" { return queue_view(verb, entry, json)? }
+        if entry.is_null() {
+            if removed {
+                let detail = if reason is .Some(text) { "reason ${diagnostic_text(text)}" } else { "the server gave no reason" }
+                fail Invalid { code: "queue_removed", reason, message: "cr queue wait failed: change request #$number was removed (queue_removed, $detail); fix the cause, then run goodflows cr queue join -n $number" }
+            }
+            fail Invalid { code: "queue_absent", message: "cr queue wait failed: change request #$number is not queued (queue_absent); run goodflows cr queue join -n $number" }
+        }
+        let id = (entry.get("entry_id") ?? .Null).as_str() ?? fail cr_bad()
+        if original.is_null() { original = entry.clone() }
+        for key in ["entry_id", "head", "target_branch"] {
+            if (original.get(key) ?? .Null) != (entry.get(key) ?? .Null) {
+                fail Invalid { code: "queue_replaced", message: "cr queue wait failed: the entry of change request #$number was replaced (queue_replaced); wait again for the new entry" }
+            }
+        }
+        let state = field(entry, "state")
+        if state == "ready" {
+            let claim = field(entry, "claim_by")
+            let bad = cr_failure("queue wait", "the ready entry has no readable claim_by")
+            if claim.len() < 5 { fail bad }
+            let year = std.num.parse_u64(claim[0..4]) ?? fail bad
+            // Outside the nanosecond clock's range, validate the same Gregorian calendar date.
+            let expired = false
+            if year < 1678 || year > 2261 {
+                let leap = year % 4 == 0 && (year % 100 != 0 || year % 400 == 0)
+                let surrogate = if leap { "2000" } else { "2001" }
+                let _ = std.time.parse_rfc3339("$surrogate${claim[4..]}") ?? fail bad
+                expired = year < 1678
+            } else {
+                let deadline = std.time.parse_rfc3339(claim) ?? fail bad
+                expired = std.sys.Clock.wall().ns >= deadline.ns
+            }
+            if expired {
+                fail Invalid { code: "queue_expired", message: "cr queue wait failed: the turn of change request #$number expired (queue_expired); run goodflows cr queue join -n $number" }
+            }
+            return queue_view(verb, entry, json)?
+        }
+        if state != "waiting" { fail cr_bad() }
+
+        // Events wake the waiter. Only a fresh status can grant the turn.
+        loop {
+            let start = std.sys.Clock.now()
+            let reply = project_request(remote, "events?${after}wait=30&change_request=$number")?
+            if reply.status == "410" {
+                after = "after=${cr_count(reply.body, "latest_cursor")?}&"
+                break
+            }
+            if (reply.body.get("next_cursor") ?? .Null).as_u64() is .Some(next) { after = "after=$next&" }
+            let events = cr_array(reply.body, "data")?
+            if events.len() == 0 {
+                if std.sys.Clock.now() - start < 1000000000 { std.sys.Clock.sleep(std.time.millis(1000)) }
+                break
+            }
+            let matched = false
+            for i in 0..events.len() {
+                let event = events.at(i) ?? fail cr_bad()
+                let data = event.get("data") ?? .Null
+                if (event.get("number") ?? .Null).as_u64() != .Some(number) || (data.get("entry_id") ?? .Null) != .Str(id.clone()) { continue }
+                let kind = field(event, "type")
+                if kind == "merge_queue_removed" {
+                    removed = true
+                    reason = (data.get("reason") ?? .Null).as_str()
+                    matched = true
+                } else if kind == "merge_queue_ready" { matched = true }
+            }
+            if matched { break }
+        }
+    }
+}

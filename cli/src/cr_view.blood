@@ -341,8 +341,7 @@ priv fn cr_view(action: str, number: u64, item: str, body: std.json.Value, json:
             let id = cr_match_id(data, "id", if action == "acquire" { "" } else { item })?
             let state = cr_text(data, "state", true)?
             if action == "release" && state != "released" { fail cr_bad() }
-            if action != "release" { cr_match_number(data, "change_request", number)? }
-            else if data.get_view("change_request").is_some() { cr_match_number(data, "change_request", number)? }
+            if action == "heartbeat" || data.get_view("change_request").is_some() { cr_match_number(data, "change_request", number)? }
             out = "Merge lease $id: $state"
             out.push(cr_details(data, ["change_request", "target_branch", "head", "base", "expires_at", "release_reason"])?)
             event.push("type", .Str("merge_lease"))

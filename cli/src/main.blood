@@ -162,12 +162,13 @@ priv fn replay(move record: Record, json: bool, rust: bool, hints: bool = true, 
     code
 }
 
-priv fn error(json: bool, code: str, message: str, hint: str, problems: Vec<str> = [], workflow: str = "", profile: Option<str> = .None, secret: str = "") -> u8 needs { std.sys.Stdio } fails { std.sys.IoError } {
+priv fn error(json: bool, code: str, message: str, hint: str, problems: Vec<str> = [], workflow: str = "", profile: Option<str> = .None, secret: str = "", reason: Option<str> = .None) -> u8 needs { std.sys.Stdio } fails { std.sys.IoError } {
     let grouped = problems.len() > 1 && (code == "config_invalid" || code == "invalid_config")
     let detail = if grouped { "${problems.len()} config problems:\n  - ${std.text.join(problems, "\n  - ")}" } else { message.clone() }
     if json {
         let event = Map.new<str, std.json.Value>()
         event.insert("code", .Str(code.clone()))
+        if reason is .Some(value) { event.insert("reason", .Str(value.clone())) }
         if !secret.is_empty() { event.insert("secret", .Str(secret.clone())) }
         if !workflow.is_empty() { event.insert("workflow", .Str(workflow.clone())) }
         if profile is .Some(name) { event.insert("environment", .Str(name.clone())) }
@@ -184,7 +185,7 @@ priv fn error(json: bool, code: str, message: str, hint: str, problems: Vec<str>
         std.sys.Stdio.eprintln("Error: ${std.text.escape_term_hazards(message)}")
     }
     if !json && !hint.is_empty() { std.sys.Stdio.eprintln("Hint: ${std.text.escape_term_hazards(hint)}") }
-    if code == "secret_unavailable" || code == "upload_failed" || code == "runtime" { 1 } else { 2 }
+    if code == "secret_unavailable" || code == "upload_failed" || code == "runtime" || code.starts_with("queue_") { 1 } else { 2 }
 }
 
 priv fn run(args: Vec<str>, worker: str = "") -> u8 needs { PrivateProcess, std.tasks.Tasks, std.sys.Stdio, std.sys.Fs, std.sys.FsSys, std.sys.Process, std.sys.Clock, std.sys.Signals, std.sys.Env, std.sys.Random, std.os.Libc } fails { std.sys.IoError } {
@@ -386,7 +387,7 @@ priv fn run(args: Vec<str>, worker: str = "") -> u8 needs { PrivateProcess, std.
         if (project && !cr_ticket) || action == "schema" || action == "agents" || action == "skills" {
             if !arg.starts_with("-") && action != "events" {
                 if cr_args.is_empty() { nested = arg.clone() }
-                else if (action == "cr" && (nested == "scenarios" || nested == "runs" || nested == "webhooks" || nested == "lease" || (nested == "tasks" && arg == "done"))) ||
+                else if (action == "cr" && (nested == "scenarios" || nested == "runs" || nested == "webhooks" || nested == "lease" || nested == "queue" || (nested == "tasks" && arg == "done"))) ||
                     (action == "change" && (nested == "tags" || nested == "specs")) { nested.push(" $arg") }
             }
             cr_args.push(arg.clone())
@@ -858,7 +859,7 @@ priv fn run(args: Vec<str>, worker: str = "") -> u8 needs { PrivateProcess, std.
         } catch {
             Invalid { code: "sigint", .. } => return 130,
             Invalid { code: "sigterm", .. } => return 143,
-            Invalid { code, message, hint, .. } => return error(json, code, message, hint)?,
+            Invalid { code, message, hint, reason, .. } => return error(json, code, message, hint, [], "", .None, "", reason)?,
         }
         std.sys.Stdio.write_out("$text\n")?
         return code

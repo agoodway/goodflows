@@ -109,7 +109,7 @@ priv fn completion_flags(command: str) -> str {
         "events" => "$layers --after --limit --wait --follow --number -n",
         "features" => "$layers --dir",
         "change" => "$layers --version --title --force --local --base --no-fetch --file --yes --state --note --assignee --priority --tags --tag --sort --before --after --color --name",
-        "cr" => "$layers --number --title --target --change --no-fetch --state --limit --cursor --source-branch --source --head --note --option --digest --until --interval --timeout --base --commit --lease --claims --from --to --untouched --clear --type --all --ticket --severity",
+        "cr" => "$layers --number --title --target --change --no-fetch --state --limit --cursor --source-branch --source --head --note --option --digest --until --interval --timeout --base --commit --lease --queue-entry --claims --from --to --untouched --clear --type --all --ticket --severity",
         "logs" => "--log-dir --workflow --job --stream --tail --json --help -h",
         "reports" => "$layers --budget",
         "timings" => "--json --help -h",
@@ -126,12 +126,12 @@ priv fn completions(shell: str) -> str fails { Invalid } {
     for i in 0..formats.len() { ids.push(field(formats.at(i) ?? .Null, "format")) }
     let schemas = std.text.join(ids, " ")
     let change = "new push pull list show status versions delete move moves set tags specs validate verified archive"
-    let cr = "path validate list open status claims push ready draft close reopen retarget verdict wait review answer reapply tasks scenarios runs lease merged parent webhooks defect"
+    let cr = "path validate list open status claims push ready draft close reopen retarget verdict wait review answer reapply tasks scenarios runs lease queue merged parent webhooks defect"
     let shells = "bash zsh fish"
     let templates = "rust elixir node go generic"
     let outputs = "stream failures"
     let values = "--workflow --parallelism --log-runs --history-runs --history-bytes --regression-percent --min-delta-ms --timeout --budget --environment --outcome --branch --commit --event --graph-sha256 --ticket --thread-url --scope --limit --cursor --job --from --to --stream --tail"
-    values.push(" -p -n --wait --number --title --target --change --state --source-branch --source --head --note --option --digest --until --interval --base --lease --severity --type")
+    values.push(" -p -n --wait --number --title --target --change --state --source-branch --source --head --note --option --digest --until --interval --base --lease --queue-entry --severity --type")
     values.push(" --version --previous-version --file --assignee --priority --tags --tag --sort --before --after --color --name --sprite --run")
     if shell == "fish" {
         let script = "complete -c goodflows -f\ncomplete -c goodflows -n '__fish_use_subcommand' -a '$commands'\ncomplete -c goodflows -n '__fish_use_subcommand' -s h -l help\n"
@@ -164,6 +164,7 @@ priv fn completions(shell: str) -> str fails { Invalid } {
             if command == "cr" {
                 script.push("$rule -n '__fish_is_nth_token 2' -a '$cr'\n$rule -s n -x\n")
                 script.push("$rule -n '__fish_is_nth_token 3; and contains -- lease (commandline -opc)[3]' -a 'acquire heartbeat release resolution'\n")
+                script.push("$rule -n '__fish_is_nth_token 3; and contains -- queue (commandline -opc)[3]' -a 'join leave status wait list'\n")
                 script.push("$rule -n '__fish_is_nth_token 3; and contains -- scenarios (commandline -opc)[3]' -a 'upload list diff approve reject'\n")
                 script.push("$rule -n '__fish_is_nth_token 3; and contains -- runs (commandline -opc)[3]' -a upload\n")
                 script.push("$rule -n '__fish_is_nth_token 3; and contains -- webhooks (commandline -opc)[3]' -a 'add list delete'\n")
@@ -237,6 +238,7 @@ _goodflows() {
                     esac ;;
                     cr:3) case $prev in
                         lease) choices='acquire heartbeat release resolution' ;;
+                        queue) choices='join leave status wait list' ;;
                         scenarios) choices='upload list diff approve reject' ;;
                         runs) choices=upload ;;
                         webhooks) choices='add list delete' ;;

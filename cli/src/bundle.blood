@@ -64,6 +64,7 @@ these codes:
 |---|---|---|
 | `usage` | `2` | The arguments did not parse or do not go together, such as `--env cannot be used with cr commands`, `--state cannot be used with cr tasks done`, `--base` with `--no-fetch`, a `cr answer` value other than `approve`, `reject`, `request_change` or `choose`, `cr reapply` with no item id and no `--untouched`, with both, with more than 200 ids or with an id named twice, or `cr webhooks add` with stdin that is a terminal, empty, more than one non-empty line, not UTF-8, or longer than 64 KiB |
 | `missing_config`, `config_parse`, `config_invalid` | `2` | The config, as for a run. `cr validate`, `features validate`, `change validate --local`, `change verified` and `change archive --local` read no config |
+| `queue_absent`, `queue_removed`, `queue_replaced`, `queue_expired` | `1` | `cr queue wait` only: the change request is not queued, its entry was removed (the error carries `reason` only when the server's removal event supplies one, saying why: `left`, `closed`, `merged`, `head_changed`, `retargeted`, `ineligible` or `claim_expired`), another entry replaced it, or its turn's `claim_by` passed. It never joins again by itself; join with `goodflows cr queue join` and wait again |
 | `runtime` | `1` | Everything else: no `[reporting]` block, `GOODFLOWS_URL` or `GOODFLOWS_API_KEY` unset, a file that fails its checks, a git failure, or an error from the server |
 
 `cr wait` exits `75` when `--timeout` passes before the verdict reaches a
@@ -86,7 +87,9 @@ keeps the generic message.
 
 | Server conflict | Command | Next step |
 |---|---|---|
-| `slot_taken` | `cr lease acquire` | Another change request holds the target branch's merge slot until the time the message names; wait for it to merge or expire, then acquire again |
+| `slot_taken` | `cr lease acquire` | With a holder, another change request holds the target branch's merge slot until the time the message names; wait for it to merge or expire, then acquire again. Without one, the slot is kept for the merge queue's turn, and the message names the next change request and this one's position when the server sends them; join with `goodflows cr queue join`, wait with `goodflows cr queue wait`, then acquire with `--queue-entry <entry_id>` |
+| `not_open`, `stale_head`, `target_changed`, `not_mergeable`, `already_leased` | `cr queue join` | Nothing was queued, and the message names the code: make the change request ready, check its reported head or target with `goodflows cr status`, see `goodflows cr verdict`, or merge under the lease it already holds or release it with `goodflows cr lease release <lease_id>`; then join again |
+| `stale_queue_entry` | `cr lease acquire --queue-entry` | That entry no longer has the turn and nothing was acquired; wait with `goodflows cr queue wait -n <N>`, then acquire with the `entry_id` it prints |
 | `not_mergeable` | `cr lease acquire` | The verdict is not `mergeable`; read `goodflows cr verdict` |
 | `stale_head` | `cr lease acquire` | HEAD is not the change request's reported head; run `goodflows cr push` or `goodflows cr claims`, or check out the head the message names |
 | `not_open` | `cr lease acquire` | The change request is not open; run `goodflows cr ready` first |
@@ -136,6 +139,20 @@ server whose `/api/v1/openapi` does not describe the resolution route, or
 does not serve that document, it fails with exit `1` before sending and
 says the server is older than this command: merge without a server record
 of the resolution, or upgrade the server.
+
+`cr queue join|leave|status|wait -n <N>` and `cr queue list` print one
+`merge_queue` event whose `action` is the verb and whose `data` is the
+server's entry, list, or null (`leave`, and `status` when not queued). An
+entry has `entry_id`, `change_request`, `head`, `target_branch`, `position`
+(from 1 within its target branch), `state` (`waiting` or `ready`) and
+`claim_by` (null while waiting). `join` sends the change request's reported
+head and target, not this checkout's. `wait` reads status, then long-polls
+`events` for the change request and reads status again after each event of
+its entry, each quiet poll and each retention gap; it exits `0` only while
+that same entry is `ready` before `claim_by`, and the next step is
+`goodflows cr lease acquire --queue-entry <entry_id>`, which the server
+refuses with `stale_queue_entry` once the turn is gone. No queue command
+acquires a lease.
 
 `events` without `--follow` fails the same way when the server deleted the
 events after `--after` (`410` with `latest_cursor`): resync from the

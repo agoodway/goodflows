@@ -632,6 +632,7 @@ Commands:
   parent     Set or clear the parent change request of a stacked change
   webhooks   Register, list and delete webhooks the server POSTs the change request's events to
   lease      Acquire, renew or release the merge slot lease of the target branch
+  queue      Join, read, leave or wait for a turn in the merge queue of the target branch
   defect     Record a defect found after a merge, by change request number or commit
   help       Print this message or the help of the given subcommand(s)
 
@@ -1119,6 +1120,23 @@ Commands:
   release     Release a lease and free the slot
   resolution  Report the conflict resolution a merge commit holds, under the lease it was merged under
   help        Print this message or the help of the given subcommand(s)
+
+Options:
+  -c, --config <CONFIG>  Config file (default: goodflows.toml, else .goodflows.toml, in the current directory)
+      --json             Print the result as a JSON event
+  -h, --help             Print help
+"#,
+        "cr queue" => r#"Join, read, leave or wait for a turn in the merge queue of the target branch
+
+Usage: goodflows cr queue [OPTIONS] <COMMAND>
+
+Commands:
+  join    Queue a change request at its reported head for its target branch
+  leave   Take a change request out of the merge queue; succeeds when it is not queued
+  status  Show a change request's merge queue entry, or that it is not queued
+  wait    Wait until the queued entry is ready to acquire the lease (exit 1 when it leaves the queue)
+  list    List the project's merge queues, in order within each target branch
+  help    Print this message or the help of the given subcommand(s)
 
 Options:
   -c, --config <CONFIG>  Config file (default: goodflows.toml, else .goodflows.toml, in the current directory)
@@ -1700,6 +1718,64 @@ Options:
   -n, --number <N>       The change request number (default: the one draft or open change request of the current branch)
       --base <REV>       The target branch commit to merge onto (default: origin/<target>, else <target>)
       --no-fetch         Skip git fetch origin <target> when resolving the default base
+      --queue-entry <ID>  Acquire only while this merge queue entry (the entry_id cr queue wait printed) has the turn
+  -c, --config <CONFIG>  Config file (default: goodflows.toml, else .goodflows.toml, in the current directory)
+      --json             Print the result as a JSON event
+  -h, --help             Print help
+"#,
+        "cr queue join" => r#"Queue a change request at its reported head for its target branch
+
+Usage: goodflows cr queue join [OPTIONS]
+
+Options:
+  -n, --number <N>       The change request number (default: the one draft or open change request of the current branch)
+  -c, --config <CONFIG>  Config file (default: goodflows.toml, else .goodflows.toml, in the current directory)
+      --json             Print the result as a JSON event
+  -h, --help             Print help
+"#,
+        "cr queue leave" => r#"Take a change request out of the merge queue; succeeds when it is not queued
+
+Usage: goodflows cr queue leave [OPTIONS]
+
+Options:
+  -n, --number <N>       The change request number (default: the one draft or open change request of the current branch)
+  -c, --config <CONFIG>  Config file (default: goodflows.toml, else .goodflows.toml, in the current directory)
+      --json             Print the result as a JSON event
+  -h, --help             Print help
+"#,
+        "cr queue status" => r#"Show a change request's merge queue entry, or that it is not queued
+
+Usage: goodflows cr queue status [OPTIONS]
+
+Options:
+  -n, --number <N>       The change request number (default: the one draft or open change request of the current branch)
+  -c, --config <CONFIG>  Config file (default: goodflows.toml, else .goodflows.toml, in the current directory)
+      --json             Print the result as a JSON event
+  -h, --help             Print help
+"#,
+        "cr queue wait" => r#"Wait until the queued entry is ready to acquire the lease (exit 1 when it leaves the queue)
+
+Usage: goodflows cr queue wait [OPTIONS]
+
+Options:
+  -n, --number <N>       The change request number (default: the one draft or open change request of the current branch)
+  -c, --config <CONFIG>  Config file (default: goodflows.toml, else .goodflows.toml, in the current directory)
+      --json             Print the result as a JSON event
+  -h, --help             Print help
+
+Exits 0 with the entry only while the server shows that same entry ready
+and its claim_by has not passed; then acquire with
+goodflows cr lease acquire --queue-entry <entry_id>. Exits 1 with code
+queue_absent, queue_removed, queue_replaced or queue_expired when the turn
+is gone, and runtime when the server cannot be read. queue_removed carries
+reason only when the server's removal event supplies one. It never joins the
+queue again by itself.
+"#,
+        "cr queue list" => r#"List the project's merge queues, in order within each target branch
+
+Usage: goodflows cr queue list [OPTIONS]
+
+Options:
   -c, --config <CONFIG>  Config file (default: goodflows.toml, else .goodflows.toml, in the current directory)
       --json             Print the result as a JSON event
   -h, --help             Print help

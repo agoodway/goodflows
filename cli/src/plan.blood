@@ -1,6 +1,6 @@
 namespace goodflows
 
-priv struct Invalid { message: str, code: str = "invalid_config", problems: Vec<str> = [], hint: str = "", secret: str = "" }
+priv struct Invalid { message: str, code: str = "invalid_config", problems: Vec<str> = [], hint: str = "", secret: str = "", reason: Option<str> = .None }
 
 priv fn valid_name(name: str) -> bool {
     if name.trim().is_empty() || name.len() > 64 { return false }
