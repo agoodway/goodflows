@@ -112,14 +112,29 @@ priv fn cr_validate(args: Vec<str>, json: bool) -> (str, u8) needs { std.sys.Pro
     let out = ""
     for path in paths {
         let kind = "unknown"
+        let prefix = false
         let warnings = Vec.new<str>()
         let errors = Vec.new<str>()
         try {
-            if marker("$path/run.md") {
+            let info = std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(path)) ?? fail Invalid { message: "could not read $path: check the file and permissions" }
+            if info.kind is .Dir {
+                if !marker("$path/run.md") { fail Invalid { message: "$path is a directory without run.md; pass a file or a verify run folder" } }
                 kind = "verify_run"
                 let _ = check_run_notes(path, mut errors)?
+            } else if path.ends_with(".json") && info.kind is .File {
+                // A size refusal still identifies the document, unlike a missing file.
+                if info.len > CODE_REVIEW_LIMIT { kind = "code_review" }
+                let bytes = read_code_review(path)?
+                kind = "code_review"
+                prefix = true
+                let _ = validate_code_review(bytes)?
             } else {
-                let text = read_markdown(path)?
+                let text = read_markdown(path) ?? fail Invalid { message: "could not read $path: expected regular UTF-8 Markdown up to 16 MiB" }
+                let parent = std.path.parent(path) ?? "."
+                if (std.path.file_name(parent) ?? "") == "features" && (std.path.file_name(std.path.parent(parent) ?? ".") ?? "").starts_with("verify-") {
+                    fail Invalid { message: "$path is a feature file; check it with goodflows features validate" }
+                }
+                prefix = true
                 let name = std.path.file_name(path) ?? ""
                 if name == "cr.md" { kind = "claims" }
                 else if name.ends_with("scenarios.md") { kind = "scenario_set" }
@@ -162,7 +177,7 @@ priv fn cr_validate(args: Vec<str>, json: bool) -> (str, u8) needs { std.sys.Pro
             }
         } catch { Invalid { message, .. } => errors.push(message.clone()) }
         if !errors.is_empty() { failed += 1 }
-        if kind != "verify_run" { for i in 0..errors.len() { errors[i] = "$path: ${errors[i]}" } }
+        if prefix && kind != "verify_run" { for i in 0..errors.len() { errors[i] = "$path: ${errors[i]}" } }
         for i in 0..warnings.len() { warnings[i] = "$path: ${warnings[i]}" }
         if !json {
             out.push("${if errors.is_empty() { "ok    " } else { "failed" }} ${diagnostic_text(path)} ($kind)\n")

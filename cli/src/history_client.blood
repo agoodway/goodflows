@@ -106,7 +106,8 @@ priv fn history_get(remote: Reporting, query: ReadQuery, json: bool) -> str need
 
 priv struct ProjectResponse { status: str, body: std.json.Value, retry_after: u64 = 1 }
 
-priv fn project_request(remote: Reporting, path: str, method: str = "GET", payload: str = "", inspect: bool = false) -> ProjectResponse needs { std.sys.Clock, std.sys.Process, std.sys.Signals, std.os.Libc } fails { Invalid } {
+priv fn project_request(remote: Reporting, path: str, method: str = "GET", payload: str = "", inspect: bool = false, cr_action: str = "") -> ProjectResponse needs { std.sys.Clock, std.sys.Process, std.sys.Signals, std.os.Libc } fails { Invalid } {
+    let review = cr_action.starts_with("code-reviews ")
     let origin = publish_origin(remote.origin)
     let unavailable = Invalid { code: "runtime", message: "set [reporting] with a project, origin URL and API key (HTTPS or loopback HTTP)" }
     if !remote.enabled || origin.is_empty() || !valid_project(remote.project) || remote.token.is_empty() { fail unavailable }
@@ -118,15 +119,22 @@ priv fn project_request(remote: Reporting, path: str, method: str = "GET", paylo
         if payload.contains("\0") { fail Invalid { message: "invalid request body" } }
         let escaped = payload.replace("\\", "\\\\").replace("\"", "\\\"").replace("\r", "\\r").replace("\n", "\\n")
         config.push("header = \"Content-Type: $media\"\ndata-raw = \"$escaped\"\n")
-        if config.len() > 1048576 { fail Invalid { message: "encoded request exceeds 1 MiB" } }
+        if config.len() > 1048576 && !(review && path.ends_with("/code-reviews") && payload.len() <= CODE_REVIEW_LIMIT) { fail Invalid { message: "encoded request exceeds 1 MiB" } }
     }
     let failed = Invalid { code: "runtime", message: "project request failed or exceeded 16 MiB; check server state before retrying a write" }
     let watcher = std.sys.Signals.open([.Int, .Term]) ?? fail failed
     let fd = if std.sys.Signals.poll_fd(watcher) is .Some(signal) { signal.raw_fd() } else { -1i32 }
     let events = path == "events" || path.starts_with("events?")
-    let budget = CacheBudget { start: std.sys.Clock.now(), seconds: if events { 45u64 } else { 30u64 }, signal_fd: fd }
+    let budget = CacheBudget { start: std.sys.Clock.now(), seconds: if !cr_action.is_empty() { 120u64 } else if events { 45u64 } else { 30u64 }, signal_fd: fd }
     let commit = method == "POST" && (path.starts_with("verify-runs/") || path.starts_with("changes/pushes/")) && path.ends_with("/commit")
-    let result = try http_request(config, "", 16777216, budget, commit || inspect, budget.seconds)
+    let timeout = budget.seconds
+    let retry_header = commit || (inspect && (!review || method == "POST"))
+    // Give curl time to write the status trailer after its own transfer timeout.
+    if review && retry_header {
+        config.push("include\n")
+        budget.seconds += 2
+    }
+    let result = try http_request(config, "", 16777216, budget, retry_header, timeout, cr_action)
     if commit {
         for _ in 0..5 {
             let .Ok(response) = result else { break }
@@ -139,19 +147,31 @@ priv fn project_request(remote: Reporting, path: str, method: str = "GET", paylo
             result = try http_request(config, "", 16777216, budget, true)
         }
     }
-    let interrupted = (std.sys.Signals.try_recv(watcher) ?? .None).is_some()
+    let interrupted = std.sys.Signals.try_recv(watcher) ?? .None
     watcher.close() ?? fail failed
-    if interrupted { fail Invalid { code: "runtime", message: "request interrupted" } }
+    if interrupted is .Some(signal) {
+        let code = if cr_action.is_empty() { "runtime" } else if signal is .Int { "sigint" } else { "sigterm" }
+        fail Invalid { code, message: "request interrupted" }
+    }
+    if !cr_action.is_empty() && result is .Err(error) {
+        if error.message == "cache response too large" { fail cr_failure(cr_action, "the response exceeds 16 MiB") }
+        if review && method == "POST" { return ProjectResponse { status: "lost", body: .Null } }
+        if error.message.contains("timed out") { fail cr_failure(cr_action, "timed out") }
+        fail cr_failure(cr_action, "could not reach the server")
+    }
     let .Ok(reply) = move result else { fail failed }
+    if review { return review_response(cr_action, reply, inspect)? }
     if reply.status == "204" && method == "DELETE" { return ProjectResponse { status: "204", body: .Null } }
     let cr_error = (path.starts_with("change-requests") || path.starts_with("merge-leases/")) && (reply.status == "401" || reply.status == "413")
     let decision = path.starts_with("change-requests/") && (path.contains("/questions") || path.ends_with("/merge-approval"))
     let scenario_refusal = method == "POST" && path.ends_with("/scenario-sets") && reply.status.starts_with("4")
-    if (events && reply.status == "410") || (reply.status == "422" && path.ends_with("/git-facts")) || (inspect && (scenario_refusal || cr_error || (decision && reply.status == "403") || reply.status == "404" || reply.status == "409" || reply.status == "422" || reply.status == "503")) {
+    if (!cr_action.is_empty() && !reply.status.starts_with("2")) || (events && reply.status == "410") || (reply.status == "422" && path.ends_with("/git-facts")) || (inspect && (scenario_refusal || cr_error || (decision && reply.status == "403") || reply.status == "404" || reply.status == "409" || reply.status == "422" || reply.status == "503")) {
         let body = std.json.decode_value_bytes(reply.body.view_of(), 128) ?? .Null
-        if inspect {
-            let quoted = std.json.encode(remote.token)
-            if std.json.encode(body).contains(quoted[1..quoted.len()-1]) { body = .Null }
+        if inspect || !cr_action.is_empty() {
+            // HTTP header parsing can strip whitespace around the bearer token.
+            let quoted = std.json.encode(remote.token.trim())
+            let detail = std.json.encode(body)
+            if detail.contains(quoted[1..quoted.len()-1]) || detail.contains(origin) { body = .Null }
         }
         return ProjectResponse { status: reply.status.clone(), body, retry_after: reply.retry_after }
     }
@@ -178,6 +198,12 @@ priv fn project_request(remote: Reporting, path: str, method: str = "GET", paylo
         }
         fail Invalid { code: "runtime", message: "$reason (HTTP ${reply.status})" }
     }
-    let body = std.json.decode_value_bytes(reply.body.view_of(), 128) ?? fail Invalid { code: "runtime", message: "invalid JSON from reporting server" }
+    let bad_json = if cr_action.is_empty() { Invalid { code: "runtime", message: "invalid JSON from reporting server" } } else { cr_failure(cr_action, "the server's response is not JSON") }
+    let body = std.json.decode_value_bytes(reply.body.view_of(), 128) ?? fail bad_json
+    if !cr_action.is_empty() {
+        let missing = cr_failure(cr_action, "the server's response has no data")
+        let data = body.get("data") ?? fail missing
+        if data.is_null() && cr_action != "merge-approval" { fail missing }
+    }
     ProjectResponse { status: reply.status.clone(), body }
 }

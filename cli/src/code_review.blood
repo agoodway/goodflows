@@ -1,0 +1,92 @@
+namespace goodflows
+
+priv const CODE_REVIEW_LIMIT: u64 = 2_097_152
+
+// The JSON decoder preserves duplicate members, including escaped spellings.
+// Only name schema fields in errors, never a key supplied by the document.
+priv fn review_keys(row: std.json.Value, location: str, fields: str) fails { Invalid } {
+    if row is .Object { keys, .. } {
+        let allowed = std.text.split(fields, " ")
+        for i in 0..keys.len() {
+            if !allowed.contains(keys[i]) { fail Invalid { message: "$location: unknown key; use only $fields" } }
+            for j in 0..i {
+                if keys[j] == keys[i] { fail Invalid { message: "$location: remove the duplicate key" } }
+            }
+        }
+    } else { fail Invalid { message: "$location must be a JSON object" } }
+}
+
+priv fn review_blank(value: str) -> bool {
+    for c in std.text.chars(value) { if !std.text.is_whitespace(c) { return false } }
+    true
+}
+
+priv fn review_reviewer(row: std.json.Value) fails { Invalid } {
+    review_keys(row, "reviewer", "name model")?
+    for key in ["name", "model"] {
+        if key == "model" && (try row.get(key)).is_err() { continue }
+        let label = field(row, key)
+        if label.len() > 128 || review_blank(label) || run_control(label) {
+            fail Invalid { message: "reviewer.$key must be nonblank text up to 128 bytes without controls" }
+        }
+    }
+}
+
+priv fn review_findings(items: std.json.Value) fails { Invalid } {
+    if !items.is_array() || items.len() > 200 { fail Invalid { message: "findings must be an array of at most 200 findings" } }
+    for i in 0..items.len() {
+        let row = items.at(i) ?? .Null
+        let at = "findings[$i]"
+        review_keys(row, at, "severity confidence title description path line suggested_fix")?
+        let severity = field(row, "severity")
+        if severity != "blocker" && severity != "should_fix" && severity != "note" {
+            fail Invalid { message: "$at.severity must be blocker, should_fix or note" }
+        }
+        let confidence = field(row, "confidence")
+        if confidence != "confirmed" && confidence != "plausible" { fail Invalid { message: "$at.confidence must be confirmed or plausible" } }
+        for key in ["title", "description", "suggested_fix"] {
+            if key == "suggested_fix" && (try row.get(key)).is_err() { continue }
+            let value = field(row, key)
+            if review_blank(value) || value.contains("\0") { fail Invalid { message: "$at.$key must be nonblank text without U+0000" } }
+            if key == "title" && value.len() > 300 { fail Invalid { message: "$at.title must be at most 300 bytes" } }
+        }
+        if (try row.get("path")) is .Ok(path) {
+            let value = path.as_str() ?? ""
+            if value.is_empty() || value.len() > 4096 || value.starts_with("/") || run_control(value) {
+                fail Invalid { message: "$at.path must be a relative path of 1 to 4096 bytes without controls" }
+            }
+        }
+        if (try row.get("line")) is .Ok(line) {
+            let number = line.as_u64() ?? 0
+            if number == 0 || number > 9007199254740991 || (try row.get("path")).is_err() {
+                fail Invalid { message: "$at.line needs a path and an integer from 1 to 9007199254740991" }
+            }
+        }
+    }
+}
+
+// Keep the exact validated snapshot for every upload attempt.
+priv fn read_code_review(path: str) -> std.bytes.Bytes needs { std.sys.Fs } fails { Invalid } {
+    std.sys.Fs.read_regular_bounded(path, CODE_REVIEW_LIMIT) ?? fail Invalid { message: "could not read $path: expected a regular file of at most $CODE_REVIEW_LIMIT bytes" }
+}
+
+priv fn validate_code_review(bytes: std.bytes.Bytes) -> std.json.Value fails { Invalid } {
+    // The DOM decoder alone silently replaces unpaired UTF-16 escapes.
+    let parser = std.json.Pull.with_surrogates(bytes.view_of(), .Reject)
+    parser.skip_value() ?? fail Invalid { message: "document must be valid UTF-8 JSON with paired surrogate escapes" }
+    let doc = std.json.decode_value_bytes(bytes.view_of(), 8) ?? fail Invalid { message: "document must be one JSON object at most eight levels deep" }
+    review_keys(doc, "document", "format review_id commit dirty reviewer outcome findings report")?
+    if field(doc, "format") != "code-review/1" { fail Invalid { message: "format must be code-review/1" } }
+    if !cr_uuid(field(doc, "review_id")) { fail Invalid { message: "review_id must be a lowercase canonical UUID" } }
+    if !cr_sha(field(doc, "commit")) { fail Invalid { message: "commit must be 40 or 64 lowercase hex characters" } }
+    if (doc.get("dirty") ?? .Null).as_bool().is_none() { fail Invalid { message: "dirty must be true or false" } }
+    review_reviewer(doc.get("reviewer") ?? .Null)?
+    let outcome = field(doc, "outcome")
+    if outcome != "ship" && outcome != "fix_first" && outcome != "dont_ship" { fail Invalid { message: "outcome must be ship, fix_first or dont_ship" } }
+    review_findings(doc.get("findings") ?? .Null)?
+    let report = field(doc, "report")
+    if report.len() > 1048576 || review_blank(report) || report.contains("\0") {
+        fail Invalid { message: "report must be nonblank Markdown up to 1048576 bytes without U+0000" }
+    }
+    doc
+}

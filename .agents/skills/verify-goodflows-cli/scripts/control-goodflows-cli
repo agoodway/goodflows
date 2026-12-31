@@ -1574,6 +1574,11 @@ cmd_session() {
 command=${1:-}
 shift || true
 case $command in
+  review)
+    [[ ${RUN_ID:-} =~ ^[a-zA-Z0-9_-]+$ ]] || die "launch a run first"
+    load_run
+    export GF_SCRATCH GF_CHECKOUT GF_PROJECT GF_URL GOODFLOWS_API_KEY
+    exec python3 -I "$repo/.agents/skills/verify-goodflows-cli/scripts/review.py" "$binary" "$run_dir" "$@" ;;
   launch | doctor | cli | as | git | api | key | session | record | result | drift | finish | cleanup | relaunch) "cmd_$command" "$@" ;;
   old-server | old-cli | user-id) "cmd_${command//-/_}" "$@" ;;
   *) sed -n '2,41p' "${BASH_SOURCE[0]}" | sed 's/^# \{0,1\}//'; exit 2 ;;

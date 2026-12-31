@@ -161,6 +161,7 @@ fn list_and_show_need_no_config_and_check_names() {
                 "review-policy/1",
                 "goodflows policy set <file> (the server checks it and stores a version only when it passes)"
             ),
+            ("code-review/1", "goodflows cr validate <file>"),
             ("goodflows-change-summary/1", "goodflows cr validate <file>"),
         ]
     );
@@ -186,6 +187,7 @@ fn list_and_show_need_no_config_and_check_names() {
         (&["change-claims/2"], "cr.md"),
         (&["feature-file/1"], "features/<feature>.md"),
         (&["review-policy/1"], "goodflows/review-policy.toml"),
+        (&["code-review/1"], "review.json"),
         (
             &["goodflows-change-summary/1"],
             "goodflows/changes/archive/<date>-<id>.md",
@@ -258,6 +260,163 @@ fn list_and_show_need_no_config_and_check_names() {
             stderr(&output)
         );
     }
+}
+
+#[test]
+fn code_review_template_is_fillable_offline() {
+    let p = Project::new("");
+    std::fs::remove_file(p.dir.join("goodflows.toml")).unwrap();
+    let event = show(&p, &["code-review/1"]);
+    assert_eq!(event["syntax"], "json");
+    assert_eq!(event["validate"], "goodflows cr validate <file>");
+    let filled = template(&event)
+        .replace("[new UUID]", "01234567-89ab-4def-8123-456789abcdef")
+        .replace("[reviewed commit]", &"a".repeat(64))
+        .replace("[outcome]", "ship");
+    let review: Value = serde_json::from_str(&fill(&filled, "")).unwrap();
+    assert_eq!(review["format"], "code-review/1");
+    assert_eq!(review["dirty"], false);
+    assert_eq!(review["outcome"], "ship");
+    assert_eq!(review["findings"], serde_json::json!([]));
+    std::fs::write(p.dir.join("review.json"), fill(&filled, "")).unwrap();
+    let output = p.run(&["cr", "validate", "review.json", "--json"]);
+    success(&output);
+    let result: Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(result["files"][0]["kind"], "code_review");
+    assert_eq!(result["files"][0]["errors"], serde_json::json!([]));
+    let fields = event["fields"].to_string();
+    for rule in ["1,048,576", "200", "suggested_fix", "confidence", "model"] {
+        assert!(fields.contains(rule), "{rule}: {fields}");
+    }
+    let handling = event["handling"].to_string();
+    for rule in ["permanent", "UUID", "retry", "commit", "dirty"] {
+        assert!(handling.contains(rule), "{rule}: {handling}");
+    }
+}
+
+#[test]
+fn code_review_validation_checks_bytes_fields_and_safe_errors() {
+    use serde_json::json;
+    let p = Project::new("");
+    let finding = json!({"title":"é".repeat(150), "description":"private-marker",
+        "confidence":"plausible", "severity":"note", "path":"missing", "line":9007199254740991u64,
+        "suggested_fix":"fix"});
+    let review = json!({"format":"code-review/1", "dirty":true, "commit":"a".repeat(40),
+        "review_id":"01234567-89ab-cdef-0123-456789abcdef", "outcome":"fix_first",
+        "reviewer":{"name":"é".repeat(64),"model":"model"}, "findings":[finding], "report":"private-marker"});
+    let raw = review.to_string();
+    let mut bad = vec![
+        b"{private-marker".to_vec(),
+        b"[[[[[[[[[0]]]]]]]]]".to_vec(),
+        raw.replace("private-marker", "\0").into_bytes(),
+        raw.replace("private-marker", r"\uD800").into_bytes(),
+        raw.replace("\"model\":", r#""mo\u0064el":"private-marker","model":"#)
+            .into_bytes(),
+        format!("{raw} {{}}").into_bytes(),
+        raw.replace("9007199254740991", "1e0").into_bytes(),
+        raw.replace("9007199254740991", "01").into_bytes(),
+        raw.replace("9007199254740991", "1.0").into_bytes(),
+        raw.replace("9007199254740991", "18446744073709551617")
+            .into_bytes(),
+    ];
+    let mut invalid_utf8 = raw.as_bytes().to_vec();
+    invalid_utf8[raw.find("private-marker").unwrap()] = 0xff;
+    bad.push(invalid_utf8);
+    for (pointer, value) in [
+        ("/report", json!("\u{3000}")),
+        ("/report", json!("x".repeat(1048577))),
+        ("/report", json!("x\0y")),
+        ("/commit", json!("abc")),
+        ("/dirty", json!(0)),
+        ("/review_id", json!("01234567-89ab-cdef-0123-456789abcdeF")),
+        ("/reviewer/model", Value::Null),
+        ("/reviewer/name", json!("x\u{85}")),
+        ("/reviewer/model", json!("m".repeat(129))),
+        ("/outcome", json!("private-marker")),
+        ("/findings", json!(vec![&finding; 201])),
+        ("/findings/0/title", json!(format!("{}x", "é".repeat(150)))),
+        ("/findings/0/path", json!("/abs")),
+        ("/findings/0/path", json!("x\t")),
+        ("/findings/0/path", json!("x\u{7f}")),
+        ("/findings/0/path", json!("x\u{85}")),
+        ("/findings/0/path", json!("x\u{9b}")),
+        ("/findings/0/line", json!(9007199254740992u64)),
+        ("/findings/0/line", json!(0)),
+        ("/findings/0/suggested_fix", json!(" ")),
+        ("/findings/0/confidence", json!("no")),
+    ] {
+        let mut doc = review.clone();
+        *doc.pointer_mut(pointer).unwrap() = value;
+        bad.push(serde_json::to_vec(&doc).unwrap());
+    }
+    let mut doc = review.clone();
+    doc["findings"][0]["private-marker"] = json!(true);
+    bad.push(serde_json::to_vec(&doc).unwrap());
+    let mut doc = review.clone();
+    doc["findings"][0].as_object_mut().unwrap().remove("path");
+    bad.push(serde_json::to_vec(&doc).unwrap());
+    let line_without_path = bad.len(); // max.json comes first in the results.
+    let mut max = review;
+    max["findings"] = json!(vec![finding; 200]);
+    max["report"] = json!("x".repeat(1048576));
+    let mut bytes = serde_json::to_vec(&max).unwrap();
+    bytes.resize(2097152, b' ');
+    std::fs::write(p.dir.join("max.json"), &bytes).unwrap();
+    bytes.push(b' ');
+    bad.push(bytes);
+    let mut paths = vec![];
+    for (i, bytes) in bad.iter().enumerate() {
+        let path = format!("{i}.json");
+        std::fs::write(p.dir.join(&path), bytes).unwrap();
+        paths.push(path);
+    }
+    let output = p
+        .command()
+        .args(["cr", "validate", "--json", "max.json"])
+        .args(&paths)
+        .output()
+        .unwrap();
+    assert_eq!(output.status.code(), Some(1));
+    assert!(!format!("{}{}", stdout(&output), stderr(&output)).contains("private-marker"));
+    let result: Value = serde_json::from_slice(&output.stdout).unwrap();
+    let files = result["files"].as_array().unwrap();
+    assert_eq!(files.len(), bad.len() + 1);
+    for (i, file) in files.iter().enumerate() {
+        assert_eq!(file["kind"], "code_review", "{file}");
+        assert_eq!(file["ok"], i == 0, "{file}");
+        assert_eq!(file["errors"].as_array().unwrap().is_empty(), i == 0);
+    }
+    assert!(files[line_without_path]["errors"][0]
+        .as_str()
+        .unwrap()
+        .contains("findings[0].line"));
+}
+
+#[test]
+fn code_review_kind_takes_precedence_only_for_explicit_json_files() {
+    let p = Project::new("");
+    let dir = p.dir.join("verify-test/features");
+    std::fs::create_dir_all(dir.join("empty.json")).unwrap();
+    std::fs::write(dir.join("review.json"), "{\"private-marker\":1}").unwrap();
+    std::fs::write(dir.join("feature.md"), "# Feature").unwrap();
+    let output = p.run(&[
+        "cr",
+        "validate",
+        "verify-test/features/review.json",
+        "verify-test/features/feature.md",
+        "verify-test/features/empty.json",
+        "missing.json",
+    ]);
+    assert_eq!(output.status.code(), Some(1));
+    let text = stdout(&output);
+    assert!(text.contains("review.json (code_review)"), "{text}");
+    assert!(text.contains("feature.md is a feature file"), "{text}");
+    assert!(
+        text.contains("empty.json is a directory without run.md"),
+        "{text}"
+    );
+    assert!(text.contains("could not read missing.json:"), "{text}");
+    assert!(!text.contains("private-marker"));
 }
 
 #[test]

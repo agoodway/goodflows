@@ -7,17 +7,21 @@ priv fn run_control(text: str) -> bool {
     false
 }
 
+priv fn cr_uuid(id: str) -> bool {
+    if id.len() != 36 { return false }
+    for i in 0..id.len() {
+        let c = id.byte(i)
+        if i == 8 || i == 13 || i == 18 || i == 23 {
+            if c != '-' { return false }
+        } else if !std.text.is_ascii_hexdigit(c) || std.text.is_ascii_upper(c) { return false }
+    }
+    true
+}
+
 priv fn run_uuid(value: std.json.Value, name: str, commit: str) -> str fails { Invalid } {
     if !(value is .Null) {
         let id = value.as_str() ?? ""
-        let bad = Invalid { message: "run.md: run_id must be a lowercase canonical UUID" }
-        if id.len() != 36 { fail bad }
-        for i in 0..id.len() {
-            let c = id.byte(i)
-            if i == 8 || i == 13 || i == 18 || i == 23 {
-                if c != '-' { fail bad }
-            } else if !std.text.is_ascii_hexdigit(c) || std.text.is_ascii_upper(c) { fail bad }
-        }
+        if !cr_uuid(id) { fail Invalid { message: "run.md: run_id must be a lowercase canonical UUID" } }
         return id
     }
     // UUIDv5 hashes the namespace in network byte order followed by the UTF-8 name.

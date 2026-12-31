@@ -105,6 +105,24 @@ priv fn load_layers(full: str, mode: str, completion: bool = false, provenance: 
             for i in 0..prefix.len() { if !std.text.is_ascii_alnum(prefix.byte(i)) { fail bad } }
         }
     }
+    if root.get_table("code_review") is .Some(review) {
+        check_review_preferences(review, "code_review")?
+        if review.get_table("roles") is .Some(.Table(roles)) {
+            for role in roles { check_review_preferences(role.value, "code_review.roles.${role.key}")? }
+        }
+        for key in ["timeout_secs", "max_parallel"] {
+            if (review.get_int(key) ?? 1) <= 0 { fail Invalid { message: "code_review.$key must be positive" } }
+        }
+        match review.get_str("fallback") ?? "auto" {
+            "auto" | "independent" => {},
+            "configured" => {
+                if review.get("providers").is_none() && review.get("models").is_none() {
+                    fail Invalid { message: "code_review.fallback = 'configured' requires code_review.providers or code_review.models" }
+                }
+            },
+            _ => fail Invalid { message: "code_review.fallback must be auto, configured or independent" },
+        }
+    }
     if root.get_table("sprite") is .Some(options) {
         for key in ["setup", "resume"] {
             if options.get_str(key) is .Some(hook) && (hook.trim().is_empty() || hook.contains("\0")) { fail Invalid { message: "invalid sprite.$key" } }
@@ -115,6 +133,30 @@ priv fn load_layers(full: str, mode: str, completion: bool = false, provenance: 
         }
     }
     Layers { root: move root, states: states.finish(), sources: move origins }
+}
+
+priv fn check_review_preferences(table: toml.Value, path: str) fails { Invalid } {
+    match table.get_str("effort") ?? "default" {
+        "default" | "minimal" | "low" | "medium" | "high" | "xhigh" | "max" => {},
+        _ => fail Invalid { message: "$path.effort must be default, minimal, low, medium, high, xhigh or max" },
+    }
+    for key in ["providers", "models"] {
+        if table.get(key).is_none() { continue }
+        let values = string_list(table, key)?
+        let seen = Set.new<str>()
+        if values.is_empty() { fail Invalid { message: "$path.$key must have at least one entry" } }
+        for value in values {
+            if value.trim().is_empty() || !seen.insert(value.clone()) {
+                fail Invalid { message: "$path.$key must contain distinct nonblank strings" }
+            }
+            if key == "providers" {
+                match value {
+                    "thread" | "subagent" | "claude" | "grok" | "codex" | "host" => {},
+                    _ => fail Invalid { message: "$path.providers accepts only thread, subagent, claude, grok, codex or host" },
+                }
+            }
+        }
+    }
 }
 
 priv fn read_layer(path: str, file: str, completion: bool, raw: Option<std.path.OsPath>) -> toml.Value needs { std.sys.Fs } fails { Invalid } {
@@ -150,7 +192,14 @@ priv fn check_layer(table: toml.Value, kind: str, prefix: str, source: str = "")
         let path = "$prefix$key"
         let value = entry.value
         let expected = match (kind, key) {
-            ("root", "workflows" | "environments" | "reporting" | "sprite") => key.clone(),
+            ("root", "workflows" | "environments" | "reporting" | "sprite" | "code_review") => key.clone(),
+            ("code_review", "roles") => "review_roles",
+            ("review_roles", "correctness" | "security" | "database" | "architecture" | "frontend" |
+                "accessibility" | "tests" | "documentation" | "fresh_eyes" | "refutation") => "review_role",
+            ("code_review" | "review_role", "providers" | "models") => "list",
+            ("code_review" | "review_role", "effort") | ("code_review", "fallback") => "string",
+            ("code_review", "prefer_cross_vendor") => "boolean",
+            ("code_review", "timeout_secs" | "max_parallel") => "integer",
             ("settings", "sprite_prefix") if prefix == "settings." => "string",
             ("settings", "sprite_prefix") => fail Invalid { message: "$path: sprite_prefix is project-wide; set it in [settings]" },
             ("settings", "ticket_prefixes") if prefix == "settings." => "list",

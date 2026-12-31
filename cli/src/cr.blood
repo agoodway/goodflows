@@ -15,6 +15,7 @@ priv fn cr_usage() -> str {
   scenarios upload [FILE] | scenarios list [--source intent|diff]
   scenarios diff [--source intent|diff] [--from VERSION] [--to VERSION]
   scenarios approve [FILE | --digest SHA256] | scenarios reject [FILE | --digest SHA256] --note TEXT
+  code-reviews upload FILE | code-reviews list | code-reviews show REVIEW_ID
   runs upload FOLDER
   reapply ITEM... | reapply --untouched [--head SHA]
   parent NUMBER | parent --clear | defect (-n NUMBER | --commit REV) [--severity LEVEL] [--ticket ID]
@@ -61,8 +62,9 @@ priv fn cr_base(dir: str, target: str, skip: bool) -> str needs { std.sys.Proces
     cr_commit(dir, "refs/remotes/origin/$target") ?? cr_commit(dir, "refs/heads/$target")?
 }
 
-priv fn branch_request(remote: Reporting, branch: str, closed: bool) -> std.json.Value needs { std.sys.Clock, std.sys.Process, std.sys.Signals, std.os.Libc } fails { Invalid } {
+priv fn branch_request(remote: Reporting, branch: str, closed: bool, review_action: str = "") -> std.json.Value needs { std.sys.Clock, std.sys.Process, std.sys.Signals, std.os.Libc } fails { Invalid } {
     let found = std.json.Value.Null
+    let matches = Vec.new<u64>()
     let states: Vec<str> = if closed { ["closed"] } else { ["draft", "open"] }
     let bad = Invalid { code: "runtime", message: "invalid branch lookup response" }
     for state in states {
@@ -72,13 +74,14 @@ priv fn branch_request(remote: Reporting, branch: str, closed: bool) -> std.json
         let seen = Vec.new<str>()
         let next = path.clone()
         loop {
-            let page = project_request(remote, next)?.body
+            let page = project_request(remote, next, "GET", "", false, review_action)?.body
             let rows = page.get("data") ?? fail bad
             if !rows.is_array() { fail bad }
             for i in 0..rows.len() {
                 let row = rows.at(i) ?? fail bad
                 if field(row, "source_branch") != branch || field(row, "state") != state || ((row.get("number") ?? .Null).as_u64() ?? 0) == 0 { fail bad }
-                if !found.is_null() { fail Invalid { code: "runtime", message: "multiple matching change requests (#${cr_count(found, "number")?}, #${cr_count(row, "number")?}); select one with -n" } }
+                if !review_action.is_empty() { matches.push(cr_count(row, "number")?) }
+                else if !found.is_null() { fail Invalid { code: "runtime", message: "multiple matching change requests (#${cr_count(found, "number")?}, #${cr_count(row, "number")?}); select one with -n" } }
                 found = move row
             }
             let cursor = page.get("next_cursor") ?? .Null
@@ -90,6 +93,12 @@ priv fn branch_request(remote: Reporting, branch: str, closed: bool) -> std.json
             seen.push(move token)
         }
     }
+    if matches.len() > 1 {
+        matches.sort()
+        let ids = Vec.new<str>()
+        for number in matches { ids.push("#$number") }
+        fail Invalid { code: "runtime", message: "branch $branch has several draft or open change requests (${std.text.join(ids, ", ")}); pass --number" }
+    }
     found
 }
 
@@ -99,10 +108,18 @@ priv fn cr_failure(action: str, reason: str) -> Invalid {
     Invalid { code: "runtime", message: "cr $action failed: ${diagnostic_text(reason)}" }
 }
 
-priv fn cr_http_failure(action: str, reply: ProjectResponse, secret: str = "") -> Invalid {
-    let reason = match reply.status {
-        "401" => "unauthorized", "403" => "forbidden", "404" => "not found", "409" => "conflict", "422" => "request rejected", _ => "request failed",
+priv fn cr_reason(status: str) -> str {
+    match status {
+        "400" => "bad request", "401" => "unauthorized", "403" => "forbidden", "404" => "not found",
+        "406" => "not acceptable", "409" => "conflict", "410" => "gone", "413" => "body too large",
+        "415" => "unsupported media type", "422" => "request rejected",
+        _ => if status.starts_with("3") { "redirect not followed" } else if status.starts_with("5") { "server error" } else { "unexpected response" },
     }
+}
+
+priv fn cr_http_failure(action: str, reply: ProjectResponse, secret: str = "") -> Invalid {
+    let reason = cr_reason(reply.status)
+    if reply.body.is_null() { return cr_failure(action, "$reason (HTTP ${reply.status})") }
     let detail = std.json.encode(reply.body)
     if !secret.is_empty() {
         let quoted = std.json.encode(secret)
@@ -165,9 +182,10 @@ priv fn parse_cr(args: Vec<str>) -> CrArgs fails { Invalid } {
         flags.insert(move key, move value)
     }
     let action = words.remove(0) ?? fail invalid
-    if action == "queue" || action == "lease" || action == "scenarios" || action == "runs" || ((action == "tasks" || action == "questions" || action == "merge-approval") && !words.is_empty()) {
+    if action == "queue" || action == "lease" || action == "scenarios" || action == "runs" || action == "code-reviews" || ((action == "tasks" || action == "questions" || action == "merge-approval") && !words.is_empty()) {
         let sub = words.remove(0) ?? fail invalid
         action = match "$action $sub" {
+            "code-reviews upload" | "code-reviews list" | "code-reviews show" => "$action $sub",
             "queue join" | "queue leave" | "queue status" | "queue wait" | "queue list" => "queue $sub",
             "questions add" | "questions answer" | "merge-approval record" => "$action $sub",
             "lease acquire" | "lease heartbeat" | "lease release" | "lease resolution" | "tasks done" | "scenarios approve" | "scenarios reject" | "scenarios upload" | "scenarios diff" => sub.clone(),
@@ -177,6 +195,7 @@ priv fn parse_cr(args: Vec<str>) -> CrArgs fails { Invalid } {
         }
     } else if !std.text.split("list status ready draft close reopen retarget review answer tasks questions merge-approval merged verdict wait", " ").contains(action) { fail invalid }
     let count = match action {
+        "code-reviews upload" | "code-reviews show" => 1u64,
         "answer" | "questions answer" => 2u64,
         "questions add" | "done" | "retarget" | "heartbeat" | "release" | "resolution" | "runs" => 1u64,
         "upload" | "approve" | "reject" => std.num.min(1u64, words.len()),
@@ -186,6 +205,9 @@ priv fn parse_cr(args: Vec<str>) -> CrArgs fails { Invalid } {
         let form = match action { "questions add" => "one question in quotes", "questions answer" => "a question id and one answer in quotes", _ => "no arguments" }
         let fault = if words.len() > count { "${words[count]} is one too many" } else { "it got ${words.len()} of $count" }
         fail cr_invalid(command, "$action takes $form; $fault")
+    }
+    if action == "code-reviews show" && !cr_uuid(words[0]) {
+        fail Invalid { code: "usage", message: "cr code-reviews show requires a lowercase canonical review UUID; see goodflows cr code-reviews list" }
     }
     let allowed = match action {
         "resolution" => "--commit",
@@ -209,6 +231,7 @@ priv fn parse_cr(args: Vec<str>) -> CrArgs fails { Invalid } {
         if !keys.contains(key) { fail cr_invalid(command, "$key is not an option of cr $action") }
     }
     let wrong_number = cr_invalid(command, "-n must be a change request number, not ${flags.get("--number") ?? ""}")
+    if command == "code-reviews" { wrong_number.message = "invalid value '${diagnostic_text(flags.get("--number") ?? "")}' for '--number <N>'" }
     let number = std.num.parse_u64(flags.get("--number") ?? "0") ?? fail wrong_number
     if number == 0 && flags.contains("--number") { fail wrong_number }
     for key in ["--target", "--source-branch"] {
@@ -285,6 +308,12 @@ priv fn run_cr(remote: Reporting, req: CrArgs, json: bool) -> (str, u8) needs { 
     let dir = remote.dir
     if remote.project.is_empty() && !remote.project_key.is_empty() {
         fail Invalid { code: "runtime", message: "cr $action requires a project: set ${remote.project_key} (reporting project_env) or write [reporting] project = \"<slug>\"" }
+    }
+    if action.starts_with("code-reviews ") {
+        try { return (code_reviews(remote, action, number, item, json)?, 0) } catch {
+            Invalid { code: "unauthorized", message, .. } => fail Invalid { code: "runtime", message, hint: cr_key_hint(remote) },
+            _ => ?
+        }
     }
     if remote.origin.is_empty() || remote.token.is_empty() { fail cr_failure(action, "set ${remote.url_key} and ${remote.token_key}") }
     if action == "resolution" { return (cr_resolution(remote, item, flags.get("--commit") ?? fail cr_bad(), json)?, 0) }
@@ -413,7 +442,7 @@ priv fn run_cr(remote: Reporting, req: CrArgs, json: bool) -> (str, u8) needs { 
         },
         _ => fail cr_bad(),
     }
-    let response = project_request(remote, path, method, if payload.is_empty() && action != "merge-approval record" { "" } else { std.json.encode(payload) }, true)?
+    let response = project_request(remote, path, method, if payload.is_empty() && action != "merge-approval record" { "" } else { std.json.encode(payload) }, true, action)?
     if !response.status.starts_with("2") {
         let errors = response.body.get("errors") ?? .Null
         if response.status == "401" {

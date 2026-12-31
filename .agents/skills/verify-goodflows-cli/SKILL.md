@@ -1,6 +1,6 @@
 ---
 name: verify-goodflows-cli
-description: Builds this checkout's goodflows CLI and drives its change request commands (cr open, cr claims, cr push, cr scenarios, cr runs upload, cr verdict, cr review, cr webhooks, policy, features sync, events, change push|list|show|pull|versions|delete) end to end against a fresh, isolated GoodFlows Web server with a disposable key that scenarios may rotate or revoke (never the production key), in a scratch git checkout, capturing proof under .verify/goodflows-cli/. Use to prove a CLI change that talks to the server works against the real server, not just the mock in tests/change_requests.rs. Replaces goodflows_web's scripts/e2e-cli-smoke.sh for change requests.
+description: Builds this checkout's goodflows CLI and drives its change request commands (cr open, cr claims, cr push, cr scenarios, cr runs upload, cr verdict, cr review, cr code-reviews, cr webhooks, policy, features sync, events, change push|list|show|pull|versions|delete) end to end against a fresh, isolated GoodFlows Web server with a disposable key that scenarios may rotate or revoke (never the production key), in a scratch git checkout, capturing proof under .verify/goodflows-cli/. Use to prove a CLI change against the real server or check code-review/1 offline validation and upload recovery. Replaces goodflows_web's scripts/e2e-cli-smoke.sh for change requests.
 ---
 
 # Verify the goodflows CLI against GoodFlows Web
@@ -16,6 +16,8 @@ C=.agents/skills/verify-goodflows-cli/scripts/control-goodflows-cli
 ```
 
 Read [`features/README.md`](features/README.md) before driving anything. Each feature file there is the recipe for that feature.
+
+For [code reviews](features/code-reviews.md), run `$C review <name> <mode> <goodflows args…>` after launch. It runs [`scripts/review.py`](scripts/review.py) with Python 3, a fresh CLI HOME and either no credentials (`offline`, `ci`) or a one-command loopback proxy. Use the feature recipe for fault modes and evidence paths.
 
 ## Launch
 

@@ -15,7 +15,7 @@ This directory is the maintained source for verifying the goodflows CLI's server
 
 - Start each recipe from the baseline unless it says it builds on another. Recipes that build on [Change request lifecycle](./change-request-lifecycle.md) say so; drive that one first in the same run.
 - To drive the whole map, use three launches. In the first, drive in this order: Change request lifecycle through **Status and verdict**, Scenario sets, Verify runs, Review policy except **Calibration**, Review and events through **Lease**, Change request webhooks, Review policy's **Calibration**, Review and events' **Merged**, then lifecycle's **Parent and retarget**. Calibration and Merged both merge change request 1, and Calibration needs `cr ready` first, so it goes before Merged. Drive Diff-only change requests and Stored changes in their own launches.
-- Run the CLI only through `$C cli <name> …`, git only through `$C git …`, and server reads only through `$C api …`.
+- Run the CLI through `$C cli <name> …` or the recipe's isolated `$C review <name> <mode> …`, git through `$C git …`, and server reads through `$C api …`.
 - Treat every command and file body as literal. File bodies are written into `$GF_CHECKOUT` with `cat >… <<'EOF'`; substitute `$HEAD` (the output of `$C git rev-parse HEAD`) where a recipe names it.
 - Assert on `--json` output with `jq` on `$GF_RUN_DIR/cli/<name>.stdout`; capture the same command's text output once.
 
@@ -33,6 +33,7 @@ Each feature file starts with `paths` front matter (the source globs `features s
 
 ## Features
 
+- [Code reviews](./code-reviews.md) covers reviewer preferences, offline `code-review/1` validation and `cr code-reviews upload|list|show`, including lost replies and restricted reads. Drive it in its own launch because it advances the head and closes the draft.
 - [Change request lifecycle](./change-request-lifecycle.md) covers `cr path`, `cr validate` of a claims file, `cr open` before code and from a claims file, `cr claims`, `cr push`, `cr ready|draft|close|reopen`, `cr status`, `cr verdict`, `cr parent` and `cr retarget`.
 - [Scenario sets](./scenario-sets.md) covers `cr validate` of a set and `cr scenarios upload|approve|reject|diff` for an intent set approved before code.
 - [Diff-only change requests](./diff-only.md) covers a change request with no linked change under `scenarios.diff_only = "weakening"`: the default diff set path, `cr scenarios list`, `cr scenarios diff --source diff` against the baseline, accepting a weakened diff set through `cr answer`, and a docs-only push. Drive it in its own run.

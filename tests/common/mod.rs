@@ -132,7 +132,10 @@ pub mod mock {
     }
 
     pub enum Reply {
+        Raw(String),
         Status(u16, Vec<(String, String)>, String),
+        /// Close one byte short of the announced Content-Length.
+        Truncated(u16, Vec<(String, String)>, String),
         /// A binary body, such as an archive.
         Bytes(u16, Vec<u8>),
         /// A binary body with extra headers, such as a `206` part.
@@ -174,11 +177,17 @@ pub mod mock {
                             log.push(request.clone());
                             log.len() - 1
                         };
-                        match handler(&request, index) {
-                            Reply::Status(code, headers, body) => {
+                        let reply = handler(&request, index);
+                        let truncated = matches!(reply, Reply::Truncated(..));
+                        match reply {
+                            Reply::Raw(response) => {
+                                let _ = stream.write_all(response.as_bytes());
+                            }
+                            Reply::Status(code, headers, body)
+                            | Reply::Truncated(code, headers, body) => {
                                 let mut head = format!(
                                     "HTTP/1.1 {code} Mock\r\nContent-Length: {}\r\nConnection: close\r\n",
-                                    body.len()
+                                    body.len() + usize::from(truncated)
                                 );
                                 for (k, v) in headers {
                                     head.push_str(&format!("{k}: {v}\r\n"));

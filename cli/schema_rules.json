@@ -178,6 +178,29 @@
       "policy set writes nothing when the file equals the current version. goodflows policy calibration shows which rules fired on merged change requests and which had defects, to tune a policy later."
     ]
   },
+  "code-review/1:": {
+    "template": "{\n  \"format\": \"code-review/1\",\n  \"review_id\": \"[new UUID]\",\n  \"commit\": \"[reviewed commit]\",\n  \"dirty\": false,\n  \"reviewer\": {\"name\": \"[reviewer name]\"},\n  \"outcome\": \"[outcome]\",\n  \"findings\": [],\n  \"report\": \"[Markdown report]\"\n}\n",
+    "fields": [
+      "All eight top-level fields are required. String limits count UTF-8 bytes. Omit unused optional fields.",
+      "format: code-review/1. review_id: a lowercase hexadecimal UUID in 8-4-4-4-12 form.",
+      "commit: 40 or 64 lowercase hexadecimal characters. dirty: a boolean.",
+      "reviewer: an object with name and optional model. Each is a nonblank string of at most 128 bytes without C0, DEL or C1 controls.",
+      "outcome: ship, fix_first or dont_ship. Choose the outcome yourself. The CLI does not infer it from the findings.",
+      "findings: an array of 0 to 200 objects. Each requires severity (blocker, should_fix or note), confidence (confirmed or plausible), title (nonblank string up to 300 bytes) and description (nonblank string).",
+      "Optional finding fields: path (a string of 1 to 4,096 bytes without a leading slash or C0, DEL or C1 controls), line (an integer from 1 to 9,007,199,254,740,991, only with path) and suggested_fix (a nonblank string).",
+      "report: a nonblank Markdown string of at most 1,048,576 bytes."
+    ],
+    "body": [
+      "Write one strict UTF-8 JSON object in a .json file. The entire file, including whitespace, may contain at most 2,097,152 bytes and nest at most eight levels deep.",
+      "Do not use duplicate or unknown keys, null, U+0000, non-integer numbers or integers outside -9,007,199,254,740,991 to 9,007,199,254,740,991."
+    ],
+    "handling": [
+      "Uploaded reviews are permanent. Sanitize all fields before saving the file. Remove secrets and private details from findings and the report.",
+      "Generate a new UUID for each review. On retry, reuse the same UUID and unchanged document.",
+      "Record the commit you actually reviewed, not the branch tip at upload time. Set dirty to true if the review included uncommitted changes, false if it covered only the recorded commit.",
+      "Pass the .json path explicitly to goodflows cr validate for an offline check. It does not check local paths or Git history."
+    ]
+  },
   "goodflows-change-summary/1:": {
     "template": "---\nformat: goodflows-change-summary/1\nid: \"[change id]\"\ntitle: \"[the change's title on the server]\"\nproject: \"[reporting project]\"\nversion: 1\narchived_at: \"[RFC 3339 UTC time the archived version was pushed]\"\ncapabilities: [\"[capability]\"]\n---\n\nRead the archived change with goodflows change show [change id] --version 1.\n",
     "fields": [
