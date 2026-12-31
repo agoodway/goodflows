@@ -1262,6 +1262,50 @@ fn server_errors_name_the_command_and_status() {
         "/api/v1/projects/goodcases/change-requests/4/ready"
     );
 
+    let empty = Mock::start(|_, _| Reply::Status(404, vec![], String::new()));
+    assert_eq!(
+        failure_message(&p, &empty, &["cr", "ready", "-n", "4"]),
+        "cr ready failed: not found (HTTP 404)"
+    );
+    let echo = Mock::start(|r, _| {
+        let url = format!("http://{}{}", r.headers["host"], r.path);
+        Reply::Status(
+            502,
+            vec![],
+            json!({"detail":url}).to_string().replace('/', "\\/"),
+        )
+    });
+    assert_eq!(
+        failure_message(&p, &echo, &["cr", "ready", "-n", "4"]),
+        "cr ready failed: server error (HTTP 502)"
+    );
+    let normalized = Mock::start(|r, _| {
+        Reply::Status(
+            502,
+            vec![],
+            json!({"detail":r.headers["authorization"]}).to_string(),
+        )
+    });
+    let output = p
+        .command()
+        .env("GOODFLOWS_URL", &normalized.url)
+        .env("GOODFLOWS_API_KEY", "sk_test ")
+        .args(["cr", "ready", "-n", "4", "--json"])
+        .output()
+        .unwrap();
+    assert_eq!(output.status.code(), Some(1));
+    assert_eq!(
+        last_event(&output)["message"],
+        "cr ready failed: server error (HTTP 502)"
+    );
+    assert!(!format!("{}{}", stdout(&output), stderr(&output)).contains("sk_test"));
+    let lost = Mock::start(|_, _| Reply::Close);
+    assert_eq!(
+        failure_message(&p, &lost, &["cr", "status", "-n", "4"]),
+        "cr status failed: could not reach the server"
+    );
+    assert_eq!(lost.connections(), 1);
+
     let missing = p
         .command()
         .args(["cr", "status", "-n", "4"])
@@ -1829,8 +1873,10 @@ fn an_intent_upload_names_the_scenarios_added_after_approval() {
         let digest = sha256(added.as_bytes());
         let mock = Mock::start(move |r, _| match r.method.as_str() {
             "GET" => ok(json!({"data": full(cr(7, "draft", Some("add-login")), Value::Null)})),
-            _ => created(json!({"data": {"version": 2, "digest": digest, "source": "intent",
-                "change_approval": answer.clone()}})),
+            _ => created(
+                json!({"data": {"version": 2, "digest": digest, "source": "intent",
+                "change_approval": answer.clone()}}),
+            ),
         });
         let json = run(
             &p,
@@ -1838,7 +1884,11 @@ fn an_intent_upload_names_the_scenarios_added_after_approval() {
             &["cr", "scenarios", "upload", "added.md", "-n", "7", "--json"],
         );
         success(&json);
-        let text = run(&p, &mock, &["cr", "scenarios", "upload", "added.md", "-n", "7"]);
+        let text = run(
+            &p,
+            &mock,
+            &["cr", "scenarios", "upload", "added.md", "-n", "7"],
+        );
         success(&text);
         (last_event(&json), stdout(&text))
     };
@@ -1873,8 +1923,7 @@ fn an_intent_upload_names_the_scenarios_added_after_approval() {
     assert!(shown.contains("content_differs"), "{shown}");
     assert!(!shown.contains("added after approval"), "{shown}");
     assert!(
-        shown.contains("only adds scenarios")
-            && shown.contains("goodflows cr scenarios approve"),
+        shown.contains("only adds scenarios") && shown.contains("goodflows cr scenarios approve"),
         "a next step for an added set: {shown}"
     );
     assert!(
@@ -1884,7 +1933,8 @@ fn an_intent_upload_names_the_scenarios_added_after_approval() {
 
     // Additions the server lists without recording the approval are not
     // named as added after approval.
-    let (event, shown) = upload(json!({"recorded": false, "reason": "content_differs", "added": ["3"]}));
+    let (event, shown) =
+        upload(json!({"recorded": false, "reason": "content_differs", "added": ["3"]}));
     assert_eq!(
         event["change_approval"],
         json!({"recorded": false, "reason": "content_differs", "added": ["3"]})
@@ -3609,7 +3659,9 @@ fn failed_push_shows_gits_reason_without_url_credentials() {
 
     let output = run(&p, &mock, &push);
     assert_eq!(output.status.code(), Some(1));
-    assert!(stderr(&output).contains("fatal: The current branch feat/login has no upstream branch.\n"));
+    assert!(
+        stderr(&output).contains("fatal: The current branch feat/login has no upstream branch.\n")
+    );
     assert!(stderr(&output).ends_with("\nError: git push failed; Git facts were not reported\n"));
 
     git(&p, &["config", "core.hooksPath", ".git/hooks"]);
@@ -3620,13 +3672,16 @@ fn failed_push_shows_gits_reason_without_url_credentials() {
     )
     .unwrap();
     std::fs::set_permissions(&hook, std::os::unix::fs::PermissionsExt::from_mode(0o755)).unwrap();
-    let output = run(&p, &mock, &[&push[..], &["--json", "--", "origin", "HEAD"]].concat());
+    let output = run(
+        &p,
+        &mock,
+        &[&push[..], &["--json", "--", "origin", "HEAD"]].concat(),
+    );
     assert_eq!(output.status.code(), Some(1));
     let event: Value = serde_json::from_str(stdout(&output).trim_end()).unwrap();
-    assert!(event["message"]
-        .as_str()
-        .unwrap()
-        .starts_with("git push failed; Git facts were not reported\ndenied by https://example.com/x.git\n"));
+    assert!(event["message"].as_str().unwrap().starts_with(
+        "git push failed; Git facts were not reported\ndenied by https://example.com/x.git\n"
+    ));
     assert!(stderr(&output).starts_with("denied by https://example.com/x.git\n"));
     assert!(!stdout(&output).contains("s3cret") && !stderr(&output).contains("s3cret"));
     assert!(!mock.requests().iter().any(|r| r.method == "POST"));
@@ -5933,7 +5988,9 @@ fn lease_acquire_reports_other_refusals_as_server_errors() {
         let output = run(
             &p,
             &mock,
-            &["cr", "lease", "acquire", "-n", "42", "--base", "main", "--json"],
+            &[
+                "cr", "lease", "acquire", "-n", "42", "--base", "main", "--json",
+            ],
         );
         assert_eq!(output.status.code(), Some(1), "{body}");
         assert_eq!(mock.requests().len(), 1, "{body}");
@@ -5959,17 +6016,25 @@ fn lease_acquire_reports_other_refusals_as_server_errors() {
         for part in parts {
             assert!(message.contains(part), "{part}: {message}");
         }
-        assert!(!message.contains("lease acquire failed"), "{body}: {message}");
+        assert!(
+            !message.contains("lease acquire failed"),
+            "{body}: {message}"
+        );
     }
     let (message, body) = acquire(409, json!({"detail": "x", "error": "something_new"}));
     assert_eq!(message, format!("{conflict}{body}"));
+    let (message, _) = acquire(413, json!({}));
+    assert!(
+        message.starts_with("cr acquire failed: body too large (HTTP 413)"),
+        "{message}"
+    );
     // Only a 409 names a taken slot: a 503 that quotes one stays a server error.
     let (message, _) = acquire(
         503,
         json!({"error": "slot_taken", "holder": {"change_request": 3, "expires_at": "2026-11-21T10:10:00Z"}}),
     );
     assert!(
-        message.starts_with("cr acquire failed: request failed (HTTP 503): "),
+        message.starts_with("cr acquire failed: server error (HTTP 503): "),
         "{message}"
     );
 }
@@ -6370,11 +6435,7 @@ fn decision_commands_refuse_bad_arguments_before_any_request() {
             "merge-approval record takes no arguments; x is one too many",
         ),
     ] {
-        let output = run(
-            &p,
-            &mock,
-            &[&["cr"], args, &["-n", "7", "--json"]].concat(),
-        );
+        let output = run(&p, &mock, &[&["cr"], args, &["-n", "7", "--json"]].concat());
         assert_eq!(output.status.code(), Some(2), "{args:?}");
         let event = last_event(&output);
         assert_eq!(event["code"], "usage", "{args:?}");
@@ -6480,7 +6541,11 @@ fn a_missing_decision_route_reads_as_an_older_server_only_when_the_change_reques
             );
         }
     }
-    let message = failure_message(&p, &decisions_not_found(true, ok(decision_routes())), ANSWER);
+    let message = failure_message(
+        &p,
+        &decisions_not_found(true, ok(decision_routes())),
+        ANSWER,
+    );
     assert!(
         message.contains("no question 9b1f") && message.contains("goodflows cr questions -n 7"),
         "{message}"
@@ -6492,4 +6557,572 @@ fn a_missing_decision_route_reads_as_an_older_server_only_when_the_change_reques
         message.contains("HTTP 404") && !message.contains(older),
         "{message}"
     );
+}
+
+const REVIEW_ID: &str = "a0123456-789a-4bcd-8123-456789abcdef";
+const REVIEWS: &str = "/api/v1/projects/goodcases/change-requests/7/code-reviews";
+const POST_REVIEW: &[&str] = &["cr", "code-reviews", "upload", "r.json", "-n", "7"];
+
+fn review_doc() -> Value {
+    json!({"format":"code-review/1", "review_id":REVIEW_ID, "commit":"a".repeat(40),
+        "dirty":true, "reviewer":{"name":"Reviewer","model":"test"}, "outcome":"dont_ship",
+        "findings":[{"severity":"blocker","confidence":"confirmed","title":"bug",
+        "description":"escaped \"quote\"", "path":"lib/foo", "line":3}], "report":"private report"})
+}
+
+fn stored_review(mut doc: Value, full: bool) -> Value {
+    doc.as_object_mut().unwrap().remove("format");
+    doc["covers_head"] = json!(doc["dirty"] == false);
+    doc["posted_by"] = json!({"user_id":null,"key_id":"key-1"});
+    doc["finding_counts"] =
+        json!({"blocker":doc["findings"].as_array().unwrap().len(),"note":0,"should_fix":0});
+    doc["inserted_at"] = json!("2026-12-01T10:11:12Z");
+    if !full {
+        doc.as_object_mut().unwrap().remove("findings");
+        doc.as_object_mut().unwrap().remove("report");
+    }
+    doc
+}
+
+#[test]
+fn code_review_invalid_input_never_looks_up_a_branch() {
+    let p = checkout();
+    let mock = server(vec![]);
+    let doc = review_doc();
+    let mut invalid = vec![
+        "{".to_owned(),
+        format!("{{\"dirty\":false,{}", &doc.to_string()[1..]),
+    ];
+    for (key, value) in [
+        ("private-marker", json!(true)),
+        ("reviewer", json!({"name":"abc","model":null})),
+        ("commit", json!("abc")),
+        ("findings", json!(vec![doc["findings"][0].clone(); 201])),
+        ("report", json!("x".repeat(1048577))),
+    ] {
+        let mut bad = doc.clone();
+        bad[key] = value;
+        invalid.push(bad.to_string());
+    }
+    let mut bad = doc.clone();
+    for control in ['\t', '\u{7f}', '\u{85}', '\u{9b}'] {
+        bad["findings"][0]["path"] = json!(format!("lib/{control}foo"));
+        invalid.push(bad.to_string());
+    }
+    bad = doc.clone();
+    bad["findings"][0]["title"] = json!(format!("{}a", "é".repeat(150)));
+    invalid.push(bad.to_string());
+    bad = doc;
+    bad["findings"][0].as_object_mut().unwrap().remove("path");
+    invalid.push(bad.to_string());
+    for body in invalid {
+        std::fs::write(p.dir.join("r.json"), body).unwrap();
+        let msg = failure_message(&p, &mock, &POST_REVIEW[..4]);
+        assert!(!msg.contains("private-marker") && !msg.contains("private report"));
+    }
+    let out = run(&p, &mock, &["cr", "code-reviews", "show", "BAD"]);
+    assert_eq!(out.status.code(), Some(2));
+    assert_eq!(mock.connections(), 0);
+}
+
+#[test]
+fn code_review_maximum_snapshot_and_branch_selection() {
+    let p = checkout();
+    git(&p, &["tag", "feat/login"]);
+    let mut doc = review_doc();
+    doc["outcome"] = json!("fix_first");
+    doc["findings"][0]["title"] = json!("é".repeat(150));
+    doc["findings"] = json!(vec![doc["findings"][0].clone(); 200]);
+    doc["report"] = json!("\"".repeat(900000) + &"x".repeat(148576));
+    let mut bytes = format!("\t\r\n{doc}").into_bytes();
+    bytes.resize(2097152, b' ');
+    std::fs::write(p.dir.join("r.json"), &bytes).unwrap();
+    let mock = Mock::start(|r, i| match i {
+        0 => ok(json!({"data":[cr(7,"draft",None)],"next_cursor":null})),
+        1 => ok(json!({"data":[],"next_cursor":null})),
+        _ => created(json!({"data":stored_review(r.json(),true)})),
+    });
+    let args = &["cr", "code-reviews", "upload", "r.json", "--json"];
+    let out = run(&p, &mock, args);
+    success(&out);
+    assert_eq!(
+        last_event(&out),
+        json!({"schema_version":1,"type":"code_review_uploaded","number":7,"review":stored_review(doc,false)})
+    );
+    let requests = mock.requests();
+    assert!(requests[0].path.contains("source_branch=feat%2Flogin"));
+    assert_eq!(requests[2].path, REVIEWS);
+    assert!(requests[2].body == bytes);
+    bytes.push(b' ');
+    std::fs::write(p.dir.join("r.json"), &bytes).unwrap();
+    assert_eq!(run(&p, &mock, args).status.code(), Some(1));
+    assert_eq!(mock.connections(), 3);
+    assert!(std::fs::read(p.dir.join("r.json")).unwrap() == bytes);
+}
+
+#[test]
+fn code_review_reads_server_coverage_and_distinguishes_restricted_content() {
+    let p = Project::new(CONFIG);
+    let mut clean = review_doc();
+    clean["dirty"] = json!(false);
+    let mut dirty = review_doc();
+    dirty["review_id"] = json!(REVIEW_ID.replace('a', "b"));
+    let rows = json!([
+        stored_review(clean.clone(), false),
+        stored_review(dirty, false)
+    ]);
+    let expected = rows.clone();
+    let mock = Mock::start(move |r, i| {
+        assert_eq!(r.method, "GET");
+        if r.path == REVIEWS {
+            return ok(json!({"data":rows}));
+        }
+        assert_eq!(r.path, format!("{REVIEWS}/{REVIEW_ID}"));
+        let mut row = stored_review(clean.clone(), true);
+        if i >= 3 {
+            row["covers_head"] = json!(false);
+        }
+        if i >= 4 {
+            for field in ["report", "findings", "posted_by", "reviewer"] {
+                row[field] = Value::Null;
+            }
+        }
+        ok(json!({"data":row}))
+    });
+    let list = run(
+        &p,
+        &mock,
+        &["cr", "code-reviews", "list", "--number", "7", "--json"],
+    );
+    success(&list);
+    assert_eq!(
+        last_event(&list),
+        json!({"schema_version":1,"number":7,"type":"code_reviews","reviews":expected})
+    );
+    let show = &["cr", "code-reviews", "show", REVIEW_ID, "-n", "7", "--json"];
+    let text = stdout(&run(&p, &mock, &show[..6]));
+    for word in ["Reviewer", "key-1", "private report", "bug"] {
+        assert!(text.contains(word), "{text}");
+    }
+    for covered in [true, false] {
+        let event = last_event(&run(&p, &mock, show));
+        assert_eq!(event["type"], "code_review");
+        assert_eq!(event["review"]["covers_head"], covered);
+        assert_eq!(event["review"]["findings"], review_doc()["findings"]);
+    }
+    let event = last_event(&run(&p, &mock, show));
+    for key in ["report", "findings", "posted_by", "reviewer"] {
+        assert_eq!(event["review"].get(key), Some(&Value::Null));
+    }
+    assert!(stdout(&run(&p, &mock, &show[..6])).contains("restricted"));
+
+    let wrong = Mock::start(|_, _| {
+        let mut row = stored_review(review_doc(), true);
+        row["review_id"] = json!(REVIEW_ID.replace('a', "b"));
+        ok(json!({"data":row}))
+    });
+    let out = run(&p, &wrong, show);
+    assert_eq!(out.status.code(), Some(1));
+    assert_eq!(last_event(&out)["code"], "runtime");
+    assert!(!stdout(&out).contains("\"type\":\"code_review\""));
+    assert!(!stdout(&out).contains("private report"));
+}
+
+#[test]
+fn code_review_read_and_lookup_errors_offer_safe_next_steps() {
+    let p = checkout();
+    let mock = Mock::start(|_, _| {
+        Reply::Status(404, vec![], json!({"detail":"private marker"}).to_string())
+    });
+    for (args, guidance) in [
+        (
+            &["cr", "code-reviews", "list", "-n", "7"][..],
+            "check access to change request #7",
+        ),
+        (
+            &["cr", "code-reviews", "show", REVIEW_ID, "-n", "7"][..],
+            "goodflows cr code-reviews list -n 7",
+        ),
+        (
+            &["cr", "code-reviews", "list"][..],
+            "pass --number to skip branch lookup",
+        ),
+    ] {
+        let text = run(&p, &mock, args);
+        assert_eq!(text.status.code(), Some(1));
+        for msg in [stderr(&text), failure_message(&p, &mock, args)] {
+            assert!(
+                msg.contains("HTTP 404") && msg.contains(guidance) && !msg.contains("private"),
+                "{msg}"
+            );
+        }
+    }
+}
+
+#[test]
+fn code_review_race_and_permanent_refusals() {
+    let p = checkout();
+    std::fs::write(p.dir.join("r.json"), review_doc().to_string()).unwrap();
+    let mock = Mock::start(|r, i| {
+        assert_eq!(r.path, REVIEWS);
+        assert_eq!(r.json(), review_doc());
+        let mut row = stored_review(r.json(), true);
+        row["extra"] = json!("private marker");
+        Reply::Status(
+            if i == 0 { 201 } else { 200 },
+            vec![],
+            json!({"data":row}).to_string(),
+        )
+    });
+    std::thread::scope(|s| {
+        for _ in 0..2 {
+            s.spawn(|| {
+                let out = run(&p, &mock, POST_REVIEW);
+                success(&out);
+                assert!(!stdout(&out).contains("private"));
+            });
+        }
+    });
+    assert_eq!(mock.connections(), 2);
+    for (status, reason) in [
+        (409, "review_id_conflict"),
+        (409, "change_request_not_active"),
+        (409, "code_review_limit"),
+        (409, "project_archived"),
+        (413, "body too large"),
+        (403, "forbidden"),
+        (404, "not found"),
+    ] {
+        let mock = Mock::start(move |_, _| {
+            Reply::Status(
+                status,
+                vec![],
+                json!({"errors":{"error":reason,"detail":"private marker sk_test"}}).to_string(),
+            )
+        });
+        let msg = failure_message(&p, &mock, POST_REVIEW);
+        assert!(
+            msg.contains(reason) && !msg.contains("private") && !msg.contains("sk_test"),
+            "{msg}"
+        );
+        let out = run(&p, &mock, &POST_REVIEW[..4]);
+        assert_eq!(out.status.code(), Some(1));
+        assert!(!stderr(&out).contains("private"));
+        assert_eq!(mock.connections(), 2);
+    }
+}
+
+fn retry_reply(status: u16, delay: &str) -> Reply {
+    Reply::Status(
+        status,
+        vec![("Retry-After".into(), delay.into())],
+        "private marker".into(),
+    )
+}
+
+#[test]
+fn code_review_chunked_upload_excludes_trailers() {
+    let p = Project::new(CONFIG);
+    std::fs::write(p.dir.join("r.json"), review_doc().to_string()).unwrap();
+    let mock = Mock::start(|r, _| {
+        let body = json!({"data":stored_review(r.json(),true)}).to_string();
+        Reply::Raw(format!(
+            "HTTP/1.1 201 Created\r\nTransfer-Encoding: chunked\r\nTrailer: Server-Timing\r\n\r\n\
+             {:x}\r\n{body}\r\n0\r\nServer-Timing: db\r\n\r\n",
+            body.len()
+        ))
+    });
+    success(&run(&p, &mock, POST_REVIEW));
+    assert_eq!(mock.connections(), 1);
+}
+
+#[test]
+fn code_review_retry_after_uses_only_the_final_response() {
+    let p = Project::new(CONFIG);
+    std::fs::write(p.dir.join("r.json"), review_doc().to_string()).unwrap();
+    for (interim, final_header, reason, requests) in [
+        (0, "Retry-After: 11\r\n", "longer delay", 1),
+        (11, "", "HTTP 403", 2),
+    ] {
+        let mock = Mock::start(move |_, i| {
+            if i != 0 {
+                return Reply::Status(403, vec![], String::new());
+            }
+            Reply::Raw(format!(
+                "HTTP/1.1 100 Continue\r\nRetry-After: {interim}\r\n\r\n\
+                 HTTP/1.1 429 Too Many Requests\r\n{final_header}Content-Length: 0\r\n\r\n"
+            ))
+        });
+        assert!(failure_message(&p, &mock, POST_REVIEW).contains(reason));
+        assert_eq!(mock.connections(), requests);
+    }
+}
+
+#[test]
+fn code_review_truncated_replies_preserve_refusals_but_cannot_confirm_success() {
+    let p = Project::new(CONFIG);
+    std::fs::write(p.dir.join("r.json"), review_doc().to_string()).unwrap();
+    let mock = Mock::start(|_, _| {
+        Reply::Status(
+            429,
+            vec![("rEtRy-AfTeR".into(), "11".into())],
+            "Retry-After: 0\r\n".into(),
+        )
+    });
+    assert!(failure_message(&p, &mock, POST_REVIEW).contains("longer delay"));
+    assert_eq!(mock.connections(), 1);
+    for (status, delay, reason, requests) in [
+        (429, "11", "longer delay", 1),
+        (403, "0", "forbidden", 1),
+        (201, "0", "HTTP 403", 2),
+    ] {
+        let mock = Mock::start(move |_, i| {
+            if i != 0 {
+                return Reply::Status(403, vec![], String::new());
+            }
+            Reply::Truncated(
+                status,
+                vec![("Retry-After".into(), delay.into())],
+                json!({"data":stored_review(review_doc(),true)}).to_string(),
+            )
+        });
+        let msg = failure_message(&p, &mock, POST_REVIEW);
+        assert!(msg.contains(reason) && !msg.contains("private"), "{msg}");
+        assert_eq!(mock.connections(), requests);
+    }
+}
+
+#[test]
+fn code_review_lost_response_and_retry_use_the_original_snapshot() {
+    let p = checkout();
+    let path = p.dir.join("r.json");
+    let original = format!("  {}\n", review_doc());
+    std::fs::write(&path, &original).unwrap();
+    let mock = Mock::start(|_, i| {
+        if i == 0 {
+            Reply::Close
+        } else {
+            ok(json!({"data":stored_review(review_doc(),true)}))
+        }
+    });
+    success(&run(&p, &mock, POST_REVIEW));
+    assert_eq!(mock.connections(), 2);
+    assert_eq!(mock.requests()[1].path, format!("{REVIEWS}/{REVIEW_ID}"));
+    let file = path.clone();
+    let mock = Mock::start(move |r, i| match i {
+        _ if r.path.contains("state=draft") => {
+            ok(json!({"data":[cr(if i == 0 {7} else {8},"draft",None)],"next_cursor":null}))
+        }
+        _ if r.path.contains("state=open") => ok(json!({"data":[],"next_cursor":null})),
+        2 => {
+            std::fs::write(&file, "edited").unwrap();
+            retry_reply(503, "1")
+        }
+        3 => Reply::Status(404, vec![], String::new()),
+        4 => ok(json!({"data":[]})),
+        _ => created(json!({"data":stored_review(r.json(),true)})),
+    });
+    let start = std::time::Instant::now();
+    success(&run(&p, &mock, &POST_REVIEW[..4]));
+    assert!(start.elapsed().as_secs() >= 1);
+    let requests = mock.requests();
+    assert_eq!(requests.len(), 6);
+    assert!(requests[..2]
+        .iter()
+        .all(|r| r.method == "GET" && r.path.contains("source_branch=feat%2Flogin")));
+    let req = &requests[2..];
+    assert_eq!(req[0].path, REVIEWS);
+    assert_eq!(req[3].path, REVIEWS);
+    assert_eq!(
+        req.iter().map(|r| r.method.as_str()).collect::<Vec<_>>(),
+        ["POST", "GET", "GET", "POST"]
+    );
+    assert_eq!(req[1].path, format!("{REVIEWS}/{REVIEW_ID}"));
+    assert_eq!(req[2].path, REVIEWS);
+    assert_eq!(req[3].body, original.as_bytes());
+    assert_eq!(std::fs::read_to_string(&path).unwrap(), "edited");
+}
+
+#[test]
+fn code_review_reconciliation_stops_on_uncertainty_or_conflict() {
+    let p = Project::new(CONFIG);
+    std::fs::write(p.dir.join("r.json"), review_doc().to_string()).unwrap();
+    for (mode, expected) in [
+        ("limit", 9),
+        ("missing", 3),
+        ("conflict", 2),
+        ("wrong", 1),
+        ("listed", 3),
+        ("restricted", 3),
+        ("invalid", 3),
+        ("long", 1),
+        ("future", 1),
+    ] {
+        let mock = Mock::start(move |r, _| {
+            let mut row = stored_review(review_doc(), true);
+            if r.method == "POST" {
+                return match mode {
+                    "wrong" => {
+                        row["review_id"] = json!(REVIEW_ID.replace('a', "c"));
+                        created(json!({"data":row}))
+                    }
+                    "long" => retry_reply(429, "11"),
+                    "future" => retry_reply(429, "Sun, 06 Nov 2095 08:49:37 GMT"),
+                    _ => retry_reply(503, "Sun, 06 Nov 1994 08:49:37 GMT"),
+                };
+            }
+            if mode == "conflict" {
+                row["report"] = json!("private marker");
+                return ok(json!({"data":row}));
+            }
+            if r.path != REVIEWS || mode == "missing" {
+                return Reply::Status(404, vec![], String::new());
+            }
+            match mode {
+                "invalid" => ok(json!({"data":[{}]})),
+                "listed" => ok(json!({"data":[stored_review(review_doc(),false)]})),
+                "restricted" => {
+                    let mut other = stored_review(review_doc(), false);
+                    other["review_id"] = json!(REVIEW_ID.replace('a', "b"));
+                    other["reviewer"] = Value::Null;
+                    other["posted_by"] = Value::Null;
+                    ok(json!({"data":[other]}))
+                }
+                _ => ok(json!({"data":[]})),
+            }
+        });
+        let msg = failure_message(&p, &mock, POST_REVIEW);
+        assert!(
+            msg.contains(REVIEW_ID) && !msg.contains("private"),
+            "{mode}: {msg}"
+        );
+        if mode == "conflict" {
+            assert!(msg.contains("conflict"));
+        }
+        if mode == "restricted" {
+            assert_eq!(
+                mock.requests()
+                    .iter()
+                    .filter(|r| r.method == "POST")
+                    .count(),
+                1
+            );
+        }
+        assert_eq!(mock.connections(), expected, "{mode}: {msg}");
+    }
+}
+
+#[test]
+fn code_review_distinguishes_missing_malformed_and_empty_lists() {
+    let p = Project::new(CONFIG);
+    let mock = Mock::start(|_, i| match i {
+        0 => Reply::Status(404, vec![], "private marker".into()),
+        1 => Reply::Status(200, vec![], "private marker".into()),
+        2 => ok(json!({"data":null})),
+        3 => Reply::Status(200, vec![], r#"{"data":[],"data":[]}"#.into()),
+        4 => Reply::Close,
+        5 => {
+            let mut row = stored_review(review_doc(), false);
+            row["finding_counts"]["note"] = json!(200);
+            ok(json!({"data":[row]}))
+        }
+        _ => ok(json!({"data":[]})),
+    });
+    let args = &["cr", "code-reviews", "list", "-n", "7"];
+    for reason in [
+        "not found (HTTP 404)",
+        "the server's response is not JSON",
+        "the server's response has no data",
+        "invalid change request response",
+        "could not reach the server",
+        "invalid change request response",
+    ] {
+        let msg = failure_message(&p, &mock, args);
+        assert!(msg.contains(reason) && !msg.contains("private"), "{msg}");
+    }
+    let out = run(&p, &mock, &[&args[..], &["--json"]].concat());
+    success(&out);
+    assert_eq!(last_event(&out)["reviews"], json!([]));
+    assert_eq!(mock.connections(), 7);
+}
+
+#[test]
+fn code_review_compares_ordered_findings_and_optional_fields_on_every_success() {
+    let p = Project::new(CONFIG);
+    let mut doc = review_doc();
+    let mut second = doc["findings"][0].clone();
+    second["title"] = json!("second");
+    doc["findings"].as_array_mut().unwrap().push(second);
+    std::fs::write(p.dir.join("r.json"), doc.to_string()).unwrap();
+    for mode in [
+        "reordered",
+        "model",
+        "path",
+        "poster",
+        "restricted",
+        "count",
+        "severity_counts",
+    ] {
+        let mut row = stored_review(doc.clone(), true);
+        match mode {
+            "reordered" => row["findings"].as_array_mut().unwrap().reverse(),
+            "model" => row["reviewer"] = json!({"name":"Reviewer"}),
+            "path" => row["findings"][0]["path"] = json!("other"),
+            "poster" => row["posted_by"] = json!({"key_id":null}),
+            "count" => row["finding_counts"]["note"] = json!("0"),
+            "severity_counts" => {
+                row["finding_counts"] = json!({"blocker":1,"should_fix":1,"note":0})
+            }
+            _ => {
+                for key in ["report", "findings", "reviewer", "posted_by"] {
+                    row[key] = Value::Null;
+                }
+            }
+        }
+        let mock = Mock::start(move |_, i| match i {
+            1 => retry_reply(408, "0"),
+            _ => ok(json!({"data":row})),
+        });
+        for _ in 0..2 {
+            let msg = failure_message(&p, &mock, POST_REVIEW);
+            assert!(msg.contains(REVIEW_ID) && !msg.contains("private"), "{msg}");
+        }
+        assert_eq!(mock.connections(), 3, "{mode}");
+    }
+}
+
+#[test]
+fn code_review_never_posts_to_an_ambiguous_branch() {
+    let p = checkout();
+    std::fs::write(p.dir.join("r.json"), review_doc().to_string()).unwrap();
+    let mock = server(vec![cr(10, "draft", None), cr(3, "open", None)]);
+    let msg = failure_message(&p, &mock, &POST_REVIEW[..4]);
+    assert!(msg.contains("(#3, #10); pass --number"), "{msg}");
+    assert!(mock.requests().iter().all(|r| r.method == "GET"));
+}
+
+#[cfg(unix)]
+#[test]
+fn code_review_interruption_stops_recovery() {
+    use std::time::Duration;
+    let p = Project::new(CONFIG);
+    std::fs::write(p.dir.join("r.json"), review_doc().to_string()).unwrap();
+    let (sent, received) = std::sync::mpsc::channel();
+    let mock = Mock::start(move |_, _| {
+        sent.send(()).unwrap();
+        retry_reply(429, "5")
+    });
+    let mut child = p
+        .command()
+        .env("GOODFLOWS_URL", &mock.url)
+        .env("GOODFLOWS_API_KEY", "sk_test")
+        .args(POST_REVIEW)
+        .spawn()
+        .unwrap();
+    received.recv_timeout(Duration::from_secs(5)).unwrap();
+    std::thread::sleep(Duration::from_millis(250));
+    // SAFETY: signal only the process this test spawned.
+    assert_eq!(unsafe { libc::kill(child.id() as i32, libc::SIGINT) }, 0);
+    assert_eq!(child.wait().unwrap().code(), Some(130));
+    assert_eq!(mock.connections(), 1);
 }

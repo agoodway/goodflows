@@ -368,7 +368,8 @@ priv fn cr_sync(remote: Reporting, args: Vec<str>, json: bool) -> str needs { st
                 text = cr_numbered(text, number)?
                 std.sys.Fs.write_atomic(file, text) ?? fail Invalid { message: "cannot write the change request number to $file" }
             }
-            let reply = project_request(remote, "change-requests/$number/claims", "POST", text)?
+            let reply = project_request(remote, "change-requests/$number/claims", "POST", text, true, action)?
+            if !reply.status.starts_with("2") { fail cr_http_failure(action, reply) }
             row = reply.body.get("data") ?? fail cr_bad()
             let _ = cr_match_number(row, "number", number)?
             if field(row, "head") != head || field(row, "source_branch") != branch { fail cr_bad() }

@@ -10,6 +10,86 @@ fn last_event(output: &std::process::Output) -> Value {
     serde_json::from_str(text.lines().last().unwrap()).unwrap_or_else(|_| panic!("{text}"))
 }
 
+#[test]
+fn code_review_preferences_are_checked_offline() {
+    let p = Project::new(BASE);
+    success(&p.run(&["validate"]));
+    p.write_layers(
+        Some(
+            "[code_review]\nproviders=['thread','codex','host']\nmodels=['unavailable/model']\n\
+             fallback='configured'\neffort='xhigh'\nprefer_cross_vendor=false\ntimeout_secs=1\nmax_parallel=2",
+        ),
+        None,
+    );
+    success(&p.run(&["validate"]));
+    for setting in [
+        "timeout_secs=0",
+        "max_parallel=-1",
+        "prefer_cross_vendor='yes'",
+        "providers=['host','host']",
+        "providers=['unknown']",
+        "models=[]",
+        "models=['   ']",
+        "roles.typo={effort='low'}",
+        "roles.tests.models=['a','a']",
+        "roles.security.effort='unknown'",
+        "roles.documentation.timeout_secs=1",
+        "api_key='fake'",
+        "command='echo'",
+        "allow_spending=true",
+        "fallback='configured'",
+        "fallback='unknown'",
+    ] {
+        p.write_layers(Some(&format!("[code_review]\n{setting}")), None);
+        let output = p.run(&["validate", "--json"]);
+        assert_eq!(output.status.code(), Some(2), "{setting}");
+        let (key, _) = setting.split_once('=').unwrap();
+        assert!(
+            stdout(&output).contains(&format!("code_review.{key}")),
+            "{}",
+            stdout(&output)
+        );
+    }
+}
+
+#[test]
+fn code_review_role_sources_follow_layers_without_materializing_defaults() {
+    let p = Project::new(&format!(
+        "{BASE}[code_review]\neffort='high'\nfallback='configured'\nroles.refutation.models=['a','b']"
+    ));
+    p.write_layers(
+        Some("[code_review]\nproviders=['subagent']\nroles.refutation.models=['repo-id']"),
+        Some("[code_review.roles.refutation]\neffort='max'"),
+    );
+    let show = p.run(&["config", "show", "--sources", "--json"]);
+    success(&show);
+    let event = last_event(&show);
+    let review = &event["config"]["code_review"];
+    assert_eq!(review["effort"], "high");
+    assert_eq!(
+        review["roles"]["refutation"],
+        serde_json::json!({"models":["repo-id"], "effort":"max"})
+    );
+    let sources = &event["sources"];
+    assert_eq!(sources["code_review.effort"], "base");
+    assert_eq!(sources["code_review.roles.refutation.models"], "repo");
+    assert_eq!(sources["code_review.roles.refutation.effort"], "local");
+
+    let ci = p
+        .command()
+        .env("CI", "true")
+        .args(["config", "show", "--sources"])
+        .output()
+        .unwrap();
+    success(&ci);
+    let text = stdout(&ci);
+    assert!(text.contains("[code_review.roles.refutation]\nmodels = [\"repo-id\"]"));
+    assert!(text.contains("code_review.roles.refutation.models → goodflows.repo.toml"));
+    assert!(!text.contains("code_review.roles.refutation.effort"));
+    assert_eq!(text.matches("effort = ").count(), 1);
+    assert!(text.contains("effort = \"high\""));
+}
+
 fn job_names(output: &std::process::Output) -> Vec<String> {
     success(output);
     let event = last_event(output);

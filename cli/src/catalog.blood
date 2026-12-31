@@ -66,6 +66,18 @@ priv fn schema_formats() -> str { r#"[
   },
   {
     "accepted": [
+      "code-review/1"
+    ],
+    "file": "a code review in a .json file, such as review.json",
+    "format": "code-review/1",
+    "name": "code-review",
+    "sources": [],
+    "syntax": "json",
+    "validate": "goodflows cr validate <file>",
+    "version": "1"
+  },
+  {
+    "accepted": [
       "goodflows-change-summary/1"
     ],
     "file": "an archived change's summary, goodflows/changes/archive/<date>-<id>.md",
@@ -614,7 +626,7 @@ Commands:
   push            Run git push, then report Git facts for the new head (upload its claims with cr claims)
   status          Show a change request with its verdict and state history
   path            Print the default claims file path for the current branch (needs no server)
-  validate        Check claims files, scenario sets and run folders as the commands that upload them read them, and list every problem
+  validate        Check claims files, scenario sets, run folders and explicit code review JSON files offline
   verdict         Show the verdict: pending, blocked, needs_review or mergeable, with one reason per rule that fired
   wait            Wait until the verdict reaches one of the given states (exit 75 when the timeout passes first)
   ready           Move a draft change request to open
@@ -623,6 +635,7 @@ Commands:
   reopen          Reopen a closed change request in the state it had (default: the one closed change request of the current branch)
   scenarios       Upload, list, approve, reject and compare QA scenario sets
   runs            Upload verify runs that graded a scenario set, with their evidence
+  code-reviews    Upload, list or read permanent code reviews without changing the verdict
   review          Show the review packet: what the policy flagged for a person, with the answers each item allows
   answer          Answer a review packet item from cr review: approve, reject, request_change or choose, at the current head
   reapply         Re-apply earlier answers at the head: the items named, or with --untouched every item whose paths and content did not change
@@ -896,7 +909,7 @@ Options:
       --json             Print the result as a JSON event
   -h, --help             Print help
 "#,
-        "cr validate" => r#"Check claims files, scenario sets and run folders as the commands that upload them read them, and list every problem
+        "cr validate" => r#"Check claims files, scenario sets, run folders and explicit code review JSON files offline
 
 Usage: goodflows cr validate [OPTIONS] [PATHS]...
 
@@ -971,6 +984,23 @@ Options:
       --json             Print the result as a JSON event
   -h, --help             Print help
 "#,
+        "cr code-reviews" => r#"Store and read code reviews. These do not answer cr review items or change the verdict.
+
+Usage: goodflows cr code-reviews <COMMAND> [OPTIONS]
+
+Commands:
+  upload <FILE>     Validate and upload a permanent code-review/1 JSON document
+  list              List summaries newest first, with current head coverage
+  show <REVIEW_ID>  Read one review, including findings and report when available
+"#,
+        "cr code-reviews upload" | "cr code-reviews list" | "cr code-reviews show" => {
+            let usage = match path {
+                "cr code-reviews upload" => "Validate and permanently store a code-review/1 file. Remove secrets first. Keep the same file and UUID for retries.\n\nUsage: goodflows cr code-reviews upload <FILE>",
+                "cr code-reviews show" => "Read a review by lowercase UUID. Public keys see only the outline.\n\nUsage: goodflows cr code-reviews show <REVIEW_ID>",
+                _ => "List reviews newest first, with the server's current head coverage.\n\nUsage: goodflows cr code-reviews list",
+            }
+            "$usage [OPTIONS]\n\nOptions:\n  -n, --number <N>       Change request number (default: current branch's draft or open request)\n  -c, --config <CONFIG>  Config file\n      --json             Print the result as a JSON event\n  -h, --help             Print help\n"
+        },
         "cr scenarios" => r#"Upload, list, approve, reject and compare QA scenario sets
 
 Usage: goodflows cr scenarios [OPTIONS] <COMMAND>

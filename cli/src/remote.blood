@@ -39,14 +39,15 @@ priv fn object_config(url: str) -> str fails { Invalid } {
 
 // Only stdin carries the URL and headers. No curlrc, inherited environment,
 // proxies or redirects. Poll even during a stalled transfer for cancellation.
-priv fn http_start(config: str, upload: str, limit: u64, timeout: u64, trailer: str) -> std.sys.PipeChild needs { std.sys.Process } fails { Invalid } {
-    if config.len() > 1048576 { fail Invalid { message: "cache request too large" } }
+priv fn http_start(config: str, upload: str, limit: u64, timeout: u64, trailer: str, cr_action: str = "") -> std.sys.PipeChild needs { std.sys.Process } fails { Invalid } {
+    // Each input byte may need two bytes in curl's quoted data-raw value.
+    if config.len() > 1048576 + (if cr_action == "code-reviews upload" { 2 * CODE_REVIEW_LIMIT } else { 0u64 }) { fail Invalid { message: "cache request too large" } }
     let cmd = std.sys.command("/usr/bin/curl")
     cmd.env = .Some([])
     cmd.stderr = .Null
     cmd.timeout_ns = (timeout+2)*1000000000
     cmd.args = ["--disable", "--silent", "--globoff", "--path-as-is", "--noproxy", "*", "--max-redirs", "0",
-        "--connect-timeout", "5", "--max-time", "$timeout", "--max-filesize", "$limit", "--write-out", trailer.clone(), "--config", "-"]
+        "--connect-timeout", if cr_action.is_empty() { "5" } else { "3" }, "--max-time", "$timeout", "--max-filesize", "$limit", "--write-out", trailer.clone(), "--config", "-"]
     if !upload.is_empty() {
         cmd.args.push("--upload-file")
         cmd.args.push(upload.clone())
@@ -57,12 +58,14 @@ priv fn http_start(config: str, upload: str, limit: u64, timeout: u64, trailer: 
     move child
 }
 
-priv fn http_request(config: str, upload: str, limit: u64, budget: CacheBudget, commit: bool = false, request_timeout: u64 = 30) -> HttpReply needs { std.sys.Process, std.sys.Clock, std.os.Libc } fails { Invalid } {
+priv fn http_request(config: str, upload: str, limit: u64, budget: CacheBudget, commit: bool = false, request_timeout: u64 = 30, cr_action: str = "") -> HttpReply needs { std.sys.Process, std.sys.Clock, std.os.Libc } fails { Invalid } {
     check_budget(budget)?
+    let review = cr_action == "code-reviews upload"
     let timeout = if budget.seconds == 600 { 600u64 } else { request_timeout }
-    let trailer = if commit { "\n%header{retry-after}%{http_code}" } else { "%{http_code}" }
+    // Older curl lacks %header. With --include, chunked trailers follow the downloaded body.
+    let trailer = if review && commit { "\n%{size_header}:%{size_download}%{http_code}" } else if commit { "\n%header{retry-after}%{http_code}" } else { "%{http_code}" }
     let start = std.sys.Clock.now()
-    let child = http_start(config, upload, limit, timeout, trailer)?
+    let child = http_start(config, upload, limit, timeout, trailer, cr_action)?
     let body = std.bytes.Bytes.new()
     try {
         loop {
@@ -72,14 +75,20 @@ priv fn http_request(config: str, upload: str, limit: u64, budget: CacheBudget, 
                 std.sys.IoError { kind: .TimedOut, .. } => continue,
                 _ => fail Invalid { message: "cannot read cache response" }
             }
-            if body.len() > limit + 3 { fail Invalid { message: "cache response too large" } }
+            if body.len() > limit + (if review { 102400u64 } else { 3u64 }) { fail Invalid { message: "cache response too large" } }
             if n == 0 { break }
         }
     } catch {
         Invalid { message } => { child.abort(); fail Invalid { message } },
     }
     let exit = child.close_exit() ?? fail Invalid { message: "cache request failed" }
-    if !(exit is .Code(0)) || body.len() < 3 { fail Invalid { message: "cache request failed" } }
+    let incomplete = !(exit is .Code(0))
+    if incomplete && !(review && commit && body.len() >= 4) {
+        if exit is .Code(28) { fail Invalid { message: "timed out" } }
+        if exit is .Code(63) { fail Invalid { message: "cache response too large" } }
+        fail Invalid { message: "cache request failed" }
+    }
+    if body.len() < 3 { fail Invalid { message: "cache request failed" } }
     let end = body.len() - 3
     let status = body.to_str_range(end, body.len()) ?? fail Invalid { message: "invalid cache status" }
     let retry_after = 1u64
@@ -87,8 +96,37 @@ priv fn http_request(config: str, upload: str, limit: u64, budget: CacheBudget, 
         let split = end
         while split > 0 && body.view_of()[split-1] != 10 { split -= 1 }
         if split == 0 { fail Invalid { message: "invalid commit response" } }
-        retry_after = std.num.min(10u64, std.num.parse_u64(body.to_str_range(split, end) ?? "") ?? 1)
+        let trailer_value = body.to_str_range(split, end) ?? ""
         end = split-1
+        if review {
+            let sizes = std.text.split_once(trailer_value, ":") ?? fail Invalid { message: "invalid response sizes" }
+            let size = std.num.parse_u64(sizes.before) ?? fail Invalid { message: "invalid header size" }
+            let downloaded = std.num.parse_u64(sizes.after) ?? fail Invalid { message: "invalid body size" }
+            if size > end || downloaded > end-size { fail Invalid { message: "invalid response sizes" } }
+            let start = 0u64
+            for i in 0..size {
+                if body.view_of()[i] != 10 { continue }
+                let line = body.to_str_range(start, i) ?? ""
+                start = i+1
+                // A final response supersedes interim headers such as 100 Continue.
+                if line.starts_with("HTTP/") { retry_after = 1; continue }
+                let pair = std.text.split_once(line, ":") ?? continue
+                if std.text.ascii_lower_str(pair.before) == "retry-after" { retry_after = review_delay(pair.after.trim()) }
+            }
+            let payload = std.bytes.Bytes.new()
+            payload.push_bytes(body.view_range(size, size+downloaded))
+            body = move payload
+            end = downloaded
+        } else { retry_after = std.num.min(10u64, std.num.parse_u64(trailer_value) ?? 1) }
+    }
+    if end > limit { fail Invalid { message: "cache response too large" } }
+    // curl writes the final status and headers even when the body is cut short.
+    if incomplete {
+        if status.starts_with("3") || status.starts_with("4") || status.starts_with("5") {
+            return HttpReply { status, body: std.bytes.Bytes.new(), retry_after }
+        }
+        if exit is .Code(63) { fail Invalid { message: "cache response too large" } }
+        return HttpReply { status: "lost", body: std.bytes.Bytes.new(), retry_after }
     }
     body.truncate(end)
     HttpReply { status, body, retry_after }

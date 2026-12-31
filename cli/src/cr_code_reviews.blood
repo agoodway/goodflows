@@ -1,0 +1,299 @@
+namespace goodflows
+
+priv fn review_credentials(remote: Reporting, action: str) fails { Invalid } {
+    if !remote.enabled { fail Invalid { code: "runtime", message: "cr $action requires a top-level [reporting] block naming the project; add [reporting] with project = \"<slug>\" to the config" } }
+    if remote.origin.is_empty() || remote.token.is_empty() {
+        fail Invalid { code: "runtime", message: "cr $action requires ${remote.url_key} and ${remote.token_key} to be set (reporting url_env and token_env)" }
+    }
+    if publish_origin(remote.origin).is_empty() { fail Invalid { code: "runtime", message: "${remote.url_key} must be an origin-only https URL (http only for loopback)" } }
+}
+
+// Delay in whole seconds. Keep values above ten distinguishable from ten:
+// the caller must stop rather than shortening the server's wait.
+priv fn review_delay(header: str) -> u64 needs { std.sys.Clock } {
+    if header.is_empty() { return 1 }
+    let numeric = true
+    for i in 0..header.len() { if !std.text.is_ascii_digit(header.byte(i)) { numeric = false; break } }
+    if numeric { return std.num.parse_u64(header) ?? 11 }
+    // HTTP-date accepts IMF-fixdate and the older RFC 850 and asctime forms.
+    let parts = std.text.split(header, " ")
+    if parts.len() == 4 && std.text.split("Monday, Tuesday, Wednesday, Thursday, Friday, Saturday, Sunday,", " ").contains(parts[0]) {
+        let date = std.text.split(parts[1], "-")
+        if date.len() != 3 || date[2].len() != 2 { return 1 }
+        let current = std.num.parse_u64(std.time.format_rfc3339(std.sys.Clock.wall())[0..4]) ?? return 1
+        let year = current / 100 * 100 + (std.num.parse_u64(date[2]) ?? return 1)
+        if year > current + 50 { year -= 100 }
+        parts = ["${parts[0][0..3]},", date[0].clone(), date[1].clone(), "$year", parts[2].clone(), parts[3].clone()]
+    } else if parts.len() >= 5 && parts[0].len() == 3 {
+        let day = if parts.len() == 6 && parts[2].is_empty() { "0${parts[3]}" } else if parts.len() == 5 { parts[2].clone() } else { return 1 }
+        parts = ["${parts[0]},", day, parts[1].clone(), parts[parts.len()-1].clone(), parts[parts.len()-2].clone(), "GMT"]
+    }
+    if parts.len() != 6 || !std.text.split("Mon, Tue, Wed, Thu, Fri, Sat, Sun,", " ").contains(parts[0]) || parts[5] != "GMT" { return 1 }
+    if parts[1].len() != 2 || parts[3].len() != 4 || parts[4].len() != 8 { return 1 }
+    let months = std.text.split("Jan Feb Mar Apr May Jun Jul Aug Sep Oct Nov Dec", " ")
+    for i in 0..months.len() {
+        if months[i] != parts[2] { continue }
+        let month = if i < 9 { "0${i+1}" } else { "${i+1}" }
+        let time = std.time.parse_rfc3339("${parts[3]}-$month-${parts[1]}T${parts[4]}Z") ?? return 1
+        let now = std.sys.Clock.wall().ns
+        if time.ns <= now { return 0 }
+        return ((time.ns - now + 999999999) / 1000000000).to_u64()
+    }
+    1
+}
+
+priv fn review_refusal(action: str, reply: ProjectResponse) -> Invalid {
+    let reason = cr_reason(reply.status)
+    let advice = ""
+    if reply.status == "409" {
+        advice = match field(reply.body.get("errors") ?? .Null, "error") {
+            "review_id_conflict" => ": review_id_conflict; inspect the stored review before proceeding",
+            "change_request_not_active" => ": change_request_not_active; new reviews require a draft or open change request",
+            "code_review_limit" => ": code_review_limit; the change request already has 100 reviews",
+            "project_archived" => ": project_archived; ask a project administrator to restore it",
+            _ => "",
+        }
+    }
+    let error = cr_failure(action, "$reason (HTTP ${reply.status})$advice")
+    if reply.status == "401" { error.code = "unauthorized" }
+    error
+}
+
+// Reject ambiguous required keys, and never copy arbitrary metadata into
+// a summary (even inside counts or posted_by).
+priv fn review_fields(row: std.json.Value, fields: str) -> std.json.Value fails { Invalid } {
+    let .Object { keys, values } = row else { fail cr_bad() }
+    let required = std.text.split(fields, " ")
+    let seen = Set.new<str>()
+    let out = std.json.object()
+    for i in 0..keys.len() {
+        if !required.contains(keys[i]) { continue }
+        if !seen.insert(keys[i].clone()) { fail cr_bad() }
+        out.push(keys[i], values[i])
+    }
+    if seen.len() != required.len() { fail cr_bad() }
+    out.finish()
+}
+
+// Review errors, including branch lookup errors, never quote a server body.
+priv fn review_response(action: str, reply: HttpReply, inspect: bool) -> ProjectResponse fails { Invalid } {
+    let status = reply.status
+    let body = std.json.Value.Null
+    if status.starts_with("2") {
+        let bad = cr_failure(action, "the server's response is not JSON")
+        let parser = std.json.Pull.with_surrogates(reply.body.view_of(), .Reject)
+        parser.skip_value() ?? fail bad
+        body = std.json.decode_value_bytes(reply.body.view_of(), 128) ?? fail bad
+        if (body.get("data") ?? .Null).is_null() { fail cr_failure(action, "the server's response has no data") }
+        let _ = review_fields(body, "data")?
+    } else if status == "409" {
+        body = std.json.decode_value_bytes(reply.body.view_of(), 16) ?? .Null
+    }
+    let response = ProjectResponse { status: status.clone(), body, retry_after: reply.retry_after }
+    if !inspect && status != "200" { fail review_refusal(action, response) }
+    response
+}
+
+priv fn review_summary(row: std.json.Value, full: bool) -> std.json.Value fails { Invalid } {
+    let bad = cr_bad()
+    let fields = "review_id commit dirty covers_head outcome finding_counts reviewer posted_by inserted_at"
+    if full { fields.push(" findings report") }
+    let out = review_fields(row, fields)?
+    if !cr_uuid(field(row, "review_id")) || !cr_sha(field(row, "commit")) { fail bad }
+    for key in ["dirty", "covers_head"] { if (row.get(key) ?? .Null).as_bool().is_none() { fail bad } }
+    if !std.text.split("ship fix_first dont_ship", " ").contains(field(row, "outcome")) { fail bad }
+    let _ = std.time.parse_rfc3339(field(row, "inserted_at")) ?? fail bad
+    let counts = review_fields(row.get("finding_counts") ?? fail bad, "blocker should_fix note")?
+    let remaining = 200u64
+    for key in ["blocker", "should_fix", "note"] {
+        let count = cr_count(counts, key)?
+        if count > remaining { fail bad }
+        remaining -= count
+    }
+    out = cr_with(out, "finding_counts", counts)?
+    let reviewer = row.get("reviewer") ?? fail bad
+    let poster = row.get("posted_by") ?? fail bad
+    if reviewer.is_null() != poster.is_null() { fail bad }
+    if !reviewer.is_null() {
+        review_reviewer(reviewer) ?? fail bad
+        out = cr_with(out, "posted_by", review_fields(poster, "user_id key_id")?)?
+        for key in ["user_id", "key_id"] {
+            let value = poster.get(key) ?? fail bad
+            if !value.is_null() && value.as_str().is_none() { fail bad }
+        }
+    }
+    if full {
+        let findings = row.get("findings") ?? fail bad
+        let report = row.get("report") ?? fail bad
+        if reviewer.is_null() {
+            if !findings.is_null() || !report.is_null() { fail bad }
+        } else {
+            review_findings(findings) ?? fail bad
+            for key in ["blocker", "should_fix", "note"] {
+                let actual = 0u64
+                for i in 0..findings.len() {
+                    if field(findings.at(i) ?? fail bad, "severity") == key { actual += 1 }
+                }
+                if actual != cr_count(counts, key)? { fail bad }
+            }
+            let text = report.as_str() ?? fail bad
+            if review_blank(text) || text.len() > 1048576 || text.contains("\0") { fail bad }
+        }
+    }
+    out
+}
+
+priv fn review_list(remote: Reporting, path: str, action: str, absent: str = "") -> std.json.Value needs { std.sys.Process, std.sys.Clock, std.sys.Signals, std.os.Libc } fails { Invalid } {
+    let reply = project_request(remote, path, "GET", "", false, action)?
+    let rows = cr_array(reply.body, "data")?
+    if rows.len() > 100 { fail cr_bad() }
+    let results = std.buf.new<std.json.Value>()
+    for i in 0..rows.len() {
+        let summary = review_summary(rows.at(i) ?? fail cr_bad(), false)?
+        if field(summary, "review_id") == absent || (!absent.is_empty() && (summary.get("reviewer") ?? .Null).is_null()) {
+            fail cr_failure(action, "the list cannot confirm the review is absent")
+        }
+        results.push(move summary)
+    }
+    .List(results)
+}
+
+// Both nested objects have passed the closed document schema. Compare by
+// decoded key and value, not serialization order; missing options matter.
+priv fn review_matches(input: std.json.Value, stored: std.json.Value) -> bool {
+    if input is .Object { keys, values } {
+        if !stored.is_object() || keys.len() != stored.len() { return false }
+        for i in 0..keys.len() {
+            if !review_matches(values[i], stored.get(keys[i]) ?? return false) { return false }
+        }
+        return true
+    }
+    if input.is_array() {
+        if !stored.is_array() || input.len() != stored.len() { return false }
+        for i in 0..input.len() {
+            if !review_matches(input.at(i) ?? .Null, stored.at(i) ?? .Null) { return false }
+        }
+        return true
+    }
+    std.json.encode(input) == std.json.encode(stored)
+}
+
+priv fn confirmed_review(doc: std.json.Value, reply: ProjectResponse) -> std.json.Value fails { Invalid } {
+    let row = reply.body.get("data") ?? fail cr_bad()
+    let full = review_summary(row, true)?
+    if (full.get("reviewer") ?? .Null).is_null() { fail cr_failure("code-reviews upload", "restricted evidence cannot confirm the upload") }
+    for key in ["review_id", "commit", "dirty", "reviewer", "outcome", "findings", "report"] {
+        if !review_matches(doc.get(key) ?? .Null, full.get(key) ?? .Null) {
+            fail cr_failure("code-reviews upload", "review_id_conflict: stored evidence differs; inspect it before proceeding")
+        }
+    }
+    review_summary(row, false)?
+}
+
+priv fn review_wait(seconds: u64) needs { std.sys.Signals, std.sys.Clock } fails { Invalid } {
+    let bad = cr_failure("code-reviews upload", "recovery interrupted")
+    let watcher = std.sys.Signals.open([.Int, .Term]) ?? fail bad
+    defer { let _ = try watcher.close() }
+    for _ in 0..seconds*10 {
+        std.sys.Clock.sleep(std.time.millis(100))
+        if (std.sys.Signals.try_recv(watcher) ?? fail bad) is .Some(signal) {
+            fail Invalid { code: if signal is .Int { "sigint" } else { "sigterm" }, message: "recovery interrupted" }
+        }
+    }
+}
+
+priv fn upload_review(remote: Reporting, path: str, payload: str, doc: std.json.Value) -> std.json.Value needs { std.sys.Process, std.sys.Clock, std.sys.Signals, std.os.Libc } fails { Invalid } {
+    let action = "code-reviews upload"
+    let id = field(doc, "review_id")
+    for _ in 0..3 {
+        let reply = project_request(remote, path, "POST", payload, true, action)?
+        let status = reply.status
+        if status == "200" || status == "201" { return confirmed_review(doc, reply)? }
+        if status != "lost" && status != "408" && status != "429" && !status.starts_with("5") { fail review_refusal(action, reply) }
+        if reply.retry_after > 10 { fail cr_failure(action, "server requested a longer delay; check the review later before retrying") }
+        review_wait(reply.retry_after)?
+        let member = project_request(remote, "$path/$id", "GET", "", true, action)?
+        if member.status == "200" { return confirmed_review(doc, member)? }
+        if member.status != "404" { fail review_refusal(action, member) }
+        // Web also returns 404 for a missing project, CR or route.
+        let _ = review_list(remote, path, action, id)?
+    }
+    fail cr_failure(action, "review not found after three attempts; keep the original file and retry later with the same ID")
+}
+
+priv fn review_text(row: std.json.Value, full: bool) -> str fails { Invalid } {
+    let text = "${field(row, "review_id")}  ${field(row, "outcome")}  ${field(row, "commit")}"
+    text.push(cr_details(row, ["dirty", "covers_head", "finding_counts", "inserted_at"])?)
+    if !full { return text }
+    if (row.get("reviewer") ?? .Null).is_null() { return "$text\n  Reviewer, poster, findings and report: restricted" }
+    text.push("\n  Reviewer (self-reported): ${cr_value(row.get("reviewer") ?? .Null)}")
+    text.push("\n  Posted by (authenticated): ${cr_value(row.get("posted_by") ?? .Null)}")
+    let findings = cr_array(row, "findings")?
+    if findings.len() == 0 { text.push("\n  No findings.") }
+    for i in 0..findings.len() {
+        text.push("\nFinding ${i+1}:${cr_details(findings.at(i) ?? .Null, ["severity", "confidence", "title", "path", "line", "description", "suggested_fix"])?}")
+    }
+    text.push("\nReport:\n${change_file_text(field(row, "report"))}")
+    text
+}
+
+priv fn code_reviews(remote: Reporting, action: str, requested: u64, item: str, json: bool) -> str needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Signals, std.os.Libc } fails { Invalid } {
+    let snapshot = std.bytes.Bytes.new()
+    let doc = std.json.Value.Null
+    if action == "code-reviews upload" {
+        try {
+            snapshot = read_code_review(item)?
+            doc = validate_code_review(snapshot)?
+        } catch {
+            Invalid { message, .. } => fail cr_failure(action, message),
+        }
+    }
+    review_credentials(remote, action)?
+    let number = requested
+    if number == 0 {
+        let detached = Invalid { code: "runtime", message: "HEAD is detached; check out the change request's branch or pass --number" }
+        let head = cr_git(remote.dir, ["symbolic-ref", "--quiet", "HEAD"]) ?? fail detached
+        let branch = std.text.strip_prefix(std.text.strip_suffix(head, "\n") ?? fail detached, "refs/heads/") ?? fail detached
+        let found = try { branch_request(remote, branch, false, action)? } catch {
+            Invalid { code, message, .. } => fail Invalid { code, message: "$message; check project access or pass --number to skip branch lookup" },
+        }
+        if found.is_null() { fail Invalid { code: "runtime", message: "branch $branch has no draft or open change request; open one with goodflows cr open, or pass --number" } }
+        number = cr_count(found, "number")?
+    }
+    let path = "change-requests/$number/code-reviews"
+    let list = action == "code-reviews list"
+    let show = action == "code-reviews show"
+    let data = if list || show {
+        try {
+            if list { review_list(remote, path, action)? } else {
+                let reply = project_request(remote, "$path/$item", "GET", "", false, action)?
+                let row = review_summary(reply.body.get("data") ?? fail cr_bad(), true)?
+                let _ = cr_match_id(row, "review_id", item)?
+                row
+            }
+        } catch {
+            Invalid { code, message, .. } => {
+                let advice = if list { "check access to change request #$number and server support for code reviews" } else { "check review $item with goodflows cr code-reviews list -n $number" }
+                fail Invalid { code, message: "$message; $advice" }
+            },
+        }
+    } else {
+        let id = field(doc, "review_id")
+        try { upload_review(remote, path, snapshot.to_str() ?? fail cr_bad(), doc)? } catch {
+            Invalid { code, message, .. } => fail Invalid { code, message: "$message; check with goodflows cr code-reviews show $id -n $number" },
+        }
+    }
+    if json {
+        let event = std.json.object()
+        event.push("schema_version", as_value(1u64))
+        event.push("number", as_value(number))
+        event.push("type", .Str(if list { "code_reviews" } else if show { "code_review" } else { "code_review_uploaded" }))
+        event.push(if list { "reviews" } else { "review" }, data)
+        return std.json.encode(event.finish())
+    }
+    if !list { return "Code review for #$number: ${review_text(data, show)?}" }
+    if data.len() == 0 { return "No code reviews for #$number." }
+    let text = "Code reviews for #$number:"
+    for i in 0..data.len() { text.push("\n${review_text(data.at(i) ?? fail cr_bad(), false)?}") }
+    text
+}
