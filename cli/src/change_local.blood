@@ -14,6 +14,18 @@ priv fn local_check(top: str, id: str, offline: bool, ready: bool, rerun: bool, 
     report.path = "change.md"
     let fields = front_fields(read_markdown("$dir/change.md")?)?
     let caps = local_caps(dir)?
+    let kind = change_type(fields) ?? "feature"
+    let cites = true
+    if offline {
+        let paths = Vec.new<str>()
+        tree_walk(dir, "", 0, mut paths)?
+        paths.sort()
+        let qa = if paths.contains("qa-scenarios.md") { front_fields(read_markdown("$dir/qa-scenarios.md")?)? } else { std.json.Value.Null }
+        let problems = Vec.new<std.json.Value>()
+        local_type_errors(fields, paths, qa, mut problems)
+        if !problems.is_empty() { fail Invalid { message: "${field(problems[0], "path")}: ${field(problems[0], "message")}" } }
+        cites = local_cites(kind, paths)
+    }
     let ids = if offline { local_meta(fields, id, caps, mut report.warnings)? } else { Map.new<str,str>() }
     let order = Vec.new<str>()
     local_order(root, id, fields, archived, ready, [], mut order)?
@@ -61,7 +73,7 @@ priv fn local_check(top: str, id: str, offline: bool, ready: bool, rerun: bool, 
         let labels = ids.keys()
         labels.sort()
         for label in labels {
-            if cited.contains(label) { continue }
+            if !cites || cited.contains(label) { continue }
             match ids.get(label) ?? "" {
                 "user" => fail Invalid { message: "decision $label was made by the user, but no requirement cites it" },
                 "agent" => report.warnings.push("decision $label is cited by no requirement; it may decide something the builder could"),
@@ -72,7 +84,7 @@ priv fn local_check(top: str, id: str, offline: bool, ready: bool, rerun: bool, 
         let budget = if field(fields, "size") == "small" { 8u64 } else { 20u64 }
         if count > budget { report.warnings.push("$count requirements is more than $budget; check for over-specification or split the change") }
         report.path = "qa-scenarios.md"
-        local_qa(top, id, order, merged, required)?
+        if kind != "chore" { local_qa(top, id, order, merged, required)? }
         report.path = ""
         local_leftovers(dir, mut report.path)?
     }

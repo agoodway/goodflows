@@ -1,11 +1,11 @@
 ---
 name: gf-change-write
-description: "Think a change through with the user, then write it as a small goodflows change in goodflows/changes/<id>/ (change.md, spec deltas, qa-scenarios.md). Use for /gf-change-write, \"let's spec this\", \"plan a change\", \"explore this idea\", or before building a feature whose behavior is not settled yet. Once the user approves the change, it starts gf-change-build on it. Not for implementing a change that is not approved, and not for a change request's claims file."
+description: "Think a change through with the user, then write it as a small goodflows change in goodflows/changes/<id>/ (change.md, and the spec deltas and qa-scenarios.md its type needs). A change is a feature, a bug fix or a chore, and a fix or a chore takes a shorter path. Use for /gf-change-write, \"let's spec this\", \"plan a change\", \"explore this idea\", \"plan a fix for this bug\", \"make this chore a change\", or before building a feature whose behavior is not settled yet. Once the user approves the change, it starts gf-change-build on it. Not for implementing a change that is not approved, and not for a change request's claims file."
 ---
 
 # Explore and write a goodflows change
 
-This skill is a thinking partner. It explores a problem with the user, questions them in rounds once they are planning a change, and then writes the change: `goodflows/changes/<id>/`, with `change.md`, one spec delta per capability, and `qa-scenarios.md`. The build works from those files alone: once the user approves the change, you run the `gf-change-build` skill on it (section 5).
+This skill is a thinking partner. It explores a problem with the user, questions them in rounds once they are planning a change, and then writes the change: `goodflows/changes/<id>/`, with `change.md` and, as its type needs them, one spec delta per capability and `qa-scenarios.md`. The build works from those files alone: once the user approves the change, you run the `gf-change-build` skill on it (section 5).
 
 A change holds every decision the implementer cannot make alone, and nothing else. A decision the implementer cannot make alone is one where a wrong guess changes what the user or another system gets: what is selected, what is refused, what is never lost, an exit code, a wire field, the scope, and the limits it must meet: how fast, how big, who may do it, and what happens when part of it fails. Everything else is the implementer's: names, file layout, functions and types, the order of the work, and the wording of output that only people read.
 
@@ -28,7 +28,7 @@ Changes written by agents here come out over-specified, and an over-specified ch
 ## Rules for the whole session
 
 - Never implement a change that is not approved. This skill itself writes or edits no code, tests, config, docs, or specs outside the change; `gf-change-build` does the building. When the user asks you to build a change the server does not show as `ready_for_agent`, `in_progress` or `in_review`, including "build it" at the handover with no word of approval, say the change needs approval first and offer "Approve and build". When they ask you to build an approved change, one the server shows in one of those states, run `gf-change-build` on it, as section 5 says.
-- Write files only after the user says to write the change, such as "write it", in a message they type here or in a valid relay (the next rule). Answering questions or accepting recommendations is not that. Write only inside `goodflows/changes/<id>/`.
+- Write files only after the user says to write the change, such as "write it", in a message they type here or in a valid relay (the next rule). Answering questions or accepting recommendations is not that, except that a yes to a chore's one question is (section 2, "Plan a chore"). Write only inside `goodflows/changes/<id>/`.
 - **A valid relay carries planning answers.** The user may answer in another thread and have an agent pass the answer on. A relayed planning answer counts when the relay is valid, and so do a relayed numbered answer to a question marked `(answer individually)`, such as "Q3 yes", a relayed request to decide named questions yourself, which makes those `by: agent` decisions, a relayed request for a separate build thread, and a relayed "write it". Any message may carry a relay, a brief such as a `create_thread` prompt included: validity rests on the message the relay links, not on who carried it. A relay is valid only when every one of these checks passes:
   1. **Exact words and a message link.** The relay quotes the user's words and links the message that holds them, as the thread URL together with the message's id, such as `https://ampcode.com/threads/T-…` and `M-035LUELwS4oCH8EVd5Z7od`. A paraphrase, or a link that names only a thread, fails.
   2. **The message can be read.** Open the linked thread with `read_thread` and find that message. A thread or message you cannot read fails, and in a harness without `read_thread` no relay counts.
@@ -50,12 +50,40 @@ Start by reading, then talk. Read:
 - The durable specs of the capabilities involved: `goodflows/specs/<capability>/spec.md`.
 - Changes in flight that touch the same capabilities: the changes `goodflows change list` shows in a state other than `done` or `abandoned`, read with `goodflows change show <id> --file <path>`, and `goodflows/changes/*/` (not `archive/`) in local mode. Whether this change depends on one is a fact you find, not a question for the user; never ask "any dependencies?".
   - When this change modifies, removes or renames a requirement that an active goodflows change adds, it depends on that change. Add that change's id to `depends_on`, write on top of its version of the requirement, and tell the user.
-  - When an active goodflows change touches the same capabilities or code without that overlap, ask the user whether this change waits for it or lands independently, with your recommendation. Add its id to `depends_on` only if it waits.
+  - When an active goodflows change touches the same capabilities or code without that overlap, note it and ask nothing yet: section 2 settles whether this change waits for it or lands independently, after the type. Add its id to `depends_on` only if it waits.
 - The code the change would touch, enough to explain how it works today.
 
 Explore freely: follow the user's thread, question assumptions, compare options, and draw the current state and the options as ASCII diagrams (`+ - | --> v`, no Unicode box characters). There is no fixed output while exploring. When the user's idea firms up into something to build, offer to plan it as a change. Planning starts when the user says they want to build or change something, or accepts that offer. When they decline, keep exploring and do not offer again.
 
 ## 2. Plan in rounds
+
+### Settle the type first
+
+Before any other planning question, settle the change's type. It decides how you plan the change, which files it has and what the build must prove:
+
+- `fix`: behavior that is wrong today. Plan it as "Plan a fix" says.
+- `chore`: work that changes nothing a user or another system would notice, such as rewording a code comment or renaming an internal function. Plan it as "Plan a chore" says.
+- `feature`: everything else. Plan it as "Plan a feature" says.
+
+Use the type the user names. For a change the server already has, use the type it was created with, `change_type` in `goodflows change show <id> --json`. Otherwise propose one: name it with your reason at the top of your first planning message, say the user can name another, and go on with it in that same message instead of waiting for an answer.
+
+For a `fix` or a `chore`, run `goodflows change new --help`. When it lists no `--type`, the installed goodflows is older than change types: stop before you create or write the change, and tell the user to upgrade goodflows. The GoodFlows server can be older than change types too: it refuses `change new --type`, reports `change_type` null for a change it has, also one whose type you are changing, or answers validate with `unknown field type`. Stop planning the `fix` or `chore` then as well, and tell the user the server must be upgraded. Never drop `--type` or the `type` key to get past it, because the change would become a feature. A null type stops no `feature`: it means `feature` when nobody asks for another type.
+
+When an answer, or something you find, shows that the type no longer fits, such as a chore that would change what a command prints, say so and propose the type that does, before you write the change, or in the handover when you find it later. Once the user agrees, plan what the new type needs under its rules, then set `type` in `change.md` and add or remove files to match. Do the same when gf-change-build hands you a change whose type the user changed, and hand it over again (section 4).
+
+### Plan a fix
+
+1. **Reproduce the bug first.** Run what the user described on the current code, through `gf-verify` in standalone mode with the relevant project controls, and keep only safe commands and sanitized proof. Do this before you ask the user anything the reproduction could answer. When the current branch already changes the code this change is about, reproduce it on the branch's merge base with the default branch, unless this change depends on a change that only that branch has: the build then starts from that branch. Then read the code to find the cause.
+2. **Ask only what is still unclear**, in the format of "Plan a feature" step 5, such as whether it waits for a change in flight that section 1 noted. Decide the rest yourself as `by: agent`, the size and door (its step 4) included. When nothing is unclear, ask no question.
+3. **Play back** the symptom with the commands that showed it, the cause, and the expected behavior, then ask whether to write the change. Call the cause a hypothesis unless something you ran or read confirmed it.
+
+When you cannot reproduce the bug, write no `fix`, also when the user told you not to ask them anything. Tell the user what you ran and what you saw, and offer three ways on: try again with more detail from them, plan the work as a `feature`, or stop.
+
+### Plan a chore
+
+Read the code the work touches, to check that nothing a user or another system would notice changes. Then ask the user one question: whether your statement of why and of what the change covers is right. Say in it that a yes also tells you to write the change. That yes counts when they type it here or a valid relay carries it, as "write it" does. Put any other choice, such as whether it waits for a change in flight, into that statement as your own call. Ask more only when the request leaves the scope open.
+
+### Plan a feature
 
 Keep a design tree in your head: each decision branches into the decisions that depend on it. Steps 1 to 4 each get a message of their own; steps 5 to 7 repeat until the frontier is empty. From step 3 on, recommend an answer when the code, the specs or what the user said gives you a basis, and say what it is. A question about what the user wants, or which of two goals matters more, gets no recommendation: ask it open.
 
@@ -63,7 +91,7 @@ Keep a design tree in your head: each decision branches into the decisions that 
 2. **Play back** the request in your own words with what you found in the code that bears on it: a constraint, a conflict, a cheaper path. End with one line inviting corrections.
 3. **Approaches**, in a message of their own: the two or three real ways to do it, what each trades off, and which you recommend and why. Drop options that work against the why. When there is only one sensible way, say so and why the others do not fit. The user picks.
 4. **Size and door.** Say the size, and check it again when you write the change: `small` (one or two capabilities, at most 8 requirements) or `project` (at most 20 requirements), and the door, `one_way` when undoing it after release breaks users or data (a wire contract, stored data, a public command or flag) or `two_way` otherwise. Work bigger than a project is several changes; agree on their order and plan one at a time, linking them with `depends_on`. When a change outgrows its size, split it the same way; never merge behaviors into one requirement or drop an edge case to fit. Grill depth follows risk, not size: a change that touches concurrency, stored data, security, a wire contract or a hot path gets the full grill however small it is. Only a small two-way change with none of these gets a short grill: one or two rounds.
-5. **Grill rounds.** The frontier is every decision whose prerequisites are settled. Ask the whole frontier in one message, numbered. A question with a recommendation is worded so "yes" accepts it:
+5. **Grill rounds.** The frontier is every decision whose prerequisites are settled. Ask the whole frontier in one message, numbered. The first round includes whether this change waits for a change in flight that section 1 noted. A question with a recommendation is worded so "yes" accepts it:
 
    ```text
    **Q1. Unknown paths.** When the server cannot tell whether an item's paths changed, should --untouched skip the item? Re-applying an answer to code the reviewer has not seen is the failure this feature must avoid.
@@ -88,15 +116,21 @@ The plan is done when the frontier is empty: every branch visited, every quality
 
 ## 3. Write the change
 
-After the user says to write it, write all three files in one pass. Re-read every spec file you cite from disk first; the user may have edited it.
+After the user says to write it, write every file the change's type needs in one pass:
+
+- A `feature` has `change.md`, its spec deltas and `qa-scenarios.md`.
+- A `fix` has `change.md` and `qa-scenarios.md`. Add a spec delta when a durable spec contradicts the expected behavior; otherwise you may leave it out.
+- A `chore` has only `change.md`. The parts of this section on spec deltas and `qa-scenarios.md` do not apply to it.
+
+Re-read every spec file you cite from disk first; the user may have edited it.
 
 Write the prose through the `gs-unslop` skill when it is installed: the `change.md` body, the text of goals, decisions and `left_to_builder` entries, requirement text, and scenario steps. It changes wording only: ids, requirement and scenario names, `SHALL`, and anything a program parses stay as they are. Without it, keep to these rules: sentence-case headings, straight quotes, no em dashes or emoji, and a named actor.
 
 The id is kebab-case (`a-z`, `0-9` and `-`, at most 64 characters) and starts with a verb, such as `add-review-answer-reapply`. An id is taken when `goodflows change list` lists it or `goodflows/changes/archive/` holds an entry for it, a dated directory `<date>-<id>/` or a summary `<date>-<id>.md`; in local mode, also when `goodflows/changes/<id>/` exists.
 
-- **A new id.** Pick an id that is not taken and run `goodflows change new <id> --title "<title>"` before you write: it creates the change on the server in `backlog` and writes template files, which you replace. A `change_exists` answer means the id is taken; pick another.
-- **An id the server has.** Before every pull, including approval refresh and conflict recovery, read the latest version N from `goodflows change show <id> --json`. Apply `gf-verify`'s input screen in memory to the local set and `goodflows change show <id> --version <N> --file qa-scenarios.md` when present, before output or redirection. If sensitive or uncertain, stop and request a safe replacement through the approval process without copying or quoting the value. Only then run `goodflows change pull <id> --version <N>` before editing. If the latest version changes, stop and screen the new version before proceeding.
-- **Push.** After writing all three files, run `goodflows change push <id>`, and push again after every later edit. Commit nothing. Read push's answer:
+- **A new id.** Pick an id that is not taken and run `goodflows change new <id> --title "<title>"` before you write, with `--type fix` or `--type chore` for those types: it creates the change on the server in `backlog` and writes template files, which you replace. A `change_exists` answer means the id is taken; pick another.
+- **An id the server has.** Before every pull, including approval refresh and conflict recovery, read the latest version N from `goodflows change show <id> --json`. A change with no version yet, which `goodflows change show <id>` says has no content, has nothing to pull: replace the draft in `goodflows/changes/<id>/`, or write the files its type needs there when the checkout has no draft, and push them as its first version. Do not run `change new` for it again. Otherwise apply `gf-verify`'s input screen in memory to the local set and `goodflows change show <id> --version <N> --file qa-scenarios.md` when present, before output or redirection. If sensitive or uncertain, stop and request a safe replacement through the approval process without copying or quoting the value. Only then run `goodflows change pull <id> --version <N>` before editing. If the latest version changes, stop and screen the new version before proceeding.
+- **Push.** After writing the files, run `goodflows change push <id>`, and push again after every later edit. Commit nothing. Read push's answer:
   - `merged`: someone else pushed a newer version, and push merged it into your files cleanly. Review the merged files yourself, validate again, and push.
   - `conflicted`: show the user each conflicted file and its conflicting lines in your next round, and push nothing until they are resolved.
   - `change_locked`: the change is in progress, in review or done, so the server takes no ordinary push. Tell the user the edit goes through re-approval, as gf-change-build applies a held answer: the build closes its change request, moves the change back to `ready_for_human`, pushes the edit, and the user approves it again.
@@ -142,19 +176,23 @@ left_to_builder:
 ```
 
 - There is no `status` key: the server's state is the change's status, and the move to `ready_for_agent` is its approval (section 5).
-- `capabilities` lists every capability that has a delta, and only those.
+- `type: fix` or `type: chore` goes after `door`. Leave the key out of a feature: goodflows releases without `change new --type` refuse it.
+- A chore's `door` is `two_way`. Work that cannot be undone after release is a `fix` or a `feature`.
+- `capabilities` lists every capability that has a delta, and only those. It is `[]` when the change has none.
 - `depends_on` lists the ids of active or archived goodflows changes that this change is written on top of and must land after. It may not form a cycle; validate rejects one. It is unrelated to `cr parent`: neither sets the other. Write why each dependency exists in `## Context`, not as a decision: no requirement would cite such a decision, and a `by: user` decision nobody cites is a validate error.
 - Ids are unique within their list: `G1`, `N1`, `A1`, `D1` and so on.
 - Goals, non-goals and anti-goals hold what the user said. Propose one in a playback and add it once the user agrees.
 - Each decision has `id`, `question`, `answer`, `by`, `why`, and `rejected` (the options considered and not taken; `[]` when none were).
 - `left_to_builder` names what the implementer decides, each with any constraint that matters. It is never empty: a change always leaves something to the builder. Two entries are always there:
   - when the change adds or changes errors a person reads, their wording is the builder's, with the bar that each error names the input or state at fault and what to do next;
-  - how each requirement is tested is the builder's, with the bar that breaking the behavior of any Must scenario fails an automated test.
-- The body: `## Why` in the user's terms, `## Context` with how things work today (it may name today's code), and `## Approaches` with the ways considered, what each trades off, and which was picked. Approaches is the only record of the approach, so do not also make it a decision, and do not restate the decisions in the body.
+  - except in a chore, how each requirement is tested is the builder's, with the bar that breaking the behavior of any Must scenario fails an automated test.
+- The body of a fix: `## Symptom` with what goes wrong and the steps that show it, `## Cause`, which says it is a hypothesis when nothing has confirmed it, and `## Expected behavior`. The build takes the expected behavior as specified, so state every part of it that a wrong guess would change.
+- The body of a chore: `## Why`, and `## Scope` with what the work covers. The build reviews its diff against that scope.
+- The body of a feature: `## Why` in the user's terms, `## Context` with how things work today (it may name today's code), and `## Approaches` with the ways considered, what each trades off, and which was picked. Approaches is the only record of the approach, so do not also make it a decision, and do not restate the decisions in the body.
 
 ### links
 
-`links` is the one optional front matter key. It lets the change's page in goodflows web link back to the threads that planned it and its tickets:
+`links` is an optional front matter key, as `type` is. It lets the change's page in goodflows web link back to the threads that planned it and its tickets:
 
 ```yaml
 links:
@@ -198,6 +236,7 @@ What to put in it:
 
 - `change` is the change id. `specs` stays `uncommitted`: never pin it to a commit. The server credits the approval of the change to the intent set when the uploaded file equals the approved version's `qa-scenarios.md` byte for byte or, at API 1.7.0 or later under `scenarios.approver` `any`, only adds scenarios covering the change's added or modified requirements to it, and the archive push accepts the same files under every policy. So after the approving move the build may add covering scenarios as gf-change-build's "Who owns the spec" allows, and every other edit to `qa-scenarios.md` goes through re-approval (section 4).
 - Each `covers` entry names a capability and a requirement exactly as written in the delta, plus either `scenario: <spec scenario name>` or `implied: true`. Since spec scenarios are rare, `implied: true` is the usual case.
+- In a fix, at least one `must` scenario reproduces the bug and says so in its name, such as "Reproduces the bug: the last number is dropped". Its steps show the symptom on today's code, and each `Expect:` line gives the expected behavior, so it fails before the fix and passes after it. gf-change-build runs it on the unchanged code and builds nothing unless it fails as the change describes. When the fix has no spec delta, leave `covers` out.
 - Every requirement is covered by at least one `must` scenario. Use `should` and `could` for the rest. At most 3 scenarios cover one requirement.
 - Each scenario's steps say what a person does and what they should see in terms of behavior, not exact output text.
 - Every Must scenario ends in at least one expected result that a wrong build would fail and someone can check: an exit code, a stored state, a field's value, what is or is not sent. "It works" or "it behaves correctly" is not an expected result.
@@ -220,13 +259,13 @@ No `TBD` or `TODO` anywhere. Every `Refs:` id and `covers` target exists. A smal
 
 ## 4. Check and hand over
 
-1. **Validate.** Run `goodflows change validate <id>`, which asks the server, and fix every error except `unknown field links` on a goodflows that does not accept `links` (see `### links`); in local mode run `goodflows change validate <id> --local`. When validate reports the server unreachable, stop as "Never fall back by yourself" says. Then run `goodflows cr validate goodflows/changes/<id>/qa-scenarios.md`. Push after every fix (section 3).
+1. **Validate.** Run `goodflows change validate <id>`, which asks the server, and fix every error except `unknown field links` on a goodflows that does not accept `links` (see `### links`), and `unknown field type`, which stops you (section 2, "Settle the type first"); in local mode run `goodflows change validate <id> --local`. When validate reports the server unreachable, stop as "Never fall back by yourself" says. Then, except for a chore, run `goodflows cr validate goodflows/changes/<id>/qa-scenarios.md`. Push after every fix (section 3).
 2. **Review and patch.** Run the review check from `review-check-prompt.md` in a fresh subagent first, so the other two checks read a change without mistakes; it reports mistakes in structure, consistency and claims about the code, one row per finding. Re-read a file before you edit it.
    - `has_question: false`: apply the fix. Before fixing a claim about the code, search the code yourself to confirm it. Skip a fix whose text no longer matches, and say so.
-   - `has_question: true`: apply the `recommended` option and record it as a `by: agent` decision whose `why` says why it beat the alternatives. When the answer depends on what the user wants and nothing they said points one way, apply nothing and keep the finding for the user's round in step 5.
+   - `has_question: true`: apply the `recommended` option and record it as a `by: agent` decision whose `why` says why it beat the alternatives. When the answer depends on what the user wants and nothing they said points one way, or when the finding says the change needs another type, apply nothing and keep the finding for the user's round in step 5.
    - Drop a fix that would add a task, a file list, a function name, or exact wording of output that only people read.
    - Validate again.
-3. **Run the builder and over-spec checks at once**, each in a fresh subagent: the builder check from `builder-check-prompt.md` and the over-spec check from `over-spec-check-prompt.md`, both in this skill's directory. Fill in their placeholders. Each subagent sees only its prompt, never this conversation. Without a subagent tool, do each check yourself, one after the other, reading only the files. The builder check reads the review's decisions like any other line. Wait for both checks to return and sort their findings (step 4) before you end your turn or ask the user anything; a risk you notice while they run goes into step 5's round, so the user gets one round, not two.
+3. **Run the builder and over-spec checks at once**, except for a chore, which has no requirements for them to read: skip both, and step 5's round holds only what the review check left for the user. Run each in a fresh subagent: the builder check from `builder-check-prompt.md` and the over-spec check from `over-spec-check-prompt.md`, both in this skill's directory. Fill in their placeholders. Each subagent sees only its prompt, never this conversation. Without a subagent tool, do each check yourself, one after the other, reading only the files. The builder check reads the review's decisions like any other line. Wait for both checks to return and sort their findings (step 4) before you end your turn or ask the user anything; a risk you notice while they run goes into step 5's round, so the user gets one round, not two.
 4. **Sort the findings.**
    - Builder questions the conversation or the code already answers: write the answer into the change.
    - Minor builder questions, which a sensible builder could settle without changing what the user gets: settle them yourself, as a `by: agent` decision or a `left_to_builder` entry.
@@ -234,7 +273,7 @@ No `TBD` or `TODO` anywhere. Every `Refs:` id and `covers` target exists. A smal
    - When the two checks pull against each other, such as the builder check asking about something an over-spec finding would cut, or the over-spec check cutting a line the review added, the builder check wins: keep or add the line, and tell the user. A wrong guess on behavior costs more than an extra line.
    - Theirs: only the user can answer, and the answer changes what gets built.
 5. **One round for the user.** Ask the theirs pile, with the review findings kept for the user, in one message, most important first, in the grill format. Write it so the user can answer without opening the change files: explain in plain words each id you mention, such as a decision, goal or non-goal id, a rule name, an item kind or another change's id, and keep each question to one short paragraph. When the pile is empty, say so. This is the only round of questions the checks produce for this version of the change; do not run them again. Apply the answers and validate again.
-6. **Hand over.** Lead with the three to five calls where a wrong guess would cost the most, such as `by: agent` decisions about a wire contract, stored data, security or a quality target, each with what you chose and the main alternative. List the remaining `by: agent` decisions and `left_to_builder` entries after them, and ask the user to approve the change. Write the whole handover the way step 5 says, so it makes sense without the change files. End it by saying that approving starts the build, and offer "Approve and build" as one suggested reply. Offer no reply that names a merge; a merge the user types in the approving message still counts (section 5). Apply what they answer, and push after each edit.
+6. **Hand over.** For a fix or a chore, first name the type and what it means: the build sees the bug fail before it fixes it, or the work changes nothing a user or another system would notice. Then lead with the three to five calls where a wrong guess would cost the most, such as `by: agent` decisions about a wire contract, stored data, security or a quality target, each with what you chose and the main alternative. List the remaining `by: agent` decisions and `left_to_builder` entries after them, and ask the user to approve the change. Write the whole handover the way step 5 says, so it makes sense without the change files. End it by saying that approving starts the build, and offer "Approve and build" as one suggested reply. Offer no reply that names a merge; a merge the user types in the approving message still counts (section 5). Apply what they answer, and push after each edit.
 
    Before you send the handover, push the change and run `goodflows change move <id> ready_for_human`, and say in the handover that the change is in `ready_for_human`, waiting on the user's approval. When the move answers `change_invalid`, fix each error it lists, validate, push and move again before you hand over. In local mode, make neither the push nor the move. When the user approves, make the approving move (section 5) and build it.
 
@@ -257,7 +296,7 @@ The user's approval of the change is their yes to building it. After the approvi
 - **The branch.** When this session is on the default branch, the approval also covers creating a new branch for the build, named after the change id. Create one the same way on any other branch, starting it from the default branch's tip and carrying `goodflows/changes/<id>/` over, unless the current branch was created in this session for this change, or has no commits past its merge base with the default branch and no change request; otherwise its unrelated commits would ride on the change request. When the change's `depends_on` names a change that the current branch has and the default branch lacks, start the new branch from the current branch's tip instead, so `goodflows change validate` and gf-change-build preflight find the dependency. This skill commits nothing: gf-change-build pulls the approved change and commits it on that branch before it changes code, never on the default branch. Never reuse a branch you did not create in this session, other than staying on such a clean current branch; when the name is taken, pick another.
 - **A merge named at approval.** When the approving message also names a merge of the change, such as "approve, build and merge", it is the merge yes for the first head the build brings to `mergeable`, and gf-change-land and gf-change-merge act on it under their rules on a merge named at approval. An approving message that names no merge leaves the change request unmerged, unless the project's orchestrator approves the merge on the server (gf-change-land's step 8). A dialog answer is no merge yes: when the user approves in a dialog this thread raised and the answer names a merge, make the approving move and build, and say that the merge did not count because a merge yes stays typed, so gf-change-land asks whether to merge at `mergeable`. The merge yes does not carry to a separate build thread: that thread receives the approving message's hold, not its merge, so when you hand the build to one, tell the user the merge named at approval did not carry and that gf-change-land there asks whether to merge at `mergeable`. In local mode a merge named at approval is no merge yes: `gf-change-merge --local` runs only on the user's later request.
 
-gf-change-build claims the approved change in its preflight by opening its change request as a draft with the change linked, which moves the change to `in_progress` on the server, and later uploads `qa-scenarios.md` as its intent set:
+gf-change-build claims the approved change in its preflight by opening its change request as a draft with the change linked, which moves the change to `in_progress` on the server, and later, except for a chore, uploads `qa-scenarios.md` as its intent set:
 
 ```bash
 goodflows cr open --change <id> --title "<title>"

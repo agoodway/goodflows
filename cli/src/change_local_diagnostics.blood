@@ -100,7 +100,7 @@ priv fn local_metadata_errors(fields: std.json.Value, id: str, mut errors: Vec<s
     let meta = local_metadata { ids: Map.new<str,str>(), size: field(fields, "size") }
     if fields.is_null() { return meta }
     try { local_links(fields)? } catch { Invalid { message, .. } => errors.push(local_problem(path, message)), }
-    local_field_errors(fields, path, "", mut errors, "format id size door capabilities depends_on goals non_goals anti_goals decisions left_to_builder", "links status")
+    local_field_errors(fields, path, "", mut errors, "format id size door capabilities depends_on goals non_goals anti_goals decisions left_to_builder", "links status type")
     let advice = "drop status and set format: goodflows-change/2"
     if (try fields.get("format")).is_ok() && field(fields, "format") != "goodflows-change/2" { errors.push(local_problem(path, "format must be goodflows-change/2; $advice")) }
     if (try fields.get("status")).is_ok() { errors.push(local_problem(path, "status is not a goodflows-change/2 field, since the server holds the change's state; $advice")) }
@@ -206,6 +206,10 @@ priv fn local_diagnostics(top: str, id: str, mut errors: Vec<std.json.Value>, mu
     let paths = Vec.new<str>()
     tree_walk(dir, "", 0, mut paths)?
     paths.sort()
+    let scenarios = paths.contains("qa-scenarios.md")
+    let qa = if scenarios { front_fields(read_markdown("$dir/qa-scenarios.md") ?? "") ?? .Null } else { std.json.Value.Null }
+    local_type_errors(fields, paths, qa, mut errors)
+    let cites = local_cites(change_type(fields) ?? "feature", paths)
     let caps = Vec.new<str>()
     let deltas = Map.new<str,Vec<local_op>>()
     for path in paths {
@@ -271,7 +275,7 @@ priv fn local_diagnostics(top: str, id: str, mut errors: Vec<std.json.Value>, mu
     let labels = meta.ids.keys()
     labels.sort()
     for label in labels {
-        if cited.contains(label) { continue }
+        if !cites || cited.contains(label) { continue }
         match meta.ids.get(label) ?? "" {
             "user" => errors.push(local_problem("change.md", "decision $label was made by the user, but no requirement cites it")),
             "agent" => warnings.push(local_problem("change.md", "decision $label is cited by no requirement; it may decide something the builder could")),
@@ -281,7 +285,7 @@ priv fn local_diagnostics(top: str, id: str, mut errors: Vec<std.json.Value>, mu
     }
     let budget = if meta.size == "small" { 8u64 } else { 20u64 }
     if !fields.is_null() && count > budget { warnings.push(local_problem("", "$count requirements is more than $budget for a ${meta.size} change; check for over-specification or split the change")) }
-    local_qa_errors(top, id, order, merged, caps, deltas, mut errors)
+    if scenarios { local_qa_errors(top, id, order, merged, caps, deltas, mut errors) }
     local_file_errors(dir, id, paths, mut errors)
     if paths.contains("verification.md") { local_stamp_errors(dir, id, mut errors) }
 }
@@ -289,7 +293,7 @@ priv fn local_diagnostics(top: str, id: str, mut errors: Vec<std.json.Value>, mu
 priv fn local_qa_errors(top: str, id: str, order: Vec<str>, merged: Map<str,str>, caps: Vec<str>, deltas: Map<str,Vec<local_op>>, mut errors: Vec<std.json.Value>) needs { std.sys.Fs } {
     let path = "qa-scenarios.md"
     let .Ok(text) = try read_markdown("$top/goodflows/changes/$id/$path") else {
-        errors.push(local_problem(path, "missing; every change needs an intent scenario set"))
+        errors.push(local_problem(path, "cannot be read; save it as a regular UTF-8 text file of at most 16 MiB"))
         return
     }
     let fields = local_fields(text, path, mut errors)

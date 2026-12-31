@@ -601,7 +601,8 @@ no stdout or stderr. For a local workflow named `list`, `show`, `stats` or
 
 ## Work on a change
 
-`change new ID --title TITLE` creates a server entry. If the directory is
+`change new ID --title TITLE` creates a server entry. Add `--type fix` or
+`--type chore` when the change is not a feature. If the directory is
 missing, it also writes starter files under `goodflows/changes/ID/`. Fill in
 the goals, spec deltas and QA scenarios before validating. To work offline,
 start with an existing directory and run `change validate --local ID`.

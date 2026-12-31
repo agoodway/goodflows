@@ -72,7 +72,7 @@ Write the prose through the `gs-unslop` skill when it is installed. Without it, 
 
 The schema says what each key holds; these rules say how to fill it for this branch:
 
-- `cr`: keep the value from the existing file, or take it from the user. Never guess it, and never ask a host for it. Before the change request exists it is `null`, and the goodflows CLI writes the number in when it creates the change request.
+- `cr`: keep the value from the existing file, or take it from the user. Never guess it, and never ask a host for it. Without either it is `null`, also when the branch already has a change request, and the goodflows CLI writes the number in when it creates or finds the change request.
 - `head`: what `git rev-parse HEAD` prints now.
 - `safe_because`: at least one fact, even for a trivial change, such as "No code reads this file" with `proof: stated`. Give each fact the proof you reached, on the scale in What could break, not the one you meant to reach. A `ran` fact names at least one `evidence` entry, and every entry exists on disk; without evidence a fact is `walked` at most. Use a verify run only when the rule in Verify runs says it applies. Set `covers` as Spec scenarios no one can see says.
 - `questions`: what the reviewer must decide that you could not settle from the code, the specs, or the request.
@@ -86,6 +86,8 @@ The `#` heading is a conventional commit subject, `type: what changed`. Types ar
 ### What changed
 
 Two or three sentences. Say what the user, operator, or system will do differently after merge. When the branch implements a goodflows change, name it here.
+
+Read that change's type from the front matter of its `change.md`: in `goodflows/changes/<id>/` while it is not archived; from `goodflows change show <id> --version <the summary's version> --file change.md` once it is archived with a summary; in its `goodflows/changes/archive/<date>-<id>/` directory when it was archived in local mode. No `type` key means `feature`. A `chore` has no scenario set: name none anywhere in the claims, do not call it missing, and skip the comparison below and "Spec scenarios no one can see". Its evidence is the check gate and the review of its diff.
 
 Then compare that change's intent set, read as "Spec scenarios no one can see" says, with the `qa-scenarios.md` of the change's `approved_version`, never its archived version: `goodflows change show <id> --json` gives `approved_version`, and `goodflows change show <id> --version <approved version> --file qa-scenarios.md` prints that file. When the set has scenarios that file lacks, the build added them after approval: list each as added after approval, with its id, name and the requirement it covers, so the reviewer can reject one. In local mode, list none: a change written or archived in local mode has no approved version on the server.
 

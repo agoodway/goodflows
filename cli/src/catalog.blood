@@ -706,8 +706,8 @@ Commands:
   push      Store the change's files on the GoodFlows server as a new version, merging in a newer version someone else pushed
   new       Create a change on the GoodFlows server in Backlog and write its draft into goodflows/changes/<id>/
   status    Show whether each local change is in step with the server, and the server's state for it
-  list      List the project's stored changes with their state, title, assignee, priority, tags, latest version and linked change requests
-  show      Show a stored change's state, approval, version, where it was pushed from, its linked change requests and its files
+  list      List the project's stored changes with their state, type, title, assignee, priority, tags, latest version and linked change requests
+  show      Show a stored change's state, approval, version, type, where it was pushed from, its linked change requests and its files
   pull      Write a stored version into goodflows/changes/<id>/, merging local edits into it
   versions  List every stored version of a change, newest first, with its approval, validity and where it was pushed from
   delete    Delete a stored change and all its versions from the server; refused while a change request links it
@@ -1447,6 +1447,7 @@ Arguments:
 
 Options:
       --title <TITLE>              The change's title on the server
+      --type <TYPE>                What kind of work the change is, which decides what it must contain (default: feature) [possible values: feature, fix, chore]
   -c, --config <CONFIG>            Config file (default: goodflows.toml, else .goodflows.toml, in the current directory)
       --base-only                  Ignore the config's .repo.toml and .local.toml layers (conflicts with --reject-overrides)
       --reject-overrides           Exit 2 before running if a .repo.toml or .local.toml layer would apply
@@ -1467,7 +1468,7 @@ Options:
       --json[=<EVENTS>]            Emit versioned JSON Lines events to stdout; `--json=summary` (with `=`) prints only a run's start, errors and summary [possible values: all, summary]
   -h, --help                       Print help
 "#,
-        "change list" => r#"List the project's stored changes with their state, title, assignee, priority, tags, latest version and linked change requests
+        "change list" => r#"List the project's stored changes with their state, type, title, assignee, priority, tags, latest version and linked change requests
 
 Usage: goodflows change list [OPTIONS]
 
@@ -1483,7 +1484,7 @@ Options:
       --json[=<EVENTS>]            Emit versioned JSON Lines events to stdout; `--json=summary` (with `=`) prints only a run's start, errors and summary [possible values: all, summary]
   -h, --help                       Print help
 "#,
-        "change show" => r#"Show a stored change's state, approval, version, where it was pushed from, its linked change requests and its files
+        "change show" => r#"Show a stored change's state, approval, version, type, where it was pushed from, its linked change requests and its files
 
 Usage: goodflows change show [OPTIONS] <ID>
 

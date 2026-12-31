@@ -800,6 +800,94 @@ fn reopen_finds_the_closed_change_request_of_the_branch() {
     assert!(!output.status.success());
 }
 
+/// gf-change-land replaces a chore's change request: it closes the old one,
+/// moves the claims file that names it away, and opens a new one with the
+/// same target branch and parent. Ship then writes new claims with
+/// `cr: null` at the same head.
+#[test]
+fn a_replaced_change_request_gets_the_claims_once_the_old_file_is_moved() {
+    let p = checkout();
+    let head = git(&p, &["rev-parse", "HEAD"]);
+    git(&p, &["branch", "release", "main"]);
+    let mut replaced = cr(4, "open", Some("my-chore"));
+    replaced["target_branch"] = json!("release");
+    replaced["parent"] = json!(3);
+    let rows = std::sync::Arc::new(std::sync::Mutex::new(vec![replaced]));
+    let stored = rows.clone();
+    let mock = Mock::start(move |r: &Request, _| {
+        let path = r.path.strip_prefix("/api/v1/projects/goodcases").unwrap();
+        let mut rows = rows.lock().unwrap();
+        let (path, query) = path.split_once('?').unwrap_or((path, ""));
+        if path == "/change-requests" && r.method == "GET" {
+            let of_state =
+                |c: &&Value| query.contains(&format!("state={}", c["state"].as_str().unwrap()));
+            let found: Vec<_> = rows.iter().filter(of_state).cloned().collect();
+            return ok(json!({"data": found, "next_cursor": null}));
+        }
+        if path == "/change-requests" {
+            let body = r.json();
+            let mut new = cr(5, "draft", body["change_id"].as_str());
+            new["target_branch"] = json!(body["target_branch"].as_str().unwrap_or("main"));
+            new["parent"] = Value::Null;
+            rows.push(new);
+            return created(json!({"data": full(rows[1].clone(), Value::Null)}));
+        }
+        let mut parts = path.trim_start_matches("/change-requests/").split('/');
+        let number: u64 = parts.next().unwrap().parse().unwrap();
+        let row = rows.iter_mut().find(|c| c["number"] == number).unwrap();
+        match parts.next() {
+            Some("close") => row["state"] = json!("closed"),
+            Some("git-facts") => row["head"] = r.json()["head"].clone(),
+            Some("parent") => row["parent"] = r.json()["number"].clone(),
+            Some("claims") => row["head"] = json!(git_head(&r.body)),
+            _ => {}
+        }
+        ok(json!({"data": full(row.clone(), row["head"].clone())}))
+    });
+    let dir = p.dir.join(".goodflows/change-requests/feat/login");
+    std::fs::create_dir_all(&dir).unwrap();
+    let old = claims_file(&head).replace("cr: null", "cr: 4");
+    std::fs::write(dir.join("cr.md"), &old).unwrap();
+    let status = run(&p, &mock, &["cr", "status", "--json", "-n", "4"]);
+    success(&status);
+    let old_request = last_event(&status)["change_request"].clone();
+    let target = old_request["target_branch"].as_str().unwrap();
+    let parent = old_request["parent"].to_string();
+    success(&run(&p, &mock, &["cr", "close", "-n", "4"]));
+
+    let open = [
+        "cr", "open", "--change", "my-chore", "--title", "Reword", "--target", target,
+    ];
+    let output = run(&p, &mock, &open);
+    assert!(!output.status.success());
+    assert!(stderr(&output).contains("no matching live change request"));
+
+    std::fs::rename(dir.join("cr.md"), dir.join("cr-4.md")).unwrap();
+    success(&run(&p, &mock, &open));
+    success(&run(&p, &mock, &["cr", "parent", &parent, "-n", "5"]));
+    std::fs::write(dir.join("cr.md"), claims_file(&head)).unwrap();
+    success(&run(&p, &mock, &["cr", "open"]));
+    let text = std::fs::read_to_string(dir.join("cr.md")).unwrap();
+    assert!(text.contains("\ncr: 5\n"), "{text}");
+    success(&run(&p, &mock, &["cr", "claims"]));
+
+    let new = stored.lock().unwrap()[1].clone();
+    assert_eq!(new["target_branch"], "release");
+    assert_eq!(new["parent"], 3);
+    let requests = mock.requests();
+    let sent = |path: &str| {
+        let path = format!("/api/v1/projects/goodcases{path}");
+        requests
+            .iter()
+            .filter(|r| r.method == "POST" && r.path == path)
+            .count()
+    };
+    assert_eq!(sent("/change-requests"), 1);
+    assert_eq!(sent("/change-requests/5/claims"), 2);
+    assert_eq!(sent("/change-requests/4/claims"), 0);
+    assert_eq!(std::fs::read_to_string(dir.join("cr-4.md")).unwrap(), old);
+}
+
 /// A server whose branch has no change request and that answers the
 /// create with `status` and `{"errors": errors}`.
 fn refuses_create(status: u16, errors: Value) -> Mock {

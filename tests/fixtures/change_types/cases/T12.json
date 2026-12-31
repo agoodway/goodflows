@@ -1,0 +1,14 @@
+{
+  "format": "goodflows-change-type-case/1",
+  "id": "T12",
+  "title": "a fix may be one_way",
+  "change_id": "try-types",
+  "type": "fix",
+  "files": {
+    "change.md": "---\nformat: goodflows-change/2\nid: try-types\ntype: fix\nsize: small\ndoor: one_way\ncapabilities: []\ndepends_on: []\ngoals: [{id: G1, text: It works}]\nnon_goals: []\nanti_goals: []\ndecisions: [{id: D1, question: Which one?, answer: This one, by: user, why: Simplest}]\nleft_to_builder: [The wording]\n---\n\n## Why\n\nIt is needed.\n",
+    "qa-scenarios.md": "---\nformat: qa-scenarios/2\nsource: intent\nchange: try-types\nspecs: uncommitted\nreview: null\nscenarios:\n  - id: 1\n    name: It works\n    priority: must\n---\n\n# QA\n\n## Scenarios\n\n### 1. It works (Must)\n\n1. Try it.\n   - Expect: It works.\n"
+  },
+  "valid": true,
+  "error_paths": [],
+  "warning_paths": []
+}

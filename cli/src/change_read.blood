@@ -136,6 +136,7 @@ priv fn stored_show(remote: Reporting, id: str, version: u64, file: str, json: b
             row = cr_with(row, "latest", .Bool((latest.get("version") ?? .Null) == number))?
         } else if !number.is_null() { row = cr_with(row, "latest", .Bool(true))? }
         if !json { return stored_summary(id, row) }
+        row = cr_with(row, "change_type", row.get("type") ?? .Null)?
         row = cr_with(row, "type", .Str("change_show"))?
         row = cr_with(row, "id", .Str(id.clone()))?
         return std.json.encode(cr_with(row, "schema_version", std.json.Value.from_u64(2))?)
@@ -219,11 +220,13 @@ priv fn change_provenance(row: std.json.Value) -> str {
 }
 
 priv fn stored_summary(id: str, row: std.json.Value) -> str {
-    let out = "$id  ${change_reported(row, "title")}  state ${change_reported(row, "state")}\nApproved: ${change_reported(row, "approved_version")}"
+    let empty = (row.get("version") ?? .Null).is_null()
+    let kind = "type ${change_reported(row, "type")}"
+    let out = "$id  ${change_reported(row, "title")}  ${if empty { "$kind  " } else { "" }}state ${change_reported(row, "state")}\nApproved: ${change_reported(row, "approved_version")}"
     let linked = change_items(row.get("change_requests") ?? .Null, "change_requests")
-    if (row.get("version") ?? .Null).is_null() { return "$out\nNo content yet: no version was pushed\nChange requests: $linked" }
+    if empty { return "$out\nNo content yet: no version was pushed\nChange requests: $linked" }
     let latest = if (row.get("latest") ?? .Null) == .Bool(true) { " (latest)" } else { "" }
-    out.push("\nVersion ${change_cell(row, "version")}$latest: ${change_reported(row, "approved")}, ${change_reported(row, "archived")}, ${change_validity(row)}")
+    out.push("\nVersion ${change_cell(row, "version")}$latest: $kind, ${change_reported(row, "approved")}, ${change_reported(row, "archived")}, ${change_validity(row)}")
     out.push("\nPushed ${change_cell(row, "pushed_at")} from ${change_provenance(row)}\nChange requests: $linked")
     let links = row.get("links") ?? .Null
     for key in ["tickets", "threads"] {
@@ -256,7 +259,7 @@ priv fn change_lines(action: str, rows: std.json.Value) -> str {
         } else {
             let version = if (row.get("version") ?? .Null).is_null() { "no version" } else { "v${change_cell(row, "version")}" }
             let linked = change_items(row.get("change_requests") ?? .Null, "change_requests")
-            lines.push("${change_cell(row, "change_id")}  ${change_reported(row, "state")}  ${change_reported(row, "title")}  ${change_reported(row, "assignee")}  ${change_reported(row, "priority")}  ${change_reported(row, "tags")}  $version  ${change_cell(row, "last_pushed_at")}  $linked")
+            lines.push("${change_cell(row, "change_id")}  ${change_reported(row, "state")}  ${change_reported(row, "type")}  ${change_reported(row, "title")}  ${change_reported(row, "assignee")}  ${change_reported(row, "priority")}  ${change_reported(row, "tags")}  $version  ${change_cell(row, "last_pushed_at")}  $linked")
         }
     }
     std.text.join(lines, "\n")

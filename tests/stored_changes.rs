@@ -146,6 +146,8 @@ struct Version {
 struct Meta {
     state: String,
     title: String,
+    /// The type the change was created with, read until a version is pushed.
+    kind: String,
     approved_version: Option<u64>,
     assignee: Value,
     priority: String,
@@ -158,6 +160,7 @@ impl Meta {
         Meta {
             state: "backlog".into(),
             title: title.into(),
+            kind: "feature".into(),
             approved_version: None,
             assignee: Value::Null,
             priority: "none".into(),
@@ -174,8 +177,8 @@ struct State {
     changes: BTreeMap<String, Vec<Version>>,
     meta: BTreeMap<String, Meta>,
     links: BTreeMap<String, Vec<u64>>,
-    /// Ids whose list rows leave out `change_requests`, `assignee` and
-    /// `valid`, as servers deployed before those fields were added do.
+    /// Ids whose list rows leave out `change_requests`, `assignee`,
+    /// `valid` and `type`, as servers deployed before those fields were added do.
     unlinked_rows: std::collections::BTreeSet<String>,
     /// Ids the list leaves out, as when a change is pushed while the list
     /// is read, though a read of the change finds it.
@@ -262,6 +265,9 @@ struct State {
     archive_busy: usize,
     /// Every version's `pushed_at`, instead of the whole-second default.
     pushed_at: Option<String>,
+    /// A server older than change types: `type` is an unknown field of a
+    /// create, and no answer carries one.
+    untyped: bool,
 }
 
 type Shared = Arc<Mutex<State>>;
@@ -288,11 +294,15 @@ fn validation_result() -> Value {
 /// A version as goodflows_web's `StoredChangeJSON.data/2` renders it.
 fn data(state: &State, id: &str, v: &Version) -> Value {
     let approved = state.meta[id].approved_version == Some(v.number);
-    json!({"change_id": id, "version": v.number, "archived": v.archived, "approved": approved,
+    let mut out = json!({"change_id": id, "version": v.number, "archived": v.archived, "approved": approved,
            "size": "small", "door": "two_way", "capabilities": ["auth"], "depends_on": [],
            "pushed_at": state.pushed_at.clone().unwrap_or_else(|| pushed_at(v)),
            "source": v.source, "pushed_by": {"user_id": "u1"},
-           "validation": validation_result()})
+           "validation": validation_result()});
+    if !state.untyped {
+        out["type"] = json!(version_type(v));
+    }
+    out
 }
 
 /// The change's `state` and `approved_version`.
@@ -307,16 +317,31 @@ fn merge_into(target: &mut Value, extra: Value) {
     }
 }
 
-/// The version's `links` as goodflows_web stores them from change.md's
-/// front matter, null when it has none.
-fn version_links(v: &Version) -> Value {
+/// The key `key` of the version's change.md front matter, null when it has none.
+fn front_value(v: &Version, key: &str) -> Value {
     let text = v.files["change.md"].as_str().unwrap();
     let yaml = text.split("---\n").nth(1).unwrap_or_default();
     serde_yaml_ng::from_str::<Value>(yaml)
         .ok()
-        .and_then(|fields| fields.get("links").cloned())
+        .and_then(|fields| fields.get(key).cloned())
+        .unwrap_or(Value::Null)
+}
+
+/// The version's `links` as goodflows_web stores them from change.md's
+/// front matter, null when it has none.
+fn version_links(v: &Version) -> Value {
+    Some(front_value(v, "links"))
         .filter(Value::is_object)
         .unwrap_or(Value::Null)
+}
+
+/// The version's type as goodflows_web reads it: `feature` unless change.md
+/// names another known one.
+fn version_type(v: &Version) -> String {
+    match front_value(v, "type").as_str() {
+        Some(kind @ ("fix" | "chore")) => kind.to_owned(),
+        _ => "feature".to_owned(),
+    }
 }
 
 /// The version's files as the server sends them: `[{path, text}]` by path.
@@ -355,6 +380,9 @@ fn listed(state: &State, id: &str) -> Value {
         row["change_requests"] = links(state, id);
         row["assignee"] = meta.assignee.clone();
         row["valid"] = json!(latest.map(|_| true));
+        if !state.untyped {
+            row["type"] = json!(latest.map_or(meta.kind.clone(), version_type));
+        }
     }
     row
 }
@@ -422,6 +450,9 @@ fn shown(state: &State, id: &str) -> Value {
                        "approved": null, "validation": null, "files": [],
                        "artifacts": [], "links": null}),
     };
+    if state.changes[id].is_empty() && !state.untyped {
+        out["type"] = json!(meta.kind);
+    }
     merge_into(&mut out, change_state(state, id));
     out["title"] = json!(meta.title);
     out["assignee"] = meta.assignee.clone();
@@ -821,12 +852,14 @@ fn refused(state: &State, id: &str, body: &Value) -> Option<Reply> {
             .and_then(|n| versions.iter().find(|v| v.number == n))
             .map(|v| v.files["qa-scenarios.md"].clone());
         let sent = body["files"].get("qa-scenarios.md").and_then(Value::as_str);
-        if !approved
-            .as_ref()
-            .and_then(Value::as_str)
-            .zip(sent)
-            .is_some_and(|(approved, sent)| only_adds(approved, sent))
-        {
+        let approved = approved.as_ref().and_then(Value::as_str);
+        // A chore has no set in either version.
+        let accepted = match (approved, sent) {
+            (None, None) => true,
+            (Some(approved), Some(sent)) => only_adds(approved, sent),
+            _ => false,
+        };
+        if !accepted {
             return Some(reply(
                 422,
                 json!({"errors": {"files.qa-scenarios.md": ["must only add scenarios to the approved version's qa-scenarios.md: an approved scenario changed"]}}),
@@ -1008,6 +1041,20 @@ fn store(state: Shared, page: usize) -> Mock {
                 let (Some(id), Some(title)) = (body["id"].as_str(), body["title"].as_str()) else {
                     return reply(422, json!({"errors": {"id": ["can't be blank"]}}));
                 };
+                let kind = match body.get("type") {
+                    Some(_) if state.untyped => {
+                        return reply(422, json!({"errors": {"body": ["has an unknown field"]}}));
+                    }
+                    Some(kind)
+                        if !["feature", "fix", "chore"].contains(&kind.as_str().unwrap_or("")) =>
+                    {
+                        return reply(
+                            422,
+                            json!({"errors": {"type": ["must be feature, fix, chore; leave it out for a feature"]}}),
+                        );
+                    }
+                    kind => kind.and_then(Value::as_str).unwrap_or("feature").to_owned(),
+                };
                 if let Some(meta) = state.meta.get(id) {
                     return reply(
                         409,
@@ -1015,7 +1062,9 @@ fn store(state: Shared, page: usize) -> Mock {
                                           "title": meta.title, "detail": "The project already has this change"}}),
                     );
                 }
-                state.meta.insert(id.to_owned(), Meta::new(title.trim()));
+                let mut meta = Meta::new(title.trim());
+                meta.kind = kind.clone();
+                state.meta.insert(id.to_owned(), meta);
                 state.changes.insert(id.to_owned(), Vec::new());
                 let created = json!({"from": null, "to": "backlog", "cause": "person",
                     "version": null, "note": null, "change_request_number": null,
@@ -1028,6 +1077,9 @@ fn store(state: Shared, page: usize) -> Mock {
                     json!({"change_id": id, "title": title.trim(), "version": null, "files": [],
                            "artifacts": [], "links": null, "assignee": null, "change_requests": []}),
                 );
+                if !state.untyped {
+                    out["type"] = json!(kind);
+                }
                 reply(201, json!({"data": out}))
             }
             ("POST", ["changes", id, "versions"]) => {
@@ -1917,16 +1969,16 @@ fn list_follows_every_page_and_filters_by_state() {
     assert_eq!(lines.len(), 5, "{lines:?}");
     assert_eq!(
         lines[4],
-        "add-e  ready_for_agent  Sign in  unassigned  none  no tags  v2  2026-11-22T10:00:00Z  #7, #9"
+        "add-e  ready_for_agent  feature  Sign in  unassigned  none  no tags  v2  2026-11-22T10:00:00Z  #7, #9"
     );
     // No linking change request, and a row without the field, both read `-`.
     assert_eq!(
         lines[0],
-        "add-a  backlog  add-a  unassigned  none  no tags  v1  2026-11-21T10:00:00Z  -"
+        "add-a  backlog  feature  add-a  unassigned  none  no tags  v1  2026-11-21T10:00:00Z  -"
     );
     assert_eq!(
         lines[1],
-        "add-b  backlog  add-b  not reported  none  no tags  v1  2026-11-21T10:00:00Z  -"
+        "add-b  backlog  not reported  add-b  not reported  none  no tags  v1  2026-11-21T10:00:00Z  -"
     );
 
     let ready = run(
@@ -1966,8 +2018,9 @@ fn list_follows_every_page_and_filters_by_state() {
     create(&state, "add-f");
     let text = run(&p, &mock, &["change", "list"]);
     assert!(
-        stdout(&text)
-            .contains("add-f  backlog  add-f  unassigned  none  no tags  no version  -  -"),
+        stdout(&text).contains(
+            "add-f  backlog  feature  add-f  unassigned  none  no tags  no version  -  -"
+        ),
         "{}",
         stdout(&text)
     );
@@ -2040,7 +2093,7 @@ fn show_prints_metadata_an_older_version_or_one_file() {
     success(&text);
     let text = stdout(&text);
     assert!(
-        text.contains("Version 1: not approved, not archived, valid"),
+        text.contains("Version 1: type feature, not approved, not archived, valid"),
         "{text}"
     );
     assert!(text.contains("Sign in  state ready_for_agent"), "{text}");
@@ -2052,7 +2105,7 @@ fn show_prints_metadata_an_older_version_or_one_file() {
     success(&latest);
     let latest = stdout(&latest);
     for part in [
-        "Version 2 (latest): approved, not archived, valid",
+        "Version 2 (latest): type feature, approved, not archived, valid",
         "2026-11-22T10:00:00Z",
         "aaaaaaaaaaaa",
         "main",
@@ -2119,12 +2172,12 @@ fn show_prints_metadata_an_older_version_or_one_file() {
         1
     );
 
-    // A change with no version shows its id, title and state.
+    // A change with no version shows its id, title, type and state.
     create(&state, "add-empty");
     let empty = run(&p, &mock, &["change", "show", "add-empty"]);
     success(&empty);
     assert!(
-        stdout(&empty).contains("add-empty  add-empty  state backlog"),
+        stdout(&empty).contains("add-empty  add-empty  type feature  state backlog"),
         "{}",
         stdout(&empty)
     );
@@ -2151,6 +2204,7 @@ fn show_prints_metadata_an_older_version_or_one_file() {
     );
     assert!(text.contains("Approved: not reported"), "{text}");
     assert!(text.contains("validity not reported"), "{text}");
+    assert!(text.contains("type not reported"), "{text}");
 }
 
 // Scenario 7
@@ -4813,7 +4867,7 @@ fn new_creates_a_change_and_push_sends_its_first_version_against_base_0() {
     assert_eq!(
         event(&output),
         json!({"type": "change_new", "schema_version": 2, "id": "legacy", "title": "Legacy",
-               "state": "backlog", "dir": "goodflows/changes/legacy"})
+               "change_type": "feature", "state": "backlog", "dir": "goodflows/changes/legacy"})
     );
     assert_eq!(read_dir(&legacy), files);
     let record = read_record(&p, "legacy").unwrap();
@@ -7270,7 +7324,7 @@ fn set_edits_work_fields_and_tags_label_changes_the_list_filters() {
     success(&output);
     assert_eq!(
         stdout(&output).trim_end(),
-        "add-login  backlog  Sign in with a link  t@example.com  high  ui, backend  v1  2026-11-21T10:00:00Z  -"
+        "add-login  backlog  feature  Sign in with a link  t@example.com  high  ui, backend  v1  2026-11-21T10:00:00Z  -"
     );
     let output = run(
         &p,
@@ -9231,6 +9285,538 @@ fn validate_and_archive_local_count_a_dependency_archived_as_a_summary() {
     success(&output);
     assert!(!dir.exists());
     assert!(p.read(summary).contains("id: add-login"));
+}
+
+/// `tests/fixtures/change_types`: the change type cases GoodFlows Web owns,
+/// copied byte for byte. Never edit them here.
+fn change_type_cases() -> Vec<Value> {
+    let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/change_types");
+    let manifest: Value =
+        serde_json::from_slice(&std::fs::read(dir.join("manifest.json")).unwrap()).unwrap();
+    let entries = manifest["cases"].as_array().unwrap();
+    let listed: BTreeSet<String> = entries
+        .iter()
+        .map(|e| e["file"].as_str().unwrap().to_owned())
+        .collect();
+    let present: BTreeSet<String> = read_dir(&dir.join("cases"))
+        .into_keys()
+        .map(|name| format!("cases/{name}"))
+        .collect();
+    assert_eq!(listed, present);
+    entries
+        .iter()
+        .map(|e| {
+            let bytes = std::fs::read(dir.join(e["file"].as_str().unwrap())).unwrap();
+            assert_eq!(sha(&bytes), e["sha256"].as_str().unwrap(), "{}", e["id"]);
+            serde_json::from_slice(&bytes).unwrap()
+        })
+        .collect()
+}
+
+/// Writes the change of the shared case `id`.
+fn write_change_type_case(p: &Project, cases: &[Value], id: &str) -> std::path::PathBuf {
+    let case = cases.iter().find(|c| c["id"] == id).unwrap();
+    let dir = p.dir.join("goodflows/changes/try-types");
+    let files: BTreeMap<String, String> = serde_json::from_value(case["files"].clone()).unwrap();
+    write_files(&dir, &files);
+    dir
+}
+
+// support-change-types QA scenario 2
+#[test]
+fn offline_checks_agree_with_the_server_on_every_shared_change_type_case() {
+    let cases = change_type_cases();
+    let mut wrong = Vec::new();
+    for case in &cases {
+        let id = case["id"].as_str().unwrap();
+        let p = checkout();
+        let dir = write_change_type_case(&p, &cases, id);
+        let output = p.run(&["--json", "change", "validate", "try-types", "--local"]);
+        let file = event(&output)["files"][0].clone();
+        let paths = |key: &str| -> Value {
+            let set: BTreeSet<&str> = file[key]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|e| e["path"].as_str().unwrap_or("null"))
+                .collect();
+            json!(set)
+        };
+        let valid = case["valid"].as_bool().unwrap();
+        if code(&output) != i32::from(!valid)
+            || paths("errors") != case["error_paths"]
+            || paths("warnings") != case["warning_paths"]
+        {
+            wrong.push(format!("{id} validate ({}): {file}", case["title"]));
+        }
+
+        success(&p.run(&["change", "verified", "try-types", "--base", "plan"]));
+        let output = p.run(&["--json", "change", "archive", "try-types", "--local"]);
+        if (code(&output) == 0) != valid || dir.exists() == valid {
+            wrong.push(format!(
+                "{id} archive ({}): {}",
+                case["title"],
+                stdout(&output)
+            ));
+        }
+    }
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+}
+
+// support-change-types QA scenario 2, step 2
+#[test]
+fn a_broken_type_rule_names_the_file_the_type_and_the_next_step() {
+    let cases = change_type_cases();
+    for (id, path, says) in [
+        (
+            "T04",
+            "qa-scenarios.md",
+            ["a feature needs", "add qa-scenarios.md"],
+        ),
+        (
+            "T09",
+            "qa-scenarios.md",
+            ["a fix needs", "add qa-scenarios.md"],
+        ),
+        (
+            "T10",
+            "qa-scenarios.md",
+            ["a fix needs", "priority to must"],
+        ),
+        (
+            "T15",
+            "specs/try-area/spec.md",
+            ["a chore", "delete this file"],
+        ),
+        ("T16", "qa-scenarios.md", ["a chore", "delete this file"]),
+        ("T17", "change.md", ["a chore", "set door to two_way"]),
+        (
+            "T19",
+            "change.md",
+            ["not \"docs\"", "feature, fix or chore"],
+        ),
+    ] {
+        let p = checkout();
+        write_change_type_case(&p, &cases, id);
+        let output = p.run(&["change", "validate", "try-types", "--local"]);
+        assert_eq!(code(&output), 1, "{id}");
+        let text = stdout(&output);
+        let line = text
+            .lines()
+            .find(|l| {
+                l.contains(&format!("error: goodflows/changes/try-types/{path}: "))
+                    && l.contains(says[0])
+            })
+            .unwrap_or_else(|| panic!("{id}: {text}"));
+        assert!(line.contains(says[1]), "{id}: {line}");
+
+        success(&p.run(&["change", "verified", "try-types", "--base", "plan"]));
+        let output = p.run(&["change", "archive", "try-types", "--local"]);
+        assert_ne!(code(&output), 0, "{id}");
+        let text = stderr(&output);
+        for part in [path, says[0], says[1]] {
+            assert!(text.contains(part), "{id}: {text}");
+        }
+    }
+}
+
+#[test]
+fn an_unreadable_scenario_set_names_the_file_and_the_next_step() {
+    let cases = change_type_cases();
+    let p = checkout();
+    let dir = write_change_type_case(&p, &cases, "T05");
+    std::fs::write(dir.join("qa-scenarios.md"), b"---\n\xff\n---\n").unwrap();
+    let output = p.run(&["change", "validate", "try-types", "--local"]);
+    assert_eq!(code(&output), 1);
+    let text = stdout(&output);
+    assert!(
+        text.contains("error: goodflows/changes/try-types/qa-scenarios.md: cannot be read; save it as a regular UTF-8 text file of at most 16 MiB"),
+        "{text}"
+    );
+    assert!(!text.contains("missing"), "{text}");
+}
+
+/// gf-change-write plans a change that has no version in a checkout without
+/// its draft: there is nothing to pull, so it writes the files and pushes.
+#[test]
+fn push_without_a_record_sends_the_first_version_of_a_change_that_has_none() {
+    let cases = change_type_cases();
+    let p = checkout();
+    let state = Shared::default();
+    let mock = store(state.clone(), 50);
+    let new = [
+        "change",
+        "new",
+        "try-types",
+        "--title",
+        "T",
+        "--type",
+        "chore",
+    ];
+    success(&run(&p, &mock, &new));
+    std::fs::remove_dir_all(p.dir.join("goodflows/changes/try-types")).unwrap();
+    std::fs::remove_file(p.dir.join(".goodflows/changes/try-types.json")).unwrap();
+    write_change_type_case(&p, &cases, "T13");
+    success(&run(&p, &mock, &["change", "push", "try-types"]));
+    assert_eq!(state.lock().unwrap().changes["try-types"].len(), 1);
+}
+
+/// The gf-* skills run this help to learn whether goodflows has change types.
+#[test]
+fn change_new_help_lists_the_types() {
+    let p = checkout();
+    let output = p.run(&["change", "new", "--help"]);
+    success(&output);
+    let text = stdout(&output);
+    let line = text
+        .lines()
+        .find(|l| l.trim_start().starts_with("--type <TYPE>"))
+        .unwrap_or_else(|| panic!("{text}"));
+    assert!(line.contains("feature, fix, chore"), "{line}");
+}
+
+// support-change-types QA scenario 2, step 1
+#[test]
+fn validate_sends_the_server_only_the_files_a_typed_change_has() {
+    let cases = change_type_cases();
+    for id in ["T05", "T13"] {
+        let p = checkout();
+        let _origin = with_origin(&p, &[]);
+        let dir = write_change_type_case(&p, &cases, id);
+        let mock = store(fresh(), 50);
+        success(&run(&p, &mock, &["change", "validate", "try-types"]));
+        let sent = validations(&mock, 0);
+        assert_eq!(sent.len(), 1, "{id}");
+        assert_eq!(
+            sent[0].json(),
+            json!({"files": files_value(&read_dir(&dir))})
+        );
+    }
+}
+
+// support-change-types QA scenarios 3 and 5: a fix with no spec delta and a
+// chore with only change.md are recorded as verified and archived, offline
+// and through the server, and nothing is added to them.
+#[test]
+fn a_chore_and_a_fix_without_a_delta_are_verified_and_archived() {
+    let cases = change_type_cases();
+    for (id, expected) in [
+        (
+            "T05",
+            &["change.md", "qa-scenarios.md", "verification.md"][..],
+        ),
+        ("T13", &["change.md", "verification.md"][..]),
+    ] {
+        let p = checkout();
+        let dir = write_change_type_case(&p, &cases, id);
+        success(&p.run(&["change", "verified", "try-types", "--base", "plan"]));
+        success(&p.run(&["change", "archive", "try-types", "--local"]));
+        assert!(!dir.exists(), "{id}");
+        let archived = format!("goodflows/changes/archive/{}-try-types", utc_today());
+        let files = read_dir(&p.dir.join(archived));
+        assert_eq!(files.keys().collect::<Vec<_>>(), expected, "{id}, offline");
+        assert!(!p.dir.join("goodflows/specs").exists(), "{id}, offline");
+
+        let p = checkout();
+        let state = created(&["try-types"]);
+        let mock = store(state.clone(), 50);
+        write_change_type_case(&p, &cases, id);
+        start(&p, &state, &mock, "try-types");
+        success(&run(
+            &p,
+            &mock,
+            &["change", "archive", "try-types", "--no-fetch"],
+        ));
+        let state = state.lock().unwrap();
+        let latest = state.changes["try-types"].last().unwrap();
+        assert!(latest.archived, "{id}");
+        assert_eq!(
+            latest.files.as_object().unwrap().keys().collect::<Vec<_>>(),
+            expected,
+            "{id}"
+        );
+        assert_eq!(summaries(&p, "try-types").len(), 1, "{id}");
+        assert!(!p.dir.join("goodflows/specs").exists(), "{id}");
+    }
+}
+
+// support-change-types QA scenario 1, step 1
+#[test]
+fn new_creates_a_change_of_the_given_type_and_writes_its_template() {
+    let p = checkout();
+    let state = Shared::default();
+    let mock = store(state.clone(), 50);
+    for (id, kind, sent, files) in [
+        ("a-chore", Some("chore"), "chore", &["change.md"][..]),
+        (
+            "a-fix",
+            Some("fix"),
+            "fix",
+            &["change.md", "qa-scenarios.md"][..],
+        ),
+        (
+            "a-feature",
+            Some("feature"),
+            "feature",
+            &["change.md", "qa-scenarios.md"][..],
+        ),
+        (
+            "a-plain",
+            None,
+            "feature",
+            &["change.md", "qa-scenarios.md"][..],
+        ),
+    ] {
+        let mut args = vec!["--json", "change", "new", id, "--title", "A title"];
+        let mut body = json!({"id": id, "title": "A title"});
+        if let Some(kind) = kind {
+            args.extend(["--type", kind]);
+            body["type"] = json!(kind);
+        }
+        let output = run(&p, &mock, &args);
+        success(&output);
+        assert_eq!(
+            event(&output),
+            json!({"type": "change_new", "schema_version": 2, "id": id, "title": "A title",
+                   "change_type": sent, "state": "backlog", "dir": format!("goodflows/changes/{id}")})
+        );
+        assert_eq!(posts(&mock).last().unwrap().json(), body);
+
+        let draft = read_dir(&p.dir.join("goodflows/changes").join(id));
+        assert_eq!(draft.keys().collect::<Vec<_>>(), files, "{id}");
+        let text = &draft["change.md"];
+        let front: Value = serde_yaml_ng::from_str(text.split("---\n").nth(1).unwrap()).unwrap();
+        let named = kind.filter(|k| *k != "feature");
+        assert_eq!(front.get("type").and_then(Value::as_str), named, "{id}");
+        assert_eq!(front["door"], "two_way", "{id}");
+        for heading in ["## Symptom\n", "## Cause\n", "## Expected behavior\n"] {
+            assert_eq!(
+                text.contains(heading),
+                kind == Some("fix"),
+                "{id}: {heading}"
+            );
+        }
+        assert_eq!(read_record(&p, id).unwrap()["version"], 0);
+    }
+    // A chore's template has every file a chore needs: with its TODOs
+    // filled in, it is valid.
+    let path = p.dir.join("goodflows/changes/a-chore/change.md");
+    let text = std::fs::read_to_string(&path).unwrap();
+    std::fs::write(&path, text.replace("TODO: ", "")).unwrap();
+    success(&p.run(&["change", "validate", "a-chore", "--local"]));
+}
+
+// support-change-types QA scenario 1, step 3
+#[test]
+fn new_refuses_an_unknown_type_and_sends_nothing() {
+    let p = checkout();
+    let mock = store(Shared::default(), 50);
+    for (args, says) in [
+        (
+            &["change", "new", "b", "--title", "B", "--type", "docs"][..],
+            "docs",
+        ),
+        (
+            &["change", "new", "b", "--title", "B", "--type="][..],
+            "feature, fix or chore",
+        ),
+        (
+            &[
+                "change", "new", "b", "--title", "B", "--type", "fix", "--type", "chore",
+            ][..],
+            "--type",
+        ),
+        (&["change", "push", "b", "--type", "fix"][..], "--type"),
+    ] {
+        let output = run(&p, &mock, args);
+        assert_eq!(code(&output), 2, "{args:?}: {}", stderr(&output));
+        assert!(
+            stderr(&output).contains(says),
+            "{args:?}: {}",
+            stderr(&output)
+        );
+    }
+    assert!(mock.requests().is_empty());
+    assert!(!p.dir.join("goodflows/changes/b").exists());
+}
+
+// support-change-types QA scenario 1, step 2
+#[test]
+fn list_and_show_name_each_changes_type() {
+    let p = checkout();
+    let state = Shared::default();
+    let typed = |id: &str, kind: &str| {
+        let mut files = change_files(id, "proposed");
+        let text = files["change.md"].replace("size: small", &format!("type: {kind}\nsize: small"));
+        files.insert("change.md".into(), text);
+        files
+    };
+    let chore = BTreeMap::from([(
+        "change.md".to_owned(),
+        typed("a-chore", "chore")["change.md"].clone(),
+    )]);
+    seed(&state, "a-chore", &[("proposed", chore)]);
+    seed(
+        &state,
+        "a-fix",
+        &[
+            ("proposed", change_files("a-fix", "proposed")),
+            ("proposed", typed("a-fix", "fix")),
+        ],
+    );
+    create(&state, "a-plain");
+    create(&state, "an-empty-fix");
+    state
+        .lock()
+        .unwrap()
+        .meta
+        .get_mut("an-empty-fix")
+        .unwrap()
+        .kind = "fix".into();
+    let mock = store(state.clone(), 50);
+
+    let listed = run(&p, &mock, &["--json", "change", "list"]);
+    success(&listed);
+    let types: Vec<Value> = event(&listed)["changes"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|row| json!([row["change_id"], row["type"]]))
+        .collect();
+    assert_eq!(
+        json!(types),
+        json!([
+            ["a-chore", "chore"],
+            ["a-fix", "fix"],
+            ["a-plain", "feature"],
+            ["an-empty-fix", "fix"]
+        ])
+    );
+    let text = stdout(&run(&p, &mock, &["change", "list"]));
+    for start in [
+        "a-chore  backlog  chore  a-chore  ",
+        "a-fix  backlog  fix  a-fix  ",
+        "a-plain  backlog  feature  a-plain  ",
+        "an-empty-fix  backlog  fix  an-empty-fix  ",
+    ] {
+        assert!(
+            text.lines().any(|l| l.starts_with(start)),
+            "{start}: {text}"
+        );
+    }
+
+    // An older version is shown with its own type, not the latest's.
+    for (args, kind, line) in [
+        (
+            &["a-chore"][..],
+            "chore",
+            "Version 1 (latest): type chore, ",
+        ),
+        (&["a-fix"][..], "fix", "Version 2 (latest): type fix, "),
+        (
+            &["a-fix", "--version", "1"][..],
+            "feature",
+            "Version 1: type feature, ",
+        ),
+        (
+            &["an-empty-fix"][..],
+            "fix",
+            "an-empty-fix  an-empty-fix  type fix  state backlog",
+        ),
+    ] {
+        let shown = run(
+            &p,
+            &mock,
+            &[&["--json", "change", "show"][..], args].concat(),
+        );
+        success(&shown);
+        assert_eq!(event(&shown)["type"], "change_show", "{args:?}");
+        assert_eq!(event(&shown)["change_type"], kind, "{args:?}");
+        let text = stdout(&run(&p, &mock, &[&["change", "show"][..], args].concat()));
+        assert!(text.contains(line), "{args:?}: {text}");
+    }
+}
+
+// support-change-types, against a server that has no change types
+#[test]
+fn an_older_server_refuses_a_type_and_reads_without_one() {
+    let p = checkout();
+    let state = Shared::default();
+    state.lock().unwrap().untyped = true;
+    let mock = store(state.clone(), 50);
+
+    for kind in ["feature", "fix", "chore"] {
+        let output = run(
+            &p,
+            &mock,
+            &["change", "new", "a-fix", "--title", "A fix", "--type", kind],
+        );
+        assert_eq!(code(&output), 1, "{}", stderr(&output));
+        assert!(
+            stderr(&output).contains("the server is older than change types"),
+            "{}",
+            stderr(&output)
+        );
+        assert!(!p.dir.join("goodflows/changes/a-fix").exists());
+        assert!(read_record(&p, "a-fix").is_none());
+    }
+    assert!(state.lock().unwrap().meta.is_empty());
+
+    // Without --type it works as before, and the type is not reported.
+    let output = run(
+        &p,
+        &mock,
+        &["--json", "change", "new", "a-plain", "--title", "Plain"],
+    );
+    success(&output);
+    assert_eq!(event(&output).get("change_type"), Some(&Value::Null));
+    seed(
+        &state,
+        "add-login",
+        &[("proposed", change_files("add-login", "proposed"))],
+    );
+    let listed = run(&p, &mock, &["change", "list"]);
+    success(&listed);
+    assert!(
+        stdout(&listed).contains("add-login  backlog  not reported  add-login  "),
+        "{}",
+        stdout(&listed)
+    );
+    for (id, line) in [
+        (
+            "a-plain",
+            "a-plain  Plain  type not reported  state backlog",
+        ),
+        (
+            "add-login",
+            "Version 1 (latest): type not reported, not approved",
+        ),
+    ] {
+        let shown = run(&p, &mock, &["--json", "change", "show", id]);
+        success(&shown);
+        assert_eq!(event(&shown).get("change_type"), Some(&Value::Null), "{id}");
+        let text = run(&p, &mock, &["change", "show", id]);
+        success(&text);
+        assert!(stdout(&text).contains(line), "{}", stdout(&text));
+    }
+
+    // Any other refusal of a typed create keeps the server's own reason.
+    let other = Mock::start(|_: &Request, _| {
+        reply(
+            422,
+            json!({"errors": {"title": ["must be at most 200 characters"]}}),
+        )
+    });
+    let output = run(
+        &p,
+        &other,
+        &[
+            "change", "new", "a-fix", "--title", "A fix", "--type", "fix",
+        ],
+    );
+    assert_eq!(code(&output), 1);
+    assert!(!stderr(&output).contains("older"), "{}", stderr(&output));
+    assert!(stderr(&output).contains("HTTP 422"), "{}", stderr(&output));
 }
 
 #[test]

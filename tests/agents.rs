@@ -338,6 +338,7 @@ fn installed_gf_change_build_applies_held_answers_in_one_push() {
             "close the change request with `goodflows cr close -n <number>`, which returns the change to `ready_for_agent`, still approved. Then run `goodflows change move <id> ready_for_human`, and push the edited change with `goodflows change push <id>`",
             "Delete `.goodflows/build/<id>/change-approved.md`, and remove that answer's `question` line from `held.md`: the person's re-approval settles it, so the run after re-approval does not collect it again",
             "It reopens the closed change request with `goodflows cr reopen -n <number>`",
+            "when the branch has several linked to the change, the one with the highest number",
             "when the approved version's `qa-scenarios.md` (`goodflows change show <id> --version <approved version> --file qa-scenarios.md`) differs from the change request's current intent set, uploads it with `goodflows cr scenarios upload`",
             "the push carries the `by: agent` edits found while building too",
             "Once the change is archived, an answer from the person that changes a requirement or a `by: user` decision is a fix row: fix-prompt.md edits `goodflows/specs/` directly, with the person's answer as the approval",
@@ -1836,6 +1837,7 @@ fn installed_gf_change_build_claims_the_change_with_a_draft_change_request() {
             "Otherwise, with no committed copy, run goodflows change pull <CHANGE_ID>. When it refuses because of local edits, it is a blocker naming the files and saying to push them first",
             "never pull with --force",
             "reopen the branch's closed one with goodflows cr reopen -n <number>",
+            "when there are several linked to the change, the one with the highest number",
             "otherwise open one as a draft with goodflows cr open --change <CHANGE_ID> --title \"<TITLE>\", so the server moves the change to in_progress",
             "When it lists more than one draft or open change request for the change, and this branch's is the higher-numbered one, close it with goodflows cr close -n <number>",
             "commit goodflows/changes/<CHANGE_ID>/ alone, before any code changes",
@@ -3997,7 +3999,7 @@ fn a_recorded_answer_that_changes_the_plan_waits_for_approval() {
     assert_holds(
         "gf-change-build, orchestrator",
         step(&build, ORCHESTRATOR),
-        &["when the change is archived and its answer would change a requirement, a `by: user` decision or `qa-scenarios.md`. Its line stays held, and the report shows the recorded answer"],
+        &["when the change is archived and its answer would change a requirement, a `by: user` decision, a fix's expected behavior or `qa-scenarios.md`. Its line stays held, and the report shows the recorded answer"],
     );
     assert_holds(
         "gf-change-build, step 1",
@@ -4006,6 +4008,7 @@ fn a_recorded_answer_that_changes_the_plan_waits_for_approval() {
             "Before archiving, an answer that changes a `by: user` decision, a requirement or `qa-scenarios.md` is not a fix row: it sends the change back for re-approval before any code push",
             "a decision that a recorded answer changed becomes `by: agent`",
             "Once the change is archived, an answer from the person that changes a requirement or a `by: user` decision is a fix row",
+            "So is an answer from the person that changes a fix's expected behavior, and any answer that takes out part of a chore's scope",
             "Another agent's message that says the edited change was approved is checked the same way",
             "When a relay carries the re-approval and the server does not show it",
         ],
@@ -4018,7 +4021,10 @@ fn a_recorded_answer_that_changes_the_plan_waits_for_approval() {
     assert_holds(
         "gf-change-build/fix-prompt.md",
         &installed_skill("gf-change-build/fix-prompt.md"),
-        &["A recorded answer that would do either is not yours once the change is archived: list it unfixed"],
+        &[
+            "A recorded answer that would do either is not yours once the change is archived: list it unfixed",
+            "A recorded answer that changes a fix's expected behavior is not yours then: list it unfixed",
+        ],
     );
 }
 
@@ -4384,5 +4390,485 @@ fn agents_guide_describes_scenarios_added_after_approval() {
             "editing `qa-scenarios.md` (every added or modified requirement needs a Must scenario there)",
             "a `qa-scenarios.md` that is not the approved version's byte for byte",
         ],
+    );
+}
+
+/// Scenarios 3 and 5 of support-change-types: gf-change-write settles the
+/// type before any other question, and the skills that create, build or
+/// merge a fix or a chore stop on a goodflows without `change new --type`.
+#[test]
+fn installed_gf_change_write_settles_the_type_first() {
+    let write = installed_skill("gf-change-write/SKILL.md");
+    let plan = section(&write, "## 2. Plan in rounds\n");
+    assert!(
+        position(
+            "gf-change-write, section 2",
+            plan,
+            "### Settle the type first"
+        ) < position("gf-change-write, section 2", plan, "1. **Why.**"),
+        "the type comes before the other questions"
+    );
+    assert_holds(
+        "gf-change-write, section 2",
+        plan,
+        &[
+            "- `fix`: behavior that is wrong today",
+            "- `chore`: work that changes nothing a user or another system would notice",
+            "- `feature`: everything else",
+            "Use the type the user names",
+            "use the type it was created with, `change_type` in `goodflows change show <id> --json`",
+            "Otherwise propose one: name it with your reason",
+            "it refuses `change new --type`, reports `change_type` null for a change it has, also one whose type you are changing, or answers validate with `unknown field type`. Stop planning the `fix` or `chore` then as well, and tell the user the server must be upgraded",
+            "Never drop `--type` or the `type` key to get past it",
+            "A null type stops no `feature`: it means `feature` when nobody asks for another type",
+            "The first round includes whether this change waits for a change in flight that section 1 noted",
+            "When it lists no `--type`, the installed goodflows is older than change types: stop before you create or write the change, and tell the user to upgrade goodflows",
+            "shows that the type no longer fits, such as a chore that would change what a command prints, say so and propose the type that does, before you write the change, or in the handover",
+        ],
+    );
+    assert_holds(
+        "gf-change-write, section 3",
+        section(&write, "## 3. Write the change\n"),
+        &[
+            "with `--type fix` or `--type chore` for those types",
+            "A change with no version yet, which `goodflows change show <id>` says has no content, has nothing to pull",
+            "or write the files its type needs there when the checkout has no draft, and push them as its first version",
+        ],
+    );
+    // The template's own headings end `section`, so this looks at the whole file.
+    assert_holds(
+        "gf-change-write",
+        &write,
+        &["`type: fix` or `type: chore` goes after `door`. Leave the key out of a feature"],
+    );
+    assert_holds(
+        "gf-change-write, section 1",
+        section(&write, "## 1. Explore\n"),
+        &["note it and ask nothing yet: section 2 settles whether this change waits for it or lands independently, after the type"],
+    );
+    assert_holds(
+        "gf-change-write, section 4",
+        section(&write, "## 4. Check and hand over\n"),
+        &["and `unknown field type`, which stops you"],
+    );
+    assert_holds(
+        "preflight-prompt.md",
+        &installed_skill("gf-change-build/preflight-prompt.md"),
+        &[
+            "no key means feature. For a fix or a chore, goodflows change new --help must list --type. When it does not, the installed goodflows is older than change types: a blocker saying to upgrade goodflows",
+            "TYPE: feature|fix|chore",
+        ],
+    );
+    let merge = installed_skill("gf-change-merge/SKILL.md");
+    assert_holds(
+        "gf-change-merge",
+        &merge,
+        &[
+            "For a `fix` or a `chore`, run `goodflows change new --help`: when it lists no `--type`, the installed goodflows is older than change types, so stop and say to upgrade goodflows",
+            "Then check its type as \"Check the type\" in step 2 below says, from that `change.md`",
+        ],
+    );
+}
+
+/// Scenario 3 of support-change-types: gf-change-write reproduces a bug
+/// before it asks about it, writes a scenario that reproduces it, and writes
+/// no fix for a bug it cannot reproduce.
+#[test]
+fn installed_gf_change_write_plans_a_fix_from_its_reproduction() {
+    let write = installed_skill("gf-change-write/SKILL.md");
+    let fix = &write[position("gf-change-write", &write, "### Plan a fix\n")
+        ..position("gf-change-write", &write, "### Plan a chore\n")];
+    assert!(
+        position("Plan a fix", fix, "**Reproduce the bug first.**")
+            < position("Plan a fix", fix, "**Ask only what is still unclear**"),
+        "the reproduction comes before the questions"
+    );
+    assert_holds(
+        "gf-change-write, Plan a fix",
+        fix,
+        &[
+            "Do this before you ask the user anything the reproduction could answer",
+            "reproduce it on the branch's merge base with the default branch, unless this change depends on a change that only that branch has",
+            "such as whether it waits for a change in flight that section 1 noted",
+            "Call the cause a hypothesis unless something you ran or read confirmed it",
+            "When you cannot reproduce the bug, write no `fix`",
+            "try again with more detail from them, plan the work as a `feature`, or stop",
+        ],
+    );
+    assert_holds(
+        "gf-change-write",
+        &write,
+        &[
+            "Add a spec delta when a durable spec contradicts the expected behavior; otherwise you may leave it out",
+            "The body of a fix: `## Symptom` with what goes wrong and the steps that show it, `## Cause`, which says it is a hypothesis when nothing has confirmed it, and `## Expected behavior`",
+            "In a fix, at least one `must` scenario reproduces the bug and says so in its name",
+            "so it fails before the fix and passes after it",
+        ],
+    );
+    assert_holds(
+        "review-check-prompt.md",
+        &installed_skill("gf-change-write/review-check-prompt.md"),
+        &["at least one must scenario says it reproduces the bug, with steps that fail on today's code"],
+    );
+    assert_holds(
+        "builder-check-prompt.md",
+        &installed_skill("gf-change-write/builder-check-prompt.md"),
+        &["the expected behavior its body states is then what you build, and no requirement has to say it"],
+    );
+    assert_holds(
+        "gf-change-build, Who owns the spec",
+        section(
+            &installed_skill("gf-change-build/SKILL.md"),
+            "## Who owns the spec\n",
+        ),
+        &["the expected behavior `change.md` states is specified, with or without a spec delta: build it and verify against it, and never hold a question because no requirement states it"],
+    );
+}
+
+/// Scenario 5 of support-change-types: gf-change-write asks one question for
+/// a chore, writes only change.md, runs only the review check, and still
+/// hands the chore over for approval.
+#[test]
+fn installed_gf_change_write_plans_a_chore_with_one_confirmation() {
+    let write = installed_skill("gf-change-write/SKILL.md");
+    let chore = &write[position("gf-change-write", &write, "### Plan a chore\n")
+        ..position("gf-change-write", &write, "### Plan a feature\n")];
+    assert_holds(
+        "gf-change-write, Plan a chore",
+        chore,
+        &[
+            "ask the user one question: whether your statement of why and of what the change covers is right",
+            "That yes counts when they type it here or a valid relay carries it, as \"write it\" does",
+            "Ask more only when the request leaves the scope open",
+        ],
+    );
+    assert_holds(
+        "gf-change-write, the rules",
+        section(&write, "## Rules for the whole session\n"),
+        &["except that a yes to a chore's one question is"],
+    );
+    assert_holds(
+        "gf-change-write",
+        &write,
+        &[
+            "A `chore` has only `change.md`",
+            "A chore's `door` is `two_way`",
+        ],
+    );
+    let check = section(&write, "## 4. Check and hand over\n");
+    assert_holds(
+        "gf-change-write, section 4",
+        check,
+        &[
+            "Then, except for a chore, run `goodflows cr validate goodflows/changes/<id>/qa-scenarios.md`",
+            "except for a chore, which has no requirements for them to read: skip both",
+            "Before you send the handover, push the change and run `goodflows change move <id> ready_for_human`",
+        ],
+    );
+    assert_holds(
+        "review-check-prompt.md",
+        &installed_skill("gf-change-write/review-check-prompt.md"),
+        &["A chore has only change.md. Never report a file the type leaves out as missing"],
+    );
+}
+
+/// Scenarios 3 and 4 of support-change-types: gf-change-build runs a fix's
+/// reproduction on the unchanged code before anything changes code, builds
+/// nothing when the bug does not show, and no answer waives that.
+#[test]
+fn installed_gf_change_build_sees_a_fixs_bug_fail_before_it_fixes_it() {
+    let p = Project::new("");
+    success(&install(&p, &[], &[]));
+    let read = |file: &str| p.read(&format!(".agents/skills/gf-change-build/{file}"));
+    let skill = read("SKILL.md");
+    let build = section(&skill, "## 2. Build\n");
+    assert!(
+        position("step 2", build, "**A fix's bug must fail first**")
+            < position("step 2", build, "Run `build-prompt.md`"),
+        "the reproduction comes before the build"
+    );
+    assert_holds(
+        "SKILL.md, step 2",
+        build,
+        &[
+            "or `TYPE` is `fix`, run `artifacts-prompt.md` first",
+            "**A fix's bug must fail first**, in local mode too",
+            "When it returns `unreproduced`, change no code: run no build, verify, close or ship",
+            "it keeps the failures already recorded for scenarios that did not change",
+            "also run it first on a resume whose `log.md` has no `artifacts` line with STATUS `done`",
+        ],
+    );
+    assert_holds(
+        "SKILL.md, step 1",
+        section(&skill, "## 1. Pick the change and preflight\n"),
+        &[
+            "**Two questions take only certain answers.** Any other answer to them, such as \"go ahead\" or \"ship it anyway\", settles nothing",
+            "`scenario <n> reproduction`: no build has run yet, so no answer to it is a fix row. An answer that corrects the change or the scenario sends the change back for re-approval",
+            "When what kept the scenario from running is gone, remove the line and go to step 2, which runs the scenario again",
+        ],
+    );
+    assert_holds(
+        "artifacts-prompt.md",
+        &read("artifacts-prompt.md"),
+        &[
+            "run each Must scenario whose name or text says it reproduces the bug, or every Must scenario when none says so, once",
+            "copy that record into your report and do not run the scenario again",
+            "Pick the commit to run it on: the last one before this build changed code. Commits the branch held before the build, such as those of a dependency that has not merged, belong to the unchanged code",
+            "The commit is the parent of the first of them that changes a path outside goodflows/changes/, or git rev-parse HEAD when none does",
+            "Use <BASE> only when a close-*.md report under .goodflows/build/<CHANGE_ID>/ names a COMMIT but that log prints nothing, so the build's first code change cannot be found",
+            "Otherwise make a worktree with git worktree add --detach <a new directory from mktemp -d> <the commit>",
+            "The scenario counts as reproduced only when it fails, and fails in that way",
+            "When it passes, fails in another way, or cannot be run or checked, whatever the reason, it goes under QUESTIONS with subject scenario <n> reproduction",
+            "Never offer to build the fix without the reproduction",
+            "STATUS: done|unreproduced|blocked",
+            "- scenario <n> | <full SHA of the commit it failed on> | <the failure, in one line>",
+        ],
+    );
+    assert_holds(
+        "verify-prompt.md",
+        &read("verify-prompt.md"),
+        &["In a fix, drive every scenario <ARTIFACTS> lists under REPRODUCED in every round, whatever <SCOPE> says"],
+    );
+    assert_holds(
+        "build-prompt.md",
+        &read("build-prompt.md"),
+        &[
+            "the artifacts step's report path, or `none` when that step did not run",
+            "When the bug has another cause than the one it gives, fix the real one and say so in your report",
+        ],
+    );
+    assert_holds(
+        "close-prompt.md",
+        &read("close-prompt.md"),
+        &[
+            "the body also has a ## Reproduction section with one entry for each scenario <ARTIFACTS> lists under REPRODUCED: the scenario, how it failed and the full SHA of the commit it failed on, and its pass, from the latest qa report, on the files this verification.md lists",
+            "When a Must scenario that reproduces the bug has no recorded failure, do not archive",
+            "says the bug has another cause than the one change.md gives, name the real cause there",
+        ],
+    );
+}
+
+/// Scenario 5 of support-change-types: gf-change-build takes a chore to a
+/// verdict with no scenario set, no delta and no verify skill, and keeps the
+/// check gate and the checks that need neither.
+#[test]
+fn installed_gf_change_build_builds_a_chore_without_scenarios() {
+    let p = Project::new("");
+    success(&install(&p, &[], &[]));
+    let read = |file: &str| p.read(&format!(".agents/skills/gf-change-build/{file}"));
+    let skill = read("SKILL.md");
+    assert_holds(
+        "SKILL.md, the rules",
+        section(&skill, "## Rules for the whole run\n"),
+        &[
+            "their absence is never a problem at any step: upload no scenario set for it and drive none",
+            "The full check gate, the verify checks that `verify-prompt.md` keeps for it, archiving, the claims and the verdict stay as for the other types",
+        ],
+    );
+    assert_holds(
+        "SKILL.md, step 7",
+        section(&skill, "## 7. Ship\n"),
+        &["Run `ship-prompt.md` with `TYPE`"],
+    );
+    for (file, expected) in [
+        (
+            "preflight-prompt.md",
+            "A chore drives no scenario, so in either mode a missing verify-<app> skill is no blocker for it",
+        ),
+        (
+            "build-prompt.md",
+            "A chore has no qa-scenarios.md, no spec delta and no requirement, and that is not a problem: build exactly the scope change.md states",
+        ),
+        (
+            "verify-prompt.md",
+            "For a `chore`, leave out `spec` and `qa`, which need requirements or scenarios, and run `drift`, `bars` and `review`",
+        ),
+        (
+            "verify-prompt.md",
+            "then compare the diff with the scope change.md states",
+        ),
+        (
+            "verify-prompt.md",
+            "Without gs-review, for a `chore` only, give one fresh subagent the shared text and this text, in place of both parts",
+        ),
+        (
+            "verify-prompt.md",
+            "otherwise run the others, and for a `chore` also the review without gs-review at the end of this file",
+        ),
+        (
+            "verify-prompt.md",
+            "In the same diff, the type, a fix's expected behavior and a chore's scope are as approved; a change to one is a critical row",
+        ),
+        (
+            "close-prompt.md",
+            "in a chore, the body also has the result of step 2's check gate, check by check, and what the drift check found when it compared the diff with the scope",
+        ),
+        (
+            "ship-prompt.md",
+            "A chore has no scenarios: skip steps 2 and 4 for it, upload no scenario set, drive none",
+        ),
+    ] {
+        assert_holds(file, &read(file), &[expected]);
+    }
+}
+
+/// Scenario 7 of support-change-types: a chore whose diff changes behavior
+/// ends the build with a question that "ship anyway" does not waive, and its
+/// type changes only through re-approval, never once archived.
+#[test]
+fn installed_gf_change_build_stops_when_a_chore_changes_behavior() {
+    let p = Project::new("");
+    success(&install(&p, &[], &[]));
+    let read = |file: &str| p.read(&format!(".agents/skills/gf-change-build/{file}"));
+    let skill = read("SKILL.md");
+    assert_holds(
+        "SKILL.md, Who owns the spec",
+        section(&skill, "## Who owns the spec\n"),
+        &[
+            "The change's `type`, the expected behavior a fix states and the scope a chore states are a person's too",
+            "is a question for a person, with subject `behavior <short name>`",
+            "asks whether to take it out or to make the change a `fix` or a `feature`",
+            "Once the change is archived its type cannot change, so the question asks instead whether to take the behavior out, or to close the change request and plan that behavior as a new change",
+        ],
+    );
+    assert_holds(
+        "SKILL.md, step 6",
+        section(&skill, "## 6. Close\n"),
+        &["The instruction never covers a `scenario <n> reproduction` or a `behavior` line: those keep holding the push"],
+    );
+    assert_holds(
+        "SKILL.md, step 1",
+        section(&skill, "## 1. Pick the change and preflight\n"),
+        &[
+            "sends the change back for re-approval as above, except that you write no edit yourself",
+            "\"take it out\" is a fix row as above, except before archiving when the change's scope asks for the behavior: the answer then changes the scope, so it sends the change back for re-approval as above",
+            "sends the change back for re-approval before any code push (step 9). So does one that changes a fix's expected behavior or a chore's scope",
+            "That skill plans what the new type needs, writes it and hands the change over",
+            "and, except for a `chore`, which has no `qa-scenarios.md`, when the approved version's `qa-scenarios.md`",
+            "When the answer edited a fix's expected behavior or a chore's scope, that is in the build's scope too",
+            "for a chore's scope, tell the builder which part the new scope leaves out, so it removes the code already built for it",
+        ],
+    );
+    assert_holds(
+        "SKILL.md, step 9",
+        section(&skill, "## 9. Final report\n"),
+        &[
+            "do not offer to ship with it open",
+            "a requirement, a fix's expected behavior, a chore's scope or `qa-scenarios.md` sends the change back for re-approval",
+        ],
+    );
+    for (file, expected) in [
+        (
+            "build-prompt.md",
+            "When the scope cannot be met without changing such a behavior, leave that part out and list it under QUESTIONS",
+        ),
+        (
+            "verify-prompt.md",
+            "In a chore, each such behavior is a critical row, route person",
+        ),
+        (
+            "verify-prompt.md",
+            "where a row with route answer in .goodflows/build/<CHANGE_ID>/findings-*.md changed a fix's expected behavior or took out part of a chore's scope, judge the code, and any goal that names that part, by the answer",
+        ),
+        (
+            "fix-prompt.md",
+            "is not yours: list it unfixed, as you list one that changes a fix's expected behavior or a chore's scope before archiving",
+        ),
+        (
+            "fix-prompt.md",
+            "In a chore, make no fix that changes something a user or another system would notice",
+        ),
+        (
+            "fix-prompt.md",
+            "Once it is archived, change the code as the answer says when it takes out part of a chore's scope, or when it is the person's and changes a fix's expected behavior",
+        ),
+    ] {
+        assert_holds(file, &read(file), &[expected]);
+    }
+}
+
+/// Scenario 5 of support-change-types: gf-change-land asks for no
+/// scenario-set approval of a chore, gf-change-merge needs none and no
+/// verify skill, and gf-change-request names no scenario set.
+#[test]
+fn the_other_change_skills_accept_a_chore_without_scenarios() {
+    assert_holds(
+        "gf-change-land",
+        &installed_skill("gf-change-land/SKILL.md"),
+        &[
+            "For a `chore`, ask for no scenario-set approval, say nothing about a missing set, and skip the next two parts",
+            "**A chore's scenario reasons, the person's, in this round:** every reason about a scenario or a scenario set when the linked change is a `chore`",
+            "ask once, for all these reasons together, whether to replace this change request with a new one",
+            "A reason the review packet has an item for, such as `should_failed`, takes its answer as any other item does. No answer clears the others",
+            "While `dependency_not_merged` stands, do not ask yet",
+            "On a yes, note `target_branch` and `parent` from `goodflows cr status --json -n <number>`, then run `goodflows cr close -n <number>`. Then, when the branch has a claims file, move it with `mv .goodflows/change-requests/<branch>/cr.md .goodflows/change-requests/<branch>/cr-<number>.md`",
+            "Then run `goodflows cr open --change <id> --title \"<title>\" --target <target_branch>` on its branch, `goodflows cr parent <parent> -n <new number>` when the old one had a parent, and gf-change-build",
+            "report that this change request cannot become `mergeable` while these reasons stand",
+            "On a no, write the digest of each set and these reasons to `.goodflows/land/<number>/kept-set.md`",
+            "Ask again only when the person raises it, or when a set or one of these reasons is no longer as that file says",
+        ],
+    );
+    let build = installed_skill("gf-change-build/SKILL.md");
+    assert_holds(
+        "gf-change-build, step 8",
+        section(&build, "## 8. The verdict loop\n"),
+        &[
+            "In a `chore`, so is every reason about a scenario: it comes from a set uploaded before the change became a chore, and the build drives none",
+            "For those the review packet has no item for, the final report asks whether to replace the change request with a new one, which has no set; `gf-change-land` step 2 says when to ask and does that on a yes",
+            "When `.goodflows/land/<number>/kept-set.md` holds the person's no for the same sets and reasons, the report says so instead of asking",
+        ],
+    );
+    assert_holds(
+        "ship-prompt.md",
+        &installed_skill("gf-change-build/ship-prompt.md"),
+        &[
+            "When the branch's claims file names another change request in cr than goodflows cr status --json shows, as after a new one replaced a closed one, first move it to cr-<that number>.md in the same directory",
+            "When the state is needs_review, or the change is a chore and a reason names a scenario or a scenario set, whatever the state, read goodflows cr review --json",
+        ],
+    );
+    assert_holds(
+        "gf-change-merge",
+        &installed_skill("gf-change-merge/SKILL.md"),
+        &[
+            "An archived `chore` has no `qa-scenarios.md`: write no file, and never stop because the change request has no scenario set or no approval of one. Every other check in this skill stays",
+            "For a `chore`, whose archive has no `qa-scenarios.md`, run the check gate only and look for no `verify-<app>` skill",
+            "A `chore` needs no `verify-<app>` skill unless the verdict grades a set",
+        ],
+    );
+    assert_holds(
+        "gf-change-request",
+        &installed_skill("gf-change-request/SKILL.md"),
+        &[
+            "A `chore` has no scenario set: name none anywhere in the claims, do not call it missing",
+            "Without either it is `null`, also when the branch already has a change request",
+        ],
+    );
+}
+
+/// Scenario 6 of support-change-types: after a resolved conflict, the check
+/// gate alone grades a chore when the verdict grades no set, a graded set is
+/// still driven when regrading is off, and features and fixes still drive
+/// the archived scenarios.
+#[test]
+fn installed_gf_change_merge_grades_a_resolved_chore_by_its_check_gate() {
+    let merge = installed_skill("gf-change-merge/SKILL.md");
+    let grade = section(&merge, "## 5. Grade the merge result");
+    let item = &grade[grade
+        .find("2. **Grade the Must scenarios on this commit.**")
+        .expect("step 5 grades the Must scenarios")..];
+    let item = &item[..item.find('\n').unwrap()];
+    assert_holds(
+        "gf-change-merge, step 5 item 2",
+        item,
+        &[
+            "When regrading is off or the verdict grades no set, drive the Must scenarios of the archived `qa-scenarios.md` instead",
+            "A `chore` has no such file: when the verdict grades no set, item 1's check gate is enough and nothing is driven; when regrading is off and the verdict grades a set, drive each graded set on the merged commit with the prompt below, without the upload in its step 6.",
+            "Any other failed or unrun Must scenario is a conflict stop.",
+        ],
+    );
+    assert_holds(
+        "gf-change-merge, local mode",
+        section(&merge, "## Local mode"),
+        &["nothing checks that a review item or the intent set, which a `chore` does not have, was approved"],
     );
 }
