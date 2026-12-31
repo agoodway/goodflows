@@ -29,7 +29,8 @@ def exercise(binary, root):
 
     catalog = run('schema', 'list')
     assert run('--version', human=True) == f"goodflows {catalog['goodflows_version']}\n".encode()
-    assert len(catalog['formats']) == 6
+    assert len(catalog['formats']) == 7
+    assert any(entry['format'] == 'code-review/1' for entry in catalog['formats'])
     run('schema', 'list', human=True)
     for entry in catalog['formats']:
         for source in entry['sources'] or ['']:
