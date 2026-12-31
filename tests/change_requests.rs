@@ -2166,6 +2166,139 @@ fn a_run_folder_uploads_as_verify_run_with_its_artifacts() {
 }
 
 #[test]
+fn features_affected_combines_maps_and_all_local_changes_since_the_merge_base() {
+    use std::fs::{create_dir_all, remove_file, write};
+    let p = Project::new("");
+    remove_file(p.dir.join("goodflows.toml")).unwrap();
+    git(&p, &["init", "-q", "-b", "main"]);
+    for dir in ["one", "two", "src/sub", "lib"] {
+        create_dir_all(p.dir.join(dir)).unwrap();
+    }
+    write(
+        p.dir.join("one/a.md"),
+        "---\npaths: ['src/**/*.js', 'src/a.js']\n---\n",
+    )
+    .unwrap();
+    write(p.dir.join("two/b.md"), "---\npaths: ['src/?.js']\n---\n").unwrap();
+    write(p.dir.join(".gitignore"), "cache.tmp\n").unwrap();
+    for path in ["src/a.js", "src/b.js", "src/sub/d.js"] {
+        write(p.dir.join(path), path).unwrap();
+    }
+    git(&p, &["add", "."]);
+    git(&p, &["commit", "-qm", "base"]);
+    git(&p, &["branch", "topic"]);
+    write(p.dir.join("src/z.js"), "main only").unwrap();
+    git(&p, &["add", "."]);
+    git(&p, &["commit", "-qm", "advance main"]);
+    git(&p, &["checkout", "-q", "topic"]);
+    write(p.dir.join("src/a.js"), "changed").unwrap();
+    git(&p, &["commit", "-qam", "topic only"]);
+    git(&p, &["mv", "src/b.js", "lib/b.js"]);
+    remove_file(p.dir.join("src/sub/d.js")).unwrap();
+    write(p.dir.join("src/.js"), "zero").unwrap();
+    write(p.dir.join("src/ab.js"), "two").unwrap();
+    write(p.dir.join("new.txt"), "new").unwrap();
+    write(p.dir.join("cache.tmp"), "ignored").unwrap();
+
+    let args = [
+        "features", "affected", "--base", "main", "--dir", "one", "--dir", "two",
+    ];
+    let result = p.command().args(args).arg("--json").output().unwrap();
+    success(&result);
+    let event = last_event(&result);
+    assert_eq!(event["type"], "features_affected");
+    assert_eq!(
+        event["affected"],
+        json!([
+            {"id":"a", "file":"one/a.md", "paths":["src/.js", "src/a.js", "src/ab.js", "src/b.js", "src/sub/d.js"]},
+            {"id":"b", "file":"two/b.md", "paths":["src/a.js", "src/b.js"]}
+        ])
+    );
+    assert_eq!(event["unmapped"], json!(["lib/b.js", "new.txt"]));
+    let result = p.run(&args);
+    success(&result);
+    assert_eq!(
+        stdout(&result).trim(),
+        "Affected features:
+a (one/a.md)
+  src/.js
+  src/a.js
+  src/ab.js
+  src/b.js
+  src/sub/d.js
+b (two/b.md)
+  src/a.js
+  src/b.js
+Unmapped paths:
+  lib/b.js
+  new.txt"
+    );
+}
+
+#[test]
+fn features_affected_distinguishes_empty_and_unmapped_from_failed_analysis() {
+    let p = Project::new("");
+    std::fs::remove_file(p.dir.join("goodflows.toml")).unwrap();
+    git(&p, &["init", "-q", "-b", "main"]);
+    let dir = p.dir.join(".agents/skills/verify-web/features");
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::write(dir.join("a.md"), "---\npaths: ['src/*.js']\n---\n").unwrap();
+    git(&p, &["add", "."]);
+    git(&p, &["commit", "-qm", "map"]);
+    let affected = |args: &[&str], code| {
+        let result = p
+            .command()
+            .args(["features", "affected", "--json"])
+            .args(args)
+            .output()
+            .unwrap();
+        assert_eq!(result.status.code(), Some(code), "{result:?}");
+        let event: Value = serde_json::from_str(&stdout(&result)).unwrap();
+        assert_eq!(
+            event["type"],
+            if code == 0 {
+                "features_affected"
+            } else {
+                "error"
+            }
+        );
+        event
+    };
+    let head = &["--base", "HEAD"];
+    let clean = affected(head, 0);
+    assert_eq!(clean["affected"], json!([]));
+    assert_eq!(clean["unmapped"], json!([]));
+    std::fs::write(p.dir.join("new.txt"), "new").unwrap();
+    let unmatched = affected(head, 0);
+    assert_eq!(unmatched["affected"], json!([]));
+    assert_eq!(unmatched["unmapped"], json!(["new.txt"]));
+    assert!(affected(&[], 2)["message"]
+        .as_str()
+        .unwrap()
+        .contains("pass --base REF"));
+    let absent = affected(&["--base", "absent"], 1);
+    let message = absent["message"].as_str().unwrap();
+    assert!(message.contains("absent") && message.contains("fetch it or pass a local commit"));
+    let extra = dir.join("extra.md");
+    std::fs::write(&extra, "---\nid: a\npaths: [other/**]\n---\n").unwrap();
+    assert!(affected(head, 1)["message"]
+        .as_str()
+        .unwrap()
+        .contains("give each file its own id"));
+    for glob in ["a**", "src/[ab]", "/absolute", ""] {
+        std::fs::write(&extra, format!("---\npaths: ['{glob}']\n---\n")).unwrap();
+        let error = affected(head, 1);
+        let message = error["message"].as_str().unwrap();
+        assert!(
+            message.contains("extra.md")
+                && message.contains(&format!("unsupported glob '{glob}'"))
+                && message.contains("use a relative path"),
+            "{message}"
+        );
+    }
+}
+
+#[test]
 fn features_sync_uploads_feature_files_with_paths() {
     let p = checkout();
     let dir = p.dir.join(".agents/skills/verify-web/features");

@@ -107,7 +107,7 @@ priv fn completion_flags(command: str) -> str {
         "schema" => "--source --json --help -h",
         "skills" => "--harness --json --help -h",
         "events" => "$layers --after --limit --wait --follow --number -n",
-        "features" => "$layers --dir",
+        "features" => "$layers --dir --base",
         "change" => "$layers --version --title --force --local --base --no-fetch --file --yes --state --note --assignee --priority --tags --tag --sort --before --after --color --name",
         "cr" => "$layers --number --title --target --change --no-fetch --state --limit --cursor --source-branch --source --head --note --option --digest --until --interval --timeout --base --commit --lease --queue-entry --claims --from --to --untouched --clear --type --all --ticket --severity --recommendation --risk",
         "logs" => "--log-dir --workflow --job --stream --tail --json --help -h",
@@ -155,7 +155,7 @@ priv fn completions(shell: str) -> str fails { Invalid } {
                 script.push("$rule -n '__fish_is_nth_token 3; and contains -- show (commandline -opc)[3]' -a '$schemas'\n")
             }
             if command == "skills" { script.push("$rule -n '__fish_is_nth_token 2' -a 'install update'\n") }
-            if command == "features" { script.push("$rule -n '__fish_is_nth_token 2' -a 'validate sync'\n") }
+            if command == "features" { script.push("$rule -n '__fish_is_nth_token 2' -a 'validate sync affected'\n") }
             if command == "change" {
                 script.push("$rule -n '__fish_is_nth_token 2' -a '$change'\n")
                 script.push("$rule -n '__fish_is_nth_token 3; and contains -- tags (commandline -opc)[3]' -a 'list create edit delete'\n")
@@ -255,7 +255,7 @@ _goodflows() {
                     schema:2) choices='list show' ;;
                     skills:2) choices='install update' ;;
                     skills:*) if [[ $prev == update ]]; then choices='--json --help -h'; fi ;;
-                    features:2) choices='validate sync' ;;
+                    features:2) choices='validate sync affected' ;;
                     reports:2) choices=upload ;;
                     reports:3) kind=directory ;;
                     timings:*) kind=file ;;

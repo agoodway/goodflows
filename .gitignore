@@ -16,5 +16,8 @@ node_modules/
 /.agents/skills/gf-change-merge/
 /.agents/skills/gf-change-request/
 /.agents/skills/gf-change-write/
+/.agents/skills/gf-create-verification/
+/.agents/skills/gf-maintain-verification/
 /.agents/skills/gf-setup/
+/.agents/skills/gf-verify/
 /.agents/skills/maintain-ci-skill/

@@ -1,12 +1,19 @@
 namespace goodflows
 
-priv fn feature_dirs(args: Vec<str>) -> Vec<str> needs { std.sys.Fs, std.sys.Process } fails { Invalid } {
+priv fn feature_dirs(args: Vec<str>, mut base: str) -> Vec<str> needs { std.sys.Fs, std.sys.Process } fails { Invalid } {
     let dirs = Vec.new<str>()
     let seen = Set.new<std.sys.FileId>()
     let i = 1u64
     while i < args.len() {
         let arg = args[i]
         i += 1
+        if args[0] == "affected" && (arg == "--base" || arg.starts_with("--base=")) {
+            if !base.is_empty() { fail Invalid { code: "usage", message: "pass --base REF only once" } }
+            if arg == "--base" && i < args.len() && !args[i].starts_with("-") { base = args[i].clone(); i += 1 }
+            else if arg.starts_with("--base=") { base = arg[7..].clone() }
+            if base.is_empty() { fail Invalid { code: "usage", message: "expected --base REF" } }
+            continue
+        }
         let dir = if arg.starts_with("--dir=") { arg[6..].clone() }
             else if arg == "--dir" && i < args.len() && !args[i].starts_with("-") { i += 1; args[i-1].clone() }
             else { fail Invalid { code: "usage", message: "expected --dir PATH" } }
@@ -17,8 +24,9 @@ priv fn feature_dirs(args: Vec<str>) -> Vec<str> needs { std.sys.Fs, std.sys.Pro
         } else if dirs.contains(dir) { continue }
         dirs.push(dir.clone())
     }
+    if args[0] == "affected" && base.is_empty() { fail Invalid { code: "usage", message: "pass --base REF to compare against its merge base with HEAD" } }
     if !dirs.is_empty() { return dirs }
-    let top = board_top()?
+    let top = board_top() ?? fail Invalid { code: "runtime", message: "cannot find the checkout root; run inside a Git checkout" }
     for skills in [".agents/skills", ".claude/skills", ".cursor/skills"] {
         for entry in std.sys.Fs.list("$top/$skills") ?? [] {
             if !entry.name.starts_with("verify-") { continue }
@@ -72,9 +80,11 @@ priv fn read_feature(file: str, stem: str, mut errors: Vec<str>) -> std.json.Val
 }
 
 priv fn feature_command(remote: Reporting, args: Vec<str>, json: bool) -> (str, u8) needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Signals, std.os.Libc } fails { Invalid } {
-    if args.is_empty() || (args[0] != "validate" && args[0] != "sync") { fail Invalid { code: "usage", message: "expected features validate|sync [--dir PATH]..." } }
+    if args.is_empty() || (args[0] != "validate" && args[0] != "sync" && args[0] != "affected") { fail Invalid { code: "usage", message: "expected features validate|sync [--dir PATH]... or features affected --base REF [--dir PATH]..." } }
     let sync = args[0] == "sync"
-    let dirs = feature_dirs(args)?
+    let affected = args[0] == "affected"
+    let base = ""
+    let dirs = feature_dirs(args, mut base)?
     let problems = Vec.new<str>()
     let file_errors = Vec.new<str>()
     let features = std.buf.new<std.json.Value>()
@@ -123,7 +133,7 @@ priv fn feature_command(remote: Reporting, args: Vec<str>, json: bool) -> (str, 
                 row.push("id", .Null)
                 for message in errors { file_errors.push(message.clone()) }
             }
-            if !json && !sync {
+            if !json && !sync && !affected {
                 out.push("${if errors.is_empty() { "ok    " } else { "failed" }} ${std.text.escape_term_hazards(file)}\n")
                 for message in errors { out.push("  error: ${std.text.escape_term_hazards(message)}\n") }
                 for message in warnings { out.push("  warning: ${std.text.escape_term_hazards(message)}\n") }
@@ -141,6 +151,12 @@ priv fn feature_command(remote: Reporting, args: Vec<str>, json: bool) -> (str, 
         if paths.len() > 1 { problems.push("feature id $key is used by ${std.text.join(paths, " and ")}; give each file its own id") }
     }
     let ok = problems.is_empty() && failed == 0
+    if (sync || affected) && !ok {
+        for message in file_errors { problems.push(message.clone()) }
+        if affected { problems.push("fix the feature maps and retry") }
+        fail Invalid { code: "runtime", message: std.text.join(problems, "; ") }
+    }
+    if affected { return (affected_features(base, .List(features), by_id, json)?, 0u8) }
     let event = std.json.object()
     event.push("schema_version", as_value(1u64))
     event.push("dirs", as_value(dirs))
@@ -148,10 +164,6 @@ priv fn feature_command(remote: Reporting, args: Vec<str>, json: bool) -> (str, 
     event.push("features", as_value(ids))
     event.push("skipped", as_value(skipped))
     if sync {
-        if !ok {
-            for message in file_errors { problems.push(message.clone()) }
-            fail Invalid { code: "runtime", message: std.text.join(problems, "; ") }
-        }
         let payload = std.json.object()
         payload.push("features", .List(features))
         let response = project_request(remote, "feature-index", "POST", std.json.encode(payload.finish()))?

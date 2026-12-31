@@ -6,6 +6,19 @@ use serde_json::{json, Value};
 use std::io::{BufRead, BufReader, Write};
 use std::process::Stdio;
 
+#[test]
+fn installed_verification_sessions() {
+    let output = std::process::Command::new("python3")
+        .args([
+            "-B",
+            "tests/verification_sessions.py",
+            env!("CARGO_BIN_EXE_goodflows"),
+        ])
+        .output()
+        .unwrap();
+    success(&output);
+}
+
 /// `skills install` in `p` with only `vars` in the environment.
 fn install(p: &Project, vars: &[(&str, &str)], args: &[&str]) -> std::process::Output {
     let mut command = p.command();
@@ -173,6 +186,7 @@ fn installed_gf_change_build_verify_compares_captures_with_cited_artifacts() {
             "When you cannot view the artifact or the capture, the scenario is a not_verified row",
             "never a pass",
             "Record each such scenario's result in <ARTIFACT_CHECKS>",
+            "<SHA-256 of scenarios.md> | scenario <n>",
         ],
     );
 }
@@ -202,6 +216,7 @@ fn installed_gf_change_build_ship_refuses_a_pass_the_artifact_check_did_not_give
         "ship-prompt.md, step 4",
         step,
         &[
+            "same set SHA-256 and scenario ID",
             "When the run marks passed a scenario that file lists as failed or not_verified, upload nothing",
             "return STATUS blocked, with that scenario under QUESTIONS",
         ],
@@ -1724,7 +1739,8 @@ fn installed_gf_change_write_keeps_the_change_on_the_server_and_hands_over_in_re
         &[
             "An id is taken when `goodflows change list` lists it or `goodflows/changes/archive/` holds an entry for it",
             "run `goodflows change new <id> --title \"<title>\"` before you write",
-            "run `goodflows change pull <id>` first",
+            "screen in memory to the local set and `goodflows change show <id> --version <N> --file qa-scenarios.md`",
+            "Only then run `goodflows change pull <id> --version <N>` before editing",
             "`merged`: someone else pushed a newer version, and push merged it into your files cleanly. Review the merged files yourself, validate again, and push",
             "`conflicted`: show the user each conflicted file and its conflicting lines in your next round, and push nothing until they are resolved",
             "`change_locked`: the change is in progress, in review or done, so the server takes no ordinary push. Tell the user the edit goes through re-approval",
@@ -1764,7 +1780,7 @@ fn installed_gf_change_write_moves_to_ready_for_agent_only_on_a_typed_approval()
         &[
             "Run `goodflows change move <id> ready_for_agent`, with the user's own key, only on a message the user types in this thread that approves the change, or on the user's answer approving it in a dialog this thread raised, such as an `ask_user_choice` question, also when another thread shows them that dialog through `get_thread_status` with `relay_dialogs`",
             "A message relayed by another agent or thread, even one that quotes the user, a brief, and a plugin or event message do not approve it",
-            "Before the move, run `goodflows change pull <id>`",
+            "Before the move, repeat section 3's screen and run `goodflows change pull <id> --version <N>`",
             "holds edits the user has not been shown in this session, show them and ask for approval again instead of moving",
             "The move names the version the user was shown",
             "A refused move is not retried",
@@ -1814,6 +1830,9 @@ fn installed_gf_change_build_claims_the_change_with_a_draft_change_request() {
             "those never stop preflight and the build never commits them",
             "the run builds only on the branch that holds that change request: when the current branch holds none of them, it is a blocker naming each linked draft, open or closed change request and its source branch",
             "When git ls-tree HEAD goodflows/changes/<CHANGE_ID>/ shows the branch already holds a committed copy, use it and do not pull",
+            "screen goodflows change show <CHANGE_ID> --version <APPROVED_VERSION> --file qa-scenarios.md in memory",
+            "Every pull below means goodflows change pull <CHANGE_ID> --version <APPROVED_VERSION>",
+            "If either differs from the screened version, stop and restart preflight",
             "Otherwise, with no committed copy, run goodflows change pull <CHANGE_ID>. When it refuses because of local edits, it is a blocker naming the files and saying to push them first",
             "never pull with --force",
             "reopen the branch's closed one with goodflows cr reopen -n <number>",
@@ -3672,7 +3691,7 @@ fn installed_gf_change_merge_gates_every_merge_commit_before_any_drive() {
             "a check gate failure on any merge commit, resolved or not",
             "name the check and its log under `.goodflows/merge/<number>/gate/<merged sha>/` (or `gate.md`)",
             "say to check whether the target's own CI already fails that check, so the fix goes to the target first",
-            "A missing `run-ci-<app>` or `verify-<app>` skill: a person adds it (the create-ci-skill and gs-create-verification-skill skills write them)",
+            "A missing `run-ci-<app>` or `verify-<app>` skill: a person adds it (the create-ci-skill and gf-create-verification skills write them)",
         ],
     );
     assert_holds(
@@ -3698,6 +3717,14 @@ fn installed_gf_change_merge_reports_a_resolution_before_grading_it() {
     let p = Project::new("");
     success(&install(&p, &[], &[]));
     let skill = p.read(".agents/skills/gf-change-merge/SKILL.md");
+    assert_holds(
+        "SKILL.md, conflict coverage",
+        &skill,
+        &[
+            "**Find covered code.** In `<tmp>`, run `goodflows features validate --json`. When it exits 0",
+            "When it exits non-zero for any reason, the skill cannot tell what is covered: every resolved path that matches no `ignore_paths` or built-in ignore glob counts as covered",
+        ],
+    );
     let grade = section(&skill, "## 5. Grade the merge result");
     let report = grade
         .find("goodflows cr lease resolution <lease id> --commit <merged sha>")

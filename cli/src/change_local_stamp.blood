@@ -52,23 +52,30 @@ priv fn local_hash(path: str) -> str needs { std.sys.Fs } fails { Invalid } {
     std.enc.hex_32(std.crypto.sha256(bytes))
 }
 
-priv fn local_hashes(top: str, dir: str, base: str) -> (std.json.Value,std.json.Value) needs { std.sys.Fs, std.sys.Process } fails { Invalid } {
-    let deltas = std.json.object()
-    for cap in local_caps(dir)? { deltas.push(cap, .Str(local_hash("$dir/specs/$cap/spec.md")?)) }
+// Disabling rename detection gives both names as a deletion and an addition.
+priv fn working_changes(top: str, base: str) -> Map<str,bool> needs { std.sys.Process } fails { Invalid } {
     let tracked = cr_git(top, ["diff", "--name-only", "--no-renames", "--no-relative", "-z", base.clone(), "--"])?
     let untracked = cr_git(top, ["ls-files", "--others", "--exclude-standard", "--full-name", "-z", "--", ":/"])?
     let seen = Map.new<str,bool>()
     let listings = [move tracked, move untracked]
     for i in 0..listings.len() {
         for path in std.text.split(listings[i], "\0") {
-            if path.is_empty() || path.starts_with("goodflows/changes/") { continue }
+            if path.is_empty() { continue }
             if !seen.contains(path) { seen.insert(path.clone(), i == 1) }
         }
     }
+    seen
+}
+
+priv fn local_hashes(top: str, dir: str, base: str) -> (std.json.Value,std.json.Value) needs { std.sys.Fs, std.sys.Process } fails { Invalid } {
+    let deltas = std.json.object()
+    for cap in local_caps(dir)? { deltas.push(cap, .Str(local_hash("$dir/specs/$cap/spec.md")?)) }
+    let seen = working_changes(top, base)?
     let paths = seen.keys()
     paths.sort()
     let files = std.json.object()
     for path in paths {
+        if path.starts_with("goodflows/changes/") { continue }
         let file = "$top/$path"
         let parent = std.path.parent(file) ?? fail cr_bad()
         if cache_dir(parent, false)? && cache_stat(file)?.is_some() {

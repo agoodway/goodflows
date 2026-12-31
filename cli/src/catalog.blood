@@ -371,7 +371,7 @@ Commands:
   config    Show the merged config from goodflows.toml, goodflows.repo.toml and goodflows.local.toml, and where each value came from
   cr        Change requests: create one from a claims file (cr open), update it (cr claims), and report facts, scenario sets and verify runs
   policy    Read and write the project's review policy, which decides change request verdicts
-  features  Sync the verify skill's feature files to the project's feature index
+  features  Check feature maps, find affected features or sync the project's index
   schema    Print the formats of the files goodflows reads: scenario sets, run notes, claims files and feature files (needs no server)
   change    Check goodflows changes (goodflows/changes/<id>/), sync them with the GoodFlows server, record them as verified, and archive them into goodflows/specs/
   events    Read the project's event feed: change request states, verdicts, scenario sets, answers and tasks
@@ -659,11 +659,12 @@ Options:
       --json             Print the result as a JSON event
   -h, --help             Print help
 "#,
-        "features" => r#"Sync the verify skill's feature files to the project's feature index
+        "features" => r#"Check feature maps, find affected features or sync the project's index
 
 Usage: goodflows features [OPTIONS] <COMMAND>
 
 Commands:
+  affected  List features and unmapped paths changed since the merge base, including local edits
   sync      Upload the verify skill's feature files (id, title, paths globs) as a new feature index version
   validate  Check the feature files as features sync reads them, without a server, and list every problem
   help      Print this message or the help of the given subcommand(s)
@@ -755,7 +756,7 @@ Options:
 Usage: goodflows skills [OPTIONS] <COMMAND>
 
 Commands:
-  install  Write create-ci-skill, maintain-ci-skill, gf-change-write, gf-change-build, gf-change-land, gf-change-merge and gf-change-request into the harness's skills directory, replacing earlier copies, and point AGENTS.md (and CLAUDE.md for Claude Code) at goodflows schema
+  install  Write the bundled CI, setup, change and verification skills into the harness's skills directory, replacing earlier copies, and point AGENTS.md (and CLAUDE.md for Claude Code) at goodflows schema
   update   Rewrite the bundled skills in every skills directory that already has goodflows skills (.agents/skills, .claude/skills, .grok/skills), adding new ones and deleting retired ones such as gf-change-explore, and refresh the AGENTS.md (and CLAUDE.md) block; fails when none are installed
   help     Print this message or the help of the given subcommand(s)
 
@@ -1234,6 +1235,17 @@ Options:
       --json             Print the result as a JSON event
   -h, --help             Print help
 "#,
+        "features affected" => r#"Match changed paths to every feature locally, before policy exclusions. Includes staged,
+unstaged and non-ignored untracked files and both sides of a rename.
+
+Usage: goodflows features affected --base <REF> [OPTIONS]
+
+Options:
+      --base <REF>  Compare the working tree with the merge base of REF and HEAD
+      --dir <DIR>   A features directory; repeat to combine maps (default: features validate discovery)
+      --json        Print a features_affected event with affected and unmapped lists
+  -h, --help        Print help
+"#,
         "features sync" => r#"Upload the verify skill's feature files (id, title, paths globs) as a new feature index version
 
 Usage: goodflows features sync [OPTIONS]
@@ -1597,7 +1609,7 @@ Options:
       --json[=<EVENTS>]  Emit versioned JSON Lines events to stdout; `--json=summary` (with `=`) prints only a run's start, errors and summary [possible values: all, summary]
   -h, --help             Print help
 "#,
-        "skills install" => r#"Write create-ci-skill, maintain-ci-skill, gf-change-write, gf-change-build, gf-change-land, gf-change-merge and gf-change-request into the harness's skills directory, replacing earlier copies, and point AGENTS.md (and CLAUDE.md for Claude Code) at goodflows schema
+        "skills install" => r#"Write the bundled CI, setup, change and verification skills into the harness's skills directory, replacing earlier copies, and point AGENTS.md (and CLAUDE.md for Claude Code) at goodflows schema
 
 Usage: goodflows skills install [OPTIONS]
 
