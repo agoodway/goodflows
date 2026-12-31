@@ -61,8 +61,53 @@ priv fn local_links(fields: std.json.Value) fails { Invalid } {
     }
 }
 
+// A change's type from its front matter; None when the key holds no known type.
+priv fn change_type(fields: std.json.Value) -> Option<str> {
+    let value = fields.get("type") ?? return .Some("feature")
+    let name = value.as_str() ?? ""
+    if name == "feature" || name == "fix" || name == "chore" { .Some(name.clone()) } else { .None }
+}
+
+// Whether every user decision and goal needs a requirement citing it.
+priv fn local_cites(kind: str, paths: Vec<str>) -> bool {
+    if kind == "feature" { return true }
+    if kind == "fix" { for path in paths { if path.starts_with("specs/") { return true } } }
+    false
+}
+
+// The rules only a change's type sets. An unknown type is checked as a feature.
+priv fn local_type_errors(fields: std.json.Value, paths: Vec<str>, qa: std.json.Value, mut errors: Vec<std.json.Value>) {
+    let scenarios = "qa-scenarios.md"
+    let known = change_type(fields)
+    if known.is_none() {
+        let name = (fields.get("type") ?? .Null).as_str() ?? ""
+        let found = if name.is_empty() || name.len() > 32 { "" } else { ", not ${std.json.encode(name)}" }
+        errors.push(local_problem("change.md", "type must be feature, fix or chore$found; set one of them, or delete the line for a feature. The change is checked as a feature until then"))
+    }
+    let kind = known ?? "feature"
+    if kind == "chore" {
+        if field(fields, "door") == "one_way" { errors.push(local_problem("change.md", "a chore's door must be two_way; set door to two_way, or set type to feature or fix when the work cannot be undone")) }
+        for path in paths {
+            if path.starts_with("specs/") { errors.push(local_problem(path, "a chore changes no behavior, so it has no spec delta; delete this file, or set type to feature or fix in change.md")) }
+        }
+        if paths.contains(scenarios) { errors.push(local_problem(scenarios, "a chore changes no behavior, so it has no scenarios; delete this file, or set type to feature or fix in change.md")) }
+        return
+    }
+    if !paths.contains(scenarios) {
+        let needs = if kind == "fix" { "a fix needs a Must scenario that proves the bug is gone" } else { "a feature needs an intent scenario set" }
+        errors.push(local_problem(scenarios, "missing; $needs; add qa-scenarios.md with format qa-scenarios/2 and source intent"))
+        return
+    }
+    if kind != "fix" || qa.is_null() { return }
+    let rows = qa.get("scenarios") ?? .Null
+    if rows.is_array() {
+        for i in 0..rows.len() { if field(rows.at(i) ?? .Null, "priority") == "must" { return } }
+    }
+    errors.push(local_problem(scenarios, "has no Must scenario; a fix needs one that proves the bug is gone; add it, or set an existing scenario's priority to must"))
+}
+
 priv fn local_meta(fields: std.json.Value, id: str, caps: Vec<str>, mut warnings: Vec<str>) -> Map<str,str> fails { Invalid } {
-    local_keys(fields, "format id size door capabilities depends_on goals non_goals anti_goals decisions left_to_builder", "links")?
+    local_keys(fields, "format id size door capabilities depends_on goals non_goals anti_goals decisions left_to_builder", "links type")?
     if field(fields, "format") != "goodflows-change/2" { fail Invalid { message: "format must be goodflows-change/2" } }
     if field(fields, "id") != id { fail Invalid { message: "id must be $id, the change's directory name" } }
     if !std.text.split("small project", " ").contains(field(fields, "size")) { fail Invalid { message: "size must be small or project" } }

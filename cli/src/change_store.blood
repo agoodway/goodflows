@@ -92,9 +92,10 @@ priv fn change_store(remote: Reporting, args: Vec<str>, json: bool) -> (str,u8) 
 
 priv fn store_action(remote: Reporting, args: Vec<str>, json: bool) -> (str,u8) needs { std.sys.Fs, std.sys.FsSys, std.sys.Clock, std.sys.Process, std.sys.Signals, std.sys.Random, std.sys.Env, std.os.Libc } fails { Invalid } {
     let action = args[0]
-    let bad = Invalid { code: "usage", message: "expected change new ID --title TITLE | push ID | pull ID [--version N] [--force] | archive ID [--no-fetch]" }
+    let bad = Invalid { code: "usage", message: "expected change new ID --title TITLE [--type feature|fix|chore] | push ID | pull ID [--version N] [--force] | archive ID [--no-fetch]" }
     let id = ""
     let title = ""
+    let kind = ""
     let pick = 0u64
     let force = false
     let no_fetch = false
@@ -112,6 +113,10 @@ priv fn store_action(remote: Reporting, args: Vec<str>, json: bool) -> (str,u8) 
             args[i-1].clone()
         }
         if action == "new" && parts[0] == "--title" && title.is_empty() && !value.trim().is_empty() { title = value.clone() }
+        else if action == "new" && parts[0] == "--type" && kind.is_empty() {
+            if value != "feature" && value != "fix" && value != "chore" { fail Invalid { code: "usage", message: "--type must be feature, fix or chore, not ${std.json.encode(value)}; pass one of them, or leave --type out for a feature" } }
+            kind = value.clone()
+        }
         else if action == "pull" && parts[0] == "--version" && pick == 0 { pick = std.num.parse_u64(value) ?? fail bad; if pick == 0 { fail bad } }
         else { fail bad }
     }
@@ -138,17 +143,29 @@ priv fn store_action(remote: Reporting, args: Vec<str>, json: bool) -> (str,u8) 
         let body = std.json.object()
         body.push("id", .Str(id.clone()))
         body.push("title", .Str(title.clone()))
+        if !kind.is_empty() { body.push("type", .Str(kind.clone())) }
         let response = project_request(remote, "changes", "POST", std.json.encode(body.finish()), true)?
         if response.status == "409" { fail board_error("change_exists: run goodflows change pull $id") }
+        if !kind.is_empty() && response.status == "422" && change_cell(response.body.get("errors") ?? .Null, "body").contains("unknown field") {
+            fail board_error("the server is older than change types, so it refused --type $kind and $id was not created; upgrade the server, or leave --type out to create a feature")
+        }
         let created = cr_object(board_data(response)?)?
         let tree = empty_tree()
         if exists { freeze("$locks/$id.json", tree_record(top, id, 0, tree))? }
         else {
-            tree_text(mut tree, "change.md", "---\nformat: goodflows-change/2\nid: $id\nsize: small\ndoor: two_way\ncapabilities: []\ndepends_on: []\ngoals:\n  - {id: G1, text: \"TODO: what this change achieves\"}\nnon_goals: []\nanti_goals: []\ndecisions: []\nleft_to_builder: []\n---\n\n## Why\n\nTODO: why ${title.trim()} is needed.\n")?
-            tree_text(mut tree, "qa-scenarios.md", "---\nformat: qa-scenarios/2\nsource: intent\nchange: \"$id\"\nspecs: uncommitted\nreview: null\nscenarios: []\n---\n\n# QA: $id\n\n## Scenarios\n\nTODO: one scenario per behavior a person can check.\n")?
+            let named = if kind == "fix" || kind == "chore" { "type: $kind\n" } else { "" }
+            let why = "## Why\n\nTODO: why ${title.trim()} is needed.\n"
+            let prose = match kind {
+                "fix" => "## Symptom\n\nTODO: what goes wrong today, and the steps that show it.\n\n## Cause\n\nTODO: why it happens, marked as a hypothesis until something confirms it.\n\n## Expected behavior\n\nTODO: what should happen instead.\n",
+                "chore" => "$why\n## Scope\n\nTODO: what the work covers. A chore changes nothing a user or another system would notice.\n",
+                _ => why,
+            }
+            tree_text(mut tree, "change.md", "---\nformat: goodflows-change/2\nid: $id\nsize: small\ndoor: two_way\n${named}capabilities: []\ndepends_on: []\ngoals:\n  - {id: G1, text: \"TODO: what this change achieves\"}\nnon_goals: []\nanti_goals: []\ndecisions: []\nleft_to_builder: []\n---\n\n$prose")?
+            if kind != "chore" { tree_text(mut tree, "qa-scenarios.md", "---\nformat: qa-scenarios/2\nsource: intent\nchange: \"$id\"\nspecs: uncommitted\nreview: null\nscenarios: []\n---\n\n# QA: $id\n\n## Scenarios\n\nTODO: one scenario per behavior a person can check.\n")? }
             let _ = install_change(remote, top, id, empty_tree(), tree, 0, .Null, false)?
         }
         event.push("title", created.get("title") ?? .Str(title.clone()))
+        event.push("change_type", created.get("type") ?? .Null)
         event.push("state", created.get("state") ?? .Null)
         return (if json { std.json.encode(event.finish()) } else { "created $id in $dir" }, 0)
     }

@@ -1,0 +1,13 @@
+{
+  "format": "goodflows-change-type-case/1",
+  "id": "T13",
+  "title": "a chore holds only change.md",
+  "change_id": "try-types",
+  "type": "chore",
+  "files": {
+    "change.md": "---\nformat: goodflows-change/2\nid: try-types\ntype: chore\nsize: small\ndoor: two_way\ncapabilities: []\ndepends_on: []\ngoals: [{id: G1, text: It works}]\nnon_goals: []\nanti_goals: []\ndecisions: [{id: D1, question: Which one?, answer: This one, by: user, why: Simplest}]\nleft_to_builder: [The wording]\n---\n\n## Why\n\nIt is needed.\n"
+  },
+  "valid": true,
+  "error_paths": [],
+  "warning_paths": []
+}

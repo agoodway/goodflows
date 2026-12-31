@@ -1,0 +1,16 @@
+{
+  "format": "goodflows-change-type-case/1",
+  "id": "T15",
+  "title": "a chore has no spec delta",
+  "change_id": "try-types",
+  "type": "chore",
+  "files": {
+    "change.md": "---\nformat: goodflows-change/2\nid: try-types\ntype: chore\nsize: small\ndoor: two_way\ncapabilities: [try-area]\ndepends_on: []\ngoals: [{id: G1, text: It works}]\nnon_goals: []\nanti_goals: []\ndecisions: [{id: D1, question: Which one?, answer: This one, by: user, why: Simplest}]\nleft_to_builder: [The wording]\n---\n\n## Why\n\nIt is needed.\n",
+    "specs/try-area/spec.md": "## ADDED Requirements\n\n### Requirement: It works\nRefs: G1, D1\nIt SHALL work.\n"
+  },
+  "valid": false,
+  "error_paths": [
+    "specs/try-area/spec.md"
+  ],
+  "warning_paths": []
+}

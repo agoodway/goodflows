@@ -735,8 +735,7 @@ fn the_agent_guide_documents_change_links() {
         assert!(!section.contains(stale), "{stale}: {section}");
     }
     for part in [
-        "`links`",
-        "the one optional key",
+        "Two keys are optional, `type` and `links`",
         "`tickets`",
         "`threads`",
         "1 to 32",
@@ -747,6 +746,40 @@ fn the_agent_guide_documents_change_links() {
     ] {
         assert!(section.contains(part), "{part}: {section}");
     }
+}
+
+// support-change-types QA scenario 2 step 3: the change section names `type`,
+// its three values and the files and rules validate applies to each.
+#[test]
+fn the_agent_guide_documents_change_types() {
+    let output = Project::new("").run(&["agents"]);
+    success(&output);
+    let guide = stdout(&output);
+    let start = guide
+        .find("## Goodflows changes: `goodflows-change/2`")
+        .unwrap();
+    let section = &guide[start..];
+    let section = &section[..section[3..].find("\n## ").map_or(section.len(), |i| i + 3)];
+    let section = section.split_whitespace().collect::<Vec<_>>().join(" ");
+    for part in [
+        "`type` is `feature`, `fix` or `chore`",
+        "A missing `type` means `feature`",
+        "Leave the key out of a feature, since goodflows releases without `change new --type` refuse it",
+        "Any other `type` is an error, and the change is checked as a `feature`",
+        "A `feature` needs `qa-scenarios.md`, and a requirement must cite every `by: user` decision",
+        "A `fix` needs `qa-scenarios.md` with at least one `must` scenario, and may have no spec delta",
+        "A `chore` has no spec delta and no `qa-scenarios.md`, and its `door` is `two_way`",
+        "In a `chore`, and in a `fix` without a spec delta, a goal or decision that no requirement cites is neither an error nor a warning",
+        "Every other rule applies to all three types",
+        "`change new <id> --title <text> [--type feature|fix|chore]`",
+        "a template `change.md` and, except for a `chore`, `qa-scenarios.md`",
+        "a server older than change types",
+        "`change_new` and `change_show` events carry the type as `change_type`",
+        "each `change_list` row carries it as `type`",
+    ] {
+        assert!(section.contains(part), "{part}: {section}");
+    }
+    assert!(!section.contains("the one optional key"), "{section}");
 }
 
 // add-change-state-commands QA scenario 8 (D17): the guide lists the board

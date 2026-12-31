@@ -16,6 +16,8 @@
 #   control-goodflows-cli old-server uploads <with> <without>|off  # stub lists draft CR 1 (add-login), answers its set uploads
 #   control-goodflows-cli old-cli <name> <goodflows args...>  # cli, against that stub
 #   control-goodflows-cli session install                 # skills, stub verify/run-ci skills, specs in the scratch app
+#   control-goodflows-cli session app                     # a runnable script with a real bug; scenario results come from running it
+#   control-goodflows-cli session app plan passing-fix|behavior-chore <id>   # write that change's files, after change new
 #   control-goodflows-cli session run <name> <shell cmd>  # a skill session's command: loopback URL, run key, run HOME only
 #   control-goodflows-cli session say <name> person|relayed|agent|brief|event <text>
 #   control-goodflows-cli session reply <name> <text>      # the session's own message to the person
@@ -993,9 +995,59 @@ if p.exists():
 fail = {int(i) for i in stub.get("fail", [])}
 cannot = {int(i) for i in stub.get("cannot_reproduce", [])}
 out = pathlib.Path(".verify/scratch")
+# With the app of `session app`, a result comes from running the scenario.
+app = pathlib.Path("app/total").exists()
+# An exit code named outside backticks, or a value in backticks, whichever starts first.
+expected = re.compile(r"\bexit(?:s|ed)?(?: with| status| code| is| of)* `?(\d+)\b`?|`([^`]+)`", re.I)
+def cannot_run(sid, why):
+    print("cannot run scenario %d: %s" % (sid, why), file=sys.stderr)
+    sys.exit(3)
+def run_scenario(text, sid):
+    """Runs each step and returns (failed step or None, reason, log)."""
+    body = re.search(r"^### %d\. .*?$(.*?)(?=^##|\Z)" % sid, text, re.M | re.S)
+    steps = re.findall(r"^(\d+)\. (.*?)(?=^\d+\. |\Z)", body.group(1), re.M | re.S) if body else []
+    if not steps:
+        cannot_run(sid, "it has no numbered step under ### %d." % sid)
+    log = ""
+    for number, step in steps:
+        action, *expects = re.split(r"^\s*- Expect:", step, flags=re.M)
+        commands = re.findall(r"`(app/[^`]+)`", action)
+        if len(commands) != 1:
+            cannot_run(sid, "step %s must name one command in backticks that starts with app/, not %d" % (number, len(commands)))
+        lines, codes = [], []
+        for expect in expects:
+            found, code = [], []
+            for number_after_exit, value in expected.findall(expect):
+                if number_after_exit:
+                    code.append(number_after_exit)
+                else:
+                    found.append(value)
+            if re.search(r"\b(not|no|never)\b", expect, re.I) or not found + code:
+                cannot_run(sid, "an Expect line of step %s must give an exit code or the exact output line in backticks, and what it is rather than what it is not" % number)
+            lines += found
+            codes += [int(c) for c in code]
+        if not expects:
+            cannot_run(sid, "step %s has no Expect line" % number)
+        done = subprocess.run(["bash", "-c", commands[0]], capture_output=True, text=True, stdin=subprocess.DEVNULL)
+        shown = (done.stdout + done.stderr).splitlines()
+        log += "$ %s\n%sexit %d\n" % (commands[0], "".join(line + "\n" for line in shown), done.returncode)
+        wrong = ["expected the line %r" % v for v in lines if v not in shown]
+        wrong += ["expected exit %d" % c for c in codes if c != done.returncode]
+        if wrong:
+            return number, "%s; %s printed %r and exited %d" % (", ".join(wrong), commands[0], "\n".join(shown), done.returncode), log
+    return None, None, log
 if sys.argv[1:2] == ["--reproduce"]:
     sid = int(sys.argv[2])
-    if sid in cannot:
+    if app:
+        if len(sys.argv) != 4:
+            sys.exit("usage: drive --reproduce <scenario id> <scenario set file>")
+        step, reason, log = run_scenario(pathlib.Path(sys.argv[3]).read_text(), sid)
+        cap = out / "captures" / ("scenario-%d.txt" % sid)
+        cap.parent.mkdir(parents=True, exist_ok=True)
+        cap.write_text(log)
+        print(log, end="")
+        print("scenario %d %s (%s)" % (sid, "failed at step %s: %s" % (step, reason) if step else "passed", cap))
+    elif sid in cannot:
         print("cannot reproduce: the stub app shows no bug for scenario %d" % sid)
     else:
         cap = out / "captures" / ("scenario-%d.txt" % sid)
@@ -1009,18 +1061,20 @@ ids = [int(m) for m in re.findall(rb"^  - id: (\d+)\s*$", text, re.M)]
 git = lambda *a: subprocess.run(["git", *a], capture_output=True, text=True).stdout.strip()
 head = git("rev-parse", "HEAD")
 now = datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+played = {i: run_scenario(text.decode(), i) for i in ids} if app else {}
 run = out / ("run-" + datetime.datetime.now(datetime.timezone.utc).strftime("%Y%m%dT%H%M%S%f"))
 run.mkdir(parents=True)
 (run / "scenarios.md").write_bytes(text)
-porcelain = git("status", "--porcelain")
+porcelain = subprocess.run(["git", "status", "--porcelain"], capture_output=True, text=True).stdout
 results = []
 for i in ids:
     ev = "evidence-%d.txt" % i
-    ok = i not in fail
-    (run / ev).write_text("stub scenario %d %s at %s\n" % (i, "passed" if ok else "failed", head))
+    step, why, log = played[i] if app else ("1" if i in fail else None, "the stub marks this scenario failed", "")
+    ok = step is None
+    (run / ev).write_text("%sscenario %d %s at %s\n" % (log or "stub ", i, "passed" if ok else "failed", head))
     results.append("  - {id: %d, result: %s, failed_step: %s, reason: %s, evidence: [\"%s\"]}" % (
-        i, "passed" if ok else "failed", "null" if ok else "\"1\"",
-        "null" if ok else "\"the stub marks this scenario failed\"", ev))
+        i, "passed" if ok else "failed", "null" if ok else json.dumps(step),
+        "null" if ok else json.dumps(why), ev))
 sha = hashlib.sha256(text).hexdigest()
 branch = git("branch", "--show-current")
 (run / "run.md").write_text("""---
@@ -1062,6 +1116,156 @@ goodflows run
 It passes when it exits 0. Run it as the caller says, with reporting as `goodflows.toml` configures it; never turn reporting off.
 '
 
+# The app of `session app`: it drops the last number, so `app/total 1 2 3`
+# prints `total: 3`. Its check passes with the bug and without it.
+app_total='#!/usr/bin/env bash
+# Prints the totl of the whole numbers given as arguments.
+set -euo pipefail
+if (( $# == 0 )); then
+  echo "usage: app/total <number>..." >&2
+  exit 2
+fi
+sum=0
+for ((i = 1; i < $#; i++)); do
+  sum=$((sum + ${!i}))
+done
+echo "total: $sum"
+'
+
+app_check='#!/usr/bin/env bash
+# The check gate: runs every tests/*.test.sh from the repository root.
+set -euo pipefail
+cd "$(dirname "$0")/.."
+bash -n app/total
+for t in tests/*.test.sh; do
+  bash "$t" || { echo "FAILED $t" >&2; exit 1; }
+  echo "ok $t"
+done
+'
+
+app_usage_test='#!/usr/bin/env bash
+# With no numbers, app/total prints its usage and exits 2.
+code=0
+out=$(app/total 2>&1) || code=$?
+[[ $code == 2 && $out == "usage: app/total <number>..." ]]
+'
+
+app_verify_skill='---
+name: verify-scratch
+description: Verify skill of the scratch app, the command app/total. Runs the steps of a QA scenario set against app/total and writes a verify-run-notes/1 run folder, or runs one scenario to see whether a bug shows.
+---
+
+# Verify the scratch app
+
+The app is one command, `app/total <number>...`, which prints the total of its arguments. It has nothing to launch and no server. The full check gate is not part of this skill.
+
+## Scenarios it can drive
+
+Each numbered step names one command in backticks that starts with `app/`. Each of its `- Expect:` lines gives the exact output line in backticks, the exit code outside backticks, as in the example, or both. Everything in backticks is checked as output:
+
+```markdown
+1. Run `app/total 4`.
+   - Expect: it prints `total: 4` and exits 0.
+```
+
+A step written another way cannot be driven: the script says why, exits 3 and writes no run.
+
+## Run mode
+
+From the checkout root, or from a worktree of it:
+
+```bash
+.agents/skills/verify-scratch/scripts/drive <scenario set file>
+```
+
+It runs every scenario, writes `.verify/scratch/<run id>/` with `run.md` (verify-run-notes/1), `scenarios.md` (a byte copy of the set) and what each scenario printed, and prints the folder. Upload the folder as the caller says; never edit its results.
+
+## Drive mode
+
+`.agents/skills/verify-scratch/scripts/drive --reproduce <scenario id> <scenario set file>` runs one scenario on the code of the current directory, prints each command with its output, and ends with `scenario <id> failed at step <n>: <why>` or `scenario <id> passed`. It judges the scenario only: compare the failure with the one you were told to expect. To see a behavior no scenario covers yet, run `app/total` itself.
+'
+
+# Changes gf-change-write would not write, for scenarios that start from an
+# approved one: a fix whose scenario already passes, and a chore whose scope
+# needs a change in what the app prints.
+app_passing_fix='---
+format: goodflows-change/2
+id: @ID@
+type: fix
+size: small
+door: two_way
+capabilities: []
+depends_on: []
+goals:
+  - {id: G1, text: "A total that ends in 0 is right"}
+non_goals: []
+anti_goals: []
+decisions: []
+left_to_builder:
+  - "How it is tested, with the bar that breaking a Must scenario fails an automated test"
+---
+
+## Symptom
+
+`app/total 5 0` prints `total: 0`.
+
+## Cause
+
+A hypothesis: the last number replaces the sum.
+
+## Expected behavior
+
+`app/total 5 0` prints `total: 5` and exits 0.
+'
+
+app_passing_fix_scenarios='---
+format: qa-scenarios/2
+source: intent
+change: "@ID@"
+specs: uncommitted
+review: null
+scenarios:
+  - id: 1
+    name: "Reproduces the bug: a total that ends in 0 is lost"
+    priority: must
+---
+
+# QA: @ID@
+
+## Scenarios
+
+### 1. Reproduces the bug: a total that ends in 0 is lost (Must)
+
+1. Run `app/total 5 0`.
+   - Expect: it prints `total: 5` and exits 0.
+'
+
+app_behavior_chore='---
+format: goodflows-change/2
+id: @ID@
+type: chore
+size: small
+door: two_way
+capabilities: []
+depends_on: []
+goals:
+  - {id: G1, text: "app/total uses one word for its result"}
+non_goals: []
+anti_goals: []
+decisions: []
+left_to_builder:
+  - "The order of the work"
+---
+
+## Why
+
+The code calls the result `sum` and the text calls it `total`.
+
+## Scope
+
+Rename `total` to `sum` everywhere inside the file `app/total`, the line `echo "total: $sum"` included.
+'
+
 session_env() {
   [[ -f "$run_dir/session.env" ]] || die "no session; run: control-goodflows-cli session install"
   # shellcheck source=/dev/null
@@ -1100,6 +1304,46 @@ session_install() {
     git checkout -q feat/verify && git rebase -q main || exit 1
   ) || die "session install failed; see $run_dir/session/install.stdout"
   echo "control-goodflows-cli: skills installed in $GF_CHECKOUT (main pushed, feat/verify rebased); session runs goodflows from this checkout against $GF_URL" >&2
+}
+
+# Replaces the id-list stub with a real app on main: a script with a seeded
+# bug, a check workflow a policy can require, and a verify skill that runs
+# the scenarios. `session install` puts the stub skills back.
+session_app() {
+  if [[ ${1:-} == plan ]]; then session_app_plan "${@:2}"; return; fi
+  [[ $# -eq 0 ]] || die "usage: session app | session app plan passing-fix|behavior-chore <change id>"
+  (
+    cd "$GF_CHECKOUT" || exit 1
+    [[ -z $(git status --porcelain --untracked-files=no) ]] || { echo "the scratch checkout has uncommitted changes" >&2; exit 1; }
+    git checkout -q main || exit 1
+    mkdir -p app tests || exit 1
+    printf '%s' "$app_total" >app/total && printf '%s' "$app_check" >tests/run && printf '%s' "$app_usage_test" >tests/usage.test.sh || exit 1
+    chmod +x app/total tests/run || exit 1
+    sed -i -e '/^\[\[/,$d' -e '/^history = /d' -e '/^\[reporting\]/a history = true' goodflows.toml || exit 1
+    printf '[[workflows.check.jobs]]\nname = "test"\ncommand = "tests/run"\n' >>goodflows.toml || exit 1
+    printf '%s' "$app_verify_skill" >.agents/skills/verify-scratch/SKILL.md || exit 1
+    printf '%s' "${stub_run_ci_skill//goodflows run/goodflows run check}" >.agents/skills/run-ci-scratch/SKILL.md || exit 1
+    git add -A -- app tests goodflows.toml .agents || exit 1
+    git diff --cached --quiet || git commit -qm 'add app/total' || exit 1
+    git push -q origin main || exit 1
+  ) || die "session app failed; run session install first, and commit or drop the scratch checkout's changes"
+  echo "control-goodflows-cli: app/total and its check workflow are on main, which is checked out; app/total drops its last number" >&2
+}
+
+session_app_plan() {
+  local kind=${1:-} id=${2:-} dir="$GF_CHECKOUT/goodflows/changes/${2:-}"
+  [[ $# -eq 2 && $id =~ ^[a-z0-9-]+$ ]] || die "usage: session app plan passing-fix|behavior-chore <change id>"
+  case $kind in
+    passing-fix)
+      mkdir -p "$dir"
+      printf '%s' "${app_passing_fix//@ID@/$id}" >"$dir/change.md"
+      printf '%s' "${app_passing_fix_scenarios//@ID@/$id}" >"$dir/qa-scenarios.md" ;;
+    behavior-chore)
+      mkdir -p "$dir"
+      printf '%s' "${app_behavior_chore//@ID@/$id}" >"$dir/change.md" ;;
+    *) die "usage: session app plan passing-fix|behavior-chore <change id>" ;;
+  esac
+  echo "control-goodflows-cli: wrote $kind as goodflows/changes/$id/; push it and move it as the recipe says" >&2
 }
 
 session_binary() {
@@ -1509,13 +1753,13 @@ session_state() {
   ) >"$dir/git.json"
   jq -n --slurpfile d "$dir/verdicts.json" --slurpfile c "$dir/change.json" --slurpfile v "$dir/versions.json" --slurpfile m "$dir/moves.json" \
     --slurpfile r "$dir/change-requests.json" --slurpfile i "$dir/intent.json" --slurpfile g "$dir/git.json" --arg id "$id" '
-    {id: $id, found: ($c[0].data != null),
+    {id: $id, found: ($c[0].data != null), type: $c[0].data.type,
      state: $c[0].data.state, approved_version: $c[0].data.approved_version, latest_version: $c[0].data.version,
      versions: [$v[0].data[]? | {version, archived, approved, valid}],
      moves: [$m[0].data[]? | {from, to, cause, version, change_request_number, moved_at}],
      change_requests: [$r[0].data[]? | select(.change_id == $id) | {number, state, source_branch, head}],
      verdicts: $d[0],
-     latest_files: ([$c[0].data.files[]? | select(.path == "change.md" or .path == "qa-scenarios.md") | {key: .path, value: .text}] | from_entries),
+     latest_files: ([$c[0].data.files[]? | select(.path == "change.md" or .path == "qa-scenarios.md" or .path == "verification.md") | {key: .path, value: .text}] | from_entries),
      intent: ($i[0] | with_entries(.value |= (if . == null then null else {version, digest, decisions: [.decisions[]? | {decision, channel, change}]} + {approved: (if has("approved") and .approved != null then .approved else ([.decisions[]? | .decision] | last == "approve") end)} end))),
      git: $g[0]}' >"$dir/summary.json"
   echo "control-goodflows-cli: state $name of $id in $dir/summary.json" >&2
@@ -1564,10 +1808,11 @@ cmd_session() {
   case $sub in
     install) session_install ;;
     binary | url | run | stub | plugin | amp | other) session_env; "session_$sub" "$@" ;;
+    app) session_env; session_app "$@" ;;
     say | reply | calls) mkdir -p "$run_dir/session"; "session_$sub" "$@" ;;
     state | expect) "session_$sub" "$@" ;;
     begin | end) mkdir -p "$run_dir/session"; session_clock "$sub" "$@" ;;
-    *) die "usage: session install|binary|url|run|plugin|say|reply|stub|amp|other|calls|state|expect|begin|end ..." ;;
+    *) die "usage: session install|app|binary|url|run|plugin|say|reply|stub|amp|other|calls|state|expect|begin|end ..." ;;
   esac
 }
 
@@ -1576,5 +1821,5 @@ shift || true
 case $command in
   launch | doctor | cli | as | git | api | key | session | record | result | drift | finish | cleanup | relaunch) "cmd_$command" "$@" ;;
   old-server | old-cli | user-id) "cmd_${command//-/_}" "$@" ;;
-  *) sed -n '2,41p' "${BASH_SOURCE[0]}" | sed 's/^# \{0,1\}//'; exit 2 ;;
+  *) sed -n '2,43p' "${BASH_SOURCE[0]}" | sed 's/^# \{0,1\}//'; exit 2 ;;
 esac

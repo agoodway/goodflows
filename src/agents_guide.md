@@ -223,7 +223,12 @@ It holds every decision the builder cannot make alone, and nothing else:
   `{id, text}`); `decisions` (lists of `{id, question, answer, by, why}`
   plus optional `rejected`, a list of strings; `by` is `user` or `agent`);
   `left_to_builder` (strings). Goal and decision ids share one namespace.
-  `links` is the one optional key: the threads that planned the change and
+  Two keys are optional, `type` and `links`.
+  `type` is `feature`, `fix` or `chore`, the kind of work the change is. It
+  decides which files the change must have, as the list of types below
+  says. A missing `type` means `feature`. Leave the key out of a feature,
+  since goodflows releases without `change new --type` refuse it.
+  `links` holds the threads that planned the change and
   its tickets, which the server stores with each pushed version. It is a
   mapping with `tickets`, `threads` or both, each a list of 1 to 32
   strings, under the rules a workflow run's `links` follow. A ticket is 1 to
@@ -252,6 +257,23 @@ It holds every decision the builder cannot make alone, and nothing else:
   Each scenario's `covers` lists `{capability, requirement}` plus either
   `scenario: <spec scenario name>` or `implied: true`.
 
+Validate, with and without `--local`, applies these rules for the `type`:
+
+- A `feature` needs `qa-scenarios.md`, and a requirement must cite every
+  `by: user` decision.
+- A `fix` needs `qa-scenarios.md` with at least one `must` scenario, and
+  may have no spec delta. When it has one, a requirement must cite every
+  `by: user` decision, as in a feature.
+- A `chore` has no spec delta and no `qa-scenarios.md`, and its `door` is
+  `two_way`. Write only its `change.md`; `change verified` adds
+  `verification.md`.
+
+Any other `type` is an error, and the change is checked as a `feature`
+until you correct it. In a `chore`, and in a `fix` without a spec delta, a
+goal or decision that no requirement cites is neither an error nor a
+warning, and `capabilities` is `[]`. Every other rule applies to all three
+types.
+
 `goodflows change validate [<id>...]` exits `1` when a change has an
 error, and `0` when it has only warnings. It checks every active change
 when no id is given. Without `--local` it asks the server, whose gates
@@ -277,9 +299,11 @@ single file of the change. `errors_total` and `warnings_total` count them
 all, since the server lists at most 200 of each. The server checks the
 change against the project's specs snapshot, and its rules differ from
 the offline ones in places, such as `depends_on` and delta targets. The
-offline checks report a wrong or unknown front matter field, an `id`
+offline checks report a broken rule of the change's `type` (above), a
+wrong or unknown front matter field, an `id`
 that is not the directory name, a duplicate id, a requirement without `Refs:` or citing an unknown
-id, a `by: user` decision no `Refs:` line cites, an added or modified
+id, a `by: user` decision no `Refs:` line cites (where the `type` needs
+the citation), an added or modified
 requirement no Must scenario covers, a `covers` target that does not
 exist, a listed capability without a delta or a delta not listed, a
 MODIFIED, REMOVED or RENAMED target missing from
@@ -298,7 +322,8 @@ change's active dependencies applied first; a missing target that another
 active change adds names that change to add to `depends_on`. Warnings, which exit `0`, flag likely
 over-specification: more than 8 requirements in a `small` change or 20 in
 a `project`, more than 3 scenarios on one requirement, a `by: agent`
-decision or a goal no requirement cites, and an empty `left_to_builder`.
+decision or a goal no requirement cites (where the `type` needs the
+citation), and an empty `left_to_builder`.
 
 `cr open --change <id>` needs the change in `ready_for_agent` or later:
 the server refuses an unapproved change with `change_not_approved`, a
@@ -453,9 +478,14 @@ The GoodFlows server holds the authoritative copy of each change; the
 files in `goodflows/changes/<id>/` are a working copy. These commands use
 the config's `[reporting]` project, URL and key, as `cr` does:
 
-- `change new <id> --title <text>` creates the change on the server in
-  `backlog` and writes a template `change.md` and `qa-scenarios.md`, or,
-  when the directory already exists, leaves its files as they are.
+- `change new <id> --title <text> [--type feature|fix|chore]` creates the
+  change on the server in `backlog` and writes a template `change.md` and,
+  except for a `chore`, `qa-scenarios.md`, or, when the directory already
+  exists, leaves its files as they are. The template names the type of a
+  `fix` or a `chore`. Without `--type` the command sends no type, and the
+  change is a `feature`. Any other type exits `2` and sends nothing. When
+  a server older than change types refuses `--type`, the command exits `1`
+  and writes nothing; upgrade the server, or leave `--type` out.
   `change_exists` exits `1` and writes nothing. An id archived in this
   checkout is refused before any request.
 - `change push <id>` sends the files as a new version with the version
@@ -475,7 +505,7 @@ the config's `[reporting]` project, URL and key, as `cr` does:
   and approved version. An id with no directory and an archive entry
   reports `archived`, with `local_version` null. It exits `0` whatever
   the states are.
-- `change list` lists every stored change with its state, assignee,
+- `change list` lists every stored change with its state, type, assignee,
   priority and tags. `--state <a,b>`, `--assignee <email>|none`, `--tag
   <a,b>` (every tag must match) and `--priority <a,b>` filter it, and
   `--sort updated|rank|priority` orders it (default `updated`).
@@ -483,6 +513,13 @@ the config's `[reporting]` project, URL and key, as `cr` does:
   --yes` read and delete stored changes. `change delete` exits `1` and
   sends nothing when `goodflows/changes/archive/` holds a summary for the
   id, since the summary would point at nothing.
+
+`change show` prints the type of the version it shows. With `--json`, the
+`change_new` and `change_show` events carry the type as `change_type`,
+since `type` is the event's own name, and each `change_list` row carries
+it as `type`. The event of `change show --file` has no type. A server
+older than change types reports none: the text output says `not
+reported`, and `change_type` is null.
 
 Push, pull and new keep `.goodflows/changes/<id>.json`, the version the
 copy came from and each file's SHA-256; do not edit it. A second command
