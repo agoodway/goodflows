@@ -1,0 +1,9 @@
+## ADDED Requirements
+
+### Requirement: Projects declare reviewer preferences offline
+Refs: D1, D2, D10, G1
+The CLI SHALL accept an optional root `[code_review]` table. `providers` is an ordered list drawn from `thread`, `subagent`, `claude`, `grok`, `codex`, `host`. `models` lists exact model identifiers in preference order. Both lists require distinct nonblank strings and at least one entry when present. `effort` accepts `default`, `minimal`, `low`, `medium`, `high`, `xhigh`, `max`. `prefer_cross_vendor` is boolean (default true). `fallback` accepts `auto` (default, allow alternatives), `configured` (stay within supplied lists, require at least one global list after merging), or `independent` (require another model in a fresh context for Fresh Eyes and refutation). `timeout_secs` and `max_parallel` are positive integers with defaults 600 and 6. Omitted lists mean automatic selection and omitted effort means model default. The CLI SHALL reject invalid settings with exit 2, including unknown keys, roles, provider names and attempts to configure commands, credentials or spending permission. It SHALL neither resolve models nor contact providers.
+
+### Requirement: Roles override only the preferences they specify
+Refs: D1, D2, G1
+`[code_review.roles.<role>]` SHALL accept only `providers`, `models` and `effort` with the same rules. Roles are `correctness`, `security`, `database`, `architecture`, `frontend`, `accessibility`, `tests`, `documentation`, `fresh_eyes` and `refutation`. Each role inherits omitted preferences from the merged project table. Normal layer ordering, array replacement and local-layer exclusions SHALL apply. `config show --sources` in text and JSON SHALL expose merged declarations and their sources without inventing overrides for absent keys. The CLI SHALL leave configurations without the table unchanged.
