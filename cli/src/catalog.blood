@@ -768,7 +768,7 @@ Options:
 Usage: goodflows skills [OPTIONS] <COMMAND>
 
 Commands:
-  install  Write create-ci-skill, maintain-ci-skill, gf-change-write, gf-change-build, gf-change-land, gf-change-merge and gf-change-request into the harness's skills directory, replacing earlier copies, and point AGENTS.md (and CLAUDE.md for Claude Code) at goodflows schema
+  install  Write create-ci-skill, maintain-ci-skill, gf-change-write, gf-change-build, gf-review, gf-change-land, gf-change-merge and gf-change-request into the harness's skills directory, replacing earlier copies, and point AGENTS.md (and CLAUDE.md for Claude Code) at goodflows schema
   update   Rewrite the bundled skills in every skills directory that already has goodflows skills (.agents/skills, .claude/skills, .grok/skills), adding new ones and deleting retired ones such as gf-change-explore, and refresh the AGENTS.md (and CLAUDE.md) block; fails when none are installed
   help     Print this message or the help of the given subcommand(s)
 
@@ -1627,7 +1627,7 @@ Options:
       --json[=<EVENTS>]  Emit versioned JSON Lines events to stdout; `--json=summary` (with `=`) prints only a run's start, errors and summary [possible values: all, summary]
   -h, --help             Print help
 "#,
-        "skills install" => r#"Write create-ci-skill, maintain-ci-skill, gf-change-write, gf-change-build, gf-change-land, gf-change-merge and gf-change-request into the harness's skills directory, replacing earlier copies, and point AGENTS.md (and CLAUDE.md for Claude Code) at goodflows schema
+        "skills install" => r#"Write create-ci-skill, maintain-ci-skill, gf-change-write, gf-change-build, gf-review, gf-change-land, gf-change-merge and gf-change-request into the harness's skills directory, replacing earlier copies, and point AGENTS.md (and CLAUDE.md for Claude Code) at goodflows schema
 
 Usage: goodflows skills install [OPTIONS]
 
