@@ -1,0 +1,5 @@
+## MODIFIED Requirements
+
+### Requirement: A resolved merge has its Must scenarios graded before the push
+Refs: D3, D9
+After a conflict resolution, gf-change-merge SHALL grade the change's Must scenarios on the merged commit it pushes, before the push: by driving each graded set on that commit and uploading the merge-result run, even when the verdict is already `mergeable`, unless the commit is a kept merged commit whose runs graded it; and, when the policy's `merge.regrade_merge_result` is false or the verdict grades no set, by driving the Must scenarios of the change's archived `qa-scenarios.md` through its `verify-<app>` skill without uploading the run. For a `chore`, whose archived change has no `qa-scenarios.md`, the full check gate on the merged commit SHALL be enough when the verdict grades no set. For such a resolved merge, a merge-result run on the same lease base whose `merge_result.commit` is another commit SHALL NOT count as grading the commit it pushes. A failed or undriven Must scenario SHALL stop the merge with the target unchanged.
