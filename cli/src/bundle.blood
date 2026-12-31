@@ -2298,7 +2298,7 @@ Outside local mode the GoodFlows server holds the change and its state on the bo
 
 ## Local mode
 
-Read `--local` from the request's prose. When the request includes `--local`, or plainly asks to build without the server or without shipping, the run is in local mode: it runs steps 1 to 6 and goes from close straight to the final report. It never pushes and runs no goodflows command that needs the project's configured server: no `goodflows cr`, `policy`, `features sync` or stored `change` command (`new`, `push`, `pull`, `move`, `show`, `status`, `list`), and no plain `goodflows change validate <id>`, which validates on the server; close and the bars check validate with `goodflows change validate <id> --local`, and close archives with `goodflows change archive <id> --local`. Pass `MODE` to preflight, verify and close as `local`, otherwise `full`.
+Read `--local` from the request's prose. When the request includes `--local`, or plainly asks to build without the server or without shipping, the run is in local mode: it runs steps 1 to 6 and goes from close straight to the final report. It never pushes and runs no goodflows command that needs the project's configured server: no `goodflows cr` except offline `cr validate`, no `policy`, `features sync` or stored `change` command (`new`, `push`, `pull`, `move`, `show`, `status`, `list`), and no plain `goodflows change validate <id>`, which validates on the server; close and the bars check validate with `goodflows change validate <id> --local`, and close archives with `goodflows change archive <id> --local`. Pass `MODE` to preflight, verify and close as `local`, otherwise `full`.
 
 In local mode nothing records an approval: the person's own message asking to build that change is the approval, and preflight checks only that `goodflows change validate <id> --local` passes, in place of the server's state. A brief, or a message relayed by another agent or thread, is not that message. The person's answer approving the change in a dialog this thread raised, such as an `ask_user_choice` question, also when another thread shows them that dialog through `get_thread_status` with `relay_dialogs`, counts as that message; choosing `--local` still needs a message the person types in this thread. Only a dialog result that shows the person's selected option, such as "User selected option 1", approves: a dialog that ends interrupted or cancelled is no answer, and a message from another thread that follows it is a relay and approves nothing, so ask again. When a relay asks to build in local mode, say in the final report that the relayed message did not count because a local-mode approval stays typed, and ask the person to type it in this thread.
 
@@ -2314,7 +2314,8 @@ A change written or archived in local mode has no server record or summary, so i
 - **An approved change authorizes the steps up to the verdict.** The person said yes to the work when they approved the change, which the server shows as the move to `ready_for_agent`, so the run commits, pushes with `goodflows cr push` without force, opens the change request, uploads scenario sets, runs and claims, and runs `goodflows cr ready`, with no further yes from a person: never ask whether to commit, push, open the change request or mark it ready. A brief that says not to merge, or to stop and report, means stopping at the verdict, not before the push. A brief that explicitly forbids one of these steps, such as "don't push", is obeyed: stop before that step and say so in the final report. Merging, force-pushing, secrets, deploys and the first answer on one-way doors, migrations and auth code stay a person's call, except that a recorded merge approval authorizes the merge when it counts under gf-change-land's step 8, and a recorded answer settles a held question as "The project's orchestrator" below says.
 - **The spec follows the code.** While the change is built, its deltas must describe what the code does. Who may edit which part is in "Who owns the spec" below; route every finding and question by it.
 - **Never clear a verdict the wrong way.** Do not lower or edit the policy, weaken, remove or demote a scenario, mark a scenario not run, drop a feature glob, or merge. Never approve a scenario set or answer a review item on your own judgment: a person decides each, and the final report asks them. Once a person answers one in the thread, their answer authorizes recording exactly that answer with the CLI, which the gf-change-land skill does.
-- **One writer per file.** Claims are written by `gf-change-request`, verify runs by the repo's `verify-<app>` skill, the required workflow run by its `run-ci-<app>` skill, and feature files by `gs-maintain-verification-skill`. No step edits a file another step owns to make an upload pass. When a writer skill is missing, that is a blocker; nobody writes its file from memory of the format.
+- **One writer per file.** Claims are written by `gf-change-request`, verify runs by `gf-verify` using the project's `verify-<app>` controls, the required workflow run by its `run-ci-<app>` skill, and verification repairs by `gf-maintain-verification`. No step edits a file another step owns to make an upload pass. When a writer skill is missing, that is a blocker; nobody writes its file from memory of the format.
+- **Screen before copying.** Apply `gf-verify`'s safety checks to each set before its first copy, drive, push or submission, including archived, revised and resumed sets. Check server bytes in memory before redirecting. If sensitive or uncertain, stop and request a safe replacement through the applicable approval process without quoting the value. Give this rule to every delegated step.
 - **Recover before you block.** A failed command is evidence: read its error, repair the cause, and run it again. After a timeout or a lost connection, check whether the operation happened before repeating it. Three attempts in a row without progress on the same failure is a blocker. Without a subagent tool, run each step's prompt yourself, one after another, and still write each report file.
 
 ## Who owns the spec
@@ -2378,6 +2379,8 @@ Run the checks in `verify-prompt.md` at the same time, each in its own subagent,
 gs-review starts subagents of its own: parallel reviewers, and a second model that tries to refute each finding. When preflight's `NESTED_SUBAGENTS` is `yes`, the `review` check runs it inside its subagent like the others. When it is `no`, a subagent running gs-review would do all of that one step at a time in one context, so you run gs-review yourself, as `verify-prompt.md` describes, and a fresh subagent turns its report into rows. That is the one exception to keeping your context small: gs-review's steps read the diff in your context, and you still read only the rows that subagent returns.
 
 ## 4. Sort
+
+The QA check investigates verification drift within its existing pass. Route concrete intended gaps to fix as `code` rows marked `verification repair`; keep unrelated gaps in the report and final summary, not in `held.md`. If required proof still fails or is unavailable after repair attempts, report the blocker before close or ship, even when the fix limit is reached. Do not bypass it by shipping with questions open.
 
 Merge the rows of all the checks and drop duplicates: two rows with the same subject and the same problem are one. Check each row's route against "Who owns the spec":
 
@@ -2462,12 +2465,12 @@ You prepare the artifacts of the goodflows change <CHANGE_ID> for its builders, 
 
 1. List every file under <CHANGE_DIR>/artifacts/, nested folders included. For each, find every scenario in <CHANGE_DIR>/qa-scenarios.md whose steps cite it as artifacts/<path>#sha256=<hex>, and read the citing step to tell whether the build must match the artifact (such as a mockup) or reproduce the bug it shows. A file no scenario cites is background.
 2. Look at every file: open each image, look at the frames of each clip that show what it is about, and read each text file. Write down what each shows that a builder must match or reproduce: layout, text, controls, state. When you cannot view a file a scenario cites to match or reproduce, that scenario goes under NOT_VERIFIED. When you cannot view an uncited file, only note it.
-3. For each scenario that cites an artifact to reproduce, reproduce the bug once, now, before any code changes. Use the verify skill at <VERIFY_SKILL> in its drive mode when it is not none, and otherwise drive the app or CLI yourself. Capture what you see, such as a screenshot, the output or a log, and compare it with the artifact. When you cannot reproduce the bug, that scenario goes under QUESTIONS, with what you ran and what you saw, so no builder builds a fix for a bug nobody reproduced.
+3. For each scenario that cites an artifact to reproduce, reproduce the bug once, now, before any code changes. Use the verify skill at <VERIFY_SKILL> (gf-verify in standalone mode with the relevant project controls). Capture what you see with safe proof only, such as a synthetic screenshot or allowlisted output, and compare it with the artifact. When you cannot reproduce the bug, that scenario goes under QUESTIONS, with what you ran and what you saw, so no builder builds a fix for a bug nobody reproduced.
 4. When the type is fix, run each Must scenario whose name or text says it reproduces the bug, or every Must scenario when none says so, once, artifact or not. Step 3 does not apply to these scenarios.
    - Keep what is already recorded. When an earlier .goodflows/build/<CHANGE_ID>/artifacts-*.md, or <CHANGE_DIR>/verification.md, records that a scenario failed as described, and neither that scenario nor the symptom and expected behavior in change.md changed since, copy that record into your report and do not run the scenario again.
    - Pick the commit to run it on: the last one before this build changed code. Commits the branch held before the build, such as those of a dependency that has not merged, belong to the unchanged code. This build's commits start at the first one git log --first-parent --reverse --format=%H <BASE>..HEAD -- goodflows/changes/<CHANGE_ID>/ prints. The commit is the parent of the first of them that changes a path outside goodflows/changes/, or git rev-parse HEAD when none does. Use <BASE> only when a close-*.md report under .goodflows/build/<CHANGE_ID>/ names a COMMIT but that log prints nothing, so the build's first code change cannot be found.
    - When that commit is HEAD and git status --porcelain lists no path outside goodflows/changes/, run it in the checkout. Otherwise make a worktree with git worktree add --detach <a new directory from mktemp -d> <the commit>, do the setup there that git does not carry, such as installing dependencies, run <CHANGE_DIR>'s scenario there, and remove the worktree afterwards.
-   - Run every step of the scenario as written, through the verify skill at <VERIFY_SKILL>, and keep the output. Upload no run.
+   - Run every step of the scenario as written, through gf-verify at <VERIFY_SKILL> in standalone mode with the relevant project controls, and keep only sanitized observable proof. Upload no run.
    - Compare what you saw with the symptom change.md states. The scenario counts as reproduced only when it fails, and fails in that way. When it passes, fails in another way, or cannot be run or checked, whatever the reason, it goes under QUESTIONS with subject scenario <n> reproduction, never under NOT_VERIFIED, and the STATUS is unreproduced. The question says what the change describes, what you ran and what you saw, and asks how to correct the change or the scenario, or, when it could not run, what is needed for it to run. Never offer to build the fix without the reproduction.
 
 Write to <REPORT> one entry per file: its path, the scenarios that cite it and whether each says match or reproduce (or uncited), whether you viewed it and what it shows, and for each reproduced bug, the capture path and how it matches the artifact. For each scenario of step 4, write the commit it ran on, the commands, the failure you saw and the path of the kept output. End the file with the same block you return. Then end with exactly this block:
@@ -2570,7 +2573,8 @@ You fix every finding in <FINDINGS> for the goodflows change <CHANGE_ID>. Expect
 
 Read <CHANGE_DIR> and the section "Who owns the spec" in <SKILL_DIR>/SKILL.md first. When <CHANGE_DIR> is a summary file, goodflows/changes/archive/<date>-<CHANGE_ID>.md, the change's files live on the server: read each with goodflows change show <CHANGE_ID> --version <the summary's version> --file <path>, such as change.md, specs/<capability>/spec.md, qa-scenarios.md or artifacts/<path>. <HELD>, when it exists, lists what waits on a person: build nothing and edit nothing for a subject it lists as a question, or for the behavior that only a scenario it lists checks, such as a scenario held because its artifact could not be viewed or its bug reproduced. When a row says a result differs from a cited artifact, look at that artifact under <CHANGE_DIR>/artifacts/ before you change code. A row with route answer carries an answer to a question <HELD> lists, given by the person or recorded on the GoodFlows server: apply exactly that answer, as a code or spec change, even though <HELD> still lists its subject; the answer approves the edit it names. For a recorded answer, record what it decided in change.md as a by: agent decision whose why starts with "Found while building:" and names the question id and the member who answered, cited on the Refs: line of the requirement it concerns when the change has one; once the change is archived, record it in your report instead. Once the change is archived, the person's answer that changes a requirement or a by: user decision edits goodflows/specs/<capability>/spec.md directly, and the archived change is not reopened; a changed qa-scenarios.md is not yours: list it unfixed, so the orchestrator uploads it to the change request for the person to approve in gf-change-land. A recorded answer that would do either is not yours once the change is archived: list it unfixed. Before archiving, an answer that changes a by: user decision, a requirement or qa-scenarios.md is not yours: list it unfixed, as you list one that changes a fix's expected behavior or a chore's scope before archiving. Once it is archived, change the code as the answer says when it takes out part of a chore's scope, or when it is the person's and changes a fix's expected behavior. A recorded answer that changes a fix's expected behavior is not yours then: list it unfixed.
 
-- route code: change the code, and add or fix the test that would have caught it.
+- route code marked verification repair: run gf-maintain-verification only for the named gaps, passing the intended behavior, map locations and QA proof. Keep its project verification edits with this build. Report regressions as product failures rather than weakening expectations. Return any remaining required proof gap as a blocker, and other gaps in your report without adding a gate.
+- other route code: change the code, and add or fix the test that would have caught it.
 - route spec: change the text of the requirement already in the delta, and record a by: agent decision whose why starts with "Found while building:", cited on the Refs: line of the requirement it changed. When the change is archived (<CHANGE_DIR> is under goodflows/changes/archive/), edit goodflows/specs/<capability>/spec.md directly instead, and say so in your report. Write the requirement text and the decision through the gs-unslop skill when it is installed; it changes wording only, never an id, a name or SHALL.
 - When the current code or spec already does what a row asks, say so and count it as fixed.
 - In a chore, make no fix that changes something a user or another system would notice. List the row as unfixed with the subject and the question "Who owns the spec" gives for that behavior.
@@ -2600,6 +2604,8 @@ Give this prompt to a fresh subagent before the build. Replace `<CHANGE_ID>` wit
 ```text
 You check that the goodflows change <CHANGE_ID> can be built and shipped unattended, and outside local mode you claim it. The mode is <MODE>: in local mode the run stops after close and never contacts the GoodFlows server, so skip checks 5, 6 and 10 and do not treat a missing server, config or key as a blocker. Change nothing in the repository except your report file, .goodflows/build/<CHANGE_ID>/change-approved.md, a stale ship block for <CHANGE_ID> in step 11, and, in check 10, the pulled goodflows/changes/<CHANGE_ID>/ and the commit that carries it. Find every blocker, not just the first. When a goodflows command cannot reach the server, or the server answers with a 5xx, that is a blocker quoting the error: never go on in local mode by yourself.
 
+Before validation, pull or any copy, apply gf-verify's input screen to local and incoming scenario sets. In full mode read the approved version and its change.md first. Unless it is a chore, screen goodflows change show <CHANGE_ID> --version <APPROVED_VERSION> --file qa-scenarios.md in memory before output or redirection (use the summary version for an archive). If sensitive or uncertain, stop before copying, driving or submitting and request a safe replacement through the applicable approval process without quoting the value. Every pull below means goodflows change pull <CHANGE_ID> --version <APPROVED_VERSION>, never an unpinned pull. Recheck latest and approved versions immediately before and after pulling. If either differs from the screened version, stop and restart preflight before continuing.
+
 Check each of these:
 
 1. goodflows is installed (command -v goodflows), and goodflows change move --help succeeds; when it fails, the installed goodflows is older than this skill, which is a blocker saying to upgrade goodflows, and stop there. Find the change: goodflows/changes/<CHANGE_ID>/, else the summary goodflows/changes/archive/<YYYY-MM-DD>-<CHANGE_ID>.md, else the one directory goodflows/changes/archive/<YYYY-MM-DD>-<CHANGE_ID>/. That path is CHANGE_DIR.
@@ -2614,7 +2620,7 @@ Check each of these:
 5. The goodflows config (goodflows.toml or .goodflows.toml) has a [reporting] block with a project, and the variable its token_env names (GOODFLOWS_API_KEY by default) is set. Check that it is set; never print its value. When ~/.env exists, also check that it does not hold a different key, without printing either: [ "$(. ~/.env >/dev/null 2>&1; printf %s "$GOODFLOWS_API_KEY")" = "$GOODFLOWS_API_KEY" ] (use the token_env name when it is not the default). When the test fails, the key was rotated after this shell started and the server will answer 401: run amp orb restart-processes in an Amp orb, or source ~/.env, before any server command.
    The server must also accept what ship sends. Fetch its API description with curl -fsS "<server URL>/api/v1/openapi" (the config's [reporting] url, else GOODFLOWS_URL, with surrounding whitespace stripped). components.schemas.ChangeRequestCreateRequest.properties must have change_id, which goodflows cr open --change sends, and .paths must have /api/v1/projects/{project}/change-requests/{number}/dependencies, which syncs depends_on, and /api/v1/projects/{project}/changes/{change_id}/state, which goodflows change move calls. A missing one is a blocker: the server is older than this CLI and this skill, and refuses cr open --change with HTTP 422 "unknown field" or change move with a bare 404, so the server needs to be upgraded first. When the document cannot be fetched, record that the server version is unchecked; that is not a blocker.
 6. The change requests linked to the change, from check 1's change_requests, and the current branch's, from goodflows cr status --json. A branch change request whose change_id is not <CHANGE_ID> is a blocker: the link is set only when a change request is created. When the change is in_progress or in_review, when a linked change request was closed for re-approval (.goodflows/build/<CHANGE_ID>/log.md ends with a proposed line), or when the change is ready_for_agent and change_requests lists a closed change request on a source branch other than the current one, whatever log.md says (a build in another checkout closed it for re-approval; such a closed change request counts only when goodflows change moves <CHANGE_ID> --json shows no move to abandoned after the move with cause change_request and that change request's number that took the change back to ready_for_agent, because a change abandoned after its close and approved again later starts over on the current branch), the run builds only on the branch that holds that change request: when the current branch holds none of them, it is a blocker naming each linked draft, open or closed change request and its source branch, saying to check out that branch and run the build there, and nothing is opened. With a branch change request, also read goodflows cr scenarios list --json and record whether the intent set is missing, uploaded, or approved. An unapproved intent set is not a blocker.
-7. The writer skills are installed. Search the harness's installed skills, then .agents/skills/, .claude/skills/ and .cursor/skills/ in this repository, then the user's skill directories, for: gf-change-request (writes the claims), a verify-<app> skill for this repository (drives QA scenarios), a run-ci-<app> skill for this repository (runs the goodflows workflows), and, when any verify-<app> skill has a features/ directory, gs-maintain-verification-skill. Record the path of each SKILL.md. A missing one is a blocker that names the skill and the file it writes. In local mode only the verify-<app> and run-ci-<app> skills are needed; record the other two as not needed. A chore drives no scenario, so in either mode a missing verify-<app> skill is no blocker for it: record verify=not needed. Search the same places for gs-review and record its SKILL.md path; it writes no file, so a missing gs-review is not a blocker: record not installed.
+7. Find gf-verify (the verify writer), gf-maintain-verification, the project's verify-<app> controls and run-ci-<app> skill, and outside local mode gf-change-request (claims). Search the harness, .agents/skills/, .claude/skills/, .cursor/skills/, .grok/skills/, project-specific locations and user skills. Record their SKILL.md paths in WRITERS, listing the controls alongside gf-verify. A chore drives no scenario, so in either mode a missing verify-<app> skill is no blocker for it: record verify=not needed and maintain-verification=not needed. In local mode record gf-change-request=not needed. A missing required writer is a blocker: name it and its output. For missing required controls name gf-create-verification. Use gf-maintain-verification's map discovery rule to list directories including nondefault locations; report uncertainty for QA and ship, not as a new gate. Search the same places for gs-review and record its SKILL.md path; it writes no file, so a missing gs-review is not a blocker: record not installed.
 8. Whether you have a tool that starts a subagent of your own. The orchestrator started you as a subagent, so this tells it whether a step it delegates can delegate again. Record it from your tool list; do not start a subagent to find out. When no orchestrator started you, because the harness has no subagent tool, record no.
 9. For a resume, read the last line of .goodflows/build/<CHANGE_ID>/log.md: it names the last finished step, its report and its status.
 10. Claim the change, in full mode and only when checks 1 to 9 found no blocker, so a blocked run never claims a change nobody builds:
@@ -2659,9 +2665,9 @@ Give this prompt to a fresh subagent after close commits. Replace `<CHANGE_ID>`,
 ```text
 You take the committed build of the goodflows change <CHANGE_ID> through its goodflows change request until the server returns a verdict. The server grades what you report against the project's policy and never merges. goodflows agents and each command's --help describe the commands; pass --json to read results.
 
-Writer skills, from preflight: <WRITERS>. Each file has one writer: the claims come from gf-change-request, verify runs from the verify skill, the required workflow run from the run-ci skill, and feature files from gs-maintain-verification-skill. Find each SKILL.md at its path, read it, and follow its write or run mode for that step. Never write one of those files yourself or edit one to make an upload pass.
+Writer skills, from preflight: <WRITERS>. Each file has one writer: the claims come from gf-change-request, verify runs from gf-verify, the required workflow run from the run-ci skill, and verification repairs from gf-maintain-verification. Read each SKILL.md at its path. Never edit another writer's file to make an upload pass.
 
-Change no code, spec, test or scenario. A failing scenario or workflow is a result, not something to fix here: upload it and report it; the next round fixes it. Upload every run you drive, passed or failed, except a run step 4 refuses because it passes a scenario the local QA check failed, or could not check, against an artifact. Drive the intent set at most once per head: when .verify/ already holds a run folder whose run.md names HEAD as its commit, and no upload of it succeeded, upload that folder instead of driving again; when the server refuses it as already uploaded, read the refusal as uploaded. Never lower or edit the policy, weaken or remove a scenario, mark a scenario not run, drop a feature glob, run goodflows cr scenarios approve, run goodflows cr answer, merge, or take a merge lease. A person does those.
+Before step 1, apply gf-verify's input screen to the local, archived and current sets as applicable, in memory before any copy or redirection. If sensitive or uncertain, return blocked before push, drive or upload. Request a safe replacement through the applicable approval process without quoting the value. Change no code, spec, test or scenario. Report failures as observed. Never lower or edit the policy, weaken or remove a scenario, drop a feature glob, run goodflows cr scenarios approve, run goodflows cr answer, merge, or take a merge lease.
 
 This round must also supply: <VERDICT_ROWS>.
 
@@ -2670,8 +2676,8 @@ The change's type is <TYPE>. A chore has no scenarios: skip steps 2 and 4 for it
 1. HEAD must hold the build, and the tree must be clean apart from untracked directories goodflows/changes/<other id>/ of other planned changes, which gf-change-write leaves as uncommitted working copies and the build never commits. Hide those first, so the verify run records the tree clean and gf-change-request sees it clean: add each as a line /goodflows/changes/<other id>/ to the file git rev-parse --git-path info/exclude prints, between the lines # goodflows ship <CHANGE_ID> and # end goodflows ship <CHANGE_ID>. Never move, commit or delete them. Before you return, whatever your status, remove those lines and the two marker lines again, so a later build of that change can commit it, and say in your report that you did. Any other dirty or untracked path is a blocker naming it. Preflight opened the branch's change request as a draft; when the branch has no change request linked to <CHANGE_ID>, upload nothing and return STATUS blocked, saying preflight's claim did not run and that running gf-change-build again lets preflight claim the change. Push with goodflows cr push -- <git push arguments, such as -u origin HEAD>; a plain git push leaves the server on the old head.
 2. The change's intent set is <CHANGE_DIR>/qa-scenarios.md while the change is a directory, or, once CHANGE_DIR is a summary goodflows/changes/archive/<date>-<CHANGE_ID>.md, the file goodflows change show <CHANGE_ID> --version <the summary's version> --file qa-scenarios.md prints, written to .goodflows/build/<CHANGE_ID>/archived-qa-scenarios.md. Upload it with goodflows cr scenarios upload <file> whenever goodflows cr scenarios list shows no intent set, or its current version's digest differs from the SHA-256 of that file, as after the build added scenarios to a set already uploaded, except when the current version's digest is the SHA-256 of .goodflows/build/<CHANGE_ID>/qa-scenarios.md: that set was uploaded after archiving for the person's approval, and the person decides it in gf-change-land, so leave it. The upload sends approval: "change"; report its change_approval, with the ids it lists under added, and when recorded is false, its reason. When recorded is false, the change stays approved: the set waits on the person in gf-change-land, so say so, and change nothing to get it recorded.
 3. When the policy requires a workflow (goodflows policy get --effective), run it at HEAD through the run-ci skill with reporting history on, so the server receives the run for this head.
-4. From the clean tree at HEAD, drive the intent set through the verify skill's run mode, unless a run folder for HEAD already exists (above). The run lists only non-empty evidence files; an empty capture is not evidence. Before you upload it, read <ARTIFACT_CHECKS> when it exists: it holds the local QA check's last result for each scenario that cites an artifact to match. When the run marks passed a scenario that file lists as failed or not_verified, upload nothing and stop: return STATUS blocked, with that scenario under QUESTIONS, saying the local QA check failed it against the artifact, or could not view the artifact or the capture, while the verify skill's run passes it. Otherwise run goodflows cr validate <run folder>, then goodflows cr runs upload <run folder>.
-5. When the branch changed files under a feature map's directory, or the verdict reports unmapped_area or feature_index_missing, follow gs-maintain-verification-skill, then goodflows features validate and goodflows features sync. A feature file change is committed and pushed with goodflows cr push, and then steps 3 and 4 run again for the new head.
+4. Grade the current intent set and each other set the verdict requires separately through gf-verify with all participating apps. Reuse an unsubmitted folder only after goodflows cr validate succeeds and you establish the same clean HEAD, recorded clean tree, byte-identical current set, unchanged relevant environment and intact proof. Otherwise drive a fresh clean run. Before you upload it, read <ARTIFACT_CHECKS> when it exists. Match only rows for the same set SHA-256 and scenario ID, never by number alone. For legacy rows establish the intent set from the cited QA report or repeat the artifact comparison. When the run marks passed a scenario that file lists as failed or not_verified, upload nothing and stop: return STATUS blocked, with that scenario under QUESTIONS, saying the local QA check failed it against the artifact, or could not view the artifact or the capture, while the verify skill's run passes it. Otherwise run goodflows cr validate <run folder>, then goodflows cr runs upload <run folder>. Report passes and failures; treat an already uploaded refusal as uploaded.
+5. When the branch changed a map or the verdict reports unmapped_area or feature_index_missing, follow gf-maintain-verification's map discovery rule. Invoke targeted maintenance only for concrete gaps. Commit any resulting verification edits and push with goodflows cr push. Withhold replacement sync when the complete list is uncertain or validation fails; name the unresolved directories and remedy. Otherwise run goodflows features validate and goodflows features sync with the same --dir for every project map together, including those outside default discovery. After any new head repeat step 3 and, except for a chore, step 4 before claiming coverage.
 6. When the branch's claims file names another change request in cr than goodflows cr status --json shows, as after a new one replaced a closed one, first move it to cr-<that number>.md in the same directory, so gf-change-request writes a new file. Run gf-change-request for HEAD, then goodflows cr validate on the claims file. While its cr is null, goodflows cr open writes the number in; once cr is set, goodflows cr claims uploads it.
 7. goodflows cr ready when the change request is a draft.
 8. goodflows cr wait --until mergeable,needs_review,blocked --timeout 1800. Exit 75 means the timeout passed with the verdict still pending; that is a result, not a failure. Then read goodflows cr verdict --json.
@@ -2743,7 +2749,13 @@ Check the change's decisions and bars. Every by: user decision is followed as wr
 Check `qa`, the QA scenarios:
 
 ```text
-Drive the Must scenarios of <CHANGE_DIR>/qa-scenarios.md through this repository's verify-<app> skill at <VERIFY_SKILL>, in its run mode, and keep the .verify/<app>/<run-id>/ run folder. In a fix, drive every scenario <ARTIFACTS> lists under REPRODUCED in every round, whatever <SCOPE> says, so that its pass is on the files close records, and write in your report the result of each with its evidence path. A scenario that fails is a critical row with the evidence path, routed code unless the scenario itself contradicts the change, which is person. Never edit qa-scenarios.md or mark a scenario not run to get a pass. Drive only the isolated server the verify skill launches, with its disposable key; never drive a step by hand, on a dashboard as a person, with a real or shared key, or against production. A Must scenario the verify skill cannot drive that way is a not_verified row routed person, naming the step and what the verify skill lacks. Every evidence file the run lists must be non-empty: an empty capture, such as a server log no request reached, is not evidence, so cite a file that shows the result and say in the reason that the other was empty. For each scenario whose steps cite a file under <CHANGE_DIR>/artifacts/ as something to match, such as a mockup, look at the run's capture beside that file. The scenario fails when they differ in layout, text, controls or state the artifact shows, even when the run marks it passed: a critical row that names the artifact and each difference, such as a button the page leaves out. Differences an image cannot settle, such as exact pixels or font rendering, do not fail it. When you cannot view the artifact or the capture, the scenario is a not_verified row with subject scenario <n>, never a pass. Record each such scenario's result in <ARTIFACT_CHECKS>, one line each, scenario <n> | passed, failed or not_verified | <artifact path> | <REPORT>, replacing the line for a scenario you checked and keeping the others; that file is the one you may edit besides your report. Then run goodflows cr validate <run folder>; a refusal is a not_verified row naming the verify skill and the error, because ship would be refused the same way. Report the run folder path in your report. The tree may be uncommitted at this point, so this run predicts the verdict and is not uploaded.
+Run gf-verify at <VERIFY_SKILL> with all relevant project controls on the change's qa-scenarios.md. Screen the input before any copy. Grade the set once across apps, accounting for every ID, and keep its .verify/<app>/<run-id>/ folder. In a fix, drive every scenario <ARTIFACTS> lists under REPRODUCED in every round, whatever <SCOPE> says, so that its pass is on the files close records. Report each result with its evidence path. Report observed failures as critical code rows with evidence unless the scenario itself contradicts the change, which is person. A required step with no safe drive or proof is a blocker: identify the missing prerequisite. Never change a scenario or its expectations to pass.
+
+For each scenario whose steps cite a file under <CHANGE_DIR>/artifacts/ as something to match, such as a mockup, look at the run's capture beside that file. The scenario fails when they differ in layout, text, controls or state the artifact shows, even when the run marks it passed: a critical row that names the artifact and each difference, such as a button the page leaves out. Differences an image cannot settle, such as exact pixels or font rendering, do not fail it. When you cannot view the artifact or the capture, the scenario is a not_verified row with subject scenario <n>, never a pass. Record each such scenario's result in <ARTIFACT_CHECKS>, one line each, <SHA-256 of scenarios.md> | scenario <n> | passed, failed or not_verified | <artifact path> | <REPORT>, replacing only the same set digest and scenario ID. Report the validated folder path; this run predicts the verdict and is not uploaded.
+
+In this same QA pass, run goodflows features affected --base <BASE> --json with one --dir per relevant map including nondefault locations from the project skills. The affected(base, dirs) helper in gf-verify/session.py also lists paths for manual inspection on failure. Disclose analysis errors and inspect the diff manually from the merge base through working changes and untracked files, including both rename paths. If the base is unavailable, recover it or name the unresolved comparison. Failure is not an empty result.
+
+Compare candidates and every unmatched path with the diff, intended behavior and observed proof. Read only relevant recipes, not the entire map. Look for new journeys even in mapped files. Do not start a maintenance agent, repeat applicable drives or treat an internal refactor as drift. For a concrete intended gap return a code row marked verification repair with the affected journeys and reusable proof, for targeted gf-maintain-verification during fix. Preserve regressions as product failures. Keep unrelated unverified work visible in the report without a blocking row unless policy requires it.
 ```
 
 Check `review`, production risk, has two parts: running gs-review, and turning its report into rows.
@@ -2936,6 +2948,8 @@ This skill merges the change request of a goodflows change once its verdict is `
 
 Before any other step, in both modes, run `goodflows change move --help`. When it fails, the installed goodflows is older than this skill: stop and say to upgrade goodflows.
 
+In both modes apply `gf-verify`'s input screen before any copy (including creating a worktree), drive or submission of an archived or graded set. Inspect server bytes in memory before output or redirection. If sensitive or uncertain, stop, clean up and request a safe replacement through the applicable approval process without quoting the value. Pass this rule to delegated steps.
+
 Outside local mode, when a goodflows command cannot reach the server, or the server answers with a `5xx`, keep the local files, stop as the lease rules below say, and quote the error. Never go on in local mode by yourself: only a message the person types in this thread chooses `--local`, never a relay.
 
 The server grades and coordinates, but never merges: this skill merges on the Git host and reports the merged commit. `goodflows agents` lists the server conflicts each command can hit and the next step for each, and every command has `--help` and `--json`.
@@ -2949,7 +2963,7 @@ The user names a change id, or the current branch builds one. Work from the bran
 1. **Check the branch.** `goodflows` is installed, and `git check-ignore -q .goodflows/` and `git check-ignore -q .verify/` each succeed (`-q` takes one path per command); when either fails, stop before anything else, name the path that is not ignored, and say that a person adds it to `.gitignore` and then asks to merge again. The working tree is clean apart from untracked directories `goodflows/changes/<other id>/` of other planned changes, which gf-change-write leaves as uncommitted working copies: they never stop the merge, and this skill never moves, commits or deletes them. Fetch, and the branch is not behind its upstream.
 2. **Check the change, in place of the verdict.** At `<head sha>`, `goodflows/changes/<id>/` does not exist and exactly one `goodflows/changes/archive/<date>-<id>/` directory does, the full archive `goodflows change archive --local` leaves (a summary file alone was archived with the server, so merge it without `--local`); an unarchived change stops the merge: say to run `gf-change-build --local`. That directory's `verification.md` has `open: []`; `goodflows change archive` refused otherwise, so anything else means it was edited by hand, which stops the merge. Each id in its `change.md`'s `depends_on` is archived on `origin/<target>` (`git ls-tree -d --name-only origin/<target> goodflows/changes/archive/`); one that is not stops the merge as `dependency_not_merged`, which a person clears by merging that change first. Then check its type as "Check the type" in step 2 below says, from that `change.md`.
 3. **Merge locally.** As step 4 below, with `origin/<target>`'s full SHA as `<base>` and `Merge <id>: <title>` as the merge commit's message, where `<title>` is the text of the first goal in the archived `change.md`. A conflict is resolved as step 4 says, with the policy read from `goodflows/review-policy.toml` at `<base>` (see "Read the policy" there). A resolution stop needs no lease release: remove `<tmp>` and stop.
-4. **Grade the merge result yourself.** In `<tmp>`, in one fresh subagent, run the repository's full check gate through its `run-ci-<app>` skill, then drive the Must scenarios of the archived `qa-scenarios.md` through its `verify-<app>` skill's run mode. Use the merge-result prompt below with these differences: skip its steps 3 and 6, use the archived `qa-scenarios.md` as the run's `scenarios.md`, add the gate's results to `RESULTS` as `<check> | passed|failed | <log path>` (the check's log file, or `<repo>/.goodflows/merge/<id>/gate.md`, where the subagent writes the gate's commands and results, when the check writes none), and upload nothing. For a `chore`, whose archive has no `qa-scenarios.md`, run the check gate only and look for no `verify-<app>` skill. A missing `run-ci` skill, a missing `verify` skill when there are scenarios to drive, a failed check, or a failed or unrun Must scenario is a cleanup (remove `<tmp>`) and a stop, reported with its evidence. Never skip, weaken or reconfigure a check or scenario to get a pass.
+4. **Grade the merge result yourself.** In `<tmp>`, in one fresh subagent, run the repository's full check gate through its `run-ci-<app>` skill, then drive the Must scenarios of the archived `qa-scenarios.md` as part of one run through `gf-verify` with all participating project controls. Use the merge-result prompt below with these differences: skip its steps 3 and 6, use the archived `qa-scenarios.md` as the run's `scenarios.md`, add the gate's results to `RESULTS` as `<check> | passed|failed | <log path>` (the check's log file, or `<repo>/.goodflows/merge/<id>/gate.md`, where the subagent writes the gate's commands and results, when the check writes none), and upload nothing. For a `chore`, whose archive has no `qa-scenarios.md`, run the check gate only and look for no `verify-<app>` skill or `gf-verify` runner. A missing `run-ci` skill, missing `gf-verify` or required project controls when there are scenarios to drive, a failed check, or a failed or unrun Must scenario is a cleanup (remove `<tmp>`) and a stop, reported with its evidence. Never skip, weaken or reconfigure a check or scenario to get a pass.
 5. **Push.** Run `git fetch origin <target>`; when `origin/<target>` moved since step 3, remove `<tmp>` and go back to step 3. After three restarts, stop and report each cause. Then `git push origin <merged sha>:refs/heads/<target>` without force. A non-fast-forward rejection is a restart; a branch protection rejection is a stop, as in step 6 below. After the push, remove `<tmp>` and delete `resolution.json`, `resolution.patch` and `resolution/` under `.goodflows/merge/<id>/`. Do not delete the branch unless the user asked for that.
 6. **Report** as in step 7 below, with the gate and scenario results in place of the verdict, and say that the server has no record of this merge.
 
@@ -3147,7 +3161,7 @@ A stop on a conflict is cleanup, then a report of the conflicted paths, the reas
 
 - A conflict it cannot resolve here, contradicting sides, a failed resolution check, a check gate failure on any merge commit, resolved or not, or a Must scenario failure on the resolved merge: today's remedy. A person decides whether to merge the target into the branch and push it with `goodflows cr push`, after which gf-change-build verifies and ships the new head. For a failed check of step 5's gate, name the check and its log under `.goodflows/merge/<number>/gate/<merged sha>/` (or `gate.md`), and say to check whether the target's own CI already fails that check, so the fix goes to the target first.
 - An invalid `goodflows/review-policy.toml` on the target (local mode): a person fixes the file on the target, then asks to merge again.
-- A missing `run-ci-<app>` or `verify-<app>` skill: a person adds it (the create-ci-skill and gs-create-verification-skill skills write them), then asks to merge again. A `chore` needs no `verify-<app>` skill unless the verdict grades a set.
+- A missing `run-ci-<app>` or `verify-<app>` skill: a person adds it (the create-ci-skill and gf-create-verification skills write them), then asks to merge again. A `chore` needs no `verify-<app>` skill unless the verdict grades a set.
 - A scenario only a person can drive when the server reads no merge-result run (regrading off or no graded set): today's remedy, so the head is graded with the person.
 - A check gate or drive that returned `blocked`, such as an app that would not launch: the report quotes the error; whoever can fix that environment does, then asks to merge again.
 
@@ -3188,21 +3202,21 @@ Every merge commit gets the full check gate (item 1 below) before any merge-resu
 1. **Run the full check gate.** On every merge commit, resolved or not; a fast-forward runs none. When `KEPT` is set and `kept.json`'s `gate` is the merged commit, the gate already passed on this exact commit: skip the full check gate, but still run any workflow a `merge_result_workflow_missing` reason names, as below, in one fresh subagent of its own. Otherwise, in one fresh subagent, in `<tmp>`, run the repository's full check gate through its `run-ci-<app>` skill (found as step 1 of the prompt below finds the verify skill). It changes no file, writes every command and result to `<repo>/.goodflows/merge/<number>/gate.md`, copies each check's log, and any run `run-ci-<app>` could not upload yet (such as a run directory under the reporting spool, which `goodflows reports upload <dir>` sends later), into `<repo>/.goodflows/merge/<number>/gate/<merged sha>/`, since cleanup removes `<tmp>`, and returns `STATUS: passed|failed|blocked` with one `<check> | passed|failed | <log path>` line per check, where `<log path>` is the copied log, or `gate.md` when the check writes none. Each merge commit's gate gets its own folder, so a report names only this commit's logs; folders from earlier merge commits stay as they are, and a folder already there for this commit is renamed to `<merged sha>.<n>/` first, so no run that still needs uploading is lost. `run-ci-<app>` uploads the gate's runs as the repository's `[reporting]` settings say: add no upload of your own, and tell it not to turn reporting off. The gate has no time limit beyond what `run-ci-<app>` and its checks set; the heartbeat loop keeps the lease while it runs. A missing `run-ci` skill, a failed check or `blocked` is a conflict stop (the end of step 4's "Resolve a conflict"), whether or not the merge resolved a conflict. Its report names each failed check with its log, or the missing skill, and any run copied to `gate/<merged sha>/` that still needs uploading. Never rerun, skip, weaken or reconfigure a check to get a pass. When the verdict after the report lists `merge_result_workflow_missing`, the same subagent also runs each workflow those reasons name on the merged commit through the `run-ci-<app>` skill, which uploads the run as the repository's `[reporting]` settings say; tell it not to turn reporting off. Then read the verdict again: `merge_result_workflow_missing` still listed is a cleanup and a stop that says the workflow's run did not reach the server, with the gate's evidence, and `merge_result_workflow_failed` is a conflict stop.
 
    **Then check the lease**, before any merge-result drive, whether the gate ran or was skipped: the loop is alive, and `goodflows cr lease heartbeat <lease id> --json > .goodflows/merge/<number>/heartbeat-out 2>&1` succeeds. Run the review check on a failed heartbeat's `heartbeat-out`, and on `heartbeat-failed` when the loop wrote one. When the heartbeat fails with no answer from the server, such as a timeout or a lost connection, send it once more after 5 s, and check that answer the same way. A heartbeat the server refuses is never retried. A dead loop, a `heartbeat-failed` file, a heartbeat the server refuses, or a second failure with no answer is a lost lease: no merge-result run is driven or uploaded on it, and the run restarts, except the review refusal, on either try or in `heartbeat-failed`, which stops as the heartbeat rule says. A restart builds a new merge commit, which runs the gate again. The heartbeat also gives the drives a full TTL.
-2. **Grade the Must scenarios on this commit.** When `.policy.effective.merge.regrade_merge_result` of `goodflows policy get --json` is true and the verdict grades a set, drive each graded set on the merged commit with the prompt below and upload the run, even when the verdict is already `mergeable`: a run of an earlier resolution on the same base would clear it. A merge-result run whose `merge_result.commit` is another commit never counts as grading this one. On a kept merged commit (`KEPT`), `kept.json` lists the sets already uploaded on that commit (`uploaded`) and, in `person`, each set handed to the person with its run folder. For each `person` set, check its run folder yourself: its `run.md` commit and `merge_result.commit` are the kept merged commit, no scenario is `not_run` with the reason "needs a person", and `goodflows cr validate <run folder>` passes; then upload it with `goodflows cr runs upload <run folder> -n <number>`, so the newest run of that set grades this commit. A folder that fails a check is a stop that keeps the commit and asks the person again. Drive every graded set in neither list. A `needs_person` drive is handled as below: keep the commit and hand the set to the person. When regrading is off or the verdict grades no set, drive the Must scenarios of the archived `qa-scenarios.md` instead, as local mode's step 4 does, and upload nothing; the server reads no merge-result run then, so a scenario only a person can drive is a conflict stop that keeps nothing. A `chore` has no such file: when the verdict grades no set, item 1's check gate is enough and nothing is driven; when regrading is off and the verdict grades a set, drive each graded set on the merged commit with the prompt below, without the upload in its step 6. Any other failed or unrun Must scenario is a conflict stop.
+2. **Grade the Must scenarios on this commit.** When `.policy.effective.merge.regrade_merge_result` of `goodflows policy get --json` is true and the verdict grades a set, drive each graded set on the merged commit with the prompt below and upload the run, even when the verdict is already `mergeable`: a run of an earlier resolution on the same base would clear it. A merge-result run whose `merge_result.commit` is another commit never counts as grading this one. On a kept merged commit (`KEPT`), `kept.json` lists the sets already uploaded on that commit (`uploaded`) and, in `person`, each set handed to the person with its run folder. For each `person` set, check its run folder yourself: its `run.md` commit and `merge_result.commit` are the kept clean merged commit, dirty is false, the set bytes and relevant environment are unchanged, proof is intact, no scenario is `not_run` with the reason "needs a person", and `goodflows cr validate <run folder>` passes; then upload it with `goodflows cr runs upload <run folder> -n <number>`, so the newest run of that set grades this commit. Drive a fresh clean attempt for any folder that fails a check and every graded set in neither list. A `needs_person` drive is handled as below: keep the commit and hand the set to the person. When regrading is off or the verdict grades no set, drive the Must scenarios of the archived `qa-scenarios.md` instead, as local mode's step 4 does, and upload nothing; the server reads no merge-result run then, so a scenario only a person can drive is a conflict stop that keeps nothing. A `chore` has no such file: when the verdict grades no set, item 1's check gate is enough and nothing is driven; when regrading is off and the verdict grades a set, drive each graded set on the merged commit with the prompt below, without the upload in its step 6. Any other failed or unrun Must scenario is a conflict stop.
 
 Fill in the placeholders, including `<repo>` (the main checkout's absolute path), `<source>` and `<app>`:
 
 ```text
 Drive the goodflows <source> scenario set of change request #<number> on a merge result and upload the run. The merged commit is <merged sha>, checked out clean in the worktree <tmp>, made on the target commit <base> of branch <target>. A heartbeat loop keeps the merge lease alive; do not touch the lease.
 
-1. Find this repository's verify-<app> skill (the harness's installed skills, then .agents/skills/, .claude/skills/ and .cursor/skills/ in <repo>, then the user's skill directories) and read it.
-2. In <tmp>, do the setup its run mode needs that git does not carry, such as installing dependencies or copying environment files from <repo>. When the app cannot be launched, return blocked with the error and upload nothing: a launch failure is not a result.
-3. From <repo>, get the set the run grades: goodflows cr scenarios list --json -n <number> | jq -j '.sets.<source>.current.content' writes its exact bytes (jq -j, because jq -r adds a newline). Its sha256 must equal .sets.<source>.current.digest; when it does not, or content is null, return blocked. This file is the run's scenarios.md.
-4. Follow the verify skill's run mode from <tmp> against that set. Change no code, spec, test or scenario, never mark a scenario not run, and list only non-empty evidence files. When a scenario can only be driven by a person, do not wait for one: drive every other scenario of the set, record each one only a person can drive as not_run with the reason "needs a person", do step 5 below so run.md carries the checked commit, dirty, merge_result and branch, move the folder to <repo>/.verify/<app>/ without validating or uploading it, and return needs_person with RUN set to it and the ids only a person can drive in BLOCKERS. The server grades a set by its newest merge-result run alone, so a run must hold every scenario of the set.
-5. The verify skill writes run.md. Its commit must be <merged sha> and its dirty must be false: when either is not, return blocked with the value it recorded and, for dirty, the paths git status --porcelain shows in <tmp>. Never edit commit or dirty. Then add only these to its front matter: merge_result: {base: "<base>", commit: "<merged sha>"}, and set branch: "<target>". Move the run folder to <repo>/.verify/<app>/ when it was written under <tmp>.
+1. Read gf-verify and the relevant project verify-<app> controls in <tmp>. Screen each set in memory before any copy, drive or submission. If sensitive or uncertain, return blocked requesting a safe replacement through the applicable approval process without quoting the value.
+2. Prepare only isolated disposable targets in <tmp> under gf-verify's safety rules. Never copy real credentials.
+3. From <repo>, get the set the run grades: goodflows cr scenarios list --json -n <number> | jq -j '.sets.<source>.current.content' yields its exact bytes (jq -j, because jq -r adds a newline). Screen before saving. Its sha256 must equal .sets.<source>.current.digest; when it does not, or content is null, return blocked. This file is the run's scenarios.md.
+4. Run gf-verify from <tmp> once across all participating apps. Change no code, spec, test or scenario. When a scenario can only be driven by a person, do not wait for one: drive every other scenario of the set, record each one only a person can drive as not_run with the reason "needs a person", do step 5 below and return needs_person without uploading, with RUN set to the validated folder and those ids in BLOCKERS. The server grades a set by its newest merge-result run alone, so a run must hold every scenario of the set.
+5. Have gf-verify include merge_result: {base: "<base>", commit: "<merged sha>"} and branch: "<target>" in run.md before validation. Its commit must be <merged sha> and its dirty must be false: when either is not, return blocked with the value it recorded and, for dirty, the paths git status --porcelain shows in <tmp>. Never edit commit or dirty. Move the validated run folder to <repo>/.verify/<app>/ when it was written under <tmp>.
 6. From <repo>, goodflows cr validate <run folder>, then goodflows cr runs upload <run folder> -n <number>.
 
-Write every command and result to <repo>/.goodflows/merge/<number>/merge-result-<source>.md, ending with this block, and return only the block:
+Write only sanitized commands and results to <repo>/.goodflows/merge/<number>/merge-result-<source>.md, ending with this block, and return only the block:
 
 STATUS: done|blocked|needs_person
 REPORT: <report path>
@@ -3477,7 +3491,7 @@ When an answer, or something you find, shows that the type no longer fits, such 
 
 ### Plan a fix
 
-1. **Reproduce the bug first.** Run what the user described on the current code, through the repository's `verify-<app>` skill when it reaches that behavior, and keep the commands and what they showed. Do this before you ask the user anything the reproduction could answer. When the current branch already changes the code this change is about, reproduce it on the branch's merge base with the default branch, unless this change depends on a change that only that branch has: the build then starts from that branch. Then read the code to find the cause.
+1. **Reproduce the bug first.** Run what the user described on the current code, through `gf-verify` in standalone mode with the relevant project controls, and keep only safe commands and sanitized proof. Do this before you ask the user anything the reproduction could answer. When the current branch already changes the code this change is about, reproduce it on the branch's merge base with the default branch, unless this change depends on a change that only that branch has: the build then starts from that branch. Then read the code to find the cause.
 2. **Ask only what is still unclear**, in the format of "Plan a feature" step 5, such as whether it waits for a change in flight that section 1 noted. Decide the rest yourself as `by: agent`, the size and door (its step 4) included. When nothing is unclear, ask no question.
 3. **Play back** the symptom with the commands that showed it, the cause, and the expected behavior, then ask whether to write the change. Call the cause a hypothesis unless something you ran or read confirmed it.
 
@@ -3533,7 +3547,7 @@ Write the prose through the `gs-unslop` skill when it is installed: the `change.
 The id is kebab-case (`a-z`, `0-9` and `-`, at most 64 characters) and starts with a verb, such as `add-review-answer-reapply`. An id is taken when `goodflows change list` lists it or `goodflows/changes/archive/` holds an entry for it, a dated directory `<date>-<id>/` or a summary `<date>-<id>.md`; in local mode, also when `goodflows/changes/<id>/` exists.
 
 - **A new id.** Pick an id that is not taken and run `goodflows change new <id> --title "<title>"` before you write, with `--type fix` or `--type chore` for those types: it creates the change on the server in `backlog` and writes template files, which you replace. A `change_exists` answer means the id is taken; pick another.
-- **An id the server has.** To go on with a change the server already holds, run `goodflows change pull <id>` first and edit the files it writes. A change with no version yet, which `goodflows change show <id>` says has no content, has nothing to pull: replace the draft in `goodflows/changes/<id>/`, or write the files its type needs there when the checkout has no draft, and push them as its first version. Do not run `change new` for it again.
+- **An id the server has.** Before every pull, including approval refresh and conflict recovery, read the latest version N from `goodflows change show <id> --json`. A change with no version yet, which `goodflows change show <id>` says has no content, has nothing to pull: replace the draft in `goodflows/changes/<id>/`, or write the files its type needs there when the checkout has no draft, and push them as its first version. Do not run `change new` for it again. Otherwise apply `gf-verify`'s input screen in memory to the local set and `goodflows change show <id> --version <N> --file qa-scenarios.md` when present, before output or redirection. If sensitive or uncertain, stop and request a safe replacement through the approval process without copying or quoting the value. Only then run `goodflows change pull <id> --version <N>` before editing. If the latest version changes, stop and screen the new version before proceeding.
 - **Push.** After writing the files, run `goodflows change push <id>`, and push again after every later edit. Commit nothing. Read push's answer:
   - `merged`: someone else pushed a newer version, and push merged it into your files cleanly. Review the merged files yourself, validate again, and push.
   - `conflicted`: show the user each conflicted file and its conflicting lines in your next round, and push nothing until they are resolved.
@@ -3644,7 +3658,7 @@ What to put in it:
 - Every requirement is covered by at least one `must` scenario. Use `should` and `could` for the rest. At most 3 scenarios cover one requirement.
 - Each scenario's steps say what a person does and what they should see in terms of behavior, not exact output text.
 - Every Must scenario ends in at least one expected result that a wrong build would fail and someone can check: an exit code, a stored state, a field's value, what is or is not sent. "It works" or "it behaves correctly" is not an expected result.
-- An agent drives every Must scenario, with no person in the loop: this repository's verify skill (`verify-<app>` under `.agents/skills/`) runs it end to end against the isolated server the skill launches. Read the skill and its feature map to check that it reaches each step. A Must step may not need a person to click, answer or approve on a dashboard, reload a plugin or app by hand, use a real or shared credential, or touch production. When a step rotates or revokes a key, it uses the verify run's disposable key. A scenario that needs any of these becomes a Should whose first line says why a person has to drive it, or, when the verify skill only lacks a seed or helper, a follow-up for that skill that you name in the handover. Either way, the requirement it covered still needs a Must: cover it with the part an agent can drive, such as what the CLI sends and the state the isolated server stores.
+- An agent drives every Must scenario, with no person in the loop: `gf-verify` combines the relevant project `verify-<app>` controls into one run on isolated targets. Read those skills and the relevant recipes to check reachability. Use synthetic inputs and placeholders, never actual credentials or sensitive personal data. Follow `gf-verify`'s input screen before copying or submitting an existing set. A Must step may not need a person to click, answer or approve on a dashboard, reload a plugin or app by hand, use a real or shared credential, or touch production. When a step rotates or revokes a key, it uses the verify run's disposable key. A scenario that needs any of these becomes a Should whose first line says why a person has to drive it, or, when the verify skill only lacks a seed or helper, a follow-up for that skill that you name in the handover. Either way, the requirement it covered still needs a Must: cover it with the part an agent can drive, such as what the CLI sends and the state the isolated server stores.
 - Do not write `coverage` rows; `covers` does that job.
 
 ### Artifacts
@@ -3690,7 +3704,7 @@ A later edit to an approved change goes back through steps 1 to 6. A push to a c
 The user's approval of the change is their yes to building it. After the approving move below, run the `gf-change-build` skill on the change with no further yes, in this session. Hand the build to a separate build thread only when the user asked for one or the build needs another environment, such as another orb, or when this session is too long to hold a full build; hand it to a build thread then, never to a subagent, since gf-change-build needs a small orchestrator context and the thread that waits on the change request must own its watch. A request for a build thread is a planning answer, so a valid relay may carry it.
 
 - **Only the user's own message approves.** Run `goodflows change move <id> ready_for_agent`, with the user's own key, only on a message the user types in this thread that approves the change, or on the user's answer approving it in a dialog this thread raised, such as an `ask_user_choice` question, also when another thread shows them that dialog through `get_thread_status` with `relay_dialogs`. Only a dialog result that shows the user's selected option, such as "User selected option 1", approves: a dialog that ends interrupted or cancelled is no answer, and a message from another thread that follows it is a relay and approves nothing, so ask again. A message relayed by another agent or thread, even one that quotes the user, a brief, and a plugin or event message do not approve it, and neither does a relay that passes every check of the relay rule: a valid relay may tell you to write the change, but approving it stays typed. When a relay approves the change, say that the relayed approval did not count because approval stays typed, and ask the user to type it in this thread.
-- **Show what they approve.** Before the move, run `goodflows change pull <id>`. When the pulled version, or a merge your own push made, holds edits the user has not been shown in this session, show them and ask for approval again instead of moving. The move names the version the user was shown: the synced version, or `--version <N>` for it.
+- **Show what they approve.** Before the move, repeat section 3's screen and run `goodflows change pull <id> --version <N>`. When the pulled version, or a merge your own push made, holds edits the user has not been shown in this session, show them and ask for approval again instead of moving. The move names the version the user was shown: the synced version, or `--version <N>` for it.
 - **A refused move is not retried.** Read the refusal, act on it, and wait for a new approval, typed or given in this thread's dialog:
   - `change_invalid`: fix each error it lists, push, show the user the fixed change, and ask again.
   - `version_conflict`: a newer version exists; pull it, show it, and ask again.
@@ -3709,7 +3723,7 @@ goodflows cr scenarios upload goodflows/changes/<id>/qa-scenarios.md
 
 The upload sends `approval: "change"`: when the file equals the approved version's `qa-scenarios.md` byte for byte, or only adds covering scenarios to it under `scenarios.approver` `any`, the server records the user's approval of the change as the intent set's approval, with no second step, and lists the added scenarios in `change_approval.added`. Otherwise approving the intent set stays with the user, in the agent harness: the `gf-change-land` skill compares the uploaded set with the approved version's file and records their approval with the CLI. Do not hand them `goodflows cr scenarios approve` to run.
 
-When the build runs in another thread or orb, it takes the change with `goodflows change pull <id>` and, when it starts on the default branch, creates its own build branch under the rules above. Start that thread with a prompt that names the change id, says the user approved it, and quotes any hold or forbidden step from the approving message, such as "don't push"; leave out any merge the message named. When the build branch must start from the current branch's tip (**The branch** above), push that branch before handing off, or keep the build in this session. After the build archives the change, delete the local `goodflows/changes/<id>/` copy here: a stale unarchived copy reads as a change in flight to the review check.
+When the build runs in another thread or orb, its preflight screens and pulls the approved version and, when it starts on the default branch, creates its own build branch under the rules above. Start that thread with a prompt that names the change id, says the user approved it, and quotes any hold or forbidden step from the approving message, such as "don't push"; leave out any merge the message named. When the build branch must start from the current branch's tip (**The branch** above), push that branch before handing off, or keep the build in this session. After the build archives the change, delete the local `goodflows/changes/<id>/` copy here: a stale unarchived copy reads as a change in flight to the review check.
 
 The change is archived in its branch, before the change request merges: once the build is verified against the change and `goodflows change verified <id>` has recorded it, `goodflows change archive <id>` pushes the archived version to the server, merges the deltas into `goodflows/specs/` and leaves a summary, `goodflows/changes/archive/<date>-<id>.md`, in place of the directory (`--local` keeps the whole directory). `cr open --change` sends the change's `depends_on` to the server, and the change request stays `pending` (`dependency_not_merged`) until a change request for each dependency merges.
 "# },
@@ -3761,7 +3775,7 @@ The type key in change.md decides which files the change has; no key means featu
 
 Check two things.
 
-1. Structure and consistency. Each requirement uses SHALL, sits under the right ADDED, MODIFIED, REMOVED or RENAMED heading, and has a Refs: line whose ids exist. A MODIFIED, REMOVED or RENAMED requirement uses the exact name it has in the durable spec, or in the delta of a change listed in depends_on. Every covers entry in qa-scenarios.md names a requirement exactly as the delta writes it, and every requirement has a must scenario covering it. An agent can drive every must scenario through this repository's verify skill (.agents/skills/verify-<app>/, with its features/ map) against the isolated server it launches: report a must scenario that needs a person to act on a dashboard, a reload by hand, a real or shared credential, or production, and a must step the verify skill cannot reach. The decisions, requirements and scenarios do not contradict each other, the durable specs, or another change in flight. A fix states the symptom, the cause (called a hypothesis when nothing confirmed it) and the expected behavior, and at least one must scenario says it reproduces the bug, with steps that fail on today's code and pass once the expected behavior is there. A chore whose scope cannot be met without changing something a user or another system would notice is a critical finding with has_question: true: it needs another type.
+1. Structure and consistency. Each requirement uses SHALL, sits under the right ADDED, MODIFIED, REMOVED or RENAMED heading, and has a Refs: line whose ids exist. A MODIFIED, REMOVED or RENAMED requirement uses the exact name it has in the durable spec, or in the delta of a change listed in depends_on. Every covers entry in qa-scenarios.md names a requirement exactly as the delta writes it, and every requirement has a must scenario covering it. An agent can drive every must scenario through gf-verify with the relevant project verify-<app> controls on isolated targets: report a must scenario that needs a person to act on a dashboard, a reload by hand, a real or shared credential, or production, and a must step the controls cannot reach. The decisions, requirements and scenarios do not contradict each other, the durable specs, or another change in flight. A fix states the symptom, the cause (called a hypothesis when nothing confirmed it) and the expected behavior, and at least one must scenario says it reproduces the bug, with steps that fail on today's code and pass once the expected behavior is there. A chore whose scope cannot be met without changing something a user or another system would notice is a critical finding with has_question: true: it needs another type.
 2. The code. Every claim the change makes about how things work today is true. Nothing it asks for already exists. Nothing it needs is missing from the code or from another change it does not list in depends_on. An error case, an edge case, or a compatibility break with released versions that the change implies is decided somewhere.
 
 Do not propose tasks, file lists, function names, or exact wording of output that only people read; the implementer decides those.
@@ -3777,6 +3791,54 @@ Set has_question: false when the fix has one verifiable answer (a wrong requirem
 Do not edit any file. If you find nothing, say "no findings".
 ```
 "# },
+        SkillFile { path: "gf-create-verification/SKILL.md", body: r#"---
+name: gf-create-verification
+description: Creates project verify-<app> skills, controls and feature journeys and exercises the whole selected application. Use to add verification, migrate a legacy driver with consent, or initialize several apps in a checkout.
+---
+
+# Create project verification
+
+Use `gf-verify` for every drive, including exploratory probes. Read its safety rules before launching anything. Work locally from installed skills and project tools. No server account or separate skill collection is required.
+
+## Choose controls
+
+Find apps from manifests, workspaces, build targets, launchers, tests and documentation. Confirm ambiguous selections. Keep compatible `verify-<app>` skills. For an existing gap, show the proposed addition and preserve custom instructions, fixtures and helpers. Change an existing driver only with consent. Ask before adding application dependencies, external services, paid provisioning or charges. If permission or a prerequisite is missing, still write the controls and name exactly what is unavailable.
+
+Create one project skill per selected app under the active project skills root, alongside the installed skills. Give `verify-<app>/SKILL.md` matching `name` and a description naming the app and when to use it. Include exact working directories and commands to prepare and verify an isolated target, seed and reset disposable data, launch, wait for readiness, interact, observe, filter output and clean up owned resources even on failure. Name the map directory and missing prerequisites. Put useful project-local fixtures or helpers next to the skill. Delegate execution, resume and results to `gf-verify`; when called by that runner supply controls directly rather than recursing. For additive edits, `adopt` in the runner's `session.py` takes the driver Path, reviewed addition (whole document for a new skill) and `consent=True` and appends only absent content.
+
+Choose any programmatic interface the app supports. Examples:
+
+- Web: isolated browser profile, stable roles and names, rendered state after reload. API: local listener, status and allowlisted response fields, then a read-back.
+- CLI: temporary home and store, arguments or stdin, exit status, filtered output and file effects. Library: a small consumer calling the public API in a disposable process, checking returns, errors and persisted state.
+- Desktop: disposable profile and accessibility tree or native test hooks, window state after interaction. Native iOS: simulator and UI tests or accessibility automation. Android: emulator or disposable test device and instrumentation or UI automation. Verify backend routing before opening either mobile app; a simulator alone does not isolate effects. Never describe browser emulation as a native drive.
+
+## Full inventory and proof
+
+Use this section also for an explicit full audit. Work beyond the diff: enumerate routes, menus, commands and help, public exports, screens, roles, flags and integrations from source, existing tests, docs and live exploration. Reconcile the lists, including hidden and unavailable branches. Report discovery gaps and progress as you finish each app and journey. Run through the entire inventory without a cost-estimate pause; the permission rules still apply.
+
+Read `goodflows schema show feature-file/1`. Write or reconcile a recipe per feature in `features/` or the project's named map. Keep stable IDs, unique across all apps, and relevant repository-relative source globs including shared code. Include each entry point, preconditions, concrete steps, observable outcomes and gotchas. Keep the expected behavior when the app fails. Follow `gf-maintain-verification`'s map discovery rule and validate all directories together, fixing errors and skipped journeys.
+
+Have `gf-verify` attempt every journey, not a sample, using standalone mode. Compare the inventory to the results by ID, including unavailable apps. Return generated paths, progress totals, passes with evidence, observed failures, unverified journeys with the missing prerequisites and any areas you could not discover. Do not claim complete verification with gaps. Leave publication to the caller.
+"# },
+        SkillFile { path: "gf-maintain-verification/SKILL.md", body: r#"---
+name: gf-maintain-verification
+description: Repairs project verification controls and feature maps for intended changes and proves affected journeys. Use for concrete verification gaps or an explicit full audit, not a routine build scan or publication.
+---
+
+# Maintain verification without changing the product
+
+For an explicit full audit use `gf-create-verification`'s full inventory and proof procedure across the requested apps, retaining custom controls. Otherwise work only on the supplied gaps.
+
+## Map discovery (also for callers)
+
+List `verify-*/features` under `.agents/skills`, `.claude/skills`, `.cursor/skills`, `.grok/skills` and any other project skill roots. Read project instructions and each project driver's map locations, including paths outside those roots. Resolve aliases and include every app, not just the one under test. When a directory is missing, ambiguous or unreadable, name it and what needs clarification; never substitute a partial list for publication. Run `goodflows features validate --json` with one `--dir <directory>` per map together. Check errors and skipped files, not only exit status. `inventory(dirs)` in `gf-verify/session.py` returns the validated IDs or raises with diagnostics. Only the caller may sync the same complete list, since each sync replaces the index.
+
+## Targeted repair
+
+1. Read the affected recipes and controls, the intended behavior from the approved change or project contract, and the observed results. A changed file alone is not drift. Check for new entry points in mapped files, missing paths, stale selectors, seeds and obsolete instructions. If intent is unclear or the product regressed, report expected versus observed to the builder and preserve the original expectation. Do not repair the product or change approved scenarios.
+2. For an intended change update only the necessary project `verify-<app>` instructions, helpers, fixtures and maps. Read `goodflows schema show feature-file/1` before writing recipes. Keep stable IDs and relevant globs, including shared paths. Validate all maps together as above. Never drop coverage to silence a verdict.
+3. Reuse applicable proof under `gf-verify`'s continuity rules; drive only affected journeys still needing proof with that runner. Return edits, evidence, regressions and remaining gaps. Identify which gaps prevent required proof: these block the build until resolved. Keep other gaps visible without adding a gate beyond policy. Never commit, push, open a change request or sync.
+"# },
         SkillFile { path: "gf-setup/SKILL.md", body: r#"---
 name: gf-setup
 description: "Set a repository up for goodflows change requests and write its first review policy: check the goodflows config, the [reporting] project and key, and the installed skills, then derive each review-policy/1 setting from the repository (which files evidence.ignore_paths may skip, required workflows, sensitive paths, size limits, scenario and coverage gating), decide the open ones with the user, commit goodflows/review-policy.toml, and write it with goodflows policy set once the user approves. Use for /gf-setup, \"set up goodflows\", \"write a review policy\", or \"configure change requests\" in a repo. Not for tuning an existing policy from calibration data, writing CI jobs (goodflows init, create-ci-skill), or planning a change (gf-change-write)."
@@ -3784,7 +3846,11 @@ description: "Set a repository up for goodflows change requests and write its fi
 
 # Set up goodflows change requests
 
-This skill gets a repository ready to land work through goodflows change requests, and writes its review policy from what the repository holds. The policy is the main output. Every other setup step is a check: when one fails, name the command or skill that owns it and let the user run it.
+This skill offers project verification and writes the review policy from what the repository holds. For local verification only, do the verification step below without reporting, server checks or policy changes.
+
+## Offer project verification
+
+Find each application and its project `verify-<app>` skills, maps and helpers using `gf-verify`'s discovery and safety rules. Check whether the controls can prepare, drive, observe, reset and clean up safely and participate in a combined run. Keep compatible drivers unchanged, even if they predate `gf-verify`. For a missing driver offer creation with `gf-create-verification`. For gaps such as missing run support or raw logging, name the journeys affected and offer an additive migration with that skill, preserving custom instructions and helpers. Run creation or migration only for apps the person accepts. On decline leave the files intact and report the outstanding prerequisite. Never invoke an unsafe helper just to test compatibility.
 
 A review policy is a project's `review-policy/1` document on the GoodFlows server. It decides which verdict each rule produces for a change request. A project that never wrote one uses version 0, a default meant for no repository in particular. Run `goodflows schema show review-policy/1` before writing anything: it prints version 0 as a TOML template and every section, key, allowed value and glob rule. Never write a key it does not list; the server refuses unknown keys.
 
@@ -4073,6 +4139,320 @@ def main():
 
 if __name__ == "__main__":
     main()
+"# },
+        SkillFile { path: "gf-verify/SKILL.md", body: r#"---
+name: gf-verify
+description: Drives a feature, regression, or intent or diff scenario set through project controls and returns one local result with evidence. Use to verify an app, resume an interrupted run or grade a set, including across apps. Does not upload or maintain maps.
+---
+
+# Verify through project controls
+
+Own the result for the whole request. A `verify-<app>` skill supplies controls, not a second runner. Read the relevant project skills, their named helpers and just the recipes needed. Look in the active harness and `.agents/skills`, `.claude/skills`, `.cursor/skills`, `.grok/skills` and project-specific locations. No GoodStack installation or GoodFlows source tree is needed.
+
+## Before copying a set or driving anything
+
+1. Screen the entire input locally in memory, including any server response, before printing, redirecting, copying, forwarding to workers, driving or submitting it. Use the project's secret and personal data checks without raw diagnostics. For a scenario set containing credentials, tokens or sensitive personal data, or if safety is uncertain, stop. Request a safe replacement with placeholders through the caller's approval process, without quoting the value or editing the original. `safe_set` in `session.py` catches some common assignments only; it cannot establish safety.
+2. Trace each control through its helpers to the effective target, including mobile backends, identity, storage, payments, analytics and notifications. Prove isolation before launching. Use a disposable store, synthetic fixtures, disposable credentials and local fakes for real effects. Refuse production, unknown destinations and real external actions. Ask before paid provisioning or external charges; without consent leave that work unverified. In an unattended workflow report the missing permission instead of asking mid-run.
+3. Inspect where output goes, including stderr, tracing, browser profiles, recordings and crash logs. Disable raw persistence and transmission at the source. Allowlist only safe fields in memory before writing or sending any capture, diagnostic or note. Prefer synthetic screens; withhold a screenshot if the tool would first save an unsafe original. Bypass unsafe legacy setup, capture or per-app writers only if the remaining controls work safely on their own. Otherwise do not invoke them; record the specific gap. Use a cleanup path that stops and removes only resources this attempt created, on success and controlled failure.
+
+## Plan one attempt
+
+- For a set, read `goodflows schema show verify-run-notes/1` and `goodflows schema show qa-scenarios/2 --source intent` or `--source diff`. Validate the input locally with `goodflows cr validate <file>`. Enumerate every ID once. Keep the exact bytes as `scenarios.md` in one ignored `.verify/<app>/<time-ordered-run-id>/` folder per set and attempt; use `shared` for multiple apps. No per-app copies or uploads. Keep intent and diff separate.
+- Without a set, select the requested journey and its prerequisites or every mapped journey for a full regression. Keep a local progress record and proof in an ignored run folder. No change, reporting config, scenario file, server or change request is needed. Do not fabricate a set or submit this folder. For discovery beyond the map use `gf-maintain-verification` in full audit mode.
+- Follow project verification model and effort preferences in order, using the first reachable choice. Otherwise use the current model, without a provider requirement or questionnaire. Name the driver and any unavailable preference. Serialize dependencies and shared data, ports, devices or sessions. Only independent journeys with separate environments and disposable data may run concurrently. Workers return sanitized observations to you; only you assemble and validate the result.
+- At launch record `git rev-parse HEAD`, branch, `git status --porcelain` dirty state and changed paths, UTC start, and a fingerprint of the actual inputs: tracked edits and nonignored untracked contents, exact set bytes or standalone scope and recipes, relevant builds, ignored inputs, controls, seed, runtime, flags and isolated services. Use safe identifiers, not secret values. Verify the running build corresponds to that checkout. Keep generated proof out of Git.
+
+## Drive, checkpoint and resume
+
+Exercise the real entry points in step order. For a cross-app journey carry state between apps and capture each side, such as a CLI write receipt and the library's returned value. Compare each observation with the original expectation. Check cited artifact digests, reproduce or compare as the caller specifies and preserve its checks. A mismatch is `failed` with the step and expected versus observed result. An unavailable step, unsafe control, unreadable reference or missing safe proof is `not_run` with a reason, never a pass. A pass needs nonempty sanitized evidence demonstrating every expected outcome, not a success assertion or empty log. Record feature IDs actually driven and drift separately.
+
+After each journey checkpoint its result, evidence paths and digests and report progress. On interruption compare all fingerprints and recheck the evidence files and hashes. Start a new attempt if anything changed, disappeared or cannot be established, even at the same HEAD. Otherwise reuse only proven successes; retry failures and unfinished work. Before dependent steps probe the disposable state or restore and verify a snapshot. If that fails repeat the prerequisite first, replacing its result rather than appending a duplicate. Never splice attempts. Check the tested inputs again before finishing.
+
+For text-based project controls, use `session.py` beside this file from the repository root with Python 3 and `-B`. Load `api = runpy.run_path(str(skill_dir / 'session.py'))`. With multiple reachable drivers, `api['driver'](available, preferences)` selects from callbacks keyed by model and effort, with `current` as fallback. Create `run = api['Session'](scope, environment_fingerprint, scenarios=reviewed_bytes_or_None, resume=previous_folder_or_None)`. Supply a non-secret fingerprint covering inputs outside Git and an exact scope; omit resume when unsure.
+
+Call `run.check(id, observe, expected, isolated=True, step='1', state_ok=verified)` for a safe single comparison. Only pass `isolated=True` after the checks above. Supply `resource=` with a context manager factory to prepare and clean up a disposable target, and `select=` with an in-memory allowlist function if `observe()` does not already return only safe text. On resume call `check` again for every journey with its original expectation. Use `state_ok=True` only when prerequisites still hold. Use `run.skip(id, reason)` for unavailable work and `run.blocked(required_ids)` for required gaps. Call `run.finish(features=driven, drift=problems)` with the actual feature records and map problems per `verify-run-notes/1`. Call `run.close()` when done to release ownership. For multi-step failures, images, merge metadata or non-Python controls follow the same rules directly with project tools.
+
+## Return, never upload
+
+For a set, write `run.md` per the installed schema, with one result per ID, the Markdown index, tested revision and dirty facts, finish time, and any caller-supplied merge metadata. Run `goodflows cr validate <run folder>` even locally. Resolve validation errors without changing the set, evidence or tested facts to get a pass. Return the folder only after validation succeeds. For either mode summarize passes, failures and unverified work with safe proof paths and missing prerequisites.
+
+Before a caller submits a completed folder, it must check the current clean tested checkout against the recorded clean commit, exact current set bytes, environment and intact proof including hashes, and rerun `goodflows cr validate <run folder>`. For a text session `run.reusable(environment_fingerprint, reviewed_bytes)` checks these inputs while the owner holds the session. On a mismatch or doubt, drive a fresh clean attempt. Never upload from this skill.
+"# },
+        SkillFile { path: "gf-verify/session.py", body: r#""""Local helpers for verification skills. Project adapters supply only reviewed, safe observations."""
+
+from contextlib import nullcontext
+import datetime
+from hashlib import sha256
+import json
+import os
+from pathlib import Path
+import re
+import subprocess
+import weakref
+
+
+def adopt(driver, addition, *, consent):
+    """Install a new driver or append a reviewed migration, never replace custom work."""
+    root = Path(__file__).absolute().parent.parent
+    parts = driver.absolute().relative_to(root).parts
+    if (len(parts) != 2 or not parts[0].startswith('verify-') or parts[1] != 'SKILL.md'
+            or root.resolve() != root or driver.parent.is_symlink() or driver.is_symlink()
+            or driver.exists() and (not driver.is_file() or driver.stat().st_nlink != 1)):
+        raise ValueError('Choose a regular project driver under the installed skills root without links')
+    if not addition or (driver.exists() and addition in driver.read_text()):
+        return 'compatible'
+    if not consent:
+        return addition
+    driver.parent.mkdir(parents=True, exist_ok=True)
+    with open(driver, 'a', opener=lambda p, flags: os.open(p, flags | getattr(os, 'O_NOFOLLOW', 0))) as file:
+        if file.tell():
+            file.write('\n\n')
+        file.write(addition + '\n')
+    return 'installed'
+
+
+def flags(dirs):
+    return [arg for directory in dirs for arg in ('--dir', str(directory))]
+
+
+def inventory(dirs):
+    report = subprocess.run(['goodflows', 'features', 'validate', '--json', *flags(dirs)],
+                            capture_output=True, text=True)
+    event = json.loads(report.stdout)
+    if report.returncode or event['skipped']:
+        errors = event['errors'] + [e for f in event['files'] for e in f['errors'] + f['warnings']]
+        raise ValueError('\n'.join(errors))
+    return event['features']
+
+
+def git(*args):
+    return subprocess.check_output(['git', *args])
+
+
+def affected(base, dirs):
+    report = subprocess.run(['goodflows', 'features', 'affected', '--base', base, '--json', *flags(dirs)],
+                            capture_output=True, text=True)
+    if not report.returncode:
+        return json.loads(report.stdout)
+    try:
+        ancestor = git('merge-base', 'HEAD', base).strip()
+        paths = git('diff', '--no-renames', '--name-only', '-z', ancestor, '--')
+        paths += git('ls-files', '-zo', '--exclude-standard')
+        inspect = paths.decode().split('\0')[:-1]
+    except subprocess.CalledProcessError:
+        inspect = None
+    return {'error': report.stdout or report.stderr, 'inspect': inspect}
+
+
+def digest(data):
+    return sha256(data).hexdigest()
+
+
+def checkout():
+    commit = git('rev-parse', 'HEAD').decode().strip()
+    status = git('status', '--porcelain', '-z', '-uall', '--no-renames')
+    paths = [row[3:].decode() for row in status.split(b'\0') if row]
+    tree = sha256(status)
+    for name in paths:
+        path = Path(name)
+        if path.is_symlink() or path.is_dir():
+            return commit, paths, None  # A link or submodule can change independently.
+        if path.exists():
+            tree.update(path.stat().st_mode.to_bytes(4, 'big'))
+            tree.update(sha256(path.read_bytes()).digest())
+    return commit, paths, tree.hexdigest()
+
+
+def now():
+    return datetime.datetime.now(datetime.timezone.utc)
+
+
+def driver(available, preferences):
+    return next((available[name] for name in preferences if name in available), available['current'])
+
+
+def safe_set(data):
+    """Backstop after the caller's contextual privacy review, not a general secret detector."""
+    if re.search(rb'''(?i)(?:(?:password|token|api[_-]?key|secret)["']?\s*[:=]\s*["']?|bearer\s+)(?!REDACTED(?:[\s"'`&,;]|$))[\w.-]{8,}|-----BEGIN [^\n]*PRIVATE KEY''', data):
+        raise ValueError('Scenario input withheld. Request a safe replacement through the applicable approval process')
+
+
+class Session:
+    """One owner, serial controls, one text observation per journey. No network or upload."""
+
+    def __init__(self, scope, environment, *, scenarios=None, resume=None):
+        if scenarios is not None:
+            safe_set(scenarios)
+        self.commit, self.changed, tree = checkout()
+        if not tree:
+            raise ValueError('Cannot fingerprint links or submodules; use a clean checkout')
+        self.identity = [scope, environment, self.commit, tree, digest(scenarios or b'')]
+        self.results = {}
+        self.hashes = {}
+        self.pending = {}
+        self.finalized = None
+        if resume and environment and Path(resume).is_dir():
+            self.folder = Path(resume)
+            self.claim()
+            try:
+                saved = json.loads((self.folder / 'progress.json').read_text())
+                hashes = saved['hashes']
+                passed = {r['id']: r for r in saved['results'] if r['result'] == 'passed'}
+                required = {self.proof_name(key) for key in passed}
+                if scenarios is not None:
+                    required.add('scenarios.md')
+                if (saved['identity'] == self.identity and required <= hashes.keys()
+                        and hashes.get('scenarios.md') == (digest(scenarios) if scenarios is not None else None)
+                        and all(row['evidence'] == [self.proof_name(key)] for key, row in passed.items())
+                        and self.intact(hashes)):
+                    self.started = saved['started']
+                    self.hashes = {name: hashes[name] for name in required}
+                    self.pending = passed
+                    return
+            except (OSError, ValueError, KeyError, TypeError, AttributeError):
+                pass
+            self.close()
+        start = now()
+        self.started = start.isoformat()
+        self.folder = Path('.verify/shared') / start.strftime('%Y%m%dT%H%M%S%fZ')
+        self.claim()
+        if scenarios is not None:
+            self.save('scenarios.md', scenarios)
+
+    def claim(self):
+        if (self.folder.absolute().parent != Path.cwd() / '.verify/shared'
+                or self.folder.resolve() != self.folder.absolute()
+                or subprocess.run(['git', 'check-ignore', '-q', str(self.folder) + '/']).returncode):
+            raise ValueError('Use an ignored .verify/shared run folder; add /.verify/ to .gitignore first')
+        self.folder.mkdir(parents=True, exist_ok=True)
+        if any(p.is_symlink() or not p.is_file() or p.stat().st_nlink != 1 for p in self.folder.iterdir()):
+            raise ValueError('Run folder contains links or unexpected entries; start a fresh run')
+        self.owner = (self.folder / '.owner').open('a+b')
+        self.close = weakref.finalize(self, self.owner.close)
+        try:
+            if os.name == 'nt':
+                import msvcrt
+                msvcrt.locking(self.owner.fileno(), msvcrt.LK_NBLCK, 1)
+            else:
+                import fcntl
+                fcntl.flock(self.owner, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except OSError:
+            self.owner.close()
+            raise ValueError('Run already owned; wait for the other driver to finish') from None
+
+    def stable(self):
+        if self.owner.closed or checkout() != (self.commit, self.changed, self.identity[3]):
+            raise ValueError('Owner or checkout changed; start a fresh run')
+
+    def proof_name(self, key):
+        return digest(str(key).encode()) + '.txt'
+
+    def save(self, name, content):
+        self.stable()
+        self.invalidate()
+        (self.folder / name).write_bytes(content)
+        self.hashes[name] = digest(content)
+
+    def invalidate(self):
+        self.finalized = None
+        self.hashes.pop('run.md', None)
+        (self.folder / 'run.md').unlink(missing_ok=True)
+
+    def intact(self, hashes):
+        return all(Path(name).name == name and not (self.folder / name).is_symlink()
+                   and (self.folder / name).is_file() and digest((self.folder / name).read_bytes()) == value
+                   for name, value in hashes.items())
+
+    def record(self, key, result, reason, evidence, step=None):
+        self.stable()
+        for value in (key, result, step, *evidence):
+            safe_set(str(value).encode())
+        if reason is not None:
+            try:
+                safe_set(reason.encode())
+            except ValueError:
+                result, reason, evidence, step = 'not_run', 'Unsafe diagnostic withheld; supply a safe summary', [], None
+            if len(reason.encode()) > 4096:
+                reason = 'Diagnostic exceeds 4096 bytes; supply a shorter summary'
+        safe_set(json.dumps(self.identity).encode())
+        self.invalidate()
+        self.pending.pop(key, None)
+        self.results[key] = dict(id=key, result=result, reason=reason, evidence=evidence, failed_step=step)
+        progress = dict(identity=self.identity, started=self.started, hashes=self.hashes,
+                        results=[*self.pending.values(), *self.results.values()])
+        (self.folder / 'progress.json').write_text(json.dumps(progress))
+        print(f'{key}: {result}', flush=True)
+
+    def skip(self, key, reason):
+        self.record(key, 'not_run', reason, [])
+
+    def check(self, key, observe, expected, *, isolated, state_ok=False, step='1',
+              resource=nullcontext, select=None):
+        if isolated is not True:
+            self.skip(key, 'No approved isolated control with safe capture')
+            return
+        self.stable()
+        name = self.proof_name(key)
+        if (state_ok and key in self.pending and expected.strip() and self.intact(self.hashes)
+                and self.hashes[name] == digest(expected.encode())):
+            self.record(key, 'passed', None, [name])
+            return
+        with resource():
+            actual = observe()
+            if select:
+                actual = select(actual)
+        try:
+            safe_set((actual or '').encode())
+        except ValueError:
+            self.skip(key, 'Unsafe observation withheld; select a safe field before capture')
+            return
+        try:
+            safe_set(expected.encode())
+        except ValueError:
+            self.skip(key, 'Unsafe expectation withheld; supply a reviewed placeholder')
+            return
+        if not actual or not actual.strip():
+            self.skip(key, 'Empty observation; capture nonempty safe proof of the expected outcome')
+            return
+        if actual == expected:
+            self.save(name, actual.encode())
+            self.record(key, 'passed', None, [name])
+        else:
+            detail = f'Expected {expected}; observed {actual}'.encode()
+            self.save(name, detail)
+            reason = detail.decode() if len(detail) <= 4096 else 'Mismatch; see evidence for expected and observed values'
+            self.record(key, 'failed', reason, [name], str(step))
+
+    def blocked(self, required):
+        return any(self.results.get(key, {}).get('result') != 'passed' for key in required)
+
+    def finish(self, *, features=(), drift=()):
+        self.stable()
+        self.invalidate()
+        if not self.intact(self.hashes):
+            raise ValueError('Proof or checkout changed; start a fresh run')
+        if 'scenarios.md' not in self.hashes:
+            return
+        coverage = [f'features: {json.dumps(features)}', f'drift: {json.dumps(drift)}']
+        safe_set('\n'.join(coverage).encode())
+        lines = ['---', 'format: "verify-run-notes/1"', f'commit: "{self.commit}"',
+                 f'dirty: {json.dumps(bool(self.changed))}', f'changed_files: {json.dumps(self.changed)}',
+                 f'started_at: "{self.started}"', f'finished_at: "{now().isoformat()}"', 'results:']
+        index = []
+        for row in self.results.values():
+            lines.append('  - ' + json.dumps(row))
+            index.append(f"- {row['id']}: {row['result']} {row['reason'] or ''} {' '.join(row['evidence'])}")
+        self.save('run.md', '\n'.join(lines + coverage + ['---', '', '# Verification', *index, '']).encode())
+        subprocess.run(['goodflows', 'cr', 'validate', self.folder], check=True)
+        self.finalized = json.dumps([self.results, self.hashes])
+
+    def reusable(self, environment, scenarios):
+        safe_set(scenarios)
+        commit, changed, _ = checkout()
+        return bool(not self.owner.closed and environment and not changed and not self.changed and commit == self.commit
+                    and self.identity[1] == environment and self.hashes.get('scenarios.md') == digest(scenarios)
+                    and self.finalized == json.dumps([self.results, self.hashes]) and self.intact(self.hashes)
+                    and not subprocess.run(['goodflows', 'cr', 'validate', self.folder]).returncode)
 "# },
         SkillFile { path: "maintain-ci-skill/SKILL.md", body: r#"---
 name: maintain-ci-skill

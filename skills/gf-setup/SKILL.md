@@ -5,7 +5,11 @@ description: "Set a repository up for goodflows change requests and write its fi
 
 # Set up goodflows change requests
 
-This skill gets a repository ready to land work through goodflows change requests, and writes its review policy from what the repository holds. The policy is the main output. Every other setup step is a check: when one fails, name the command or skill that owns it and let the user run it.
+This skill offers project verification and writes the review policy from what the repository holds. For local verification only, do the verification step below without reporting, server checks or policy changes.
+
+## Offer project verification
+
+Find each application and its project `verify-<app>` skills, maps and helpers using `gf-verify`'s discovery and safety rules. Check whether the controls can prepare, drive, observe, reset and clean up safely and participate in a combined run. Keep compatible drivers unchanged, even if they predate `gf-verify`. For a missing driver offer creation with `gf-create-verification`. For gaps such as missing run support or raw logging, name the journeys affected and offer an additive migration with that skill, preserving custom instructions and helpers. Run creation or migration only for apps the person accepts. On decline leave the files intact and report the outstanding prerequisite. Never invoke an unsafe helper just to test compatibility.
 
 A review policy is a project's `review-policy/1` document on the GoodFlows server. It decides which verdict each rule produces for a change request. A project that never wrote one uses version 0, a default meant for no repository in particular. Run `goodflows schema show review-policy/1` before writing anything: it prints version 0 as a TOML template and every section, key, allowed value and glob rule. Never write a key it does not list; the server refuses unknown keys.
 

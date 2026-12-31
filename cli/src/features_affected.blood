@@ -1,0 +1,100 @@
+namespace goodflows
+
+priv fn feature_glob(glob: str, file: str) -> Vec<str> fails { Invalid } {
+    let bad = Invalid { code: "runtime", message: "$file: unsupported glob '$glob'; use a relative path of 1 to 512 bytes with literals, *, ? or whole ** segments (no brackets, braces, backslashes or controls)" }
+    if glob.is_empty() || glob.len() > 512 || glob.starts_with("/") { fail bad }
+    for c in std.text.chars(glob) {
+        if c < 32 || (c >= 127 && c <= 159) || c == '[' || c == ']' || c == '{' || c == '}' || c == '\\' { fail bad }
+    }
+    let parts = std.text.split(glob, "/")
+    for part in parts {
+        if part.contains("**") && part != "**" { fail bad }
+    }
+    parts
+}
+
+// Each row records which prefixes match so far. A star can consume nothing
+// (previous row) or extend a shorter match (current row), without backtracking.
+priv fn feature_segment(pattern: str, name: str) -> bool {
+    if !key_wildcard(pattern) { return pattern == name }
+    let prev: Vec<bool> = [true]
+    for _ in std.text.chars(name) { prev.push(false) }
+    for token in std.text.chars(pattern) {
+        let row: Vec<bool> = [token == '*' && prev[0]]
+        for c in std.text.chars(name) {
+            let j = row.len()
+            row.push(if token == '*' { prev[j] || row[j-1] } else { prev[j-1] && (token == '?' || token == c) })
+        }
+        prev = move row
+    }
+    prev[prev.len()-1]
+}
+
+priv fn feature_match(pattern: Vec<str>, path: Vec<str>) -> bool {
+    let prev: Vec<bool> = [true]
+    for _ in path { prev.push(false) }
+    for part in pattern {
+        let row: Vec<bool> = [part == "**" && prev[0]]
+        for j in 0..path.len() {
+            row.push(if part == "**" { prev[j+1] || row[j] } else { prev[j] && feature_segment(part, path[j]) })
+        }
+        prev = move row
+    }
+    prev[path.len()]
+}
+
+priv fn affected_features(base: str, features: std.json.Value, by_id: Map<str,Vec<str>>, json: bool) -> str needs { std.sys.Process } fails { Invalid } {
+    let top = board_top() ?? fail Invalid { code: "runtime", message: "cannot find the checkout root; run inside a Git checkout" }
+    let commit = cr_commit(top, base) ?? fail Invalid { code: "runtime", message: "cannot resolve --base $base; fetch it or pass a local commit" }
+    let ancestor = cr_git(top, ["merge-base", "HEAD", commit]) ?? fail Invalid { code: "runtime", message: "cannot find the merge base of HEAD and $base; fetch their shared history" }
+    let changed = working_changes(top, ancestor.trim()) ?? fail Invalid { code: "runtime", message: "cannot list changed paths; check git diff and git ls-files for errors or non-UTF-8 paths" }
+    let paths = changed.keys()
+    paths.sort()
+    let mapped = Set.new<str>()
+    let affected = std.buf.new<std.json.Value>()
+    let out = "Affected features:"
+    for i in 0..features.len() {
+        let feature = features.at(i) ?? .Null
+        let id = field(feature, "id")
+        let files = by_id.get(id) ?? fail Invalid { code: "runtime", message: "missing map for $id; check the feature files" }
+        let file = files[0]
+        let globs = feature.get("paths") ?? .Null
+        let patterns = Vec.new<Vec<str>>()
+        for j in 0..globs.len() { patterns.push(feature_glob((globs.at(j) ?? .Null).as_str() ?? "", file)?) }
+        let matches = Vec.new<str>()
+        for path in paths {
+            let parts = std.text.split(path, "/")
+            for pattern in patterns {
+                if feature_match(pattern, parts) {
+                    matches.push(path.clone())
+                    let _ = mapped.insert(path.clone())
+                    break
+                }
+            }
+        }
+        if matches.is_empty() { continue }
+        if json {
+            let row = std.json.object()
+            row.push("id", .Str(id.clone()))
+            row.push("file", .Str(file.clone()))
+            row.push("paths", as_value(matches))
+            affected.push(row.finish())
+        } else {
+            out.push("\n${std.text.escape_term_hazards(id)} (${std.text.escape_term_hazards(file)})")
+            for path in matches { out.push("\n  ${std.text.escape_term_hazards(path)}") }
+        }
+    }
+    let unmapped = Vec.new<str>()
+    for path in paths { if !mapped.contains(path) { unmapped.push(path.clone()) } }
+    if !json {
+        out.push("\nUnmapped paths:")
+        for path in unmapped { out.push("\n  ${std.text.escape_term_hazards(path)}") }
+        return out
+    }
+    let event = std.json.object()
+    event.push("schema_version", as_value(1u64))
+    event.push("type", .Str("features_affected"))
+    event.push("affected", .List(affected))
+    event.push("unmapped", as_value(unmapped))
+    std.json.encode(event.finish())
+}
