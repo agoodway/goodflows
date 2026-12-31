@@ -1,0 +1,88 @@
+#!/usr/bin/env bash
+# Run individual turns chosen by the verification agent, not the builder's decision loop.
+set -euo pipefail
+here=$(dirname "$0")
+C=$here/control-goodflows-cli
+D=$here/review-session.py
+case ${1:-} in
+  ''|--help) echo 'review-web setup | round NAME [should_fix|blocker] | decide NAME [options] | send NAME pass|forbid|exhaust|drop | read NAME | resume NAME | state LABEL'; exit 0 ;;
+esac
+[[ ${RUN_ID:-} =~ ^[a-zA-Z0-9_-]+$ && $GF_RUN_DIR == "$PWD/.verify/goodflows-cli/$RUN_ID" ]]
+[[ $GF_URL =~ ^http://(localhost|127\.0\.0\.1):44[0-9][0-9]$ ]]
+[[ $GF_CHECKOUT =~ ^/tmp/verify-goodflows-cli-[a-zA-Z0-9._-]+/checkout$ ]]
+for var in GF_URL GF_CHECKOUT; do
+  grep -Fqx "$var=${!var}" "$GF_RUN_DIR/instance.env" || exit 1
+done
+out=$GF_RUN_DIR/session/reviews
+name=${2:-setup}
+[[ $name =~ ^[a-z0-9-]+$ ]]
+mkdir -p "$out"
+entry=$out/$name.json
+route='/api/v1/projects/{project}/change-requests/1/code-reviews'
+turn() {
+  "$C" session run "$1" "$2"
+  [[ $(<"$GF_RUN_DIR/session/run/$1.exit") == 0 ]]
+}
+case $1 in
+  setup)
+    "$C" doctor
+    "$C" session install
+    turn new 'goodflows change new add-login --title "Sign in"'
+    "$D" seed | tee "$out/seed.jsonl"
+    turn push-plan 'goodflows change push add-login'
+    turn ready 'goodflows change move add-login ready_for_human'
+    turn approve 'goodflows change move add-login ready_for_agent --note "Disposable fixture approval"'
+    turn draft 'goodflows cr open --change add-login --title "Sign in" --json'
+    turn plan 'git add goodflows/changes/add-login && git commit -qm plan'
+    "$C" session state linked add-login
+    "$C" session expect linked 'approved and linked' '.approved_version != null and any(.change_requests[]; .number == 1 and .state == "draft")'
+    ;;
+  round)
+    [[ ! -e $entry ]] || { echo 'use a fresh capture name' >&2; exit 1; }
+    args=()
+    if [[ -n ${3:-} ]]; then args=(--severity "$3"); fi
+    "$D" round "${args[@]}" | tee "$out/$name.jsonl"
+    jq -e 'select(.decision).decision.entry' "$out/$name.jsonl" >"$entry"
+    ;;
+  decide|resume)
+    action=$1; shift 2
+    "$D" "$action" "$@" <"$entry" | tee -a "$out/$name-$action.jsonl"
+    ;;
+  send)
+    mode=${3:?choose pass, forbid, exhaust or drop}
+    case $mode in pass|forbid|exhaust|drop) ;; *) exit 2 ;; esac
+    [[ ! -e $GF_RUN_DIR/cli/$name.http ]] || { echo 'capture already attempted' >&2; exit 1; }
+    "$C" session state "before-$name" add-login >/dev/null
+    "$C" session expect "before-$name" 'original request active' 'any(.change_requests[]; .number == 1 and (.state == "draft" or .state == "open"))'
+    "$D" decide --allowed <"$entry" | tee -a "$out/$name-decide.jsonl" | jq -e 'select(.decision).decision.action == "upload"'
+    jq '.state="uncertain" | .attempted="first"' "$entry" >"$entry.tmp"
+    mv "$entry.tmp" "$entry"
+    "$C" review "$name" "$mode" cr code-reviews upload "$(jq -r .file "$entry")" -n 1 --json
+    cat "$GF_RUN_DIR/cli/$name.http"
+    code=$(<"$GF_RUN_DIR/cli/$name.exit")
+    if [[ $code == 0 ]]; then
+      "$0" read "$name"
+    elif [[ $mode == forbid ]] && grep -q ' POST .* 403 ' "$GF_RUN_DIR/cli/$name.http"; then
+      jq '.state="refused"' "$entry" >"$entry.tmp"
+      mv "$entry.tmp" "$entry"
+    else
+      exit "$code"
+    fi
+    ;;
+  read)
+    id=$(jq -er .review_id "$entry")
+    "$C" api "stored-$name" GET "$route/$id" >/dev/null
+    jq -e --slurpfile doc "$GF_CHECKOUT/.goodflows/reviews/$id.json" '
+      .data as $stored | ($doc[0] | del(.format) | to_entries | all(.[]; $stored[.key] == .value))
+    ' "$GF_RUN_DIR/api/stored-$name.json"
+    jq '.state="confirmed"' "$entry" >"$entry.tmp"
+    mv "$entry.tmp" "$entry"
+    ;;
+  state)
+    "$C" session state "$name" add-login
+    "$C" api "$name" GET "$route"
+    "$C" session calls "$name"
+    "$C" git ls-remote origin | tee "$out/$name.refs"
+    ;;
+  *) exit 2 ;;
+esac

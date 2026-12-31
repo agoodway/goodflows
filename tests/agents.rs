@@ -820,7 +820,7 @@ fn installed_gf_change_build_says_an_approved_change_authorizes_the_steps_up_to_
         step(&skill, "## Rules for the whole run\n"),
         &[
             "An approved change authorizes the steps up to the verdict",
-            "commits, pushes with `goodflows cr push` without force, opens the change request, uploads scenario sets, runs and claims, and runs `goodflows cr ready`, with no further yes from a person",
+            "commits, pushes with `goodflows cr push` without force, opens the change request, uploads scenario sets, runs, code reviews and claims, and runs `goodflows cr ready`, with no further yes from a person",
             "A brief that says not to merge, or to stop and report, means stopping at the verdict, not before the push",
             "A brief that explicitly forbids one of these steps, such as \"don't push\", is obeyed",
             "Merging, force-pushing, secrets, deploys and the first answer on one-way doors, migrations and auth code stay a person's call",
