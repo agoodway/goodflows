@@ -167,6 +167,8 @@ goodflows --config ./goodflows.toml
 
 [`last`](#last-run-and-rerunning-failures) and [`wait`](#detached-runs) exit with the exit code of the run they report, so `1` means that run failed. Their own usage errors, and `last` finding no record (`no_last_run`), exit 2. Before this, `last` exited 0 whenever it could show the record; a script that read any non-zero exit from `last` as "no record" must check for exit 2 instead.
 
+[`cr`](#change-requests) and `change` commands exit 1 with the code `runtime` when the arguments and config are fine but the command cannot do its work, such as `cr push` with no matching change request, `cr claims` with a file it cannot read, or `change archive --local` on a change that was not verified. Before this, some of these failures exited 2 with the code `invalid_config`; a script that checks for either must check for exit 1 or `runtime` instead.
+
 With `--json`, a run or other command that cannot do what it was asked ends with one `error` event. Its `code` is stable, so a script can branch on it instead of the message:
 
 | `code` | Exit | Meaning |

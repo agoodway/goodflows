@@ -1505,6 +1505,7 @@ fn history_logs_shows_the_stored_diagnostics_of_one_job() {
     let absent = read(&mock, &["history", "logs", RUN_ID, "--job", "absent"]);
     assert_eq!(absent.status.code(), Some(1));
     assert!(stdout(&absent).is_empty());
+    assert_eq!(stderr(&absent), "Error: job not found in stored run\n");
 }
 
 #[test]

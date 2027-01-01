@@ -9582,7 +9582,7 @@ fn local_archive_merges_into_an_existing_spec_or_restores_it() {
     std::fs::create_dir_all(taken.parent().unwrap()).unwrap();
     std::os::unix::fs::symlink("missing", &taken).unwrap();
     let output = p.run(&["change", "archive", "add-login", "--local"]);
-    assert_ne!(code(&output), 0, "{}", stdout(&output));
+    assert_eq!(code(&output), 1, "{}", stdout(&output));
     assert!(
         stderr(&output).contains("nothing was archived"),
         "{}",
@@ -9622,7 +9622,7 @@ fn local_archive_refuses_open_findings_and_a_missing_or_stale_verification() {
     let refused = |says: &str| {
         let before = read_dir(&dir);
         let output = p.run(&["change", "archive", "add-login", "--local"]);
-        assert_ne!(code(&output), 0, "{says}: {}", stdout(&output));
+        assert_eq!(code(&output), 1, "{says}: {}", stdout(&output));
         assert!(
             stderr(&output).contains(says),
             "{says}: {}",
@@ -9659,7 +9659,7 @@ fn local_archive_refuses_open_findings_and_a_missing_or_stale_verification() {
     let unknown = open.replace("open: [", "extra: 1\nopen: [");
     std::fs::write(&stamp, &unknown).unwrap();
     let output = p.run(&verified);
-    assert_ne!(code(&output), 0, "{}", stdout(&output));
+    assert_eq!(code(&output), 1, "{}", stdout(&output));
     assert!(stdout(&output).contains("extra"), "{}", stdout(&output));
     assert_eq!(std::fs::read_to_string(&stamp).unwrap(), unknown);
     std::fs::write(&stamp, &clean).unwrap();
@@ -9908,7 +9908,7 @@ fn a_broken_type_rule_names_the_file_the_type_and_the_next_step() {
 
         success(&p.run(&["change", "verified", "try-types", "--base", "plan"]));
         let output = p.run(&["change", "archive", "try-types", "--local"]);
-        assert_ne!(code(&output), 0, "{id}");
+        assert_eq!(code(&output), 1, "{id}");
         let text = stderr(&output);
         for part in [path, says[0], says[1]] {
             assert!(text.contains(part), "{id}: {text}");

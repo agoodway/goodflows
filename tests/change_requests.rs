@@ -814,7 +814,7 @@ fn reopen_finds_the_closed_change_request_of_the_branch() {
     assert!(stdout(&output).contains("#4 draft"), "{}", stdout(&output));
     // Ready still looks only at draft and open change requests.
     let output = run(&p, &mock, &["cr", "ready"]);
-    assert!(!output.status.success());
+    assert_eq!(output.status.code(), Some(1));
 }
 
 #[test]
@@ -900,7 +900,7 @@ fn a_replaced_change_request_gets_the_claims_once_the_old_file_is_moved() {
         "cr", "open", "--change", "my-chore", "--title", "Reword", "--target", target,
     ];
     let output = run(&p, &mock, &open);
-    assert!(!output.status.success());
+    assert_eq!(output.status.code(), Some(1));
     assert!(stderr(&output).contains("no matching live change request"));
 
     std::fs::rename(dir.join("cr.md"), dir.join("cr-4.md")).unwrap();
@@ -1327,13 +1327,11 @@ fn claims_for_another_head_are_refused_before_anything_is_sent() {
         claims_file(&head).replacen("cr: null", "cr: 7", 1),
     )
     .unwrap();
-    let output = run(&p, &mock, &["cr", "claims", "cr.md", "-n", "8"]);
-    assert!(!output.status.success());
-    assert!(
-        stderr(&output).contains("claims name #7, not #8"),
-        "{}",
-        stderr(&output)
-    );
+    let output = run(&p, &mock, &["--json", "cr", "claims", "cr.md", "-n", "8"]);
+    assert_eq!(output.status.code(), Some(1));
+    let event = last_event(&output);
+    assert_eq!(event["code"], "runtime");
+    assert_eq!(event["message"], "claims name #7, not #8");
     assert!(mock.requests().is_empty(), "nothing was sent");
 }
 
@@ -2220,7 +2218,7 @@ fn a_diff_only_change_request_uses_the_default_set_and_its_baseline() {
     );
     assert_eq!(path["scenarios_exists"], false);
     let missing = run(&p, &mock, &["cr", "scenarios", "upload"]);
-    assert!(!missing.status.success());
+    assert_eq!(missing.status.code(), Some(1));
     assert!(
         stderr(&missing).contains("qa-scenarios.md"),
         "{}",
@@ -2281,7 +2279,7 @@ fn a_diff_only_change_request_uses_the_default_set_and_its_baseline() {
         .ends_with("/diff/compare?from=1"));
 
     let approve = run(&p, &mock, &["cr", "scenarios", "approve"]);
-    assert!(!approve.status.success());
+    assert_eq!(approve.status.code(), Some(1));
     assert!(
         stderr(&approve).contains("has only a diff set")
             && stderr(&approve).contains("goodflows cr review"),
@@ -4049,7 +4047,7 @@ fn failed_push_shows_gits_reason_without_url_credentials() {
     // Without a change request to report to, the branch is not published.
     let none = server(vec![]);
     let output = run(&p, &none, &["cr", "push", "--", "origin", "HEAD"]);
-    assert!(!output.status.success());
+    assert_eq!(output.status.code(), Some(1));
     assert!(
         stderr(&output).contains("no matching live change request on feat/login"),
         "{}",
@@ -4146,7 +4144,7 @@ fn stamp_records_what_the_branch_changed_and_archive_checks_it() {
         .args(["change", "archive", "add-login", "--local"])
         .output()
         .unwrap();
-    assert!(!archive.status.success());
+    assert_eq!(archive.status.code(), Some(1));
     assert!(
         stderr(&archive).contains("lib/late.ex changed after it was verified"),
         "{}",
@@ -7192,6 +7190,36 @@ fn bad_arguments_are_usage_errors_before_any_request() {
         let output = run(&p, &mock, &[&["--json", "cr"], &words[..]].concat());
         assert_eq!(output.status.code(), Some(2), "{args}");
         assert_eq!(last_event(&output)["code"], "usage", "{args}");
+    }
+    assert!(mock.requests().is_empty());
+}
+
+#[test]
+fn config_errors_exit_2_and_other_failures_exit_1() {
+    let p = checkout();
+    let mock = Mock::start(|r: &Request, _| panic!("unexpected {} {}", r.method, r.path));
+    let empty = run(&p, &mock, &["--json", "cr", "validate"]);
+    assert_eq!(empty.status.code(), Some(1));
+    assert_eq!(last_event(&empty)["code"], "runtime");
+
+    let both = CONFIG.replacen("[reporting]", "[reporting]\nproject_env = 'PROJECT'", 1);
+    for config in [Some(both), None] {
+        let path = p.dir.join("goodflows.toml");
+        match &config {
+            Some(text) => std::fs::write(&path, text).unwrap(),
+            None => std::fs::remove_file(&path).unwrap(),
+        }
+        for args in [
+            &["cr", "push"][..],
+            &["cr", "status", "-n", "7"],
+            &["change", "push", "add-login"],
+            &["change", "list"],
+            &["features", "sync"],
+            &["policy", "get"],
+        ] {
+            let output = run(&p, &mock, args);
+            assert_eq!(output.status.code(), Some(2), "{args:?} {config:?}");
+        }
     }
     assert!(mock.requests().is_empty());
 }

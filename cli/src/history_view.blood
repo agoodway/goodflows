@@ -362,7 +362,7 @@ priv fn stored_run(run: std.json.Value, id: str, logs: bool, job: str, json: boo
     let event = std.json.object()
     event.push("schema_version", std.json.Value.from_u64(1))
     if logs {
-        if !job.is_empty() && diagnostics.is_empty() { fail Invalid { code: "runtime", message: "job not found in stored run" } }
+        if !job.is_empty() && diagnostics.is_empty() { fail Invalid { code: "job_absent", message: "job not found in stored run" } }
         event.push("type", .Str("history_logs"))
         event.push("run_id", .Str(id.clone()))
         event.push("notice", .Str(notice))
@@ -469,6 +469,7 @@ priv fn history_view(action: str, body: std.json.Value, id: str, job: str, json:
             _ => fail bad_history(),
         }
     } catch {
+        Invalid { code: "job_absent", message, .. } => fail Invalid { code: "runtime", message },
         Invalid { .. } => fail Invalid { code: "runtime", message: match action {
             "list" | "stats" => "history response is not a list of runs",
             "show" | "logs" => "history response is not a stored run",
