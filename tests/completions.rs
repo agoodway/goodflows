@@ -231,7 +231,13 @@ fn bash_completes_commands_flags_and_config_names() {
 
 #[test]
 fn zsh_completes_commands_flags_and_config_names() {
-    press_tab("zsh", "zsh -fi", "goodflows() { echo \"$*\" >> results; }");
+    // Without -u, compinit asks about group-writable system directories, such
+    // as those on GitHub's runners, and takes the next key as the answer.
+    press_tab(
+        "zsh",
+        "zsh -fi",
+        "autoload -Uz compinit; compinit -u -D; goodflows() { echo \"$*\" >> results; }",
+    );
 }
 
 #[test]
