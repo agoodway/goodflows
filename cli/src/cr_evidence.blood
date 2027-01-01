@@ -224,21 +224,22 @@ priv fn run_results(folder: str, fields: std.json.Value, ids: Vec<str>, mut file
     .List(results)
 }
 
-priv fn verify_document(folder: str) -> std.json.Value needs { std.sys.Fs } fails { Invalid } {
+priv fn verify_document(folder: str, candidate: Option<str> = .None) -> std.json.Value needs { std.sys.Fs } fails { Invalid } {
     let errors = Vec.new<str>()
-    let doc = check_run_notes(folder, mut errors)?
+    let doc = check_run_notes(folder, mut errors, candidate)?
     if !errors.is_empty() { fail Invalid { code: "runtime", message: errors[0].clone() } }
     doc
 }
 
-priv fn check_run_notes(folder: str, mut errors: Vec<str>) -> std.json.Value needs { std.sys.Fs } fails { Invalid } {
+priv fn check_run_notes(folder: str, mut errors: Vec<str>, candidate: Option<str> = .None) -> std.json.Value needs { std.sys.Fs } fails { Invalid } {
     let root = std.sys.Fs.resolve(folder) ?? fail Invalid { message: "cannot resolve run folder $folder" }
     let set = ScenarioSet { source: "", ids: [], dirty: false, digest: "" }
     if !marker("$root/scenarios.md") { errors.push("$folder has no scenarios.md, the copy of the scenario set the run graded") }
     else {
         try { set = scenario_set(read_markdown("$root/scenarios.md")?)? } catch { Invalid { message, .. } => errors.push("$folder/scenarios.md: $message"), }
     }
-    let notes = read_markdown("$root/run.md")?
+    let notes = candidate ?? read_markdown("$root/run.md")?
+    if notes.len() > 16777216 || notes.contains("\0") { fail Invalid { message: "Invalid run.md; use Markdown up to 16 MiB" } }
     if (try front_range(notes)).is_err() { fail Invalid { message: "$folder/run.md must start with YAML front matter between --- lines" } }
     let fields = front_fields(notes)?
     let first = errors.len()

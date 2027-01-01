@@ -1,11 +1,12 @@
 """Drive installed verification helpers with scripted controls and a loopback-only index."""
 
+from concurrent.futures import ThreadPoolExecutor
 from contextlib import contextmanager
 from http.server import BaseHTTPRequestHandler, HTTPServer
 import json
 import os
 from pathlib import Path
-import runpy
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -22,6 +23,57 @@ def call(*args):
     return subprocess.check_output(args, text=True)
 
 
+def verify(action, **data):
+    result = subprocess.run([binary, 'skills', 'run', 'verify', '--json'], capture_output=True,
+                            env=dict(os.environ, PATH=str(Path('.git/tools').resolve())),
+                            input=json.dumps(dict(version=1, action=action, data=data), default=str), text=True)
+    event = json.loads(result.stdout)
+    if result.returncode:
+        raise ValueError(event['message'])
+    return event
+
+
+class Session:
+    def __init__(self, scope, environment, scenarios=None, resume=None):
+        start = verify('start', scope=scope, environment=environment, resume=resume,
+                       scenarios=None if scenarios is None else scenarios.decode())
+        self.folder = Path(start['folder'])
+        self.commit, self.changed = start['commit'], start['changed']
+        self.owner = start['owner']
+        self.results = {}
+
+    def send(self, action, **data):
+        event = verify(action, folder=self.folder, owner=self.owner, **data)
+        if 'row' in event:
+            self.results[event['row']['id']] = event['row']
+        return event
+
+    def check(self, key, observe, expected, *, isolated, state_ok=False, resource=None, select=None):
+        fields = dict(id=key, expected=expected, isolated=isolated, state_ok=state_ok)
+        if self.send('check', **fields).get('observe'):
+            if resource:
+                with resource():
+                    value = observe()
+            else:
+                value = observe()
+            self.send('record', **fields, actual=select(value) if select else value)
+
+    def skip(self, key, reason):
+        self.send('skip', id=key, reason=reason)
+
+    def finish(self, **data):
+        self.send('finish', **data)
+
+    def close(self):
+        self.send('close')
+
+    def reusable(self, environment, scenarios):
+        return self.send('reusable', environment=environment, scenarios=scenarios.decode())['reusable']
+
+    def blocked(self, required):
+        return self.send('blocked', required=required)['blocked']
+
+
 class Sessions(unittest.TestCase):
     def setUp(self):
         tmp = tempfile.TemporaryDirectory()
@@ -33,6 +85,8 @@ class Sessions(unittest.TestCase):
         self.skills = Path('.agents/skills')
         self.store = Path('.verify/store')
         self.store.parent.mkdir()
+        Path('.git/tools').mkdir()
+        Path('.git/tools/git').symlink_to(shutil.which('git'))
         self.commands = []
         Path('kv.py').write_text('''import sys, pathlib
 p = pathlib.Path('.verify/store')
@@ -49,7 +103,12 @@ if sys.argv[1] == 'put': print('stored')
         call('git', '-c', 'user.name=Test', '-c', 'user.email=test@example.invalid', 'commit', '-qm', 'fixture')
 
     def helpers(self):
-        return runpy.run_path(str(self.skills / 'gf-verify/session.py'))
+        return dict(Session=Session, safe_set=lambda b: verify('screen', scenarios=b.decode()),
+                    adopt=lambda driver, addition, consent: verify('adopt', driver=driver, addition=addition, consent=consent)['result'],
+                    driver=lambda available, preferences: available[verify('driver', available=list(available), preferences=preferences)['driver']],
+                    inventory=lambda dirs: verify('inventory', dirs=dirs)['features'],
+                    affected=lambda base, dirs: verify('affected', base=base, dirs=dirs),
+                    flags=lambda dirs: [arg for d in dirs for arg in ('--dir', str(d))])
 
     def drive(self, command):
         self.commands.append(command)
@@ -78,6 +137,41 @@ if sys.argv[1] == 'put': print('stored')
             self.assertIn('gf-verify', driver.read_text())
             self.assertEqual(sentinel.read_text(), 'custom')
 
+    def test_concurrent_additive_migration(self):
+        driver = self.skills / 'verify-kv/SKILL.md'
+        driver.parent.mkdir()
+        original = 'custom instructions\n' * 50000
+        driver.write_text(original)
+        additions = [f'Addition {i}.' for i in range(8)]
+        adopt = self.helpers()['adopt']
+        with ThreadPoolExecutor(max_workers=8) as pool:
+            results = list(pool.map(lambda text: adopt(driver, text, True), additions * 2))
+        self.assertEqual(results.count('installed'), len(additions))
+        content = driver.read_text()
+        self.assertTrue(content.startswith(original))
+        self.assertCountEqual(content[len(original):].strip().split('\n\n\n'), additions)
+
+    def test_custom_project_migration(self):
+        root = Path('tools/.custom/skills')
+        driver = root / 'verify-kv/SKILL.md'
+        data = dict(skills=root, driver=driver, addition='new controls', consent=True)
+        with self.assertRaises(ValueError):
+            verify('adopt', **data)
+        shutil.copytree(self.skills / 'gf-verify', root / 'gf-verify')
+        self.assertEqual(verify('adopt', **dict(data, consent=False))['result'], 'new controls')
+        self.assertFalse(driver.exists())
+        self.assertEqual(verify('adopt', **data)['result'], 'installed')
+        self.assertEqual(driver.read_text(), 'new controls\n')
+        with self.assertRaises(ValueError):
+            verify('adopt', **dict(data, skills=self.skills))
+        Path('alias').symlink_to(root)
+        for other in [Path('alias'), root.resolve(), Path('tools/../tools/.custom/skills')]:
+            with self.assertRaises(ValueError):
+                verify('adopt', **dict(data, skills=other, driver=other / 'verify-kv/SKILL.md'))
+        (root / 'linked').hardlink_to(root / 'gf-verify/SKILL.md')
+        with self.assertRaises(ValueError):
+            verify('adopt', **data)
+
     def test_migration_stays_inside_project_driver(self):
         adopt = self.helpers()['adopt']
         outside = Path('outside')
@@ -95,6 +189,10 @@ if sys.argv[1] == 'put': print('stored')
         for path in [driver, target, directory]:
             with self.assertRaises(ValueError):
                 adopt(path, 'addition', consent=True)
+        driver.unlink()
+        driver.hardlink_to(target)
+        with self.assertRaises(ValueError):
+            adopt(driver, 'addition', consent=True)
         self.assertEqual(target.read_text(), 'unchanged')
 
     def maps(self, commands):
@@ -178,11 +276,26 @@ if sys.argv[1] == 'put': print('stored')
             if path.is_file():
                 self.assertNotIn('Canary', path.read_text())
 
+    def test_decoded_ids_before_checkpoint(self):
+        run = Session('standalone', 'seed')
+        checkpoint = run.folder / 'progress.json'
+        before = checkpoint.read_bytes()
+        for key in ['token="syntheticCanary42"', '"password": "syntheticCanary42"']:
+            with self.assertRaisesRegex(ValueError, 'Input withheld') as error:
+                run.skip(key, 'missing simulator')
+            self.assertNotIn('Canary', str(error.exception))
+            self.assertEqual(checkpoint.read_bytes(), before)
+        keys = [1, 'mobile', 'token="REDACTED"']
+        for key in keys:
+            run.skip(key, 'missing simulator')
+        self.assertEqual(list(run.results), keys)
+        self.assertEqual([r['id'] for r in json.loads(checkpoint.read_bytes())['results']], keys)
+
     def test_diagnostics_before_checkpoint(self):
         run = self.helpers()['Session']('diagnostics', 'seed')
         for reason in ['token=syntheticCanary42', 'é' * 2049]:
             run.skip(1, reason)
-            run.record(2, 'not_run', reason, [])
+            run.skip(2, reason)
             rows = json.loads((run.folder / 'progress.json').read_text())['results']
             self.assertEqual(len(rows), 2)
             for row in rows:
@@ -216,8 +329,8 @@ if sys.argv[1] == 'put': print('stored')
             drift = ['get returned an unexpected value']
             run.finish(features=features, drift=drift)
             notes = (run.folder / 'run.md').read_text()
-            self.assertIn('features: ' + json.dumps(features), notes)
-            self.assertIn('drift: ' + json.dumps(drift), notes)
+            for key, value in [('features', features), ('drift', drift)]:
+                self.assertEqual(json.loads(notes.split('\n' + key + ': ')[1].splitlines()[0]), value)
             self.assertEqual((run.folder / 'scenarios.md').read_bytes(), data)
             self.assertEqual([r['result'] for r in run.results.values()], ['passed', 'failed', 'not_run'])
             self.assertEqual(run.commit, call('git', 'rev-parse', 'HEAD').strip())
@@ -244,9 +357,88 @@ if sys.argv[1] == 'put': print('stored')
             self.assertFalse(run.reusable('seed', data))
         self.assertEqual(self.commands, ['put', 'read', 'get'] * 2)
 
+    read_set = b'''---
+format: qa-scenarios/2
+source: intent
+change: test
+specs: uncommitted
+review: null
+scenarios:
+  - id: 1
+    name: Read
+    priority: must
+    covers: [{capability: kv, requirement: Read, implied: true}]
+---
+
+## Scenarios
+
+### 1. Read (Must)
+
+1. Read.
+   - Expect: blue.
+'''
+
+    def test_resume_requires_new_finish(self):
+        run = Session('test', 'seed', self.read_set)
+        run.check(1, lambda: 'blue', 'blue', isolated=True)
+        run.finish()
+        run.close()
+        resumed = Session('test', 'seed', self.read_set, run.folder)
+        self.assertEqual(resumed.folder, run.folder)
+        self.assertFalse(resumed.reusable('seed', self.read_set))
+        resumed.check(1, self.fail, 'blue', isolated=True, state_ok=True)
+        self.assertFalse(resumed.reusable('seed', self.read_set))
+        resumed.finish()
+        self.assertTrue(resumed.reusable('seed', self.read_set))
+
+    def test_invalid_refinish_preserves_proof(self):
+        run = Session('test', 'seed', self.read_set)
+        run.check(1, lambda: 'blue', 'blue', isolated=True)
+        run.finish()
+        notes = run.folder / 'run.md'
+        original = notes.read_bytes()
+        with self.assertRaisesRegex(ValueError, 'validation'):
+            run.finish(features='invalid')
+        self.assertEqual(notes.read_bytes(), original)
+        self.assertTrue(run.reusable('seed', self.read_set))
+        run.finish(features=[])
+        self.assertTrue(run.reusable('seed', self.read_set))
+
+    def test_staged_identity(self):
+        data = self.read_set
+
+        def stage(content):
+            Path('tracked').write_text(content)
+            call('git', 'add', 'tracked')
+            Path('tracked').write_text('disk')
+
+        stage('one')
+        run = Session('test', 'seed', data)
+        run.check(1, lambda: 'blue', 'blue', isolated=True)
+        run.close()
+        resumed = Session('test', 'seed', data, run.folder)
+        with self.assertRaisesRegex(ValueError, 'owned'):
+            Session('test', 'seed', data, run.folder)
+        with self.assertRaises(ValueError):
+            run.skip(1, 'stale owner')
+        resumed.check(1, self.fail, 'blue', isolated=True, state_ok=True)
+        resumed.close()
+        stage('two')
+        fresh = Session('test', 'seed', data, run.folder)
+        self.assertNotEqual(fresh.folder, run.folder)
+        fresh.check(1, lambda: 'red', 'blue', isolated=True, state_ok=True)
+        fresh.finish()
+        call(binary, 'cr', 'validate', fresh.folder)
+        self.assertEqual(fresh.results[1]['result'], 'failed')
+        self.assertIn('red', (fresh.folder / 'run.md').read_text())
+        self.assertEqual((run.folder / run.results[1]['evidence'][0]).read_text(), 'blue')
+        stage('three')
+        with self.assertRaises(ValueError):
+            fresh.finish()
+
     def test_checkpoint_requires_exclusive_owner_and_matching_proof(self):
         Session = self.helpers()['Session']
-        for damage in ['missing hashes', 'wrong expectation', 'missing set', 'wrong path']:
+        for damage in ['missing hashes', 'wrong expectation', 'missing set', 'wrong path', 'legacy']:
             run = Session('put', 'seed', scenarios=b'reviewed')
             run.check(1, lambda: 'stored', 'stored', isolated=True)
             with self.assertRaisesRegex(ValueError, 'owned'):
@@ -254,6 +446,8 @@ if sys.argv[1] == 'put': print('stored')
             run.close()
             path = run.folder / 'progress.json'
             checkpoint = json.loads(path.read_text())
+            if damage == 'legacy':
+                del checkpoint['index']
             if damage == 'missing hashes':
                 checkpoint['hashes'].clear()
             if damage == 'missing set':
@@ -262,6 +456,8 @@ if sys.argv[1] == 'put': print('stored')
                 checkpoint['results'][0]['evidence'] = ['scenarios.md']
             path.write_text(json.dumps(checkpoint))
             resumed = Session('put', 'seed', scenarios=b'reviewed', resume=run.folder)
+            if damage == 'legacy':
+                self.assertNotEqual(run.folder, resumed.folder)
             self.assertTrue(resumed.blocked([1]))
             expected = 'wrong' if damage == 'wrong expectation' else 'stored'
             self.commands.clear()
@@ -295,7 +491,7 @@ if sys.argv[1] == 'put': print('stored')
             if moment in ['before', 'during']:
                 with self.assertRaisesRegex(ValueError, 'checkout changed'):
                     run.check(1, observe, 'stored', isolated=True)
-                self.assertFalse((run.folder / 'progress.json').exists())
+                self.assertFalse(json.loads((run.folder / 'progress.json').read_text())['results'])
             else:
                 run.check(1, observe, 'stored', isolated=True)
                 if moment == 'after':

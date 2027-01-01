@@ -1,6 +1,7 @@
 """Embed shared repository assets without building or executing either CLI."""
 
 import argparse
+import hashlib
 import json
 from pathlib import Path
 import re
@@ -26,6 +27,10 @@ guide = (repo / 'AGENTS.md').read_text()
 block, = re.findall(r'^<!-- goodflows:formats -->\n.*?^<!-- /goodflows:formats -->$', guide, re.M | re.S)
 resources = {
     'bundle_version': version,
+    'review_methodology': hashlib.sha256(b'\0'.join(path.read_bytes() for path in [
+        repo / 'skills/gf-review/SKILL.md', here / 'src/code_review.blood', here / 'src/layers.blood',
+        *sorted((here / 'src').glob('review_*.blood')),
+    ])).hexdigest(),
     'agent_guide': (repo / 'src/agents_guide.md').read_text(),
     'formats_block': block + '\n',
     'amp_plugin': (repo / '.amp/plugins/goodflows.ts').read_text(),

@@ -34,6 +34,7 @@ Each feature file starts with `paths` front matter (the source globs `features s
 ## Features
 
 - [Production review](./production-review.md) covers the installed gf-review coordinator and gf-change-build rounds, with synthetic providers and an isolated Web project. Use a fresh launch for the linked draft.
+- [Native skill operations](./native-skills.md) covers upgrade, review, recovery, staged resume and offline replay in disposable Git repositories. No Web launch needed.
 - [Code reviews](./code-reviews.md) covers reviewer preferences, offline `code-review/1` validation and `cr code-reviews upload|list|show`, including lost replies and restricted reads. Drive it in its own launch because it advances the head and closes the draft.
 - [Change request lifecycle](./change-request-lifecycle.md) covers `cr path`, `cr validate` of a claims file, `cr open` before code and from a claims file, `cr claims`, `cr push`, `cr ready|draft|close|reopen`, `cr status`, `cr verdict`, `cr parent` and `cr retarget`.
 - [Scenario sets](./scenario-sets.md) covers `cr validate` of a set and `cr scenarios upload|approve|reject|diff` for an intent set approved before code.

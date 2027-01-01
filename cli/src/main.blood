@@ -672,6 +672,9 @@ priv fn run(args: Vec<str>, worker: str = "") -> u8 needs { PrivateProcess, std.
     }
     if action == "schema" || action == "agents" || action == "skills" {
         if !config.is_empty() || mode != "layered" { return error(json, "usage", "$action does not use a config", "")? }
+        if action == "skills" && json && cr_args.len() == 2 && cr_args[0] == "run" {
+            return run_skill(cr_args[1])?
+        }
         if action == "agents" {
             if json { return error(true, "usage", "--json cannot be used with agents", "")? }
             if !cr_args.is_empty() { return error(false, "usage", "expected goodflows agents", "")? }

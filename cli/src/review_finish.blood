@@ -1,0 +1,125 @@
+namespace goodflows
+
+priv fn review_strings(row: std.json.Value, key: str) -> Vec<str> fails { Invalid } {
+    if (try row.get(key)).is_err() { return [] }
+    local_strings(row, key)?
+}
+
+priv fn review_operation(action: str, scope: std.json.Value, data: std.json.Value) -> std.json.Value needs { std.sys.Process, std.sys.Env, std.sys.Fs, std.sys.FsSys, std.sys.Random } fails { Invalid } {
+    if action == "route" {
+        return as_value(review_route(data, field(data, "role"), data.get("preferences") ?? .Null, data.get("failed") ?? .Null, review_strings(data, "offline")?)?)
+    }
+    if action != "snapshot" && action != "finish" && action != "dispatch" { fail Invalid { code: "usage", message: "Use snapshot, dispatch, route or finish; run goodflows skills update" } }
+    try {
+        let snap = review_snapshot(scope)?
+        if action == "snapshot" { return snap }
+        if field(snap, "snapshot") != field(data, "snapshot") { fail Invalid { code: "runtime", message: "snapshot changed; restart review" } }
+        if action == "finish" { return review_finish(snap, data)? }
+        review_dispatch(snap, data)?
+    } catch {
+        Invalid { code, message, .. } => {
+            let outstanding = Vec.new<str>()
+            let replies = data.get("replies") ?? .Null
+            if action == "dispatch" && ((data.get("state") ?? .Null).get("active") ?? .Null) is .Object { keys, .. } {
+                for i in 0..keys.len() {
+                    let serial = std.num.parse_u64(keys[i]) ?? continue
+                    if (try replies.get(keys[i])).is_err() { outstanding.push("$serial") }
+                }
+            }
+            let note = if outstanding.is_empty() { "" } else { ". Cancel outstanding handles: ${std.text.join(outstanding, ", ")}" }
+            fail Invalid { code: code.clone(), message: "Incomplete review: $message$note" }
+        },
+    }
+}
+
+priv fn review_survivor(finding: std.json.Value) -> bool {
+    let items: Vec<std.json.Value> = [finding.clone()]
+    field(finding, "severity") != "note" && !review_blank(field(finding, "suggested_fix")) && (try review_findings(as_value(items))).is_ok()
+}
+
+priv fn review_finish(snap: std.json.Value, data: std.json.Value) -> std.json.Value needs { std.sys.Process, std.sys.Env, std.sys.Fs, std.sys.FsSys, std.sys.Random } fails { Invalid } {
+    let bad = Invalid { message: "Complete specialist and Fresh Eyes coverage and obtain all refutation verdicts" }
+    if (data.get("safe") ?? .Null).as_bool() != .Some(true) { fail Invalid { message: "Sanitize evidence before saving" } }
+    let paths = local_strings(snap, "paths")?
+    let fingerprint = field(snap, "snapshot")
+    let covered = Set.new<str>()
+    let fresh = Set.new<str>()
+    let roles = Set.new<str>()
+    let passes = local_list(data, "passes")?
+    for i in 0..passes.len() {
+        let item = passes.at(i) ?? fail bad
+        let role = field(item, "role")
+        if role.trim().is_empty() || field(item, "snapshot") != fingerprint { fail bad }
+        let _ = roles.insert(role.clone())
+        let reviewed = local_strings(item, "paths")?
+        if reviewed.is_empty() { fail bad }
+        for path in reviewed {
+            if !paths.contains(path) { fail bad }
+            if role == "fresh_eyes" { let _ = fresh.insert(path.clone()) }
+            if role == "correctness" { let _ = covered.insert(path.clone()) }
+        }
+    }
+    if covered.len() != paths.len() || fresh.len() != paths.len() { fail bad }
+    let candidates = data.get("candidates") ?? fail bad
+    let verdicts = data.get("verdicts") ?? fail bad
+    if !candidates.is_object() || candidates.len() != verdicts.len() || (candidates.len() > 0 && !roles.contains("refutation")) { fail bad }
+    let .Object { keys, values } = verdicts else { fail bad }
+    let findings = Vec.new<std.json.Value>()
+    let credits = Vec.new<str>()
+    let broken = (data.get("broken") ?? .Null).as_bool() ?? fail Invalid { message: "Supply check results in broken" }
+    let seen = Set.new<str>()
+    for i in 0..keys.len() {
+        let id = keys[i]
+        if !seen.insert(id.clone()) { fail bad }
+        let raisers = local_strings(candidates, id) ?? fail bad
+        if raisers.is_empty() { fail bad }
+        for role in raisers { if !roles.contains(role) || role == "refutation" { fail bad } }
+        let finding = values[i]
+        if finding.as_str() == .Some("refuted") { continue }
+        if !review_survivor(finding) { fail Invalid { message: "Supply corrected severity and fix for each code-review/1 finding" } }
+        if field(finding, "confidence") == "confirmed" && field(finding, "severity") == "blocker" { broken = true }
+        let verifier = field(data.get("verifiers") ?? .Null, id)
+        if verifier.is_empty() { verifier = field(data, "verifier") }
+        if verifier.is_empty() { verifier = "refutation" }
+        credits.push("- $id: ${field(finding, "title")}: ${std.text.join(raisers, ", ")} → $verifier")
+        findings.push(finding.clone())
+    }
+    if findings.len() > 200 { fail Invalid { message: "${findings.len()} findings exceed the limit of 200; keep all repair details and review again after repairs" } }
+    let outcome = if broken { "dont_ship" } else if findings.is_empty() { "ship" } else { "fix_first" }
+    let focused = (snap.get("scope") ?? .Null).is_array()
+    let label = if focused { "Focused, local only; excludes changes outside: ${std.text.join(local_strings(snap, "scope")?, ", ")}" } else { field(snap, "scope") }
+    let text = field(data, "report")
+    if review_blank(text) { fail Invalid { message: "Supply a sanitized review report" } }
+    let report = "# $outcome\n\nScope: $label\n\n$text\n\n${keys.len()} candidates, ${keys.len()-findings.len()} refuted.\n${std.text.join(credits, "\n")}"
+    let reviewer = std.json.object()
+    reviewer.push("name", .Str("gf-review"))
+    if (try data.get("model")) is .Ok(model) { reviewer.push("model", model) }
+    let storage = Invalid { code: "runtime", message: "Check writable unlinked .goodflows/reviews directory and retry" }
+    let id = (std.Uuid.v4() ?? fail storage).text()
+    let doc = std.json.object()
+    doc.push("format", .Str("code-review/1"))
+    doc.push("review_id", .Str(id.clone()))
+    doc.push("commit", snap.get("commit") ?? fail bad)
+    doc.push("dirty", snap.get("dirty") ?? fail bad)
+    doc.push("reviewer", reviewer.finish())
+    doc.push("outcome", .Str(outcome.clone()))
+    doc.push("findings", as_value(findings))
+    doc.push("report", .Str(report))
+    let bytes = std.bytes.Bytes.new()
+    bytes.push_str(std.json.encode(doc.finish()))
+    if bytes.len() > CODE_REVIEW_LIMIT || (try validate_code_review(bytes)).is_err() { fail Invalid { message: "Check fields and size against goodflows schema show code-review/1" } }
+    let path = ".goodflows/reviews/$id.json"
+    let root = std.sys.cwd() ?? fail storage
+    if !review_git(["ls-files", "--", path.clone()])?.is_empty() || !(cache_dir("$root/.goodflows/reviews", true, root) ?? false) { fail storage }
+    let fd = std.sys.Fs.open_mode_os(std.path.OsPath.from_str(path), .CreateNew, 384) ?? fail storage
+    defer std.sys.Fs.close_quiet(move fd)
+    std.sys.Fs.write_all(fd, bytes.view_of()) ?? fail storage
+    std.sys.Fs.sync(fd, .Stable) ?? fail storage
+    let out = std.json.object()
+    out.push("file", .Str(path))
+    out.push("review_id", .Str(id))
+    out.push("outcome", .Str(outcome))
+    out.push("snapshot", .Str(fingerprint))
+    if field(snap, "build").is_empty() { out.push("submission", .Str(if !focused && (data.get("submit") ?? .Null).as_bool() == .Some(true) { "request" } else { "local" })) }
+    out.finish()
+}

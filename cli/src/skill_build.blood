@@ -1,0 +1,187 @@
+namespace goodflows
+
+priv fn build_archive(id: str, archive: str, head: str) -> std.json.Value needs { std.sys.Fs, std.sys.FsSys, std.sys.Process, std.sys.Env, std.sys.Random } fails { Invalid } {
+    let bad = skill_error("Supply a complete, committed dated local archive and its pre-archive history without links or an active copy")
+    let name = std.text.strip_prefix(archive, "goodflows/changes/archive/") ?? fail bad
+    let date = std.text.strip_suffix(name, "-$id") ?? fail bad
+    if date.len() != 10 || date.contains("/") { fail bad }
+    let _ = std.time.parse_rfc3339("${date}T00:00:00Z") ?? fail bad
+    let added = review_git(["log", "--first-parent", "--no-renames", "--diff-filter=A", "-1", "--format=%H", head.clone(), "--", "$archive/change.md"])?.trim()
+    if !cr_sha(added) { fail bad }
+    let top = "${std.sys.Fs.resolve(".") ?? fail bad}/.goodflows"
+    let _ = cache_dir(top, true)?
+    let stage = "$top/archive-check-${agent_uuid()?}"
+    std.sys.Fs.create_dir_mode(stage, 448) ?? fail bad
+    defer { let _ = try std.sys.Fs.remove_tree(stage) }
+    // Materialize raw blobs, including binary artifacts. Never run checkout filters.
+    for (rev, prefix) in [("$added^", "goodflows/specs"), (head.clone(), "goodflows/changes")] {
+        let listing = review_git(["ls-tree", "-rz", rev.clone(), "--", prefix.clone()])?
+        for row in std.text.split(listing, "\0") {
+            if row.is_empty() { continue }
+            let file = std.text.split_once(row, "\t") ?? fail bad
+            let meta = std.text.split(file.before, " ")
+            let path = file.after
+            if meta.len() != 3 || (meta[0] != "100644" && meta[0] != "100755") || !path.starts_with("$prefix/") || std.text.split(path, "/").contains("..") { fail bad }
+            let _ = cache_dir(std.path.parent("$stage/$path") ?? fail bad, true)?
+            let bytes = review_git_bytes(["cat-file", "blob", meta[2].clone()], [])?
+            if path.ends_with("/qa-scenarios.md") && !verify_safe(bytes.to_str() ?? fail bad) { fail verify_unsafe() }
+            std.sys.Fs.write_atomic("$stage/$path", bytes) ?? fail bad
+        }
+    }
+    let active = "$stage/goodflows/changes/$id"
+    if cache_stat(active)?.is_some() || !marker("$stage/$archive/change.md") || !marker("$stage/$archive/verification.md") { fail bad }
+    std.sys.Fs.rename("$stage/$archive", active) ?? fail bad
+    let (result, code) = local_validate(stage, [id.clone()], true)
+    if code != 0 { fail skill_error(if verify_safe(result) { result.clone() } else { "Check the archived change with local validation" }) }
+    std.json.Value.parse(result) ?? fail bad
+}
+
+priv fn build_proof(entry: std.json.Value, fresh: bool) -> (std.json.Value,str) needs { std.sys.Fs, std.sys.Process, std.sys.Env } fails { Invalid } {
+    let bad = skill_error("Check original review file and ledger proof")
+    let id = field(entry, "review_id")
+    let file = field(entry, "file")
+    if !cr_uuid(id) || file != ".goodflows/reviews/$id.json" || !cache_dir("${std.sys.Fs.resolve(".") ?? fail bad}/.goodflows/reviews", false)? ||
+        !review_git(["ls-files", "--", file.clone()])?.is_empty() { fail bad }
+    let info = std.sys.Fs.lstat(file) ?? fail bad
+    if !(info.kind is .File) || info.nlink != 1 { fail bad }
+    let bytes = std.sys.Fs.read_regular_bounded_nofollow(file, CODE_REVIEW_LIMIT) ?? fail bad
+    let doc = validate_code_review(bytes) ?? fail bad
+    let payload = bytes.to_str() ?? fail bad
+    if field(doc.get("reviewer") ?? .Null, "name") != "gf-review" || (!fresh && field(entry, "digest") != skill_digest(payload)) { fail bad }
+    for key in ["review_id", "commit", "dirty", "outcome"] { if (entry.get(key) ?? .Null) != (doc.get(key) ?? .Null) { fail bad } }
+    (doc, payload)
+}
+
+priv fn build_action(data: std.json.Value, entry: std.json.Value) -> str {
+    let run = field(data, "run")
+    if run.is_empty() || run == field(entry, "attempted") || field(data, "mode") != "full" || field(entry, "mode") != "full" ||
+        (entry.get("destination") ?? .Null) != (data.get("destination") ?? .Null) { return "keep" }
+    match field(entry, "state") {
+        "pending" => "upload",
+        "uncertain" => "show",
+        "refused" => if skill_yes(entry, "reconcile") { "show" } else { "keep" },
+        _ => "keep",
+    }
+}
+
+priv fn build_decide(data: std.json.Value, final: bool) -> std.json.Value needs { std.sys.Fs, std.sys.Process, std.sys.Env } fails { Invalid } {
+    let current = data.get("current") ?? .Null
+    let entry = data.get("entry") ?? .Null
+    let fresh = entry.is_null()
+    let bad = skill_error("Supply a finished branch review matching the build snapshot and inputs")
+    if fresh {
+        let finished = data.get("finished") ?? fail bad
+        let out = std.json.object()
+        for key in ["file", "snapshot", "outcome", "review_id"] { out.push(key, finished.get(key) ?? fail bad) }
+        for key in ["destination", "mode", "inputs"] { out.push(key, data.get(key) ?? fail bad) }
+        for key in ["commit", "dirty", "build"] { out.push(key, current.get(key) ?? fail bad) }
+        out.push("state", .Str(if field(data, "mode") == "full" { "pending" } else { "local" }))
+        entry = out.finish()
+    }
+    let (doc, payload) = build_proof(entry, fresh) ?? return cr_with(skill_value("reuse", .Bool(false)), "action", .Str("keep"))?
+    if fresh { entry = cr_with(entry, "digest", .Str(skill_digest(payload)))? }
+    let reuse = field(current, "scope") == "branch" && !field(current, "build").is_empty() && remote_digest(field(entry, "inputs")) &&
+        remote_digest(field(entry, "snapshot")) && !(final && skill_yes(entry, "dirty"))
+    for key in ["build", "snapshot", "commit", "dirty"] { if (current.get(key) ?? .Null) != (entry.get(key) ?? .Null) { reuse = false } }
+    for key in ["mode", "inputs", "destination"] { if (data.get(key) ?? .Null) != (entry.get(key) ?? .Null) { reuse = false } }
+    if fresh && !reuse { fail bad }
+    let findings = doc.get("findings") ?? fail bad
+    let levels = Vec.new<str>()
+    for i in 0..findings.len() {
+        let finding = findings.at(i) ?? fail bad
+        let blocker = field(finding, "severity") == "blocker"
+        let plausible = field(finding, "confidence") == "plausible"
+        levels.push(if blocker && !plausible { "critical" } else if blocker || !plausible { "warning" } else { "suggestion" })
+    }
+    let result = std.json.object()
+    result.push("reuse", .Bool(reuse)); result.push("levels", as_value(levels))
+    result.push("action", .Str(if skill_yes(data, "allowed") { build_action(data, entry) } else { "keep" }))
+    result.push("entry", entry)
+    result.finish()
+}
+
+priv fn build_next(step: str, head: str) -> std.json.Value fails { Invalid } {
+    cr_with(skill_value("next", .Str(step.clone())), "commit", .Str(head.clone()))?
+}
+
+priv fn build_ledger(dir: str) -> Vec<std.json.Value> needs { std.sys.Fs, std.sys.Process, std.sys.Env } fails { Invalid } {
+    let bad = Invalid { code: "runtime", message: "Restore the original ignored, unlinked reviews.json ledger and held.md before resuming" }
+    if !review_git(["ls-files", "--", "$dir/reviews.json", "$dir/held.md", "$dir/reviews.lock"])?.is_empty() { fail bad }
+    for name in ["reviews.json", "held.md"] {
+        if cache_stat("$dir/$name")? is .Some(info) && (!(info.kind is .File) || info.nlink != 1) { fail bad }
+    }
+    let path = "$dir/reviews.json"
+    if !marker(path) { return [] }
+    let rows = std.json.decode<Vec<std.json.Value>>(std.sys.Fs.read_text(path) ?? fail bad) ?? fail bad
+    let ids = Set.new<str>()
+    for row in rows {
+        let id = field(row, "review_id")
+        if !cr_uuid(id) || !ids.insert(id.clone()) { fail bad }
+    }
+    rows
+}
+
+priv fn save_ledger(dir: str, rows: Vec<std.json.Value>) needs { std.sys.Fs, std.sys.FsSys } fails { Invalid } {
+    std.sys.Fs.write_atomic("$dir/reviews.json", std.json.encode(rows)) ?? fail Invalid { code: "runtime", message: "Cannot save reviews.json; inspect delivery state before resuming" }
+}
+
+priv fn skill_build(action: str, data: std.json.Value) -> std.json.Value needs { std.sys.Fs, std.sys.FsSys, std.sys.Process, std.sys.Env, std.sys.Clock, std.sys.Signals, std.sys.Random, std.os.Libc } fails { Invalid } {
+    let id = field(data, "change")
+    let bad = skill_error("Use inspect, advance, publish or validate-archive with a valid change, step and mode; run goodflows skills update")
+    if action != "inspect" && (!cr_change_id(id) || id == "archive") { fail bad }
+    let head = review_git(["rev-parse", "--verify", "HEAD"])?.trim()
+    if action == "validate-archive" { return build_archive(id, field(data, "archive"), head)? }
+    let mode = field(data, "mode")
+    if mode != "full" && mode != "local" { fail bad }
+    if action == "inspect" { return build_decide(data, skill_yes(data, "final"))? }
+    let step = field(data, "step")
+    let final = step == "final"
+    let current = data.get("current") ?? .Null
+    if action == "advance" {
+        if step == "repair" { return build_next("verify", head)? }
+        if step == "close" || step == "maintenance" { return build_next("final", head)? }
+        if !final && step != "verify" { fail bad }
+        if final && skill_yes(current, "dirty") { return build_next("dirty", head)? }
+    } else if action != "publish" || mode != "full" || !cr_sha(field(data, "commit")) || field(data, "run").is_empty() { fail bad }
+    let dir = ".goodflows/build/$id"
+    let _ = cr_git(".", ["check-ignore", "-q", "--", "$dir/"]) ?? fail skill_error("Ignore .goodflows/ before saving or resuming build rounds")
+    let _ = cache_dir("${std.sys.Fs.resolve(".") ?? fail bad}/$dir", true)?
+    if cache_stat("$dir/reviews.lock")? is .Some(info) && (!(info.kind is .File) || info.nlink != 1) { fail bad }
+    if !review_git(["ls-files", "--", "$dir/reviews.lock"])?.is_empty() { fail bad }
+    let lock = sync_lock(dir, "reviews")?
+    defer sync_unlock(move lock, dir, "reviews")
+    let rows = build_ledger(dir)?
+    if action == "publish" { return build_publish(data, dir, mut rows)? }
+    if final && !build_clean(id)? { return build_next("dirty", head)? }
+    let aside = std.json.decode<Vec<u64>>(std.json.encode(data.get("set_aside") ?? .List(std.buf.new<std.json.Value>()))) ?? fail bad
+    let reason = field(data, "incomplete")
+    if !verify_safe(reason) { fail verify_unsafe() }
+    let skills = (data.get("skills") ?? .Str(".agents/skills")).as_str() ?? fail bad
+    if (review_installation(skills) ?? .None).is_none() { reason = "Restore bundled gf-review and repeat verification" }
+    let result = skill_value("not_verified", .Str(reason.clone()))
+    if reason.is_empty() {
+        let retry = cr_with(build_next("review", head)?, "final", .Bool(final))?
+        if field(current, "commit") != head || field(current, "build") != id || ((data.get("entry") ?? .Null).is_null() && (data.get("finished") ?? .Null).is_null()) { return retry }
+        let scope = cr_with(skill_value("build", .Str(id.clone())), "base", .Str(field(current, "base")))?
+        let trusted = field(current.get("layers") ?? .Null, "local") != "absent" || skill_yes(data, "trusted_local")
+        let installed = cr_with(scope, "skills", .Str(skills))?
+        let actual = review_snapshot(cr_with(installed, "trusted_local", .Bool(trusted))?) ?? return retry
+        if !review_matches(current, actual) { return retry }
+        result = build_decide(data, final)?
+        if !skill_yes(result, "reuse") { return retry }
+        let entry = result.get("entry") ?? fail bad
+        let saved = for row in rows { if field(row, "review_id") == field(entry, "review_id") { break row.clone() } } else { std.json.Value.Null }
+        if saved.is_null() {
+            if !(data.get("entry") ?? .Null).is_null() { return retry }
+            rows.push(entry.clone())
+            save_ledger(dir, rows)?
+        } else {
+            for key in ["file", "digest", "snapshot", "inputs", "mode", "destination", "build"] { if (saved.get(key) ?? .Null) != (entry.get(key) ?? .Null) { return retry } }
+            result = cr_with(result, "entry", saved)?
+        }
+    }
+    let repair = skill_yes(data, "other_repairs")
+    for i in 0..(result.get("levels") ?? .Null).len() { if !aside.contains(i) { repair = true } }
+    let next = if repair { "repair" } else if !final { "close" } else if mode == "local" { "done" } else { "publish" }
+    cr_with(cr_with(result, "next", .Str(next))?, "commit", .Str(head))?
+}

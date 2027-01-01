@@ -202,19 +202,26 @@ priv fn review_wait(seconds: u64) needs { std.sys.Signals, std.sys.Clock } fails
     }
 }
 
-priv fn upload_review(remote: Reporting, path: str, payload: str, doc: std.json.Value) -> std.json.Value needs { std.sys.Process, std.sys.Clock, std.sys.Signals, std.os.Libc } fails { Invalid } {
+priv fn upload_review(remote: Reporting, path: str, payload: str, doc: std.json.Value, mut refused: bool) -> std.json.Value needs { std.sys.Process, std.sys.Clock, std.sys.Signals, std.os.Libc } fails { Invalid } {
     let action = "code-reviews upload"
     let id = field(doc, "review_id")
     for _ in 0..3 {
         let reply = project_request(remote, path, "POST", payload, true, action)?
         let status = reply.status
         if status == "200" || status == "201" { return confirmed_review(doc, reply)? }
-        if status != "lost" && status != "408" && status != "429" && !status.starts_with("5") { fail review_refusal(action, reply) }
+        if status != "lost" && status != "408" && status != "429" && !status.starts_with("5") {
+            refused = status.starts_with("4")
+            fail review_refusal(action, reply)
+        }
         if reply.retry_after > 10 { fail cr_failure(action, "server requested a longer delay; check the review later before retrying") }
         review_wait(reply.retry_after)?
         let member = project_request(remote, "$path/$id", "GET", "", true, action)?
         if member.status == "200" { return confirmed_review(doc, member)? }
-        if member.status != "404" { fail review_refusal(action, member) }
+        if member.status != "404" {
+            // Preserve the build ledger's read-only reconciliation after a permanent refusal.
+            refused = member.status.starts_with("4") && member.status != "408" && member.status != "429"
+            fail review_refusal(action, member)
+        }
         // Web also returns 404 for a missing project, CR or route.
         let _ = review_list(remote, path, action, id)?
     }
@@ -279,7 +286,8 @@ priv fn code_reviews(remote: Reporting, action: str, requested: u64, item: str, 
         }
     } else {
         let id = field(doc, "review_id")
-        try { upload_review(remote, path, snapshot.to_str() ?? fail cr_bad(), doc)? } catch {
+        let refused = false
+        try { upload_review(remote, path, snapshot.to_str() ?? fail cr_bad(), doc, mut refused)? } catch {
             Invalid { code, message, .. } => fail Invalid { code, message: "$message; check with goodflows cr code-reviews show $id -n $number" },
         }
     }

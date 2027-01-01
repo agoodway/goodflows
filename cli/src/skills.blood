@@ -8,6 +8,8 @@ priv fn skill_directory(name: str) -> str {
     match name { "claude" => ".claude/skills", "grok" => ".grok/skills", _ => ".agents/skills" }
 }
 
+priv fn skill_directories() -> Vec<str> { [".agents/skills", ".claude/skills", ".grok/skills"] }
+
 priv fn detect_harnesses() -> Vec<str> needs { std.sys.Env } fails { Invalid } {
     let found = Map.new<str, Vec<str>>()
     for pair in std.sys.Env.vars() {
@@ -73,7 +75,7 @@ priv fn skills_command(root: str, args: Vec<str>, json: bool) -> str needs { std
     let source = "default"
     let retired = "gf-change-explore"
     if update {
-        for dir in [".agents/skills", ".claude/skills", ".grok/skills"] {
+        for dir in skill_directories() {
             if !cache_dir("$root/$dir", false)? { continue }
             let installed = marker("$root/$dir/$retired/SKILL.md")
             for file in files {
@@ -99,6 +101,7 @@ priv fn skills_command(root: str, args: Vec<str>, json: bool) -> str needs { std
     }
     let writes = Vec.new<SkillFile>()
     let removed = Vec.new<str>()
+    let retained = Vec.new<str>()
     for dir in dirs {
         for file in files {
             let path = "$dir/${file.path}"
@@ -129,6 +132,25 @@ priv fn skills_command(root: str, args: Vec<str>, json: bool) -> str needs { std
         written.push(file.path.clone())
     }
     for path in removed { std.sys.Fs.remove_tree("$root/$path") ?? fail Invalid { code: "runtime", message: "cannot remove $path" } }
+    if update {
+        for dir in dirs {
+            for (name, digest) in [
+                ("gf-change-build/round.py", "4e472b8fbe76652492285238c2cb2fd48e82206e67c43dbaab91c35ffb2e5cfe"),
+                ("gf-review/review.py", "94bd533f8c15bb8cdffd190b5ca760d650d45aaabe38d20081532d825bcd0e68"),
+                ("gf-setup/replay.py", "da0553b3fc19b044be88159b46472a3b7e5d25e434b1f213cc98c3dec39dcfc1"),
+                ("gf-verify/session.py", "b8bd576d2b08a88dc03b167f5c4e95f517e7a22fff654ff4f8b6e2ce31298e78"),
+            ] {
+                let path = "$dir/$name"
+                let full = "$root/$path"
+                let info = cache_stat(full)? ?? continue
+                if info.kind is .File && info.nlink == 1 && (try std.sys.Fs.read_regular_bounded_nofollow(full, 2097152)) is .Ok(bytes) &&
+                    std.enc.hex_32(std.crypto.sha256(bytes.view_of())) == digest && cache_stat(full)? == .Some(info) {
+                    std.sys.Fs.remove(full) ?? fail Invalid { code: "runtime", message: "cannot remove $path" }
+                    removed.push(path.clone())
+                } else { retained.push(path.clone()) }
+            }
+        }
+    }
     let plugin = ".amp/plugins/goodflows.ts"
     if names.contains("amp") || (update && (try std.sys.Fs.lstat("$root/$plugin")).is_ok()) {
         // Resolve directory links one at a time. Replace a leaf link rather than following it.
@@ -158,6 +180,7 @@ priv fn skills_command(root: str, args: Vec<str>, json: bool) -> str needs { std
             event.push("type", .Str("skills_updated"))
             event.push("directories", as_value(dirs))
             event.push("removed", as_value(removed))
+            if !retained.is_empty() { event.push("retained", as_value(retained)) }
         } else {
             event.push("type", .Str("skills_installed"))
             event.push("directory", .Str(dirs[0].clone()))
@@ -171,5 +194,6 @@ priv fn skills_command(root: str, args: Vec<str>, json: bool) -> str needs { std
         else { "Installed skills for ${std.text.join(names, ", ")} in ${dirs[0]}" }
     for path in written { text.push("\n  $path") }
     for path in removed { text.push("\nRemoved retired skill $path") }
+    for path in retained { text.push("\nLeft modified or linked helper untouched: $path") }
     text
 }

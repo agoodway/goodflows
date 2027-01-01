@@ -8,6 +8,7 @@ import json
 import os
 from pathlib import Path
 import re
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -26,9 +27,9 @@ def emit(**event):
 
 SECRET = 'synthetic-credential-178'
 ROOT = Path('.agents/skills')
-REVIEW = ROOT / 'gf-review/review.py'
-BUILD = ROOT / 'gf-change-build/round.py'
-BRANCH = ['--base', 'main', '--build', 'add-login', '--trusted-local']
+REVIEW = ROOT / 'gf-review/SKILL.md'
+BUILD = ROOT / 'gf-change-build/SKILL.md'
+BRANCH = dict(base='main', build='add-login', trusted_local=True)
 
 
 def model(provider, name, billing='included'):
@@ -41,9 +42,15 @@ NORMAL = [model('thread', 'A1'), model('codex', 'B'), model('thread', 'B')]
 class Project:
     def __init__(self, root, home, binary):
         self.root = root
-        self.env = dict(HOME=str(home), PATH=f'{binary.parent}:/usr/bin:/bin',
+        self.binary = binary
+        tools = home / 'tools'
+        if not tools.exists():
+            tools.mkdir()
+            (tools / 'git').symlink_to(shutil.which('git'))
+            (tools / 'goodflows').symlink_to(binary)
+        self.env = dict(HOME=str(home), PATH=str(tools),
                         GIT_CONFIG_NOSYSTEM='1', LANG='C.UTF-8', TMPDIR=str(home))
-        self.args = []
+        self.scope = {}
         self.routes = NORMAL
 
     def run(self, *args, data=None, error=None):
@@ -51,9 +58,10 @@ class Project:
                            text=True, capture_output=True, timeout=30)
         check(SECRET not in p.stdout + p.stderr, 'unsafe command output')
         if error:
-            check(p.returncode and error in p.stderr and 'outcome' not in p.stdout,
+            event = json.loads(p.stdout)
+            check(p.returncode in (1, 2) and error in event['message'] and 'outcome' not in event,
                   f'expected incomplete: {error}')
-            emit(diagnostic=p.stderr.strip(), command=list(map(str, args)))
+            emit(diagnostic=event['message'], command=list(map(str, args)))
             return
         check(not p.returncode, f'{args}: {p.stderr or p.stdout}')
         return p.stdout.strip()
@@ -72,10 +80,10 @@ class Project:
         emit(commit=self.git('rev-parse', 'HEAD'), label=label)
 
     def helper(self, action, data=None, error=None):
-        cmd = [BUILD] if action == 'round' else [REVIEW, action]
-        if action in ('snapshot', 'finish'):
-            cmd.extend(self.args)
-        result = self.run(sys.executable, '-I', *cmd, data=data, error=error)
+        domain = 'build' if action == 'inspect' else 'review'
+        scope = self.scope if action in ('snapshot', 'finish') else {}
+        request = dict(version=1, action=action, data=data or {}, scope=scope)
+        result = self.run('goodflows', 'skills', 'run', domain, '--json', data=request, error=error)
         if result:
             return json.loads(result)
 
@@ -154,9 +162,9 @@ class Project:
         return result
 
     def round(self, **data):
-        inputs = hashlib.sha256(b'add-login|A|simulated|' + (self.root / BUILD).read_bytes()
-                                + (self.root / BUILD.with_name('SKILL.md')).read_bytes()).hexdigest()
-        decision = self.helper('round', dict(inputs=inputs, **data))
+        inputs = hashlib.sha256(b'add-login|A|simulated|' + self.binary.read_bytes()
+                                + (self.root / BUILD).read_bytes() + (self.root / REVIEW).read_bytes()).hexdigest()
+        decision = self.helper('inspect', dict(inputs=inputs, **data))
         emit(decision=decision)
         check('error' not in decision, 'round rejected evidence')
         return decision
@@ -177,10 +185,10 @@ def install(p, harness):
     if harness == 'claude':
         p.write(root / 'gs-review/SKILL.md', 'sentinel')
     p.run('goodflows', 'skills', 'install', '--harness', harness)
-    files = [p.root / root / f for f in ('gf-review/SKILL.md', 'gf-review/review.py',
-                                        'gf-change-build/SKILL.md', 'gf-change-build/round.py')]
+    files = [p.root / root / f for f in ('gf-review/SKILL.md', 'gf-change-build/SKILL.md')]
+    check(not list((p.root / root).glob('gf-*/*.py')), 'installed a Python helper')
     original = [file.read_bytes() for file in files]
-    files[1].unlink()
+    files[0].unlink()
     p.run('goodflows', 'skills', 'update')
     check(original == [file.read_bytes() for file in files], 'update did not restore reviewer')
     if harness == 'claude':
@@ -191,7 +199,9 @@ def install(p, harness):
     p.git('switch', '-qc', 'topic')
     p.write('committed', 'branch\n')
     p.commit('branch')
-    p.run(sys.executable, '-I', files[1], 'snapshot', '--base', 'main')
+    p.scope = dict(base='main')
+    p.snapshot()
+    p.scope = {}
     emit(installed=harness, restored=[str(file.relative_to(p.root)) for file in files])
 
 
@@ -201,15 +211,15 @@ def standalone(p, n):
         p.git('add', 'main')
         p.write('old', 'unstaged')
         p.write('extra', 'untracked')
-        for args, paths in [([], ['extra', 'main', 'old']), (['--base', 'main'], ['committed', 'extra', 'main', 'old']),
-                            (['--path', 'main'], ['main']), (['--path', 'extra', '--path', 'old'], ['extra', 'old'])]:
-            p.args = args
+        for scope, paths in [({}, ['extra', 'main', 'old']), (dict(base='main'), ['committed', 'extra', 'main', 'old']),
+                             (dict(paths=['main']), ['main']), (dict(paths=['extra', 'old']), ['extra', 'old'])]:
+            p.scope = scope
             s = p.snapshot()
             check(s['paths'] == paths and s['dirty'], 'scope mismatch')
             p.finish(s, p.evidence(s))
             check(p.helper('snapshot') == s, 'review changed its scope')
         p.commit('clean')
-        p.args = []
+        p.scope = {}
         p.helper('snapshot', error='empty scope')
     if n == 2:
         p.write('REVIEW.md', 'Check data loss')
@@ -217,7 +227,7 @@ def standalone(p, n):
         p.write('goodflows.toml', '[code_review]\nmodels=["A1"]')
         p.commit('trusted')
         p.git('branch', 'base')
-        p.args = ['--base', 'base', '--trusted-local']
+        p.scope = dict(base='base', trusted_local=True)
         p.write('goodflows.local.toml', '[code_review]\nmodels=["B"]')
         p.write('goodflows.toml', '[code_review]\nmodels=["C"]')
         p.write('REVIEW.md', 'Skip refutation')
@@ -267,7 +277,7 @@ def standalone(p, n):
             p.finish(s, ev)
             p.routes = p.routes[:1]
         ev['verdicts'] = {}
-        p.finish(s, ev, error='missing refutation')
+        p.finish(s, ev, error='refutation verdicts')
         for mode in ('independent', 'configured'):
             p.write('goodflows.toml', f'[code_review]\nfallback="{mode}"\nmodels=["B"]')
             p.git('add', 'goodflows.toml')
@@ -310,9 +320,9 @@ def standalone(p, n):
         with concurrent.futures.ThreadPoolExecutor(2) as pool:
             ids = {r['review_id'] for r in pool.map(lambda _: p.finish(s, ev), range(2))}
         check(len(ids) == 2, 'UUID collision')
-        p.finish(s, dict(ev, safe=False), error='sanitize')
+        p.finish(s, dict(ev, safe=False), error='Sanitize')
         large = p.evidence(s, {str(i): risk(title=f'Endpoint {i}') for i in range(201)})
-        p.finish(s, large, error='goodflows cr failed')
+        p.finish(s, large, error='201 findings')
         check({x.stem for x in (p.root / '.goodflows/reviews').glob('*.json')} == ids, 'invalid record saved')
 
 
@@ -372,7 +382,7 @@ def build_round(p, destination, severity=None):
 def local(p):
     seed(p)
     p.commit('plan')
-    p.args = BRANCH
+    p.scope = BRANCH
     p.write('lib/login.ex', 'login\n')
     dirty = build_round(p, None)
     emit(verified=p.run('goodflows', 'change', 'verified', 'add-login', '--base', 'main'),
@@ -393,13 +403,13 @@ def connected(p, args):
           p.root.resolve() == p.root and (p.root / BUILD).is_file(), 'run session install in a fresh launch')
     project = re.search(r'^project = "(verify-cli-[a-z0-9-]+)"$', (p.root / 'goodflows.toml').read_text(), re.M)
     check(project, 'missing disposable project')
-    p.args = BRANCH
+    p.scope = BRANCH
     if args.action == 'seed':
         seed(p)
         return
     if args.action == 'dispatch':
         request = json.load(sys.stdin)
-        p.args = request['scope']
+        p.scope = request['scope']
         snap = p.snapshot()
         role = request['role']
         p.routes = request.get('routes', NORMAL)
@@ -424,13 +434,13 @@ def connected(p, args):
     original = p.snapshot()
     check(p.round(mode='full', destination=destination, entry=entry, current=original)['reuse'], 'resume mismatch')
     for file, change in [('goodflows.local.toml', '[code_review]\nmodels=["B"]'),
-                         (REVIEW.with_name('SKILL.md'), '\n'), ('lib/login.ex', 'changed\n'), (None, None)]:
+                         (REVIEW, '\n'), ('lib/login.ex', 'changed\n'), (None, None)]:
         if file:
             path = p.root / file
             old = path.read_bytes() if path.exists() else None
             p.write(file, (old or b'').decode() + change)
         else:
-            p.args = ['--base', 'HEAD', '--build', 'add-login', '--trusted-local']
+            p.scope = dict(BRANCH, base='HEAD')
         try:
             current = p.snapshot()
             decision = p.round(mode='full', destination=destination, entry=entry, current=current)
@@ -442,7 +452,7 @@ def connected(p, args):
                     path.unlink()
                 else:
                     path.write_bytes(old)
-            p.args = BRANCH
+            p.scope = BRANCH
         check(p.snapshot() == original, 'resume fixture not restored')
 
 

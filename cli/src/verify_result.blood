@@ -1,0 +1,83 @@
+namespace goodflows
+
+priv fn verify_record(folder: str, action: str, data: std.json.Value, mut run: VerifyRun) -> std.json.Value needs { std.sys.Fs, std.sys.FsSys } fails { Invalid } {
+    let bad = skill_error("Supply an ID and safe expectation, observation or skip reason")
+    let id = data.get("id") ?? fail bad
+    let step = (data.get("step") ?? .Str("1")).as_str() ?? fail bad
+    if id.as_u64().is_none() && (id.as_str() ?? "").trim().is_empty() { fail bad }
+    if !verify_safe(id.as_str() ?? "") || !verify_safe(step) { fail verify_unsafe() }
+    let name = verify_proof(id)
+    let result = "not_run"
+    let reason = ""
+    let proof = ""
+    let pending = for i in 0..run.pending.len() { if (run.pending[i].get("id") ?? .Null) == id { break i } } else { run.pending.len() }
+    if action == "skip" {
+        reason = field(data, "reason")
+        if reason.trim().is_empty() { fail bad }
+        if !verify_safe(reason) { reason = "Unsafe diagnostic withheld; supply a safe summary" }
+    } else if !skill_yes(data, "isolated") { reason = "No approved isolated control with safe capture" }
+    else {
+        let expected = (data.get("expected") ?? .Null).as_str() ?? fail bad
+        if !verify_safe(expected) { reason = "Unsafe expectation withheld; supply a reviewed placeholder" }
+        else if action == "check" {
+            if !skill_yes(data, "state_ok") || pending == run.pending.len() || expected.trim().is_empty() || (run.hashes.get(name) ?? "") != skill_digest(expected) {
+                return skill_value("observe", .Bool(true))
+            }
+            result = "passed"
+        } else {
+            let actual = (data.get("actual") ?? fail bad).as_str() ?? fail bad
+            if !verify_safe(actual) { reason = "Unsafe observation withheld; select a safe field before capture" }
+            else if actual.trim().is_empty() { reason = "Empty observation; capture nonempty safe proof of the expected outcome" }
+            else if actual == expected { proof = actual.clone(); result = "passed" }
+            else {
+                proof = "Expected $expected; observed $actual"
+                reason = if proof.len() > 4096 { "Mismatch; see evidence for expected and observed values" } else { proof.clone() }
+                result = "failed"
+            }
+        }
+    }
+    if reason.len() > 4096 { reason = "Diagnostic exceeds 4096 bytes; supply a shorter summary" }
+    let row = std.json.object()
+    row.push("id", id); row.push("result", .Str(result.clone()))
+    row.push("reason", if reason.is_empty() { .Null } else { .Str(reason) })
+    row.push("failed_step", if result == "failed" { .Str(step) } else { .Null })
+    let evidence: Vec<str> = if result == "not_run" { [] } else { [name.clone()] }
+    row.push("evidence", as_value(evidence))
+    let saved = row.finish()
+    let failed = Invalid { code: "runtime", message: "Cannot update verification evidence; check permissions and start a fresh run" }
+    if !verify_safe(proof) || !verify_safe(std.json.encode(saved)) { fail verify_unsafe() }
+    if run.hashes.contains("run.md") {
+        std.sys.Fs.remove("$folder/run.md") ?? fail failed
+        let _ = run.hashes.remove("run.md")
+    }
+    if !proof.is_empty() {
+        std.sys.Fs.write_atomic("$folder/$name", proof) ?? fail failed
+        run.hashes.insert(name.clone(), skill_digest(proof))
+    }
+    if pending < run.pending.len() { let _ = run.pending.remove(pending) ?? fail bad }
+    for i in 0..run.results.len() {
+        if (run.results[i].get("id") ?? .Null) == id { let _ = run.results.remove(i) ?? fail bad; break }
+    }
+    run.results.push(saved.clone())
+    skill_value("row", saved)
+}
+
+priv fn verify_finish(folder: str, data: std.json.Value, mut run: VerifyRun) -> std.json.Value needs { std.sys.Fs, std.sys.FsSys, std.sys.Clock } fails { Invalid } {
+    if !run.pending.is_empty() { fail skill_error("Check each resumed success against its expectation and prerequisites before finishing") }
+    let result = cr_with(skill_value("folder", .Str(folder.clone())), "results", as_value(run.results))?
+    if run.scenarios.is_empty() { return result }
+    let now = std.time.format_rfc3339(std.sys.Clock.wall())
+    let text = "---\nformat: \"verify-run-notes/1\"\ncommit: \"${run.commit}\"\ndirty: ${std.json.encode(!run.changed.is_empty())}\nchanged_files: ${std.json.encode(run.changed)}\nstarted_at: \"${run.started}\"\nfinished_at: \"$now\"\nresults:\n"
+    let index = "---\n\n# Verification\n"
+    for row in run.results {
+        text.push("  - ${std.json.encode(row)}\n")
+        index.push("- ${std.json.encode(row.get("id") ?? .Null)}: ${field(row, "result")} ${field(row, "reason")} ${std.text.join(local_strings(row, "evidence")?, " ")}\n")
+    }
+    for key in ["features", "drift"] { text.push("$key: ${std.json.encode(data.get(key) ?? .List(std.buf.new<std.json.Value>()))}\n") }
+    text.push(index)
+    if !verify_safe(text) { fail verify_unsafe() }
+    let _ = verify_document(folder, .Some(text.clone())) ?? fail skill_error("Run notes failed validation; check the scenario IDs, coverage and evidence with goodflows cr validate")
+    std.sys.Fs.write_atomic("$folder/run.md", text) ?? fail Invalid { code: "runtime", message: "Cannot save run.md; check run folder permissions" }
+    run.hashes.insert("run.md", skill_digest(text))
+    result
+}

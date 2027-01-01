@@ -1,0 +1,280 @@
+namespace goodflows
+
+@derive(std.Json)
+priv struct ReviewJob {
+    task: str, roles: Vec<str>, paths: Vec<str>, area: Option<u64> = .None, ids: Vec<str> = [],
+}
+
+@derive(std.Json)
+priv struct ReviewAttempt {
+    job: ReviewJob, deadline: u64, pair: Vec<str>, by: str, retired: bool = false,
+}
+
+@derive(std.Json)
+priv struct ReviewState {
+    snapshot: str, pending: Vec<ReviewJob>, active: Map<str,ReviewAttempt> = Map.new<str,ReviewAttempt>(),
+    now: u64 = 0, serial: u64 = 0, failed: Vec<Vec<str>> = [], offline: Vec<str> = [],
+    passes: Vec<std.json.Value> = [], ids: Map<str,str> = Map.new<str,str>(),
+    facts: Map<str,Vec<str>> = Map.new<str,Vec<str>>(), owners: Map<str,Option<u64>> = Map.new<str,Option<u64>>(),
+    candidates: Map<str,Vec<str>> = Map.new<str,Vec<str>>(), verdicts: Map<str,std.json.Value> = Map.new<str,std.json.Value>(),
+    verifiers: Map<str,str> = Map.new<str,str>(), notes: Vec<str> = [], cleanup: Vec<str> = [],
+}
+
+priv fn review_assignments(data: std.json.Value, snap: std.json.Value, areas: Vec<Vec<str>>) -> Vec<ReviewJob> fails { Invalid } {
+    let risks = local_strings(data, "risks")?
+    let roles: Vec<str> = ["correctness"]
+    for risk in ["permission", "permissions", "auth", "identity", "trust", "secret"] {
+        if risks.contains(risk) { roles.push("security"); break }
+    }
+    if risks.contains("migration") { roles.push("database") }
+    if risks.contains("public_api") || risks.contains("concurrency") { roles.push("architecture") }
+    for role in review_strings(data, "roles")? {
+        if !roles.contains(role) && role != "fresh_eyes" && role != "refutation" { roles.push(role.clone()) }
+    }
+    let overrides = (snap.get("preferences") ?? .Null).get("roles") ?? .Null
+    let combine = risks.is_empty() && (snap.get("small") ?? .Null).as_bool() == .Some(true)
+    for role in roles {
+        if std.json.encode(overrides.get(role) ?? .Null) != std.json.encode(overrides.get("correctness") ?? .Null) { combine = false }
+    }
+    let groups = Vec.new<Vec<str>>()
+    if combine { groups.push(roles.clone()) } else { for role in roles { groups.push([role.clone()]) } }
+    groups.push(["fresh_eyes"])
+    let paths = local_strings(snap, "paths")?
+    let missing = Invalid { message: "Missing area coverage; map all changed paths" }
+    let seen = Set.new<str>()
+    let jobs = Vec.new<ReviewJob>()
+    for i in 0..areas.len() {
+        if areas[i].is_empty() { fail missing }
+        for path in areas[i] {
+            if !paths.contains(path) { fail missing }
+            let _ = seen.insert(path.clone())
+        }
+        for group in groups { jobs.push(ReviewJob { roles: group.clone(), task: "area", paths: areas[i].clone(), area: .Some(i) }) }
+    }
+    if seen.len() != paths.len() { fail missing }
+    if areas.len() > 1 {
+        for role in ["correctness", "fresh_eyes"] { jobs.push(ReviewJob { roles: [role.clone()], task: "cross-area", paths: paths.clone() }) }
+    }
+    jobs
+}
+
+priv fn review_packet(job: ReviewJob, data: std.json.Value, snap: std.json.Value, state: ReviewState) -> std.json.Value fails { Invalid } {
+    let materials = data.get(if job.area.is_none() { "interfaces" } else { "materials" }) ?? .Null
+    let sensitive = review_strings(data, "sensitive")?
+    let inputs = std.json.object()
+    let guidance = std.json.object()
+    let missing = Invalid { message: "Restore missing guidance, interfaces or facts for all assigned paths" }
+    for path in job.paths {
+        let text = if sensitive.contains(path) { "[sensitive: location only]" } else { field(materials, path) }
+        if text.is_empty() {
+            let position = review_rank(local_strings(snap, "paths")?, path) + 1
+            let key = if job.area.is_none() { "interfaces" } else { "materials" }
+            fail Invalid { message: "Restore $key for snapshot path $position" }
+        }
+        inputs.push(path, .Str(text))
+        let guides = Vec.new<str>()
+        for guide in local_strings(snap.get("guidance") ?? .Null, path) ?? fail missing {
+            let value = ((data.get("guidance") ?? .Null).get(guide) ?? .Null).as_str() ?? fail missing
+            guides.push(value.clone())
+        }
+        guidance.push(path, as_value(guides))
+    }
+    let out = std.json.object()
+    out.push("task", .Str(job.task.clone()))
+    out.push("roles", as_value(job.roles))
+    out.push("paths", as_value(job.paths))
+    out.push("area", as_value(job.area))
+    out.push("snapshot", .Str(state.snapshot.clone()))
+    out.push("intent", .Str(field(data, "intent")))
+    out.push("guidance", guidance.finish())
+    out.push("inputs", inputs.finish())
+    let permissions: Vec<str> = ["read_packet"]
+    out.push("permissions", as_value(permissions))
+    out.push("tools", as_value(Vec.new<str>()))
+    if job.task == "refutation" {
+        let challenge = std.json.object()
+        for id in job.ids { challenge.push(id, as_value(state.facts.get(id) ?? fail missing)) }
+        out.push("challenge", challenge.finish())
+        out.push("ids", as_value(job.ids))
+        if job.area.is_some() && (data.get("areas") ?? .Null).len() > 1 {
+            let interfaces = std.json.object()
+            for path in local_strings(snap, "paths")? {
+                if sensitive.contains(path) || job.paths.contains(path) { continue }
+                let value = field(data.get("interfaces") ?? .Null, path)
+                if value.is_empty() { fail missing }
+                interfaces.push(path, .Str(value))
+            }
+            out.push("interfaces", interfaces.finish())
+        }
+    }
+    out.finish()
+}
+
+// Validate the entire reply before touching coverage or any merged facts.
+priv fn review_valid_reply(reply: std.json.Value, job: ReviewJob, snapshot: str) -> bool {
+    if field(reply, "snapshot") != snapshot || (reply.get("failed") ?? .Bool(false)).as_bool() != .Some(false) { return false }
+    let paths = local_strings(reply, "paths") ?? return false
+    let expected = job.paths.clone()
+    paths.sort(); expected.sort()
+    if paths != expected || !(review_strings(reply, "gaps") ?? return false).is_empty() { return false }
+    let cleanup = review_strings(reply, "cleanup") ?? return false
+    for text in cleanup { if text.contains("\0") { return false } }
+    if job.task == "refutation" {
+        let verdicts = reply.get("verdicts") ?? return false
+        if !verdicts.is_object() || verdicts.len() != job.ids.len() { return false }
+        for id in job.ids {
+            let row = verdicts.get(id) ?? return false
+            let proof = field(row, "evidence")
+            if review_blank(proof) || proof.contains("\0") { return false }
+            if (try row.get("missing")) is .Ok(value) && (value.as_str().is_none() || field(row, "missing").contains("\0")) { return false }
+            let finding = row.get("finding") ?? return false
+            if finding.as_str() == .Some("refuted") { continue }
+            if !review_survivor(finding) || (field(finding, "confidence") == "plausible" && review_blank(field(row, "missing"))) { return false }
+        }
+    } else {
+        let candidates = local_list(reply, "candidates") ?? return false
+        for i in 0..candidates.len() {
+            let row = candidates.at(i) ?? return false
+            if !job.roles.contains(field(row, "role")) { return false }
+            for key in ["failure", "fact"] { if review_blank(field(row, key)) || field(row, key).contains("\0") { return false } }
+        }
+    }
+    true
+}
+
+priv fn review_accept(mut state: ReviewState, attempt: ReviewAttempt, reply: std.json.Value) fails { Invalid } {
+    let job = attempt.job
+    if job.task == "refutation" {
+        for id in job.ids {
+            let row = (reply.get("verdicts") ?? .Null).get(id) ?? .Null
+            state.verdicts.insert(id.clone(), row.get("finding") ?? .Null)
+            state.verifiers.insert(id.clone(), attempt.by.clone())
+            let note = "$id: ${field(row, "evidence")}"
+            if !field(row, "missing").is_empty() { note.push("; missing evidence: ${field(row, "missing")}") }
+            state.notes.push(note)
+        }
+    } else {
+        let candidates = local_list(reply, "candidates")?
+        for i in 0..candidates.len() {
+            let row = candidates.at(i) ?? .Null
+            let failure = field(row, "failure")
+            let id = state.ids.get(failure) ?? "${state.ids.len()+1}"
+            state.ids.insert(failure, id.clone())
+            let raisers = state.candidates.get(id) ?? Vec.new<str>()
+            let role = field(row, "role")
+            if !raisers.contains(role) { raisers.push(role.clone()) }
+            state.candidates.insert(id.clone(), raisers)
+            let facts = state.facts.get(id) ?? Vec.new<str>()
+            facts.push(field(row, "fact"))
+            state.facts.insert(id.clone(), facts)
+            if (state.owners.get(id) ?? .None).is_none() { state.owners.insert(id.clone(), job.area) }
+        }
+        for note in review_strings(reply, "cleanup")? { state.cleanup.push(note.clone()) }
+    }
+    for role in job.roles {
+        let pass = std.json.object()
+        pass.push("role", .Str(role.clone()))
+        pass.push("paths", as_value(job.paths))
+        pass.push("snapshot", .Str(state.snapshot.clone()))
+        state.passes.push(pass.finish())
+    }
+    state.notes.push("${job.task} ${std.text.join(job.roles, ", ")} (${std.text.join(job.paths, ", ")}): ${attempt.by}")
+}
+
+priv fn review_dispatch(snap: std.json.Value, data: std.json.Value) -> std.json.Value fails { Invalid } {
+    let bad = Invalid { message: "Check dispatch state and monotonic time; restart on drift" }
+    let now = (data.get("now") ?? .Null).as_u64() ?? fail bad
+    let paths = local_strings(snap, "paths")?
+    let areas: Vec<Vec<str>> = [paths.clone()]
+    if (try data.get("areas")) is .Ok(list) { areas = std.json.decode<Vec<Vec<str>>>(std.json.encode(list)) ?? fail bad }
+    let old = data.get("state") ?? .Null
+    let state = if old.is_null() { ReviewState { snapshot: field(snap, "snapshot"), pending: review_assignments(data, snap, areas)? } }
+        else { std.json.decode<ReviewState>(std.json.encode(old)) ?? fail bad }
+    if state.snapshot != field(snap, "snapshot") || now < state.now { fail bad }
+    state.now = now
+    let prefs = snap.get("preferences") ?? .Null
+    let replies = data.get("replies") ?? std.json.object().finish()
+    if !replies.is_object() { fail bad }
+    let unavailable = review_strings(data, "unavailable")?
+    let cancel = Vec.new<str>()
+    let handles = state.active.keys()
+    handles.sort()
+    for handle in handles {
+        let attempt = state.active.get(handle) ?? fail bad
+        let present = (try replies.get(handle)).is_ok()
+        let expired = now >= attempt.deadline
+        if present { let _ = state.active.remove(handle) }
+        if attempt.retired || (!present && !expired) { continue }
+        let reply = replies.get(handle) ?? .Null
+        if !expired && review_valid_reply(reply, attempt.job, state.snapshot) { review_accept(mut state, attempt, reply)?; continue }
+        if !present {
+            attempt.retired = true
+            state.active.insert(handle.clone(), attempt.clone())
+            cancel.push(handle.clone())
+        }
+        if attempt.pair.len() != 2 { fail bad }
+        if unavailable.contains(handle) { state.offline.push(attempt.pair[0].clone()) }
+        state.failed.push(attempt.pair.clone())
+        let reason = if expired { "timeout" } else { "unusable reply" }
+        state.notes.push("Fallback after $reason: ${attempt.by}")
+        state.pending.push(attempt.job.clone())
+    }
+    let out = std.json.object()
+    if state.pending.is_empty() && state.active.is_empty() {
+        if !state.facts.is_empty() && state.verdicts.is_empty() {
+            for i in 0..areas.len()+1 {
+                let area: Option<u64> = if i == areas.len() { .None } else { .Some(i) }
+                let ids = Vec.new<str>()
+                for j in 0..state.facts.len() {
+                    let id = "${j+1}"
+                    if (state.owners.get(id) ?? fail bad) == area { ids.push(id) }
+                }
+                if ids.is_empty() { continue }
+                let scope = if i == areas.len() { paths.clone() } else { areas[i].clone() }
+                state.pending.push(ReviewJob { roles: ["refutation"], task: "refutation", paths: scope, area, ids })
+            }
+        } else {
+            if state.facts.len() != state.verdicts.len() { fail bad }
+            let evidence = std.json.object()
+            evidence.push("snapshot", .Str(state.snapshot.clone()))
+            evidence.push("passes", as_value(state.passes))
+            evidence.push("candidates", as_value(state.candidates))
+            evidence.push("verdicts", as_value(state.verdicts))
+            evidence.push("verifiers", as_value(state.verifiers))
+            if !state.cleanup.is_empty() { state.notes.push("\n## Advisory cleanup") }
+            for note in state.cleanup { state.notes.push(note.clone()) }
+            evidence.push("report", .Str(std.text.join(state.notes, "\n\n")))
+            out.push("evidence", evidence.finish())
+            return out.finish()
+        }
+    }
+    let send = Vec.new<std.json.Value>()
+    let capacity = review_parallel(data, prefs)?
+    while !state.pending.is_empty() && state.active.len() < capacity {
+        let job = state.pending.remove(0) ?? fail bad
+        if job.roles.is_empty() { fail bad }
+        let plan = review_route(data, job.roles[0], prefs, as_value(state.failed), state.offline)?
+        let route = plan.route
+        let model = field(route, "model")
+        let provider = field(route, "provider")
+        let billing = field(route, "billing")
+        let by = "$provider ${if model.is_empty() { "unknown" } else { model }} (${plan.effort}, ${if billing.is_empty() { "unknown" } else { billing }})"
+        by.push(if provider == "host" { "; shared context, not independent" } else { "; fresh context" })
+        if !model.is_empty() && model == field(data, "implementer") { by.push(", same model as implementer") }
+        state.serial += 1
+        let handle = "${state.serial}"
+        let deadline = now + plan.timeout
+        let item = std.json.object()
+        item.push("handle", .Str(handle.clone()))
+        item.push("deadline", as_value(deadline))
+        item.push("plan", as_value(plan))
+        item.push("packet", review_packet(job, data, snap, state)?)
+        send.push(item.finish())
+        state.active.insert(handle, ReviewAttempt { job, deadline, pair: [provider, model], by })
+    }
+    if state.active.is_empty() { fail bad }
+    out.push("state", as_value(state))
+    out.push("send", as_value(send))
+    out.push("cancel", as_value(cancel))
+    out.finish()
+}

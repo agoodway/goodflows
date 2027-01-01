@@ -1,0 +1,237 @@
+namespace goodflows
+
+priv fn review_git(args: Vec<str>, paths: Vec<str> = []) -> str needs { std.sys.Process, std.sys.Env } fails { Invalid } {
+    review_git_bytes(args, paths)?.to_str() ?? fail Invalid { code: "runtime", message: "Check Git paths and files for invalid UTF-8" }
+}
+
+priv fn review_git_bytes(args: Vec<str>, paths: Vec<str>) -> std.bytes.Bytes needs { std.sys.Process, std.sys.Env } fails { Invalid } {
+    let bad = Invalid { code: "runtime", message: "Git read failed; check repository, history and readable UTF-8 paths" }
+    let cmd = std.sys.command("git")
+    let env: Vec<str> = ["GIT_NO_LAZY_FETCH=1", "GIT_TERMINAL_PROMPT=0"]
+    for key in ["PATH", "HOME", "XDG_CONFIG_HOME", "GIT_CONFIG_GLOBAL", "GIT_CONFIG_SYSTEM", "GIT_CONFIG_NOSYSTEM", "GIT_INDEX_FILE"] {
+        if std.sys.Env.var(key) is .Some(value) { env.push("$key=$value") }
+    }
+    cmd.env = .Some(env)
+    cmd.args = ["--no-optional-locks", "--literal-pathspecs", "-c", "core.fsmonitor=false"]
+    cmd.stderr = .Null
+    for arg in args { cmd.args.push(arg.clone()) }
+    for path in paths { cmd.args.push(path.clone()) }
+    let result = std.sys.run_bytes(cmd, 9223372036854775807) ?? fail bad
+    if result.truncated || !(result.status is .Code(0)) { fail bad }
+    std.bytes.Bytes.from_vec(move result.stdout)
+}
+
+priv fn review_preferences(tree: Map<str,str>, head: str, base: str, trusted: bool) -> (std.json.Value, std.json.Value) needs { std.sys.Process, std.sys.Env, std.sys.Fs } fails { Invalid } {
+    let shared = if tree.contains(".goodflows.toml") && !tree.contains("goodflows.toml") { ".goodflows.toml" } else { "goodflows.toml" }
+    let root = toml.Value.Table([])
+    let states = std.json.object()
+    for role in ["base", "repo", "local"] {
+        let name = layer_file(shared, role)
+        let bad = Invalid { message: "Check the $role configuration layer for invalid TOML, fields or links" }
+        let source = ""
+        if role == "local" {
+            let eligible = trusted && !tree.contains(name) && cache_stat(name)? is .Some(info) && info.kind is .File && info.nlink == 1
+            if !eligible || !review_git(["ls-files", "-z", "--", name.clone()])?.is_empty() ||
+                !review_git(["ls-tree", head.clone(), "--", name.clone()])?.is_empty() ||
+                !review_git(["log", "-1", "--format=%H", "$base..$head", "--", name.clone()])?.is_empty() {
+                states.push(role, .Str("absent")); continue
+            }
+            if local_in_ci() { states.push(role, .Str("skipped_ci")); continue }
+            let info = cache_stat(name)? ?? fail bad
+            let bytes = std.sys.Fs.read_regular_bounded_nofollow(name, info.len) ?? fail bad
+            if info.nlink != 1 || cache_stat(name)? != .Some(info) { fail bad }
+            source = bytes.to_str() ?? fail bad
+        } else if (try tree.get(name)) is .Ok(entry) {
+            let parts = std.text.split(entry, " ")
+            if !entry.starts_with("100") || parts.len() != 3 { fail bad }
+            source = review_git(["cat-file", "blob", parts[2].clone()])?
+        } else if role == "repo" { states.push(role, .Str("absent")); continue }
+        let layer = parse_layer(source, name) ?? fail bad
+        root = merge_layer(root, layer, "root")
+        states.push(role, .Str("applied"))
+    }
+    check_review_layer(root)?
+    let review = root.get_table("code_review") ?? .Table([])
+    let prefs = std.json.Value.parse(toml.encode_json(review, false)) ?? fail Invalid { message: "Check review preferences" }
+    (prefs, states.finish())
+}
+
+priv fn review_generated(path: str) -> bool needs { std.sys.Fs } {
+    let name = std.text.strip_prefix(path, ".goodflows/reviews/") ?? return false
+    let id = std.text.strip_suffix(name, ".json") ?? return false
+    if !cr_uuid(id) { return false }
+    let info = std.sys.Fs.lstat(path) ?? return false
+    if !(info.kind is .File) || info.nlink != 1 { return false }
+    let bytes = std.sys.Fs.read_regular_bounded_nofollow(path, CODE_REVIEW_LIMIT) ?? return false
+    let doc = validate_code_review(bytes) ?? return false
+    field(doc, "review_id") == id && field(doc.get("reviewer") ?? .Null, "name") == "gf-review"
+}
+
+priv fn review_diff() -> Vec<str> needs { std.sys.Process, std.sys.Env } fails { Invalid } {
+    let args = Vec.new<str>()
+    let keys = review_git(["config", "-z", "--name-only", "--list"])?
+    for key in std.text.split(keys, "\0") {
+        if !key.starts_with("filter.") || (!key.ends_with(".clean") && !key.ends_with(".process")) { continue }
+        let driver = key[0..key.len() - (if key.ends_with(".clean") { 6 } else { 8 })]
+        for option in ["clean=", "process=", "required=false"] { args.push("-c"); args.push("$driver.$option") }
+    }
+    for arg in ["diff", "--no-ext-diff", "--no-textconv", "--no-renames", "--ignore-submodules=none", "--numstat", "-z"] { args.push(arg.clone()) }
+    args
+}
+
+priv fn review_disk(path: str, tracked: bool, untracked: bool, mut lines: u64) -> std.json.Value needs { std.sys.Fs } fails { Invalid } {
+    let bad = Invalid { code: "runtime", message: "Check readable files; verify nested repositories and special files separately" }
+    let info = (cache_stat(path) ?? fail bad) ?? return .Null
+    let bytes = std.bytes.Bytes.new()
+    if info.kind is .Dir && tracked { return .Null }
+    if info.kind is .Symlink { bytes.push_str(std.sys.Fs.read_link(path) ?? fail bad) }
+    else if info.kind is .File { bytes = std.sys.Fs.read_regular_bounded_nofollow(path, info.len) ?? fail bad }
+    else { fail bad }
+    if untracked {
+        for i in 0..bytes.len() {
+            let b = bytes.byte(i)
+            if b == 0 { lines = 201; break }
+            if b == 10 || (b == 13 && (i+1 == bytes.len() || bytes.byte(i+1) != 10)) { lines += 1 }
+            else if i+1 == bytes.len() { lines += 1 }
+        }
+    }
+    .Str("${info.mode}:${std.enc.hex_32(std.crypto.sha256(bytes.view_of()))}")
+}
+
+priv fn review_installation(dir: str) -> Option<std.sys.Stat> needs { std.sys.Fs } fails { Invalid } {
+    let bad = Invalid { code: "runtime", message: "Check the trusted skills root for linked or unreadable gf-review instructions; restart review" }
+    if dir.is_empty() || dir.contains("\0") || std.text.split(dir, "/").contains("..") { fail bad }
+    let root = if dir.starts_with("/") { dir.clone() } else { "${std.sys.Fs.resolve(".") ?? fail bad}/$dir" }
+    if !(cache_dir("$root/gf-review", false) ?? fail bad) { return .None }
+    let info = (cache_stat("$root/gf-review/SKILL.md") ?? fail bad) ?? return .None
+    if !(info.kind is .File) || info.nlink != 1 { fail bad }
+    .Some(info)
+}
+
+priv fn review_snapshot(scope: std.json.Value) -> std.json.Value needs { std.sys.Process, std.sys.Fs, std.sys.Env } fails { Invalid } {
+    review_keys(scope, "scope", "base build paths trusted_local skills")?
+    let bad = Invalid { message: "Check review scope; use existing relative paths or a branch base" }
+    let focus = review_strings(scope, "paths")?
+    let trusted = (scope.get("trusted_local") ?? .Bool(false)).as_bool() ?? fail bad
+    let reference = (scope.get("base") ?? .Str("")).as_str() ?? fail bad
+    let build = (scope.get("build") ?? .Str("")).as_str() ?? fail bad
+    if (!build.is_empty() && reference.is_empty()) || (!reference.is_empty() && !focus.is_empty()) { fail bad }
+    for name in focus {
+        if name.starts_with("/") || std.text.split(name, "/").contains("..") || (cache_stat(name) ?? fail bad).is_none() { fail bad }
+    }
+    if !review_git(["rev-parse", "--show-prefix"])?.trim().is_empty() || !review_git(["ls-files", "-u"])?.is_empty() {
+        fail Invalid { code: "runtime", message: "Resolve index conflicts and run at the Git root" }
+    }
+    let head = review_git(["rev-parse", "--verify", "HEAD"])?.trim().clone()
+    let base = head.clone()
+    if !reference.is_empty() {
+        let missing = Invalid { code: "runtime", message: "base unavailable; check the ref and fetch its history" }
+        let revision = review_git(["rev-parse", "--verify", "--end-of-options", "$reference^{commit}"]) ?? fail missing
+        base = (review_git(["merge-base", head.clone(), revision.trim().clone()]) ?? fail missing).trim().clone()
+    }
+    let changed = Set.new<str>()
+    let lines = 0u64
+    let dirty = false
+    let diff = review_diff()?
+    for layer in ["staged", "unstaged", "branch"] {
+        let args = diff.clone()
+        if layer == "staged" { args.push("--cached"); args.push(head.clone()) }
+        if layer == "branch" { dirty = !changed.is_empty(); args.push(base.clone()); args.push(head.clone()) }
+        args.push("--")
+        for row in std.text.split(review_git(args, focus)?, "\0") {
+            if row.is_empty() { continue }
+            let plus = std.text.split_once(row, "\t") ?? fail bad
+            let minus = std.text.split_once(plus.after, "\t") ?? fail bad
+            let _ = changed.insert(minus.after.clone())
+            lines += (std.num.parse_u64(plus.before) ?? 201) + (std.num.parse_u64(minus.before) ?? 201)
+        }
+    }
+    let tree = Map.new<str,str>()
+    let plans = Set.new<str>()
+    let _ = plans.insert(build.clone())
+    let _ = plans.insert("archive")
+    let index = review_git(["ls-files", "-s", "-z", "--"], focus)?
+    let listings = [
+        ("base", review_git(["ls-tree", "-rz", base.clone()])?),
+        ("head", if head != base { review_git(["ls-tree", "-rz", head.clone()])? } else { "" }),
+        ("index", index.clone()),
+    ]
+    // Later entries override history: a current gitlink is not an ordinary file replaced by a directory.
+    let tracked_file = Map.new<str, bool>()
+    for (side, listing) in listings {
+        for row in std.text.split(listing, "\0") {
+            if row.is_empty() { continue }
+            let entry = std.text.split_once(row, "\t") ?? fail bad
+            let name = entry.after
+            if side == "base" && (name.ends_with("REVIEW.md") || name.ends_with(".toml")) { tree.insert(name.clone(), entry.before.clone()) }
+            if changed.contains(name) { tracked_file.insert(name.clone(), !entry.before.starts_with("160000")) }
+            if !build.is_empty() && name.starts_with("goodflows/changes/") { let _ = plans.insert(std.text.split(name, "/")[2].clone()) }
+        }
+    }
+    let others = review_git(["ls-files", "--others", "--exclude-standard", "-z", "--"], focus)?
+    let untracked = Set.new<str>()
+    for name in std.text.split(others, "\0") {
+        if name.is_empty() || review_generated(name) { continue }
+        if !build.is_empty() && name.starts_with("goodflows/changes/") {
+            let parts = std.text.split(name, "/")
+            if parts.len() > 3 && !plans.contains(parts[2]) { continue }
+        }
+        let _ = untracked.insert(name.clone())
+        let _ = changed.insert(name.clone())
+    }
+    if changed.is_empty() { fail Invalid { code: "runtime", message: "empty scope; select changed paths or a branch base" } }
+    let paths = changed.items()
+    paths.sort()
+    let (prefs, states) = review_preferences(tree, head, base, trusted)?
+    let guidance = std.json.object()
+    let contents = std.json.object()
+    for name in paths {
+        let guides = Vec.new<str>()
+        let prefix = ""
+        let accessible = true
+        let parts = std.text.split(name, "/")
+        for i in 0..parts.len() {
+            let guide = "${prefix}REVIEW.md"
+            if (try tree.get(guide)) is .Ok(entry) {
+                if !entry.starts_with("100") { fail Invalid { message: "Verify base REVIEW.md without links" } }
+                guides.push(guide.clone())
+            }
+            if i+1 < parts.len() {
+                prefix.push(parts[i])
+                if accessible { accessible = (cache_stat(prefix) ?? fail bad) is .Some(info) && info.kind is .Dir }
+                prefix.push("/")
+            }
+        }
+        guidance.push(name, as_value(guides))
+        contents.push(name, if accessible { review_disk(name, tracked_file.get(name) ?? false, untracked.contains(name), mut lines)? } else { .Null })
+    }
+    let out = std.json.object()
+    out.push("commit", .Str(head))
+    out.push("base", .Str(base))
+    out.push("scope", if !focus.is_empty() { as_value(focus) } else if reference.is_empty() { .Str("worktree") } else { .Str("branch") })
+    out.push("build", scope.get("build") ?? .Null)
+    out.push("dirty", .Bool(dirty || !untracked.is_empty()))
+    out.push("paths", as_value(paths))
+    out.push("guidance", guidance.finish())
+    out.push("preferences", prefs)
+    out.push("layers", states)
+    out.push("small", .Bool(lines <= 200 && paths.len() <= 5))
+    let result = out.finish()
+    let proof: Vec<str> = [review_methodology(), std.json.encode(result), index, std.json.encode(contents.finish())]
+    // The harness can load an ignored installation independently of Git scope.
+    let explicit = (try scope.get("skills")).is_ok()
+    let roots = skill_directories()
+    if explicit { roots = [field(scope, "skills")] }
+    for dir in roots {
+        let path = "$dir/gf-review/SKILL.md"
+        let invalid = Invalid { code: "runtime", message: "Restore the active gf-review/SKILL.md in the trusted skills root; restart review" }
+        let installed = review_installation(dir)?
+        if !explicit && installed.is_none() { continue }
+        let info = installed ?? fail invalid
+        let bytes = std.sys.Fs.read_regular_bounded_nofollow(path, info.len) ?? fail invalid
+        if review_installation(dir)? != .Some(info) { fail invalid }
+        proof.push(path)
+        proof.push(std.enc.hex_32(std.crypto.sha256(bytes.view_of())))
+    }
+    cr_with(result, "snapshot", .Str(std.enc.hex_32(std.crypto.sha256(std.json.encode(proof)))))?
+}

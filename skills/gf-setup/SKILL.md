@@ -46,7 +46,7 @@ A failed check blocks only the steps that need it. Surveying the repository (ste
 
 Run the surveys below, using subagents for the wide searches. Each produces a proposed value with its evidence.
 
-A landing is one first-parent commit of the default branch: a merge commit, or a commit pushed straight to it. Many repositories have few merges, so measure landings, never only `--merges`. `replay.py`, next to this file, reads them with rename detection, as the change request's Git facts are: run `python3 <this skill's directory>/replay.py --help`. It needs Python 3.11 or later. Use it instead of writing your own `git log` parsing; a hand-written parser easily drops renamed files or cuts their paths.
+A landing is one first-parent commit of the default branch, including direct pushes. From the Git root, send one JSON object on stdin to `goodflows skills run replay --json`. This reads history offline with rename detection. Substitute the actual default branch for `origin/main` in the examples. Override `data.limit` for a different sample size.
 
 ### evidence.ignore_paths
 
@@ -81,7 +81,7 @@ Recommend `needs_review` for each; `blocked` only when the user asks for it. For
 
 ### size
 
-Run `replay.py --sizes --branch origin/<default branch>`. It prints files and lines (additions plus deletions) per landing at several percentiles, and how many landings some limits would flag. Propose limits near the 90th percentile, rounded up, so ordinary changes pass and outliers get a person, and say how many past landings your limits flag next to version 0's count. With fewer than 30 landings, keep version 0 and say why.
+Send `{"version":1,"action":"sizes","data":{"branch":"origin/main","limit":200}}`. Percentiles give `[files, lines]` (additions plus deletions). Compare the counts flagged by candidate limits. Propose limits near p90, rounded up, and say how many landings they flag next to version 0's count. With fewer than 30 landings, keep version 0 and say why.
 
 ### scenarios
 
@@ -105,7 +105,7 @@ Write `goodflows/review-policy.toml`, starting with comment lines that name what
 
 - It parses as TOML, and every section and key appears in `goodflows schema show review-policy/1`.
 - Globs follow the syntax rules, are distinct, and stay within 100 `ignore_paths` and 100 `paths` entries.
-- **Replay it against history.** Run `replay.py goodflows/review-policy.toml --branch origin/<default branch>`. It lists the last 50 landings each `size` and `paths` rule flags, the landings an earlier verify run would cover because they change only `ignore_paths` files, and the landings version 0 would cover but this policy does not. Read every landing in the second list: one that changed something a build reads means a glob is wrong, so fix it and replay again. Show the third list to the user; it is the evidence for each glob that version 0 had and this policy drops.
+- **Replay it against history.** Send `{"version":1,"action":"policy","data":{"branch":"origin/main","limit":50,"policy":"goodflows/review-policy.toml"}}`. Read each landing's `rules` and `paths`, including both names of a rename. Inspect every landing with `coverage: covered`: if it changed something a build reads, fix the glob and replay. Show the user the `version_zero_only` landings as evidence for each glob the policy drops.
 
 ## 6. Commit and set it
 

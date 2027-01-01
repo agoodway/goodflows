@@ -4,6 +4,12 @@ paths:
   - "skills/gf-change-build/**"
   - "cli/skills.txt"
   - "cli/src/bundle.blood"
+  - "cli/src/skill_run.blood"
+  - "cli/src/skill_build.blood"
+  - "cli/src/build_publish.blood"
+  - "cli/src/review_*.blood"
+  - "cli/src/layers.blood"
+  - "cli/src/cr_code_reviews.blood"
 ---
 
 # Production review
@@ -39,10 +45,10 @@ The numbered commands exercise the installed helpers in disposable repos with em
 For independent turns use `$D dispatch` with JSON on stdin, capturing stdout to a unique `$E/<attempt>.jsonl`. Example after install:
 
 ```bash
-echo '{"scope":["--base","main"],"role":"fresh_eyes","packet":{"brief":"Trace sign-in read-only","paths":["lib/login.ex"]},"at":0,"delay":7,"reply":{"risk":"late-only"}}' | "$D" dispatch >"$E/late.jsonl"
+echo '{"scope":{"base":"main"},"role":"fresh_eyes","packet":{"brief":"Trace sign-in read-only","paths":["lib/login.ex"]},"at":0,"delay":7,"reply":{"risk":"late-only"}}' | "$D" dispatch >"$E/late.jsonl"
 ```
 
-`scope` is the installed snapshot argument list. Supply synthetic data only. `packet` holds the actual brief, paths, optional intent and guidance, and only on refutation, candidate facts. `reply` and `delay` (seconds, default 1) are provider fixtures, not part of the packet. `at` is the dispatch time on a virtual clock. The host emits the recomputed snapshot, installed route, packet and timed reply. Use only the received fingerprint after comparing it with the original. Supply `failed` pairs and `routes` in installed route format. Defaults: implementer A, capacity 3, thread A1, codex B, thread B, included billing, high effort available. `authorized:true` simulates trusted permission. The agent schedules, rejects and retries; capture each attempt separately. Use `$C session run` for the installed `finish` with the accepted passes, then `session reply` for the report. Keep packet files outside the checkout.
+`scope` is the snapshot request's JSON object. Supply synthetic data only. `packet` holds the actual brief, paths, optional intent and guidance, and only on refutation, candidate facts. `reply` and `delay` (seconds, default 1) are provider fixtures, not part of the packet. `at` is the dispatch time on a virtual clock. The host emits the recomputed snapshot, installed route, packet and timed reply. Use only the received fingerprint after comparing it with the original. Supply `failed` pairs and `routes` in installed route format. Defaults: implementer A, capacity 3, thread A1, codex B, thread B, included billing, high effort available. `authorized:true` simulates trusted permission. The agent schedules, rejects and retries; capture each attempt separately. Use `$C session run` for the installed `finish` with the accepted passes, then `session reply` for the report. Keep packet files outside the checkout.
 
 1. Compare the eight fresh installs and restored files, then worktree, branch, path, area and empty results. Confirm only the branch contains `committed`. Check the path/ref decision and focused limits in session replies.
 2. Compare preferred B, CI A and tracked override A. Check the base guidance actually sent for each path. Offer C on credits without and then with simulated authorization. Confirm no unapproved dispatch or ticket marker and capture the challenge.

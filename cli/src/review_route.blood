@@ -1,0 +1,69 @@
+namespace goodflows
+
+@derive(std.Json)
+priv struct ReviewRoute { route: std.json.Value, effort: str, parallel: u64, timeout: u64 }
+
+priv fn review_parallel(data: std.json.Value, prefs: std.json.Value) -> u64 fails { Invalid } {
+    let capacity = (data.get("capacity") ?? .Null).as_u64() ?? 0
+    let limit = (prefs.get("max_parallel") ?? .Null).as_u64() ?? 6
+    if capacity == 0 || limit == 0 { fail Invalid { message: "Coordinate from a parent with available capacity" } }
+    std.num.min(capacity, limit)
+}
+
+priv fn review_rank(order: Vec<str>, value: str) -> u64 {
+    for i in 0..order.len() { if order[i] == value { return i } }
+    order.len()
+}
+
+priv fn review_route(data: std.json.Value, role: str, prefs: std.json.Value, failed: std.json.Value, offline: Vec<str>) -> ReviewRoute fails { Invalid } {
+    let routes = local_list(data, "routes")?
+    let settings = (prefs.get("roles") ?? .Null).get(role) ?? .Null
+    let strict = field(prefs, "fallback")
+    let second = role == "fresh_eyes" || role == "refutation"
+    let implementer = field(data, "implementer")
+    let target = if implementer.is_empty() { field(data, "coordinator") } else { implementer.clone() }
+    let vendor = field(data, "vendor")
+    let prefer = second && !vendor.is_empty() && ((prefs.get("prefer_cross_vendor") ?? .Null).as_bool() ?? true)
+    let models = review_strings(if (try settings.get("models")).is_ok() { settings } else { prefs }, "models")?
+    let providers = review_strings(if (try settings.get("providers")).is_ok() { settings } else { prefs }, "providers")?
+    let effort = field(settings, "effort")
+    if effort.is_empty() { effort = field(prefs, "effort") }
+    let best = 0u64
+    let selected = std.json.Value.Null
+    let actual = "default"
+    for i in 0..routes.len() {
+        let route = routes.at(i) ?? continue
+        let provider = field(route, "provider")
+        let model = field(route, "model")
+        if !std.text.split("thread subagent claude grok codex host", " ").contains(provider) || offline.contains(provider) { continue }
+        let excluded = false
+        for j in 0..failed.len() {
+            let pair = failed.at(j) ?? continue
+            if ((pair.at(0) ?? .Null).as_str() ?? "") == provider && ((pair.at(1) ?? .Null).as_str() ?? "") == model { excluded = true; break }
+        }
+        if excluded || (field(route, "billing") != "included" && (data.get("authorized") ?? .Null).as_bool() != .Some(true)) { continue }
+        if second && strict == "independent" && (model.trim().is_empty() || implementer.trim().is_empty() || model == implementer || provider == "host") { continue }
+        if strict == "configured" && ((!models.is_empty() && !models.contains(model)) || (!providers.is_empty() && !providers.contains(provider))) { continue }
+        let supported = "default"
+        if !effort.is_empty() && effort != "default" {
+            let levels = review_strings(route, "efforts")?
+            for level in ["minimal", "low", "medium", "high", "xhigh", "max"] {
+                if levels.contains(level) { supported = level.clone() }
+                if level == effort { break }
+            }
+            if supported == "default" { continue }
+        }
+        let cross = prefer && !field(route, "vendor").is_empty() && field(route, "vendor") != vendor
+        let tier = if provider == "host" { 3u64 } else if cross { 0u64 } else if !target.is_empty() && !model.is_empty() && model != target { 1u64 } else { 2u64 }
+        // Each lower-order dimension can break ties only within its tier.
+        let score = tier * (models.len()+1) + review_rank(models, model)
+        score = score * (providers.len()+1) + review_rank(providers, provider)
+        score = score * 2 + (if provider == "thread" { 0 } else { 1 })
+        if selected.is_null() || score < best { best = score; selected = route.clone(); actual = supported.clone() }
+    }
+    if selected.is_null() {
+        let label = if second { role.clone() } else { "specialist" }
+        fail Invalid { code: "runtime", message: "no eligible route for $label; check isolation, effort, billing and fallback restrictions" }
+    }
+    ReviewRoute { route: selected, effort: actual, parallel: review_parallel(data, prefs)?, timeout: (prefs.get("timeout_secs") ?? .Null).as_u64() ?? 600 }
+}

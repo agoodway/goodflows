@@ -1,0 +1,125 @@
+namespace goodflows
+
+priv fn build_clean(change: str) -> bool needs { std.sys.Fs, std.sys.Process, std.sys.Env } fails { Invalid } {
+    let args = review_diff()?
+    if !review_git(args)?.is_empty() { return false }
+    args.push("--cached")
+    if !review_git(args)?.is_empty() { return false }
+    for path in std.text.split(review_git(["ls-files", "--others", "--exclude-standard", "-z"])?, "\0") {
+        if path.is_empty() || review_generated(path) { continue }
+        if path.starts_with("goodflows/changes/") {
+            let parts = std.text.split(path, "/")
+            if parts.len() > 3 && parts[2] != change && parts[2] != "archive" && review_git(["ls-files", "--", "goodflows/changes/${parts[2]}"])?.is_empty() { continue }
+        }
+        return false
+    }
+    true
+}
+
+priv fn build_hold(data: std.json.Value, dir: str) -> std.json.Value needs { std.sys.Fs, std.sys.Process, std.sys.Env } fails { Invalid } {
+    let bad = skill_error("Check held.md and the non-holding subjects before publication")
+    let exempt = review_strings(data, "exempt") ?? fail bad
+    if cache_stat("$dir/held.md")? is .Some(info) {
+        if !(info.kind is .File) || info.nlink != 1 { fail bad }
+        let text = std.sys.Fs.read_text("$dir/held.md") ?? fail bad
+        for line in std.text.split(text, "\n") {
+            if line.trim().is_empty() { continue }
+            let parts = std.text.split(line, "|")
+            if parts.len() < 2 { fail bad }
+            if parts[1].trim() == "question" && !exempt.contains(parts[0].trim()) {
+                return cr_with(skill_value("next", .Str("held")), "subject", .Str(if verify_safe(parts[0]) { parts[0].trim() } else { "withheld" }))?
+            }
+        }
+    }
+    let head = review_git(["rev-parse", "--verify", "HEAD"])?.trim()
+    if head != field(data, "commit") || !build_clean(field(data, "change"))? { return build_next("final", head)? }
+    .Null
+}
+
+priv fn build_deliver(remote: Reporting, path: str, entry: std.json.Value, action: str, data: std.json.Value, dir: str, mut refused: bool) -> std.json.Value needs { std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Clock, std.sys.Signals, std.os.Libc } fails { Invalid } {
+    let id = field(entry, "review_id")
+    if action == "show" {
+        let member = project_request(remote, "$path/$id", "GET", "", true, "code-reviews show")?
+        if member.status == "200" {
+            let (doc, _) = build_proof(entry, false)?
+            return confirmed_review(doc, member)?
+        }
+        if member.status != "404" || field(entry, "state") == "refused" { fail review_refusal("code-reviews show", member) }
+        let _ = review_list(remote, path, "code-reviews list", id)?
+    }
+    if !build_hold(data, dir)?.is_null() { fail skill_error("Recheck holds and final commit") }
+    let (doc, payload) = build_proof(entry, false)?
+    upload_review(remote, path, payload, doc, mut refused)?
+}
+
+priv fn build_publish(data: std.json.Value, dir: str, mut rows: Vec<std.json.Value>) -> std.json.Value needs { std.sys.Fs, std.sys.FsSys, std.sys.Process, std.sys.Env, std.sys.Clock, std.sys.Signals, std.os.Libc } fails { Invalid } {
+    let bad = skill_error("Restore the original reporting configuration and linked destination")
+    let id = field(data, "change")
+    let commit = field(data, "commit")
+    let dest = data.get("destination") ?? fail bad
+    let origin = (dest.at(0) ?? .Null).as_str() ?? fail bad
+    let project = (dest.at(1) ?? .Null).as_str() ?? fail bad
+    let number = (dest.at(2) ?? .Null).as_u64() ?? fail bad
+    if dest.len() != 3 || number == 0 || publish_origin(origin).is_empty() || !valid_project(project) { fail bad }
+    let held = build_hold(data, dir)?
+    if !held.is_null() { return held }
+    let reviewed = for row in rows {
+        if field(row, "mode") == "full" && field(row, "build") == id && field(row, "commit") == commit &&
+            !skill_yes(row, "dirty") && (try build_proof(row, false)).is_ok() { break true }
+    } else { false }
+    if !reviewed && field(data, "not_verified").trim().is_empty() { return build_next("final", commit)? }
+    let config = if marker("goodflows.toml") { "goodflows.toml" } else { ".goodflows.toml" }
+    let remote = reporting((load_layers(config, "layered") ?? fail bad).root, ".") ?? fail bad
+    let issues = Vec.new<str>()
+    let path = "change-requests/$number/code-reviews"
+    let linked = false
+    if publish_origin(remote.origin) == publish_origin(origin) && remote.project == project {
+        let response = project_request(remote, "changes/$id", "GET", "", true) ?? return cr_with(build_next("blocked", commit)?, "error", .Str("Restore server access and resume"))?
+        if response.status != "200" { return cr_with(build_next("blocked", commit)?, "error", .Str("Change read HTTP ${response.status}; restore server access and resume"))? }
+        let change = response.body.get("data") ?? fail bad
+        if (try change.get("change_id")).is_ok() && field(change, "change_id") != id { fail bad }
+        let links = cr_array(change, "change_requests") ?? fail bad
+        for i in 0..links.len() {
+            let cr = links.at(i) ?? fail bad
+            let state = field(cr, "state")
+            if (cr.get("number") ?? .Null).as_u64() == .Some(number) && (state == "draft" || state == "open") { linked = true }
+        }
+    }
+    for i in 0..rows.len() {
+        let row = rows[i].clone()
+        let uid = field(row, "review_id")
+        if field(row, "mode") != "full" || field(row, "state") == "confirmed" { continue }
+        if !linked || (row.get("destination") ?? .Null) != dest || field(row, "build") != id {
+            issues.push("$uid: restore the original linked destination")
+            continue
+        }
+        let action = build_action(data, row)
+        if action == "keep" { continue }
+        let stop = build_hold(data, dir)?
+        if !stop.is_null() { return stop }
+        if (try build_proof(row, false)).is_err() { issues.push("$uid: restore original review and ledger proof"); continue }
+        if action == "upload" { row = cr_with(row, "state", .Str("uncertain"))? }
+        row = cr_with(row, "attempted", .Str(field(data, "run")))?
+        rows[i] = row.clone()
+        save_ledger(dir, rows)?
+        let refused = false
+        try {
+            let summary = build_deliver(remote, path, row, action, data, dir, mut refused)?
+            row = cr_with(row, "state", .Str("confirmed"))?
+            row = cr_with(row, "covers_head", summary.get("covers_head") ?? fail cr_bad())?
+        } catch {
+            Invalid { message, .. } => {
+                if refused {
+                    row = cr_with(row, "state", .Str("refused"))?
+                    row = cr_with(row, "reconcile", .Bool(true))?
+                }
+                issues.push("$uid: $message; inspect the original request and ID before resuming")
+            },
+        }
+        rows[i] = row.clone()
+        save_ledger(dir, rows)?
+    }
+    let stop = build_hold(data, dir)?
+    if !stop.is_null() { return stop }
+    cr_with(build_next("ship", commit)?, "issues", as_value(issues))?
+}

@@ -1,0 +1,169 @@
+namespace goodflows
+
+@derive(std.Json)
+priv struct VerifyRun {
+    owner: str, started: str, commit: str, changed: Vec<str>, tree: str, index: str,
+    scope: str, environment: str, scenarios: str, hashes: Map<str,str> = Map.new<str,str>(),
+    results: Vec<std.json.Value> = [], pending: Vec<std.json.Value> = [],
+    finalized: bool = false,
+}
+
+priv fn verify_checkout() -> (str,Vec<str>,str,str) needs { std.sys.Fs, std.sys.Process, std.sys.Env } fails { Invalid } {
+    let bad = Invalid { code: "runtime", message: "Cannot fingerprint links, submodules or conflicts; start a fresh run at a clean Git root" }
+    if !review_git(["rev-parse", "--show-prefix"])?.trim().is_empty() { fail bad }
+    let commit = review_git(["rev-parse", "--verify", "HEAD"])?.trim()
+    let index = review_git(["ls-files", "--stage", "-z"])?
+    let args = review_diff()?
+    let options = Vec.new<str>()
+    for arg in args { if arg == "diff" { break }; options.push(arg.clone()) }
+    for arg in ["status", "--porcelain", "-z", "-uall", "--no-renames", "--ignore-submodules=none"] { options.push(arg.clone()) }
+    let status = review_git(options)?
+    let changed = Vec.new<str>()
+    let proof: Vec<str> = [status.clone()]
+    for row in std.text.split(status, "\0") {
+        if row.is_empty() { continue }
+        if row.len() < 4 || row[0..2].contains("U") || row.starts_with("AA") || row.starts_with("DD") { fail bad }
+        let path = row[3..]
+        if !verify_safe(path) { fail verify_unsafe() }
+        changed.push(path.clone())
+        if cache_stat(path)? is .Some(info) && !(info.kind is .File) { fail bad }
+        let lines = 0u64
+        proof.push(std.json.encode(review_disk(path, false, false, mut lines)?))
+    }
+    (commit, changed, skill_digest(std.json.encode(proof)), skill_digest(index))
+}
+
+priv fn verify_folder(folder: str, create: bool) -> bool needs { std.sys.Fs, std.sys.Process } fails { Invalid } {
+    let bad = skill_error("Use an ignored .verify/shared run folder without links; add /.verify/ to .gitignore first")
+    let name = std.text.strip_prefix(folder, ".verify/shared/") ?? fail bad
+    if !local_identifier(name) || !cr_git(".", ["ls-files", "--", folder.clone()])?.is_empty() { fail bad }
+    let _ = cr_git(".", ["check-ignore", "-q", "--", "$folder/"]) ?? fail bad
+    let path = "${std.sys.Fs.resolve(".") ?? fail bad}/$folder"
+    if !(cache_dir(path, create) ?? fail bad) { return false }
+    for item in std.sys.Fs.list(path) ?? fail bad {
+        let info = std.sys.Fs.lstat("$path/${item.name}") ?? fail bad
+        if !(info.kind is .File) || info.nlink != 1 { fail bad }
+    }
+    true
+}
+
+priv fn verify_load(folder: str) -> Option<VerifyRun> needs { std.sys.Fs } {
+    let text = std.sys.Fs.read_text("$folder/progress.json") ?? return .None
+    let run = std.json.decode<VerifyRun>(text) ?? return .None
+    .Some(run)
+}
+
+priv fn verify_save(folder: str, run: VerifyRun) needs { std.sys.Fs, std.sys.FsSys } fails { Invalid } {
+    let text = std.json.encode(run)
+    if !verify_safe(text) { fail verify_unsafe() }
+    std.sys.Fs.write_atomic("$folder/progress.json", text) ?? fail Invalid { code: "runtime", message: "Cannot checkpoint results; check run folder permissions" }
+}
+
+priv fn verify_proof(id: std.json.Value) -> str {
+    "${skill_digest(std.json.encode(id))}.txt"
+}
+
+priv fn verify_intact(folder: str, run: VerifyRun) -> bool needs { std.sys.Fs } {
+    if (run.hashes.get("scenarios.md") ?? "") != run.scenarios { return false }
+    for name in run.hashes.keys() {
+        if !local_identifier(name) { return false }
+        let bytes = std.sys.Fs.read_text("$folder/$name") ?? return false
+        if skill_digest(bytes) != (run.hashes.get(name) ?? "") { return false }
+    }
+    let ids = Set.new<str>()
+    for rows in [run.results.clone(), run.pending.clone()] {
+        for row in rows {
+            let id = row.get("id") ?? return false
+            if !ids.insert(std.json.encode(id)) { return false }
+            if field(row, "result") == "not_run" { continue }
+            let name = verify_proof(id)
+            let evidence: Vec<str> = [name.clone()]
+            if !run.hashes.contains(name) || (row.get("evidence") ?? .Null) != as_value(evidence) { return false }
+        }
+    }
+    true
+}
+
+priv fn verify_start(data: std.json.Value, scenarios: std.json.Value) -> std.json.Value needs { std.sys.Fs, std.sys.FsSys, std.sys.Process, std.sys.Env, std.sys.Clock, std.sys.Random } fails { Invalid } {
+    let bad = skill_error("Supply a safe scope and environment fingerprint; use an ignored run folder")
+    let scope = data.get("scope") ?? fail bad
+    let environment = (data.get("environment") ?? .Null).as_str() ?? fail bad
+    if scope.is_null() || !verify_safe(std.json.encode(scope)) || !verify_safe(environment) { fail bad }
+    let (commit, changed, tree, index) = verify_checkout()?
+    let owner = agent_uuid()?
+    let now = std.time.format_rfc3339(std.sys.Clock.wall())
+    let run = VerifyRun { owner: skill_digest(owner), started: now.clone(), commit: commit.clone(), changed: changed.clone(), tree, index,
+        scope: skill_digest(std.json.encode(scope)), environment: skill_digest(environment), scenarios: if scenarios.is_null() { "" } else { skill_digest(scenarios.as_str() ?? fail bad) } }
+    let folder = field(data, "resume")
+    let resumed = false
+    if !folder.is_empty() && verify_folder(folder, false)? {
+        let lock = sync_lock(folder, "progress")?
+        defer sync_unlock(move lock, folder, "progress")
+        if verify_load(folder) is .Some(old) {
+            if !old.owner.is_empty() { fail skill_error("Run already owned; wait for the other driver to close it") }
+            if !environment.is_empty() && old.scope == run.scope && old.environment == run.environment && old.commit == commit && old.tree == run.tree &&
+                old.index == run.index && old.scenarios == run.scenarios && verify_intact(folder, old) {
+                run.started = old.started.clone()
+                run.hashes = old.hashes.clone()
+                for rows in [old.pending.clone(), old.results.clone()] {
+                    for row in rows { if field(row, "result") == "passed" { run.pending.push(row.clone()) } }
+                }
+                verify_save(folder, run)?
+                resumed = true
+            }
+        }
+    }
+    if !resumed {
+        folder = ".verify/shared/${now.replace(":", "").replace("-", "")}-${agent_uuid()?}"
+        let _ = verify_folder(folder, true)?
+        if !scenarios.is_null() {
+            std.sys.Fs.write_atomic("$folder/scenarios.md", scenarios.as_str() ?? fail bad) ?? fail bad
+            run.hashes.insert("scenarios.md", run.scenarios.clone())
+        }
+        verify_save(folder, run)?
+    }
+    let result = std.json.object()
+    result.push("folder", .Str(folder)); result.push("owner", .Str(owner))
+    result.push("commit", .Str(commit)); result.push("changed", as_value(changed)); result.push("resumed", .Bool(resumed))
+    result.finish()
+}
+
+priv fn verify_step(action: str, data: std.json.Value) -> std.json.Value needs { std.sys.Fs, std.sys.FsSys, std.sys.Process, std.sys.Env, std.sys.Clock } fails { Invalid } {
+    let folder = field(data, "folder")
+    let bad = skill_error("Owner or checkout changed; start a fresh run")
+    if !verify_folder(folder, false)? { fail bad }
+    let lock = sync_lock(folder, "progress")?
+    defer sync_unlock(move lock, folder, "progress")
+    let run = verify_load(folder) ?? fail bad
+    if run.owner != skill_digest(field(data, "owner")) { fail bad }
+    if action == "close" {
+        run.owner = ""
+        verify_save(folder, run)?
+        return skill_value("closed", .Bool(true))
+    }
+    let (commit, changed, tree, index) = verify_checkout()?
+    let stable = run.commit == commit && run.tree == tree && run.index == index && verify_intact(folder, run)
+    if action == "reusable" {
+        let environment = field(data, "environment")
+        let ok = stable && run.finalized && changed.is_empty() && run.changed.is_empty() && !environment.is_empty() && run.environment == skill_digest(environment) &&
+            run.scenarios == skill_digest(field(data, "scenarios")) && run.hashes.contains("run.md") && (try verify_document(folder)).is_ok()
+        return skill_value("reusable", .Bool(ok))
+    }
+    if !stable { fail bad }
+    if action == "blocked" {
+        let required = local_list(data, "required") ?? fail skill_error("List required journey IDs")
+        for i in 0..required.len() {
+            let passed = for row in run.results {
+                if (row.get("id") ?? .Null) == (required.at(i) ?? .Null) && field(row, "result") == "passed" { break true }
+            } else { false }
+            if !passed { return skill_value("blocked", .Bool(true)) }
+        }
+        return skill_value("blocked", .Bool(false))
+    }
+    let result = if action == "finish" { verify_finish(folder, data, mut run)? } else { verify_record(folder, action, data, mut run)? }
+    if !skill_yes(result, "observe") {
+        run.finalized = action == "finish"
+        verify_save(folder, run)?
+    }
+    result
+}

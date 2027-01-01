@@ -105,6 +105,20 @@ priv fn load_layers(full: str, mode: str, completion: bool = false, provenance: 
             for i in 0..prefix.len() { if !std.text.is_ascii_alnum(prefix.byte(i)) { fail bad } }
         }
     }
+    check_review_layer(root)?
+    if root.get_table("sprite") is .Some(options) {
+        for key in ["setup", "resume"] {
+            if options.get_str(key) is .Some(hook) && (hook.trim().is_empty() || hook.contains("\0")) { fail Invalid { message: "invalid sprite.$key" } }
+        }
+        let names = Set.new<str>()
+        for name in string_list(options, "pass_env")? {
+            if !valid_env_key(name) || !names.insert(name.clone()) { fail Invalid { message: "invalid or duplicate sprite.pass_env name '$name'" } }
+        }
+    }
+    Layers { root: move root, states: states.finish(), sources: move origins }
+}
+
+priv fn check_review_layer(root: toml.Value) fails { Invalid } {
     if root.get_table("code_review") is .Some(review) {
         check_review_preferences(review, "code_review")?
         if review.get_table("roles") is .Some(.Table(roles)) {
@@ -123,16 +137,6 @@ priv fn load_layers(full: str, mode: str, completion: bool = false, provenance: 
             _ => fail Invalid { message: "code_review.fallback must be auto, configured or independent" },
         }
     }
-    if root.get_table("sprite") is .Some(options) {
-        for key in ["setup", "resume"] {
-            if options.get_str(key) is .Some(hook) && (hook.trim().is_empty() || hook.contains("\0")) { fail Invalid { message: "invalid sprite.$key" } }
-        }
-        let names = Set.new<str>()
-        for name in string_list(options, "pass_env")? {
-            if !valid_env_key(name) || !names.insert(name.clone()) { fail Invalid { message: "invalid or duplicate sprite.pass_env name '$name'" } }
-        }
-    }
-    Layers { root: move root, states: states.finish(), sources: move origins }
 }
 
 priv fn check_review_preferences(table: toml.Value, path: str) fails { Invalid } {
@@ -169,6 +173,10 @@ priv fn read_layer(path: str, file: str, completion: bool, raw: Option<std.path.
         let bytes = std.sys.Fs.read_regular_bounded(path, 1048576) ?? fail missing
         bytes.to_str() ?? fail missing
     } else { std.sys.Fs.read_text(path) ?? fail missing }
+    parse_layer(source, file)?
+}
+
+priv fn parse_layer(source: str, file: str) -> toml.Value fails { Invalid } {
     try {
         let table = toml.parse(source)?
         check_layer(table, "root", "", source)?

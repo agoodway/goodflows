@@ -3,6 +3,7 @@ import concurrent.futures
 import json
 import os
 from pathlib import Path
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -13,7 +14,7 @@ SKILL = Path(__file__).resolve().parents[1] / 'skills/gf-review'
 
 
 class Project(unittest.TestCase):
-    helper = SKILL / 'review.py'
+    helper = SKILL / 'SKILL.md'
 
     def setUp(self):
         tmp = tempfile.TemporaryDirectory()
@@ -21,6 +22,11 @@ class Project(unittest.TestCase):
         self.root = Path(tmp.name)
         self.env = dict(os.environ, CI='', GITHUB_ACTIONS='', GOODFLOWS_API_KEY='')
         binary = Path(os.environ.get('GOODFLOWS', 'cli/goodflows')).resolve()
+        tools = tempfile.TemporaryDirectory()
+        self.addCleanup(tools.cleanup)
+        self.tools = tools.name
+        (Path(self.tools) / 'git').symlink_to(shutil.which('git'))
+        self.binary = binary
         self.env['PATH'] = str(binary.parent) + os.pathsep + self.env['PATH']
         self.env['GIT_CONFIG_GLOBAL'] = os.devnull
         self.env['GIT_CONFIG_NOSYSTEM'] = '1'
@@ -44,17 +50,28 @@ class Project(unittest.TestCase):
         self.git('add', '.')
         self.git('commit', '-m', 'fixture')
 
-    def call(self, *args, data=None, fail=False):
-        p = subprocess.run([sys.executable, '-I', str(self.helper), *args],
-                           input=json.dumps(data), capture_output=True, text=True,
-                           cwd=self.root, env=self.env)
+    def call(self, action, *args, data=None, fail=False):
+        scope = {}
+        options = iter(args)
+        for arg in options:
+            if arg == '--path':
+                scope.setdefault('paths', []).append(next(options))
+            elif arg == '--trusted-local':
+                scope['trusted_local'] = True
+            else:
+                scope[arg[2:]] = next(options)
+        req = dict(version=1, action=action, scope=scope, data=data or {})
+        p = subprocess.run([self.binary, 'skills', 'run', 'review', '--json'],
+                           input=json.dumps(req), capture_output=True, text=True,
+                           cwd=self.root, env=dict(self.env, PATH=self.tools))
         self.assertNotIn('synthetic-marker', p.stdout + p.stderr)
+        result = json.loads(p.stdout)
         if fail:
-            self.assertNotEqual(p.returncode, 0)
+            self.assertIn(p.returncode, (1, 2))
             self.assertNotIn('"outcome"', p.stdout)
-            return p.stderr
-        self.assertEqual(p.returncode, 0, p.stderr)
-        return json.loads(p.stdout)
+            return result['message']
+        self.assertEqual(p.returncode, 0, p.stdout + p.stderr)
+        return result
 
     def evidence(self, snap):
         return dict(snapshot=snap['snapshot'], safe=True, report='## Checks\nExisting failure.',
@@ -63,6 +80,56 @@ class Project(unittest.TestCase):
 
 
 class Review(Project):
+    def test_invalid_protocol_rejected_before_finish(self):
+        self.write('old', 'edit')
+        ev = self.evidence(self.call('snapshot'))
+        for version in [2, '1', True, None]:
+            p = subprocess.run([self.binary, 'skills', 'run', 'review', '--json'],
+                               input=json.dumps(dict(version=version, action='finish', data=ev)),
+                               cwd=self.root, env=dict(self.env, PATH=self.tools), capture_output=True, text=True)
+            self.assertEqual(p.returncode, 2)
+            self.assertIn('skills update', json.loads(p.stdout)['message'])
+            self.assertFalse((self.root / '.goodflows').exists())
+
+    def test_base_preferences_without_jobs_or_workdir(self):
+        self.write('goodflows.toml', '''[code_review]
+models=["A"]
+[workflows.ci.settings]
+workdir="app"
+[[workflows.ci.jobs]]
+name="marker"
+command="touch ../ran"
+''')
+        self.write('app/source', 'before')
+        self.commit()
+        self.git('branch', 'base')
+        self.git('rm', 'app/source')
+        self.write('goodflows.toml', (self.root / 'goodflows.toml').read_text().replace('"A"', '"B"'))
+        self.commit()
+        self.assertEqual(self.call('snapshot', '--base', 'base')['preferences']['models'], ['A'])
+        self.assertFalse((self.root / 'ran').exists())
+        show = subprocess.run(['goodflows', 'config', 'show', '--json'], cwd=self.root, env=self.env, capture_output=True)
+        self.assertNotEqual(show.returncode, 0)
+        self.assertIn(b'app', show.stdout)
+        self.write('goodflows.toml', '[code_review]\nproviders=["synthetic-marker"]')
+        self.commit()
+        self.write('old', 'edit')
+        self.assertIn('provider', self.call('snapshot', fail=True))
+        self.assertFalse((self.root / '.goodflows/reviews').exists())
+
+    def test_only_valid_unlinked_records_ignored(self):
+        self.write('old', 'edit')
+        saved = self.call('finish', data=self.evidence(self.call('snapshot')))
+        path = self.root / saved['file']
+        subprocess.run(['goodflows', 'cr', 'validate', saved['file']], cwd=self.root, env=self.env,
+                       check=True, capture_output=True)
+        uid = '00000000-0000-0000-0000-000000000000'
+        other = f'.goodflows/reviews/{uid}.json'
+        self.write(other, json.dumps(dict(format='code-review/1', review_id=uid, reviewer=dict(name='gf-review'))))
+        self.assertEqual(self.call('snapshot')['paths'], [other, 'old'])
+        os.link(path, self.root / 'linked')
+        self.assertIn(saved['file'], self.call('snapshot')['paths'])
+
     def test_scope(self):
         self.write('committed', 'new')
         self.commit()
@@ -106,6 +173,27 @@ class Review(Project):
         self.git('add', 'old')
         self.assertEqual(self.call('snapshot')['paths'], snap['paths'])
 
+    def test_file_replaced_by_submodule(self):
+        self.git('rm', 'old')
+        self.git('-c', 'protocol.file.allow=always', 'submodule', 'add', './', 'old')
+        args = ('--base', 'main')
+        module = self.root / 'old'
+        parked = self.root / '.git/parked'
+        for state in ['staged', 'committed', 'removed from index']:
+            with self.subTest(state=state):
+                if state == 'committed':
+                    self.git('commit', '-m', 'replace file with submodule')
+                elif state == 'removed from index':
+                    self.git('rm', '--cached', 'old')
+                module.rename(parked)
+                evidence = self.evidence(self.call('snapshot', *args))
+                parked.rename(module)
+                self.write('old/old', 'first edit')
+                self.assertIn('nested repositories', self.call('snapshot', *args, fail=True))
+                self.write('old/old', 'second edit')
+                self.assertIn('nested repositories', self.call('finish', *args, data=evidence, fail=True))
+        self.assertFalse((self.root / '.goodflows/reviews').exists())
+
     def test_filters(self):
         self.write('.gitattributes', 'old filter=Test\n')
         self.write('old', 'changed')
@@ -135,20 +223,26 @@ class Review(Project):
 
     def test_trust(self):
         self.write('goodflows.toml', "[code_review]\nmodels=['A']\n")
+        self.write('goodflows.repo.toml', "[code_review.roles.security]\neffort='high'\n")
         self.write('REVIEW.md', 'root')
         self.write('lib/REVIEW.md', 'nested')
         self.commit()
         self.git('branch', 'base')
         self.write('goodflows.toml', "[code_review]\nmodels=['C']")
+        self.write('goodflows.repo.toml', "[code_review.roles.security]\neffort='low'\n")
         self.write('goodflows.local.toml', "[code_review]\nmodels=['B']")
         self.write('lib/file', 'new')
         args = ('snapshot', '--base', 'base', '--trusted-local')
         snap = self.call(*args)
         self.assertEqual(snap['preferences']['models'], ['B'])
+        self.assertEqual(snap['preferences']['roles']['security']['effort'], 'high')
+        self.assertEqual(snap['layers'], dict(base='applied', repo='applied', local='applied'))
         self.assertEqual(snap['guidance']['lib/file'], ['REVIEW.md', 'lib/REVIEW.md'])
         self.assertEqual(snap['guidance']['goodflows.toml'], ['REVIEW.md'])
         self.env['CI'] = 'true'
-        self.assertEqual(self.call(*args)['preferences']['models'], ['A'])
+        ci = self.call(*args)
+        self.assertEqual(ci['preferences']['models'], ['A'])
+        self.assertEqual(ci['layers']['local'], 'skipped_ci')
         self.env['CI'] = ''
         self.commit()
         self.assertEqual(self.call(*args)['preferences']['models'], ['A'])
@@ -178,6 +272,22 @@ class Review(Project):
         self.assertFalse((self.root / '.goodflows').exists())
         for rule in ['read-only', 'deliberations', 'implementation conversation']:
             self.assertIn(rule, (SKILL / 'SKILL.md').read_text())
+
+    def test_staged_blob_snapshot_round_trip(self):
+        self.write('old', 'worktree')
+        before = self.call('snapshot')
+        self.write('old', 'staged')
+        self.git('add', 'old')
+        self.write('old', 'worktree')
+        staged = self.call('snapshot')
+        self.assertNotEqual(before['snapshot'], staged['snapshot'])
+        self.assertEqual(dict(before, snapshot=staged['snapshot']), staged)
+        self.assertIn('snapshot changed', self.call('finish', data=self.evidence(before), fail=True))
+        self.write('old', 'old')
+        self.git('add', 'old')
+        self.write('old', 'worktree')
+        self.assertEqual(self.call('snapshot'), before)
+        self.call('finish', data=self.evidence(before))
 
     def test_routes(self):
         routes = [dict(provider=p, model=m, vendor=m[0], billing='included', efforts=['high'])
@@ -246,17 +356,8 @@ class Review(Project):
     def test_cross_volume_storage(self):
         self.write('file', 'new')
         ev = self.evidence(self.call('snapshot'))
-        script = '''import errno, os, runpy, sys
-from unittest.mock import patch
-sys.argv.pop(0)
-os.umask(0o022)
-with patch('os.link', side_effect=OSError(errno.EXDEV, 'cross-device link')):
-    runpy.run_path(sys.argv[0], run_name='__main__')
-'''
-        result = subprocess.run([sys.executable, '-I', '-c', script, str(self.helper), 'finish'],
-                                cwd=self.root, env=self.env, input=json.dumps(ev), text=True,
-                                capture_output=True, check=True)
-        path = self.root / json.loads(result.stdout)['file']
+        self.env['TMPDIR'] = '/dev/shm'
+        path = self.root / self.call('finish', data=ev)['file']
         self.assertEqual(path.stat().st_mode & 0o777, 0o600)
         self.assertEqual(json.loads(path.read_text())['outcome'], 'ship')
 
@@ -290,12 +391,74 @@ class Installed(Project):
         self.write(root + 'gs-review/SKILL.md', 'sentinel')
         subprocess.run(['goodflows', 'skills', 'install', '--harness', harness],
                        cwd=self.root, env=self.env, capture_output=True, check=True)
-        self.helper = self.root / root / 'gf-review/review.py'
+        self.helper = self.root / root / 'gf-review/SKILL.md'
         self.builder = self.root / root / 'gf-change-build'
         return root
 
 
 class Dispatch(Installed):
+    def test_ignored_instructions_invalidate_standalone_review(self):
+        self.write('.git/info/exclude', '/.agents/\n/.claude/\n/.grok/\n/.custom/\n')
+        self.git('rm', '--cached', str(self.helper))
+        self.commit()
+        self.write('old', 'edit')
+        for harness in ('amp', 'claude', 'grok', 'custom', 'user'):
+            with self.subTest(harness=harness):
+                if harness in ('custom', 'user'):
+                    root = '.custom/project/skills' if harness == 'custom' else str(Path(self.tools) / 'user/skills')
+                    self.helper = self.root / root / 'gf-review/SKILL.md'
+                    self.write(self.helper, (SKILL / 'SKILL.md').read_text())
+                else:
+                    root = self.install(harness).rstrip('/')
+                if harness != 'user':
+                    self.git('check-ignore', str(self.helper))
+                self.args = ('--skills', root)
+                snap = self.call('snapshot', *self.args)
+                batch = self.start()
+                self.helper.write_text(self.helper.read_text() + '\nNew instructions.\n')
+                after = self.call('snapshot', *self.args)
+                self.assertEqual(dict(snap, snapshot=after['snapshot']), after)
+                self.assertIn('snapshot changed; restart review', self.step(1, self.replies(batch), fail=True))
+                error = self.call('finish', *self.args, data=self.evidence(snap), fail=True)
+                self.assertIn('snapshot changed; restart review', error)
+                self.assertFalse((self.root / '.goodflows/reviews').exists())
+
+    def test_reviewer_installation_requires_unlinked_instructions(self):
+        self.write('old', 'edit')
+        (self.root / 'alias').symlink_to('.agents')
+        for root in ['alias/skills', 'missing', '.agents/../.agents/skills']:
+            self.call('snapshot', '--skills', root, fail=True)
+        os.link(self.helper, self.root / 'copy')
+        self.call('snapshot', '--skills', '.agents/skills', fail=True)
+        self.helper.unlink()
+        self.helper.symlink_to(self.root / 'copy')
+        self.call('snapshot', '--skills', '.agents/skills', fail=True)
+
+    def test_bad_replies_retry_one_assignment(self):
+        self.write('file', 'edit')
+        for key in ['paths', 'cleanup']:
+            with self.subTest(key=key):
+                batch = self.start()
+                replies = self.replies(batch)
+                replies['1'][key] = None
+                replies['1']['candidates'] = [dict(role='correctness', failure='bad', fact='discard')]
+                retry = self.step(1, replies)
+                item, = retry['send']
+                self.assertEqual(item['packet'], batch['send'][0]['packet'])
+                self.assertNotEqual(item['plan']['route']['model'], batch['send'][0]['plan']['route']['model'])
+                self.assertEqual([p['role'] for p in retry['state']['passes']], ['fresh_eyes'])
+                replies = self.replies(retry)
+                replies[item['handle']]['candidates'] = [dict(role='correctness', failure='loss', fact='reachable')]
+                challenge = self.step(2, replies)
+                for now in (3, 4):
+                    attempt, = challenge['send']
+                    self.assertEqual(attempt['packet']['challenge'], {'1': ['reachable']})
+                    replies = self.replies(challenge)
+                    replies[attempt['handle']]['verdicts'] = {'1': dict(evidence=['wrong type'], finding='refuted')}
+                    challenge = self.step(now, replies, fail=now == 4)
+                self.assertIn('refutation', challenge)
+                self.assertFalse((self.root / '.goodflows/reviews').exists())
+
     def setUp(self):
         super().setUp()
         self.install()
@@ -335,14 +498,10 @@ class Dispatch(Installed):
         self.git('add', 'main')
         self.write('old', 'unstaged')
         self.write('new', 'untracked')
-        tmp = tempfile.TemporaryDirectory()
-        self.addCleanup(tmp.cleanup)
-        log = Path(tmp.name) / 'calls'
-        cli = Path(tmp.name) / 'goodflows'
-        cli.write_text('#!/bin/sh\necho "$1 $2" >> "$CALLS"\ncase "$1 $2" in "config show"|"cr validate") exec "$CLI" "$@";; *) exit 1;; esac\n')
-        cli.chmod(0o700)
-        self.env.update(CALLS=str(log), CLI=str(Path(os.environ.get('GOODFLOWS', 'cli/goodflows')).resolve()),
-                        PATH=tmp.name + os.pathsep + self.env['PATH'])
+        trap = Path(self.tools) / 'goodflows'
+        trap.write_text('#!/bin/sh\necho called > "$CALLS"\nexit 1\n')
+        trap.chmod(0o700)
+        self.env['CALLS'] = str(Path(self.tools) / 'calls')
 
         def project():
             return {p: p.read_bytes() for p in self.root.rglob('*') if p.is_file()
@@ -368,7 +527,7 @@ class Dispatch(Installed):
             ids.add(doc['review_id'])
         self.assertEqual(len(ids), 4)
         self.assertEqual(project(), before)
-        self.assertEqual(set(log.read_text().splitlines()), {'config show', 'cr validate'})
+        self.assertFalse(Path(self.env['CALLS']).exists())
 
     def test_packets_and_challenge(self):
         self.write('REVIEW.md', 'Trace permission checks')
@@ -578,7 +737,7 @@ class Dispatch(Installed):
         self.assertEqual(challenge['send'][0]['packet']['challenge'], {'1': ['caller omits permission']})
         self.data['state'] = None
         del self.data['materials']['contract']
-        self.assertIn('contract', self.step(0, fail=True))
+        self.assertIn('materials for snapshot path 2', self.step(0, fail=True))
         self.assertFalse((self.root / '.goodflows/reviews').exists())
 
 
@@ -590,7 +749,8 @@ class Build(Installed):
             self.helper.unlink()
             subprocess.run(['goodflows', 'skills', 'update'], cwd=self.root, env=self.env,
                            capture_output=True, check=True)
-            for file in ['gf-review/SKILL.md', 'gf-review/review.py', 'gf-change-build/round.py']:
+            self.assertFalse(self.helper.with_name('review.py').exists())
+            for file in ['gf-review/SKILL.md', 'gf-change-build/SKILL.md']:
                 self.assertEqual((self.root / root / file).read_bytes(), (SKILL.parent / file).read_bytes())
             self.assertEqual((self.root / root / 'gs-review/SKILL.md').read_text(), 'sentinel')
 
@@ -605,9 +765,9 @@ class Build(Installed):
     def decide(self, **changes):
         data = dict(self.context, current=self.call('snapshot', *self.args))
         data.update(changes)
-        p = subprocess.run([sys.executable, '-I', str(self.builder / 'round.py')],
-                           input=json.dumps(data), capture_output=True, text=True,
-                           cwd=self.root, env=self.env, check=True)
+        p = subprocess.run([self.binary, 'skills', 'run', 'build', '--json'],
+                           input=json.dumps(dict(version=1, action='inspect', data=data)), capture_output=True, text=True,
+                           cwd=self.root, env=dict(self.env, PATH=self.tools), check=True)
         return json.loads(p.stdout)
 
     def review(self, severity=None, confidence='confirmed'):

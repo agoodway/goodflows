@@ -1,0 +1,50 @@
+namespace goodflows
+
+// Private to the matching skill bundle. Validate the envelope before handing
+// any operation (especially publication) to the individual helpers.
+priv fn skill_request() -> std.json.Value needs { std.sys.Stdio } fails { Invalid } {
+    let bad = Invalid { code: "usage", message: "Expected one version 1 JSON skill request on stdin; update GoodFlows and run goodflows skills update" }
+    if std.sys.Stdio.is_tty(0) { fail bad }
+    let bytes = std.bytes.Bytes.new()
+    while (std.sys.Stdio.read_in_max(mut bytes, 65536) ?? fail bad) != 0 {}
+    let parser = std.json.Pull.with_surrogates(bytes.view_of(), .Reject)
+    parser.skip_value() ?? fail bad
+    let req = std.json.decode_value_bytes(bytes.view_of(), 128) ?? fail bad
+    review_keys(req, "request", "version action scope data") ?? fail bad
+    if (req.get("version") ?? .Null).as_u64() != .Some(1) || field(req, "action").is_empty() { fail bad }
+    for key in ["scope", "data"] {
+        if (try req.get(key)) is .Ok(value) && !value.is_object() { fail bad }
+    }
+    req
+}
+
+priv fn skill_error(message: str) -> Invalid { Invalid { code: "usage", message: message.clone() } }
+
+priv fn skill_value(key: str, value: std.json.Value) -> std.json.Value {
+    let out = std.json.object()
+    out.push(key, value)
+    out.finish()
+}
+
+priv fn skill_yes(data: std.json.Value, key: str) -> bool { (data.get(key) ?? .Null).as_bool() == .Some(true) }
+
+priv fn skill_digest(text: str) -> str { std.enc.hex_32(std.crypto.sha256(text)) }
+
+priv fn run_skill(name: str) -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sys.FsSys, std.sys.Process, std.sys.Env, std.sys.Random, std.sys.Clock, std.sys.Signals, std.os.Libc } fails { std.sys.IoError } {
+    let event = try {
+        let req = skill_request()?
+        let data = req.get("data") ?? std.json.object().finish()
+        let scope = req.get("scope") ?? std.json.object().finish()
+        match name {
+            "review" => review_operation(field(req, "action"), scope, data)?,
+            "replay" => skill_replay(field(req, "action"), data)?,
+            "verify" => skill_verify(field(req, "action"), data)?,
+            "build" => skill_build(field(req, "action"), data)?,
+            _ => fail Invalid { code: "usage", message: "Unknown skill operation; update GoodFlows and run goodflows skills update" },
+        }
+    } catch {
+        Invalid { code, message, .. } => return error(true, code, message, "")?,
+    }
+    std.sys.Stdio.write_out("${std.json.encode(event)}\n")?
+    0
+}

@@ -5,7 +5,6 @@ gf-change-build/build-prompt.md
 gf-change-build/close-prompt.md
 gf-change-build/fix-prompt.md
 gf-change-build/preflight-prompt.md
-gf-change-build/round.py
 gf-change-build/ship-prompt.md
 gf-change-build/verify-prompt.md
 gf-change-land/SKILL.md
@@ -18,9 +17,6 @@ gf-change-write/review-check-prompt.md
 gf-create-verification/SKILL.md
 gf-maintain-verification/SKILL.md
 gf-review/SKILL.md
-gf-review/review.py
 gf-setup/SKILL.md
-gf-setup/replay.py
 gf-verify/SKILL.md
-gf-verify/session.py
 maintain-ci-skill/SKILL.md

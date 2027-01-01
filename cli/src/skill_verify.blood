@@ -1,0 +1,136 @@
+namespace goodflows
+
+priv fn verify_unsafe() -> Invalid {
+    skill_error("Input withheld. Request a safe replacement through the applicable approval process")
+}
+
+// Backstop for common assignments, after the harness's contextual privacy check.
+priv fn verify_safe(text: str) -> bool {
+    let lower = std.text.ascii_lower_str(text)
+    if lower.contains("-----begin ") && lower.contains("private key") { return false }
+    for key in ["password", "token", "api_key", "api-key", "apikey", "secret", "bearer"] {
+        let rest = lower.clone()
+        while (try std.text.split_once(rest, key)) is .Ok(part) {
+            rest = part.after.clone()
+            let value = rest.trim()
+            if key == "bearer" {
+                if rest.starts_with(value) { continue }
+            } else {
+                if value.starts_with("\"") || value.starts_with("'") { value = value[1..].trim() }
+                if !value.starts_with(":") && !value.starts_with("=") { continue }
+                value = value[1..].trim()
+                if value.starts_with("\"") || value.starts_with("'") { value = value[1..].clone() }
+            }
+            if value.starts_with("redacted") && (value.len() == 8 || (value.byte(8) < 128 && " \t\r\n\"'`&,;".contains(value[8..9]))) { continue }
+            let n = 0u64
+            for i in 0..value.len() {
+                let b = value.byte(i)
+                if !std.text.is_ascii_alnum(b) && b != '_' && b != '-' && b != '.' { break }
+                n += 1
+                if n >= 8 { return false }
+            }
+        }
+    }
+    true
+}
+
+priv fn verify_adopt(data: std.json.Value) -> str needs { std.sys.Fs, std.os.Libc } fails { Invalid } {
+    let bad = skill_error("Choose an unlinked project verify-<app>/SKILL.md and a reviewed addition")
+    let path = field(data, "driver")
+    check_cache_path(path) ?? fail bad
+    let parent = std.path.parent(path) ?? fail bad
+    let root = std.path.parent(parent) ?? fail bad
+    let app = std.text.strip_prefix(parent, "$root/") ?? fail bad
+    if !app.starts_with("verify-") || !local_identifier(app) || path != "$parent/SKILL.md" { fail bad }
+    let project = std.sys.Fs.resolve(".") ?? fail bad
+    if (try data.get("skills")).is_ok() {
+        let missing = skill_error("Select the trusted project skills root containing an unlinked gf-verify/SKILL.md")
+        if field(data, "skills") != root || !(cache_dir("$project/$root/gf-verify", false) ?? fail missing) { fail missing }
+        let marker = std.sys.Fs.lstat("$root/gf-verify/SKILL.md") ?? fail missing
+        if !(marker.kind is .File) || marker.nlink != 1 { fail missing }
+    } else if !skill_directories().contains(root) && root != ".cursor/skills" { fail bad }
+    let dir = "$project/$parent"
+    let addition = (data.get("addition") ?? .Null).as_str() ?? fail bad
+    if !verify_safe(addition) { fail verify_unsafe() }
+    let install = skill_yes(data, "consent") && !addition.is_empty()
+    if !(cache_dir(dir, install) ?? fail bad) { return if addition.is_empty() { "compatible" } else { addition } }
+    // Lock the directory so first creation and duplicate detection serialize too.
+    let lock = std.sys.Fs.open(dir, .ReadNonBlockNoFollow) ?? fail bad
+    defer std.sys.Fs.close_quiet(move lock)
+    std.sys.Fs.lock(lock, .Exclusive) ?? fail bad
+    let locked = std.sys.Fs.stat_fd(lock) ?? fail bad
+    if !(locked.kind is .Dir) || locked.file_id() != (std.sys.Fs.lstat(dir) ?? fail bad).file_id() { fail bad }
+    let save = Invalid { code: "runtime", message: "Cannot append to project driver; check permissions and retry after reviewing edits" }
+    if cache_stat(path)? is .Some(info) {
+        if !(info.kind is .File) || info.nlink != 1 { fail bad }
+        let bytes = std.sys.Fs.read_regular_bounded_nofollow(path, info.len) ?? fail bad
+        let old = bytes.to_str() ?? fail bad
+        if addition.is_empty() || old.contains(addition) { return "compatible" }
+        if !install { return addition }
+        let flags = std.os.O_WRONLY | std.os.O_APPEND | std.os.O_CLOEXEC | std.os.O_NONBLOCK | std.os.o_nofollow()
+        let fd = std.os.open(path, flags, 0) ?? fail save
+        defer std.sys.Fs.close_quiet(move fd)
+        if (std.sys.Fs.stat_fd(fd) ?? fail save) != info { fail save }
+        let prefix = if old.is_empty() { "" } else { "\n\n" }
+        std.sys.Fs.write_all(fd, "$prefix$addition\n") ?? fail save
+    } else {
+        if addition.is_empty() { return "compatible" }
+        if !install { return addition }
+        let fd = std.sys.Fs.open(path, .CreateNew) ?? fail save
+        defer std.sys.Fs.close_quiet(move fd)
+        std.sys.Fs.write_all(fd, "$addition\n") ?? fail save
+    }
+    "installed"
+}
+
+priv fn verify_inspect(base: str) -> std.json.Value needs { std.sys.Process } {
+    let commit = cr_commit(".", base) ?? return .Null
+    let ancestor = cr_git(".", ["merge-base", "HEAD", commit]) ?? return .Null
+    let paths = working_changes(".", ancestor.trim()) ?? return .Null
+    as_value(paths.keys())
+}
+
+priv fn verify_maps(action: str, data: std.json.Value) -> std.json.Value needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Signals, std.os.Libc } fails { Invalid } {
+    let base = field(data, "base")
+    let args: Vec<str> = if action == "affected" { ["affected", "--base", base.clone()] } else { ["validate"] }
+    let dirs = review_strings(data, "dirs") ?? fail skill_error("Supply feature directories as strings")
+    for dir in dirs { args.push("--dir"); args.push(dir.clone()) }
+    let remote = reporting(toml.Value.Table([]), ".", true)?
+    try {
+        let (text, code) = feature_command(remote, args, true)?
+        let result = std.json.Value.parse(text) ?? fail cr_bad()
+        if code != 0 || (result.get("skipped") ?? .Null).len() > 0 {
+            fail skill_error("Check unreadable, invalid or skipped feature maps in ${std.text.join(dirs, ", ")} with goodflows features validate")
+        }
+        result
+    } catch {
+        Invalid { message, .. } => {
+            let safe = if verify_safe(message) { message.clone() } else { "Feature diagnostics withheld; review maps locally" }
+            if action != "affected" { fail skill_error(safe) }
+            cr_with(skill_value("error", .Str(safe)), "inspect", verify_inspect(base))?
+        },
+    }
+}
+
+priv fn skill_verify(action: str, data: std.json.Value) -> std.json.Value needs { std.sys.Fs, std.sys.FsSys, std.sys.Process, std.sys.Env, std.sys.Clock, std.sys.Random, std.sys.Signals, std.os.Libc } fails { Invalid } {
+    if action == "adopt" { return skill_value("result", .Str(verify_adopt(data)?)) }
+    if action == "inventory" || action == "affected" { return verify_maps(action, data)? }
+    if action == "driver" {
+        let bad = skill_error("List available drivers and preferences, including the current fallback")
+        let available = local_strings(data, "available") ?? fail bad
+        for driver in review_strings(data, "preferences") ?? fail bad {
+            if available.contains(driver) { return skill_value("driver", .Str(driver.clone())) }
+        }
+        if !available.contains("current") { fail bad }
+        return skill_value("driver", .Str("current"))
+    }
+    let scenarios = data.get("scenarios") ?? .Null
+    if !scenarios.is_null() && !verify_safe(scenarios.as_str() ?? fail verify_unsafe()) { fail verify_unsafe() }
+    if action == "screen" {
+        if scenarios.is_null() { fail verify_unsafe() }
+        return skill_value("screened", .Bool(true))
+    }
+    if action == "start" { return verify_start(data, scenarios)? }
+    if !std.text.split("check record skip blocked finish reusable close", " ").contains(action) { fail skill_error("Unknown verification action; run goodflows skills update") }
+    verify_step(action, data)?
+}

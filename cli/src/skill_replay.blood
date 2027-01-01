@@ -1,0 +1,100 @@
+namespace goodflows
+
+priv fn replay_ignored(paths: Vec<str>, globs: Vec<str>) -> bool {
+    for path in paths {
+        let parts = std.text.split(path, "/")
+        let matched = for glob in globs { if feature_match(std.text.split(glob, "/"), parts) { break true } } else { false }
+        if !matched { return false }
+    }
+    !paths.is_empty()
+}
+
+priv fn replay_sizes(files: Vec<u64>, lines: Vec<u64>) -> std.json.Value {
+    let out = std.json.object()
+    let count = files.len()
+    out.push("count", as_value(count))
+    for (f, l) in [(40u64,1500u64), (20,1000), (25,2500), (50,5000)] {
+        let flagged = 0u64
+        for i in 0..count { if files[i] > f || lines[i] > l { flagged += 1 } }
+        out.push("$f files / $l lines", as_value(flagged))
+    }
+    let fs = files.clone()
+    let ls = lines.clone()
+    fs.sort(); ls.sort()
+    for p in [50u64,75,90,95,100] {
+        let i = if count == 0 { 0u64 } else { std.num.min(count-1, p*count/100) }
+        let pair: Vec<u64> = if count == 0 { [0,0] } else { [fs[i],ls[i]] }
+        out.push(if p == 100 { "max" } else { "p$p" }, as_value(pair))
+    }
+    out.finish()
+}
+
+priv fn skill_replay(action: str, data: std.json.Value) -> std.json.Value needs { std.sys.Process, std.sys.Env, std.sys.Fs } fails { Invalid } {
+    let sizes = action == "sizes"
+    let bad = skill_error("Use sizes or policy with a readable policy TOML path, Git branch and positive limit")
+    if !sizes && action != "policy" { fail bad }
+    let branch = (data.get("branch") ?? .Str("origin/main")).as_str() ?? fail bad
+    let limit = (data.get("limit") ?? as_value(if sizes { 200u64 } else { 50u64 })).as_u64() ?? fail bad
+    if branch.is_empty() || branch.starts_with("-") || limit == 0 { fail bad }
+    let policy = if sizes { toml.Value.Table([]) } else { toml.parse(std.sys.Fs.read_text(field(data, "policy")) ?? fail bad) ?? fail bad }
+    let size = policy.get_table("size") ?? .Table([])
+    let evidence = policy.get_table("evidence") ?? .Table([])
+    let defaults: Vec<str> = ["docs/**", "**/*.md"]
+    let ignore = if evidence.get("ignore_paths").is_some() { string_list(evidence, "ignore_paths") ?? fail bad } else { defaults.clone() }
+    let rules = Vec.new<(str,str)>()
+    let builtin = true
+    for rule in policy.get_array("paths") ?? [] {
+        let glob = rule.get_str("glob") ?? fail bad
+        if glob == "goodflows.toml" { builtin = false }
+        rules.push((glob.clone(), rule.get_str("outcome") ?? fail bad))
+    }
+    if builtin { rules.push(("goodflows.toml", "needs_review, built in")) }
+    let tip = review_git(["rev-parse", "--verify", "--end-of-options", "$branch^{commit}"])?.trim()
+    let commits = review_git(["log", "--first-parent", "--format=%H %s", "-n", "$limit", tip.clone(), "--"])?
+    let rows = Vec.new<std.json.Value>()
+    let counts = Vec.new<u64>()
+    let lengths = Vec.new<u64>()
+    let totals = Map.new<str,u64>()
+    for line in std.text.split(commits, "\n") {
+        if line.is_empty() { continue }
+        let header = std.text.split_once(line, " ") ?? fail bad
+        let diff = review_git(["log", "-1", "--first-parent", "--diff-merges=first-parent", "--no-ext-diff", "--no-textconv", "-M", "--format=", "--numstat", "-z", header.before.clone(), "--"])?
+        let fields = std.text.split(diff, "\0")
+        let paths = Vec.new<str>()
+        let files = 0u64
+        let lines = 0u64
+        let i = 0u64
+        while i < fields.len() {
+            let row = fields[i]
+            i += 1
+            if row.is_empty() { continue }
+            let plus = std.text.split_once(row, "\t") ?? fail bad
+            let minus = std.text.split_once(plus.after, "\t") ?? fail bad
+            lines += (std.num.parse_u64(plus.before) ?? 0) + (std.num.parse_u64(minus.before) ?? 0)
+            files += 1
+            if minus.after.is_empty() {
+                if i+1 >= fields.len() { fail bad }
+                paths.push(fields[i].clone()); paths.push(fields[i+1].clone()); i += 2
+            } else { paths.push(minus.after.clone()) }
+        }
+        counts.push(files); lengths.push(lines)
+        if sizes { continue }
+        let fired = Vec.new<str>()
+        if files > (size.get_int("max_changed_files") ?? 40).to_u64() { fired.push("max_changed_files") }
+        if lines > (size.get_int("max_changed_lines") ?? 1500).to_u64() { fired.push("max_changed_lines") }
+        for (glob, outcome) in rules {
+            for path in paths {
+                if feature_match(std.text.split(glob, "/"), std.text.split(path, "/")) { fired.push("paths $glob ($outcome)"); break }
+            }
+        }
+        for rule in fired { totals.insert(rule.clone(), (totals.get(rule) ?? 0) + 1) }
+        let row = std.json.object()
+        row.push("commit", .Str(header.before)); row.push("subject", .Str(header.after))
+        row.push("files", as_value(files)); row.push("lines", as_value(lines))
+        row.push("rules", as_value(fired)); row.push("paths", as_value(paths))
+        row.push("coverage", .Str(if replay_ignored(paths, ignore) { "covered" } else if replay_ignored(paths, defaults) { "version_zero_only" } else { "uncovered" }))
+        rows.push(row.finish())
+    }
+    if sizes { return replay_sizes(counts, lengths) }
+    cr_with(skill_value("landings", as_value(rows)), "totals", as_value(totals))?
+}

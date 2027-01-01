@@ -1,95 +1,103 @@
-"""Drive installed build transitions against Git and a recording CLI transport."""
+"""Drive installed build transitions against Git and a recording loopback server."""
+from http.server import BaseHTTPRequestHandler, HTTPServer
+from threading import Thread
+import gzip
 import hashlib
 import json
 import os
 from pathlib import Path
-import shutil
 import subprocess
 import sys
 import unittest
 
 sys.dont_write_bytecode = True
 sys.path.insert(0, str(Path(__file__).resolve().parent))
-from gf_review import Project, SKILL
+from gf_review import Project
 
 
-CLI = '''#!/usr/bin/env python3
-import json, os, sys
-from pathlib import Path
-args = sys.argv[1:]
-if args[:2] in (['config', 'show'], ['cr', 'validate']) or args == ['change', 'validate', 'here', '--local']:
-    os.execv(os.environ['OFFLINE'], ['goodflows', *args])
-root = Path(os.environ['RECORD'])
-with (root / 'calls').open('a') as log:
-    print(json.dumps(args), file=log)
-fault = os.getenv('FAULT')
-if args[:2] == ['change', 'show']:
-    if fault == 'ordinary':
-        sys.exit('HTTP 503')
-    print(json.dumps(dict(change_requests=[dict(number=7, state='draft')])))
-    sys.exit()
-if args[:2] == ['cr', 'push']:
-    sys.exit()
-assert args[:2] == ['cr', 'code-reviews'] and args[-3:] == ['-n', '7', '--json']
-action = args[2]
-if action == 'list':
-    print(json.dumps(dict(number=7, reviews=[json.loads(p.read_bytes()) for p in root.glob('*.remote')])))
-    sys.exit()
-if action == 'upload':
-    data = Path(args[3]).read_bytes()
-    row = json.loads(data)
-    uid = row['review_id']
-    ledger = json.loads((root / 'reviews.json').read_bytes())
-    assert any(e['review_id'] == uid and e['state'] == 'uncertain' and e['attempted'] for e in ledger)
-    with (root / 'sent').open('ab') as sent:
-        sent.write(data + b'\\n')
-    if fault == '503' or (fault == '403' and uid == ledger[0]['review_id']):
-        sys.exit('HTTP ' + fault)
-    del row['format']
-    row['covers_head'] = False
-    (root / (uid + '.remote')).write_text(json.dumps(row))
-    if fault == 'recovery403':
-        sys.exit('HTTP 403')
-    if fault == 'lost':
-        sys.exit('connection lost')
-else:
-    assert action == 'show'
-    stored = root / (args[3] + '.remote')
-    if fault == 'read':
-        sys.exit('HTTP 503')
-    if not stored.exists():
-        sys.exit('HTTP 404')
-    row = json.loads(stored.read_bytes())
-    if fault == 'conflict':
-        row['report'] += 'changed'
-print(json.dumps(dict(number=7, review=row)))
-'''
+class Recorder(BaseHTTPRequestHandler):
+    reviews = '/api/v1/projects/project/change-requests/7/code-reviews'
+
+    def log_message(self, *args):
+        pass
+
+    def reply(self, data=None, status=200):
+        self.send_response(status)
+        self.send_header('Retry-After', '0')
+        self.end_headers()
+        self.wfile.write(json.dumps(dict(data=data)).encode())
+
+    def do_GET(self):
+        case = self.server.case
+        fault = case.env['FAULT']
+        if self.path == '/api/v1/projects/project/changes/here':
+            case.log.append(['change', 'show'])
+            return self.reply(dict(id='here', change_requests=[dict(number=7, state='draft')]), 503 if fault == 'ordinary' else 200)
+        if self.path == self.reviews:
+            case.log.append(['cr', 'code-reviews', 'list'])
+            rows = list(case.remote.values())
+            if fault == 'restricted':
+                rows = [dict(review_id='00000000-0000-4000-8000-000000000123', reviewer=None, posted_by=None,
+                             commit=case.head(), dirty=False, covers_head=True, outcome='ship',
+                             finding_counts=dict(blocker=0, should_fix=0, note=0), inserted_at='2026-01-01T00:00:00Z')]
+            return self.reply(rows)
+        uid = self.path.split('/')[-1]
+        case.assertEqual(self.path, self.reviews + '/' + uid)
+        case.log.append(['cr', 'code-reviews', 'show', uid])
+        if fault in ('read', '503', 'lost', 'recovery403'):
+            return self.reply(status=403 if fault == 'recovery403' else 503)
+        if uid not in case.remote:
+            return self.reply(status=404)
+        row = case.remote[uid].copy()
+        if fault == 'conflict':
+            row['report'] += 'changed'
+        self.reply(row)
+
+    def do_POST(self):
+        case = self.server.case
+        case.assertEqual(self.path, self.reviews)
+        data = self.rfile.read(int(self.headers['Content-Length']))
+        row = json.loads(data)
+        uid = row['review_id']
+        ledger = case.entries()
+        case.assertTrue(any(e['review_id'] == uid and e['state'] == 'uncertain' and e['attempted'] for e in ledger))
+        case.log.append(['cr', 'code-reviews', 'upload', f'.goodflows/reviews/{uid}.json'])
+        with (case.work / 'sent').open('ab') as sent:
+            sent.write(data + b'\n')
+        fault = case.env['FAULT']
+        if fault == '503' or (fault == '403' and uid == ledger[0]['review_id']):
+            return self.reply(status=int(fault))
+        del row['format']
+        counts = {s: sum(f['severity'] == s for f in row['findings']) for s in ('blocker', 'should_fix', 'note')}
+        row.update(covers_head=False, finding_counts=counts, inserted_at='2026-01-01T00:00:00Z', posted_by=dict(user_id='user', key_id=None))
+        case.remote[uid] = row
+        self.reply(row, 503 if fault in ('lost', 'recovery403') else 201)
 
 
 class BuildReview(Project):
     def setUp(self):
         super().setUp()
         skills = self.root / '.agents/skills'
-        if 'GOODFLOWS' in os.environ:
-            subprocess.run(['goodflows', 'skills', 'install', '--harness', 'amp'], cwd=self.root,
-                           env=self.env, check=True, capture_output=True)
-        else:
-            for name in ('gf-change-build', 'gf-review'):
-                shutil.copytree(SKILL.parent / name, skills / name)
-        self.builder = skills / 'gf-change-build/round.py'
-        self.helper = skills / 'gf-review/review.py'
+        self.env['PATH'] = self.tools
+        subprocess.run([self.binary, 'skills', 'install', '--harness', 'amp'], cwd=self.root,
+                       env=self.env, check=True, capture_output=True)
+        self.builder = skills / 'gf-change-build/SKILL.md'
+        self.helper = skills / 'gf-review/SKILL.md'
+        self.write('goodflows.toml', '[reporting]\nproject="project"\n')
         self.write('.gitignore', '.goodflows/\n.agents/\n')
         self.commit()
         self.work = self.root / '.goodflows/build/here'
         self.ledger = self.work / 'reviews.json'
         self.write(self.ledger, '[]')
-        self.write(self.work / 'calls', '')
-        self.write(self.work / 'goodflows', CLI)
-        (self.work / 'goodflows').chmod(0o755)
-        self.env.update(RECORD=str(self.work), OFFLINE=shutil.which('goodflows', path=self.env['PATH']),
-                        PATH=str(self.work) + os.pathsep + self.env['PATH'], FAULT='')
+        self.log, self.remote = [], {}
+        server = HTTPServer(('127.0.0.1', 0), Recorder)
+        server.case = self
+        Thread(target=server.serve_forever, args=(.02,), daemon=True).start()
+        self.addCleanup(server.server_close)
+        self.addCleanup(server.shutdown)
+        self.env.update(GOODFLOWS_URL=f'http://127.0.0.1:{server.server_port}', GOODFLOWS_API_KEY='disposable', FAULT='')
         self.ctx = dict(change='here', mode='full', run='first', inputs='c'*64,
-                        destination=['https://example.invalid', 'project', 7])
+                        skills='.agents/skills', destination=[self.env['GOODFLOWS_URL'], 'project', 7])
         self.events = []
         self.write('lib', 'unchecked')
 
@@ -100,19 +108,23 @@ class BuildReview(Project):
         return json.loads(self.ledger.read_bytes())
 
     def calls(self):
-        return [json.loads(line) for line in (self.work / 'calls').read_text().splitlines()]
+        return self.log
+
+    def request(self, action, data, version=1):
+        return subprocess.run([self.binary, 'skills', 'run', 'build', '--json'], cwd=self.root, env=self.env,
+                              input=json.dumps(dict(version=version, action=action, data=data)), capture_output=True, text=True)
 
     def transition(self, step, **kwargs):
-        data = dict(self.ctx, step=step, operation='publish' if step == 'publish' else 'advance')
+        data = dict(self.ctx, step=step)
         data.update(kwargs)
-        p = subprocess.run([sys.executable, '-I', self.builder], cwd=self.root, env=self.env,
-                           input=json.dumps(data), capture_output=True, text=True, check=True)
+        p = self.request('publish' if step == 'publish' else 'advance', data)
+        self.assertEqual(p.returncode, 0, p.stdout + p.stderr)
         result = json.loads(p.stdout)
         self.assertIn('next', result)
         return result
 
     def review(self, step):
-        args = ('--base', 'main', '--build', 'here')
+        args = ('--base', 'main', '--build', 'here', '--skills', self.ctx['skills'])
         snap = self.call('snapshot', *args)
         ev = self.evidence(snap)
         lib = (self.root / 'lib').read_text()
@@ -125,7 +137,7 @@ class BuildReview(Project):
         finished = self.call('finish', *args, data=ev)
         result = self.transition(step, current=snap, finished=finished)
         entry = result['entry']
-        self.ledger.write_text(json.dumps(self.entries() + [entry]))
+        self.assertIn(entry, self.entries())
         self.events.append(('review', snap['commit'], result['levels'], snap['paths']))
         return result
 
@@ -153,8 +165,7 @@ class BuildReview(Project):
                 result = self.transition(step, commit=result['commit'])
             elif step == 'ship':
                 self.assertEqual(result['commit'], self.head())
-                subprocess.run(['goodflows', 'cr', 'push', '--', 'origin', 'HEAD'], cwd=self.root,
-                               env=self.env, check=True)
+                self.log.append(['cr', 'push'])
                 if (self.root / 'features').exists():
                     return result
                 self.write('features', 'maintenance')
@@ -175,7 +186,7 @@ class BuildReview(Project):
         self.assertEqual(last['commit'], self.head())
         self.assertIn('goodflows/changes/archive/2026-01-01-here/change.md', self.events[-2][3])
         preflight = self.builder.with_name('preflight-prompt.md').read_text()
-        self.assertIn('round.py --validate-archive <CHANGE_ID>', preflight)
+        self.assertIn('validate-archive', preflight)
         snap = self.call('snapshot', '--base', 'main', '--build', 'here')
         resumed = self.transition('final', current=snap, entry=last)
         self.assertEqual(resumed['next'], 'done')
@@ -232,8 +243,7 @@ Sign in.
         self.commit()
 
         def validate():
-            result = subprocess.run([sys.executable, '-I', self.builder, '--validate-archive', 'here', archive],
-                                    cwd=self.root, env=self.env, text=True, capture_output=True)
+            result = self.request('validate-archive', dict(change='here', archive=str(archive)))
             self.assertFalse((self.root / 'goodflows/changes/here').exists())
             self.assertEqual(subprocess.check_output(['git', 'status', '--porcelain'], cwd=self.root), b'')
             return result
@@ -254,6 +264,23 @@ Sign in.
             self.assertEqual(self.transition('final', current=snap, mode=mode)['next'], 'dirty')
             self.assertEqual(self.transition('verify', current=snap, mode=mode)['next'], 'review')
         self.assertFalse(self.calls())
+
+    def test_custom_reviewer_drift_blocks_reuse(self):
+        self.write('lib', 'guarded')
+        self.commit()
+        self.write('.git/info/exclude', '/.custom/\n')
+        for root in ['.custom/skills', str(Path(self.tools) / 'user/skills')]:
+            with self.subTest(root=root):
+                self.ctx.update(skills=root, mode='local', destination=None)
+                instructions = self.root / root / 'gf-review/SKILL.md'
+                self.write(instructions, self.helper.read_text())
+                entry = self.review('final')['entry']
+                args = ('--base', 'main', '--build', 'here', '--skills', root)
+                snap = self.call('snapshot', *args)
+                self.assertTrue(self.transition('final', current=snap, entry=entry)['reuse'])
+                instructions.write_text(instructions.read_text() + '\nRevised methodology.\n')
+                for current in [snap, self.call('snapshot', *args)]:
+                    self.assertEqual(self.transition('final', current=current, entry=entry)['next'], 'review')
 
     def test_missing_reviewer(self):
         self.ctx.update(mode='local', destination=None)
@@ -324,7 +351,7 @@ Sign in.
             self.transition('publish', commit=self.head(), run=fault or 'resolved')
             self.assertEqual(self.entries()[0]['state'], 'refused' if fault else 'confirmed')
         self.assertEqual([c[2:4] for c in self.calls() if c[0] == 'cr'],
-                         [['upload', entry['file']]] + [['show', entry['review_id']]] * 3)
+                         [['upload', entry['file']]] + [['show', entry['review_id']]] * 4)
 
     def test_lost_ack_and_destination(self):
         self.write('lib', 'guarded')
@@ -349,8 +376,7 @@ Sign in.
         self.assertEqual(entry['state'], 'confirmed')
         self.assertIs(entry['covers_head'], False)
         self.assertEqual([c[2:] for c in self.calls() if c[0] == 'cr'],
-                         [['upload', entry['file'], '-n', '7', '--json']] +
-                         [['show', entry['review_id'], '-n', '7', '--json']] * 3)
+                         [['upload', entry['file']]] + [['show', entry['review_id']]] * 4)
 
     def test_503_and_proven_absence(self):
         self.write('lib', 'guarded')
@@ -367,10 +393,95 @@ Sign in.
         self.assertIn('503', result['error'])
         self.env['FAULT'] = ''
         self.transition('publish', commit=self.head(), run='third')
-        self.assertEqual([c[2] for c in self.calls() if c[0] == 'cr'], ['upload', 'show', 'list', 'upload'])
+        self.assertEqual([c[2] for c in self.calls() if c[0] == 'cr'], ['upload', 'show', 'show', 'list', 'upload'])
         self.assertEqual(self.entries()[0]['state'], 'confirmed')
         first, second = (self.work / 'sent').read_bytes().splitlines()
         self.assertEqual(first, second)
+
+    def test_restricted_legacy(self):
+        self.write('lib', 'guarded')
+        self.commit()
+        entry = self.review('final')['entry']
+        self.ledger.write_text(json.dumps([dict(entry, state='uncertain', attempted='legacy')]))
+        self.write(self.work / 'held.md', 'risk | question | report | proceed?')
+        self.assertEqual(self.transition('publish', commit=self.head())['next'], 'held')
+        self.assertFalse(self.calls())
+        self.write(self.work / 'held.md', '')
+        self.env['FAULT'] = 'restricted'
+        self.assertTrue(self.transition('publish', commit=self.head())['issues'])
+        self.assertEqual(self.entries()[0]['state'], 'uncertain')
+        self.assertFalse((self.work / 'sent').exists())
+        self.env['FAULT'] = ''
+        for run in ('again', 'confirmed'):
+            self.transition('publish', commit=self.head(), run=run)
+        self.assertEqual(self.entries()[0]['state'], 'confirmed')
+        self.assertEqual((self.work / 'sent').read_bytes(), (self.root / entry['file']).read_bytes() + b'\n')
+
+    def test_install(self):
+        root = self.builder.parent.parent
+        self.assertFalse(list(root.rglob('*.py')))
+        for path in root.rglob('*.md'):
+            self.assertNotRegex(path.read_text(), r'(round|session|review|replay)\.py')
+        originals = [root / 'gf-change-build/round.py', root / 'gf-verify/session.py']
+        for path in originals:
+            fixture = Path(__file__).parent / 'fixtures' / (path.name + '.gz')
+            path.write_bytes(gzip.decompress(fixture.read_bytes()))
+        edited = root / 'gf-setup/replay.py'
+        linked = root / 'gf-review/review.py'
+        edited.write_text('custom')
+        linked.symlink_to(edited)
+        self.write(root / 'verify-custom/SKILL.md', 'keep')
+        update = subprocess.check_output([self.binary, 'skills', 'update'], cwd=self.root, env=self.env, text=True)
+        for path in originals:
+            self.assertFalse(os.path.lexists(path))
+        for path in (edited, linked):
+            self.assertIn(path.name, update)
+            self.assertEqual(path.read_text(), 'custom')
+        self.assertTrue(linked.is_symlink())
+        self.assertEqual((root / 'verify-custom/SKILL.md').read_text(), 'keep')
+        p = self.request('publish', dict(self.ctx, commit=self.head()), version=2)
+        self.assertEqual(p.returncode, 2)
+        self.assertIn('skills update', json.loads(p.stdout)['message'])
+        self.assertEqual(self.ledger.read_text(), '[]')
+        self.assertFalse(self.calls())
+
+    def test_publish_requires_clean_reviewed_head(self):
+        self.write('lib', 'guarded')
+        self.commit()
+        entry = self.review('final')['entry']
+        self.write('lib', 'later')
+        self.assertEqual(self.transition('publish', commit=self.head())['next'], 'final')
+        self.commit()
+        self.assertEqual(self.transition('publish', commit=self.head())['next'], 'final')
+        self.assertFalse(self.calls())
+        self.assertEqual(self.entries(), [entry])
+
+    def test_replay_sizes(self):
+        self.write('lib', 'one\ntwo\n')
+        self.commit()
+        request = dict(version=1, action='sizes', data=dict(branch='HEAD', limit=1))
+        data = subprocess.check_output([self.binary, 'skills', 'run', 'replay', '--json'], cwd=self.root, env=self.env,
+                                       input=json.dumps(request), text=True)
+        self.assertEqual(json.loads(data)['p90'], [1, 2])
+        self.assertFalse(self.calls())
+
+    def test_replay(self):
+        self.write('docs/guide.md', 'guide')
+        self.commit()
+        self.git('mv', 'docs/guide.md', 'README.md')
+        self.commit()
+        for ignores, expected in [(['README.md'], 'version_zero_only'), (['README.md', 'docs/**'], 'covered')]:
+            self.write('policy.toml', 'format="review-policy/1"\n[evidence]\nignore_paths=' + json.dumps(ignores) +
+                       '\n[[paths]]\nglob="docs/**"\noutcome="needs_review"\n')
+            request = dict(version=1, action='policy', data=dict(branch='HEAD', limit=1, policy='policy.toml'))
+            p = subprocess.run([self.binary, 'skills', 'run', 'replay', '--json'], cwd=self.root, env=self.env,
+                               input=json.dumps(request), capture_output=True, text=True)
+            self.assertEqual(p.returncode, 0, p.stdout)
+            row, = json.loads(p.stdout)['landings']
+            self.assertEqual((row['files'], row['lines'], row['coverage']), (1, 0, expected))
+            self.assertIn('docs/**', str(row['rules']))
+            self.assertEqual(row['paths'], ['docs/guide.md', 'README.md'])
+        self.assertFalse(self.calls())
 
 
 if __name__ == '__main__':
