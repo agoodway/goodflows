@@ -635,7 +635,7 @@ Commands:
   reopen          Reopen a closed change request in the state it had (default: the one closed change request of the current branch)
   scenarios       Upload, list, approve, reject and compare QA scenario sets
   runs            Upload verify runs that graded a scenario set, with their evidence
-  code-reviews    Upload, list or read permanent code reviews without changing the verdict
+  code-reviews    Upload, list or read permanent code reviews
   review          Show the review packet: what the policy flagged for a person, with the answers each item allows
   answer          Answer a review packet item from cr review: approve, reject, request_change or choose, at the current head
   reapply         Re-apply earlier answers at the head: the items named, or with --untouched every item whose paths and content did not change
@@ -984,7 +984,7 @@ Options:
       --json             Print the result as a JSON event
   -h, --help             Print help
 "#,
-        "cr code-reviews" => r#"Store and read code reviews. These do not answer cr review items or change the verdict.
+        "cr code-reviews" => r#"Store and read code reviews. These do not answer cr review items. They change the verdict only when the policy's code_review settings say so.
 
 Usage: goodflows cr code-reviews <COMMAND> [OPTIONS]
 

@@ -983,7 +983,7 @@ goodflows cr wait --until mergeable,needs_review
 goodflows cr review                        # what the policy flagged, as Markdown
 ```
 
-Use `cr code-reviews` to keep a review of the code you actually read. It does not answer `cr review` items or affect the verdict. The server stores reviews permanently. Remove secrets and private details before saving the file.
+Use `cr code-reviews` to keep a review of the code you actually read. It does not answer `cr review` items. It affects the verdict only when the project's review policy says so: `code_review.required` keeps the verdict `pending` until a review of committed code is posted, and `code_review.failed_outcome` sends a failed review to a person or blocks the merge. Both are off by default and need server API 1.14.0 or later. The server stores reviews permanently. Remove secrets and private details before saving the file.
 
 ```bash
 goodflows schema show code-review/1        # fill the template in review.json
@@ -1114,7 +1114,7 @@ npx skills add agoodway/goodflows --skill gf-change-write
 
 For a `fix`, the builder first runs the reproduction on unchanged code and stops if the bug does not show. For a `chore`, it skips scenarios, checks the diff against the approved scope and stops for your decision if a user or another system would notice a behavior change. It records edits to existing requirements based on its own decisions or gaps as “Found while building:” decisions.
 
-The builder runs `gf-review` on the whole branch during verification, after repairs and on the final clean commit. `--local` ends there without contacting GoodFlows; run again without `--local` to ship. Full builds publish every completed round to the linked request, including dirty and negative results, once the push is allowed. An incomplete review is `not_verified`; an upload error leaves the evidence locally and doesn't block shipping. The builder pushes, uploads runs and claims, and fixes agent-owned failures until the request is mergeable or needs your review. It collects questions for you and offers to record your answers through `gf-change-land`. It never approves on its own, lowers policy or merges.
+The builder runs `gf-review` on the whole branch during verification, after repairs and on the final clean commit. `--local` ends there without contacting GoodFlows; run again without `--local` to ship. Full builds publish every completed round to the linked request, including dirty and negative results, once the push is allowed. An incomplete review is `not_verified`; an upload error leaves the evidence locally and doesn't block shipping, though a policy that requires a code review keeps the verdict `pending` until one is uploaded. The builder pushes, uploads runs and claims, and fixes agent-owned failures until the request is mergeable or needs your review. It collects questions for you and offers to record your answers through `gf-change-land`. It never approves on its own, lowers policy or merges.
 
 ```bash
 goodflows skills install
