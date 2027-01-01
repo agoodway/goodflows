@@ -72,8 +72,12 @@ struct State {
     /// Flip one received byte of this part number, so its MD5 never
     /// matches.
     corrupt_part: Option<usize>,
-    /// Return one part fewer than requested.
-    short_parts: bool,
+    /// Change the parts a multipart reservation lists.
+    edit_parts: Option<fn(&mut Vec<Value>)>,
+    /// Hold every whole-object transfer open until this is cleared.
+    hold: bool,
+    /// Whole-object transfers held open now.
+    held: usize,
     /// Reject `compression` on reserve like a server older than Zstandard
     /// archives. With `no_multipart`, one `422` names both fields.
     no_zstd: bool,
@@ -185,7 +189,7 @@ fn put_part(state: &mut State, id: &str, number: usize, request: &Request) -> Re
 }
 
 /// [`handle`], recording how many part `PUT`s are answered at once; each
-/// takes 50 ms so concurrent ones overlap.
+/// takes 50 ms so concurrent ones overlap. Whole objects wait for `hold`.
 fn serve(state: &Mutex<State>, request: &Request) -> Reply {
     let part = request.method == "PUT" && request.path.contains("/parts/");
     if part {
@@ -194,6 +198,13 @@ fn serve(state: &Mutex<State>, request: &Request) -> Reply {
         s.max_parts_in_flight = s.max_parts_in_flight.max(s.parts_in_flight);
         drop(s);
         std::thread::sleep(std::time::Duration::from_millis(50));
+    } else if request.path.starts_with("/objects/") {
+        state.lock().unwrap().held += 1;
+        let started = std::time::Instant::now();
+        while state.lock().unwrap().hold && started.elapsed() < std::time::Duration::from_secs(20) {
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        state.lock().unwrap().held -= 1;
     }
     let reply = handle(state, request);
     if part {
@@ -378,8 +389,8 @@ fn handle(state: &Mutex<State>, request: &Request) -> Reply {
                         part
                     })
                     .collect();
-                if state.short_parts {
-                    listed.pop();
+                if let Some(edit) = state.edit_parts {
+                    edit(&mut listed);
                 }
                 state.multipart.insert(id.clone(), declared);
                 return status(
@@ -514,8 +525,13 @@ impl Machine {
         }
     }
 
+    /// Run to the end. No run may print the cache key or a signed URL.
     fn run(&self, p: &Project, url: &str, args: &[&str], vars: &[(&str, &str)]) -> Output {
-        self.command(p, url, args, vars).output().unwrap()
+        let output = self.command(p, url, args, vars).output().unwrap();
+        let printed = stdout(&output) + &stderr(&output);
+        assert!(!printed.contains(TOKEN), "{printed}");
+        assert!(!printed.contains("X-Amz-Signature"), "{printed}");
+        output
     }
 
     fn command(
@@ -652,6 +668,41 @@ fn a_saved_entry_restores_on_another_machine_without_authorization_on_presigned_
         }
     }
     assert!(fake.requests().iter().any(|r| r.method == "PUT"));
+
+    // The next restore reads the local copy and asks the server nothing.
+    let sent = fake.requests().len();
+    std::fs::remove_dir_all(p.dir.join("deps")).unwrap();
+    let output = machine.run(&p, &fake.mock.url, &["--json"], &[]);
+    success(&output);
+    assert_eq!(restored(&output), ("exact".into(), json!("local")));
+    assert_eq!(p.read("deps/built"), "v1");
+    assert_eq!(fake.requests().len(), sent);
+}
+
+#[test]
+fn either_format_restores_from_the_remote_store_and_a_read_only_fallback_only_reads() {
+    for (written, other) in [(GZIP, ZSTD), (ZSTD, GZIP)] {
+        let fake = Fake::start();
+        let p = checkout(&config("", ONE), "main", "v1");
+        success(&Machine::new().run(&p, &fake.mock.url, &["--json"], &[written]));
+        assert_eq!(fake.scopes(), ["main"]);
+
+        let p = checkout(&config("", ONE), "main", "v1");
+        let output = Machine::new().run(&p, &fake.mock.url, &["--json"], &[other]);
+        success(&output);
+        assert_eq!(restored(&output), ("exact".into(), json!("remote")));
+        assert_eq!(p.read("deps/built"), "v1");
+
+        let sent = fake.requests().len();
+        let p = checkout(&config("", ONE), "main", "v2");
+        let args = ["--json", "--env", "ro"];
+        let output = Machine::new().run(&p, &fake.mock.url, &args, &[other]);
+        success(&output);
+        assert!(fake.requests()[sent..].iter().all(|r| r.method == "GET"));
+        assert_eq!(restored(&output), ("fallback".into(), json!("remote")));
+        assert_eq!(p.read("deps/built"), "v1");
+        assert_eq!(reasons(&output), ["read_only"]);
+    }
 }
 
 #[test]
@@ -899,15 +950,16 @@ fn an_unavailable_server_turns_the_remote_store_off_once() {
 
 #[test]
 fn missing_credentials_use_the_local_store() {
+    let fake = Fake::start();
     let p = checkout(&config("", ONE), "main", "v1");
-    let output = p
-        .command()
-        .env("XDG_CACHE_HOME", p.dir.join(".xdg"))
+    let output = Machine::new()
+        .command(&p, &fake.mock.url, &["--json"], &[])
         .env_remove("GOODFLOWS_CACHE_KEY")
-        .args(["--json"])
         .output()
         .unwrap();
     success(&output);
+    assert!(fake.mock.requests().is_empty());
+    assert!(of_type(&output, "cache_warning").is_empty());
     let unavailable = of_type(&output, "cache_remote_unavailable");
     assert_eq!(unavailable.len(), 1);
     assert_eq!(unavailable[0]["reason"], "credentials_unavailable");
@@ -1020,16 +1072,18 @@ fn a_forbidden_scoped_lookup_reads_only_the_default_branch_for_the_rest_of_the_r
     assert!(run.len() > 2);
 }
 
-/// No staging file left under `dir`.
+/// Staging files and directories left under `dir`.
 fn temporaries(dir: &Path) -> Vec<PathBuf> {
-    files_under(dir)
-        .into_iter()
-        .filter(|f| {
-            f.file_name()
-                .and_then(|n| n.to_str())
-                .is_some_and(|n| n.starts_with(".tmp"))
-        })
-        .collect()
+    let mut found = Vec::new();
+    for entry in std::fs::read_dir(dir).into_iter().flatten().flatten() {
+        let name = entry.file_name().into_string().unwrap();
+        if name.starts_with(".tmp") || name.starts_with(".stage-") {
+            found.push(entry.path());
+        } else if entry.file_type().unwrap().is_dir() {
+            found.extend(temporaries(&entry.path()));
+        }
+    }
+    found
 }
 
 #[test]
@@ -1067,7 +1121,7 @@ fn a_stalled_download_is_abandoned_at_the_caches_timeout_and_the_job_runs_as_a_m
     assert!(p.dir.join("ran").exists());
     assert!(!p.dir.join("deps").exists());
     assert!(temporaries(&machine.cache_home).is_empty());
-    assert!(temporaries(&p.dir.join(".goodflows")).is_empty());
+    assert!(temporaries(&p.dir).is_empty());
     let summary = of_type(&output, "summary").pop().unwrap();
     assert_eq!(summary["outcome"], "passed", "{summary}");
 }
@@ -1152,7 +1206,7 @@ fn with_the_local_store_off_caches_use_the_remote_store_only() {
     );
     assert_eq!(fake.scopes(), ["main"]);
     assert!(files_under(&machine.cache_home).is_empty());
-    assert!(temporaries(&p.dir.join(".goodflows")).is_empty());
+    assert!(temporaries(&p.dir).is_empty());
 
     // A fresh checkout restores the exact entry from the remote store.
     let machine = Machine::new();
@@ -1165,7 +1219,7 @@ fn with_the_local_store_off_caches_use_the_remote_store_only() {
     assert!(of_type(&output, "cache_warning").is_empty());
     assert!(files_under(&machine.cache_home).is_empty());
     assert!(!machine.cache_home.exists());
-    assert!(temporaries(&p.dir.join(".goodflows")).is_empty());
+    assert!(temporaries(&p.dir).is_empty());
 }
 
 #[test]
@@ -1205,7 +1259,7 @@ fn with_the_local_store_off_a_save_the_remote_store_would_refuse_builds_no_archi
         .filter(|r| r.method == "POST")
         .count();
     assert_eq!(reserves, 1);
-    assert!(temporaries(&p.dir.join(".goodflows")).is_empty());
+    assert!(temporaries(&p.dir).is_empty());
 }
 
 #[test]
@@ -1258,8 +1312,127 @@ fn a_signal_during_a_stalled_restore_ends_the_run_promptly_as_cancelled() {
         assert!(reasons(&output).is_empty() || reasons(&output) == ["not_passed"]);
         assert!(!p.dir.join("deps").exists());
         assert!(temporaries(&machine.cache_home).is_empty());
-        assert!(temporaries(&p.dir.join(".goodflows")).is_empty());
+        assert!(temporaries(&p.dir).is_empty());
     }
+}
+
+#[test]
+fn two_caches_transfer_at_once_while_other_jobs_run_and_one_signal_ends_both() {
+    use std::io::{BufRead, Read};
+    let fake = Fake::start();
+    let machine = Machine::new();
+    let config = format!(
+        r#"
+[reporting]
+project = "{PROJECT}"
+[cache]
+remote = "goodflows"
+local = false
+[[jobs]]
+name = "build"
+command = "test -d a || {{ mkdir a b && echo one > a/f && echo two > b/f; }}"
+[[jobs.caches]]
+name = "first"
+paths = ["a"]
+key.files = ["*.lock"]
+[[jobs.caches]]
+name = "second"
+paths = ["b"]
+key.files = ["[xy]*/**/mix.lock"]
+[[jobs]]
+name = "observer"
+command = "until test -f go; do sleep 0.05; done; echo progress"
+timeout_secs = 60
+"#
+    );
+    let p = checkout(&config, "main", "v1");
+    let interrupt = |child: &std::process::Child| {
+        // SAFETY: signalling our own child process.
+        unsafe { libc::kill(child.id() as i32, libc::SIGINT) }
+    };
+    // Start a run and wait until the server holds both transfers open.
+    let start = || {
+        fake.set(|s| s.hold = true);
+        let child = machine
+            .command(&p, &fake.mock.url, &["--json", "-p", "2"], &[])
+            .stdout(std::process::Stdio::piped())
+            .spawn()
+            .unwrap();
+        let waited = std::time::Instant::now();
+        while fake.state.lock().unwrap().held < 2 {
+            if waited.elapsed() > std::time::Duration::from_secs(15) {
+                interrupt(&child);
+                panic!("the transfers never overlapped");
+            }
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        child
+    };
+    let caches = |output: &Output| {
+        let summary = of_type(output, "summary").pop().unwrap();
+        summary["results"][0]["caches"].clone()
+    };
+    let clear = || {
+        std::fs::remove_dir_all(p.dir.join("a")).unwrap();
+        std::fs::remove_dir_all(p.dir.join("b")).unwrap();
+    };
+
+    std::fs::write(p.dir.join("go"), "").unwrap();
+    let child = start();
+    fake.set(|s| s.hold = false);
+    let output = child.wait_with_output().unwrap();
+    success(&output);
+    assert!(
+        of_type(&output, "cache_warning").is_empty(),
+        "{}",
+        stdout(&output)
+    );
+    assert_eq!(
+        caches(&output),
+        json!([{"name": "first", "result": "miss", "tier": null, "saved": ["remote"]},
+            {"name": "second", "result": "miss", "tier": null, "saved": ["remote"]}])
+    );
+
+    clear();
+    std::fs::remove_file(p.dir.join("go")).unwrap();
+    let mut child = start();
+    std::fs::write(p.dir.join("go"), "").unwrap();
+    let mut reader = std::io::BufReader::new(child.stdout.take().unwrap());
+    let mut text = String::new();
+    while !text.contains("progress") {
+        assert!(reader.read_line(&mut text).unwrap() > 0, "{text}");
+    }
+    // The observer ran and its output arrived before either download ended.
+    assert_eq!(fake.state.lock().unwrap().held, 2);
+    fake.set(|s| s.hold = false);
+    reader.read_to_string(&mut text).unwrap();
+    let output = Output {
+        status: child.wait().unwrap(),
+        stdout: text.into_bytes(),
+        stderr: vec![],
+    };
+    success(&output);
+    assert_eq!(
+        caches(&output),
+        json!([{"name": "first", "result": "exact", "tier": "remote", "skipped": "hit"},
+            {"name": "second", "result": "exact", "tier": "remote", "skipped": "hit"}])
+    );
+    assert_eq!(
+        (p.read("a/f"), p.read("b/f")),
+        ("one\n".into(), "two\n".into())
+    );
+
+    clear();
+    let child = start();
+    let signalled = std::time::Instant::now();
+    interrupt(&child);
+    let output = child.wait_with_output().unwrap();
+    assert!(signalled.elapsed() < std::time::Duration::from_secs(10));
+    assert_eq!(output.status.code(), Some(130), "{}", stdout(&output));
+    let summary = of_type(&output, "summary").pop().unwrap();
+    assert_eq!(summary["outcome"], "cancelled", "{summary}");
+    assert!(!p.dir.join("a").exists() && !p.dir.join("b").exists());
+    assert!(temporaries(&p.dir).is_empty());
 }
 
 #[test]
@@ -1444,20 +1617,48 @@ fn a_large_archive_uploads_in_parallel_parts_that_restore_on_another_machine() {
 }
 
 #[test]
-fn a_reservation_with_missing_parts_uploads_nothing_and_warns() {
-    let fake = Fake::start();
-    fake.set(|s| s.short_parts = true);
-    let (machine, output) = save_in_parts(&fake, &[]);
-    assert!(fake.requests().iter().all(|r| r.method != "PUT"));
-    assert_eq!(commits(&fake), 0);
-    let warnings = of_type(&output, "cache_warning");
-    assert_eq!(warnings.len(), 1, "{}", stdout(&output));
-    assert!(warnings[0]["message"]
-        .as_str()
-        .unwrap()
-        .contains("invalid reservation"));
-    assert_eq!(saved_tiers(&output), json!(["local"]));
-    assert_eq!(machine.entries().len(), 1);
+fn a_reservation_with_missing_or_wrong_parts_uploads_nothing_and_warns() {
+    type Edit = fn(&mut Vec<Value>);
+    let cases: [(Edit, &str); 4] = [
+        (
+            |parts| {
+                parts.pop();
+            },
+            "invalid reservation",
+        ),
+        (
+            |parts| parts.last_mut().unwrap()["headers"]["content-md5"] = json!(md5_base64(b"x")),
+            "checksum",
+        ),
+        (
+            |parts| parts.last_mut().unwrap()["headers"]["content-length"] = json!("17"),
+            "length",
+        ),
+        // One part goes to another host.
+        (
+            |parts| {
+                let url = &mut parts.last_mut().unwrap()["url"];
+                *url = json!(url.as_str().unwrap().replace("127.0.0.1", "localhost"));
+            },
+            "invalid reservation",
+        ),
+    ];
+    for (edit, message) in cases {
+        let fake = Fake::start();
+        fake.set(|s| s.edit_parts = Some(edit));
+        let (machine, output) = save_in_parts(&fake, &[]);
+        assert!(fake.requests().iter().all(|r| r.method != "PUT"));
+        assert_eq!(commits(&fake), 0);
+        let warnings = of_type(&output, "cache_warning");
+        assert_eq!(warnings.len(), 1, "{}", stdout(&output));
+        assert!(
+            warnings[0]["message"].as_str().unwrap().contains(message),
+            "{message}: {}",
+            warnings[0]
+        );
+        assert_eq!(saved_tiers(&output), json!(["local"]));
+        assert_eq!(machine.entries().len(), 1);
+    }
 }
 
 #[test]

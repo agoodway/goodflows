@@ -17,7 +17,7 @@ The installer verifies the pinned compiler and installs its standard library alo
 
 Run `./cli/goodflows` from the repository root before opening a change request. The [default workflow](../goodflows.toml) checks the bundle and runs Blood lint, then runs the contract tests and the Amp plugin tests in parallel. It uploads run history when `GOODFLOWS_URL` and `GOODFLOWS_API_KEY` are set.
 
-- `./cli/goodflows --jobs test` runs lint and `cli/sprite-test/run.sh all`. The runner needs `jq`, Rust 1.88 or newer and Cargo. It uses [tests/contracts/Cargo.toml](../tests/contracts/Cargo.toml) for test dependencies and runs the suites in `tests/*.rs` against Blood. The [nextest reporter](../reporters/nextest/README.md) is a separate Rust project.
+- `./cli/goodflows --jobs test` runs lint and `cli/sprite-test/run.sh all`. The runner needs `jq`, Rust 1.88 or newer and Cargo. It uses [tests/contracts/Cargo.toml](../tests/contracts/Cargo.toml) for test dependencies and runs the suites in `tests/*.rs` against Blood. On Linux, the completion tests also need Zsh, Fish and util-linux `script`. The [nextest reporter](../reporters/nextest/README.md) is a separate Rust project.
 - `./cli/goodflows --jobs plugin` runs lint and the plugin tests. Use Node.js 22.18 or newer.
 
 When the README and `docs/` say nothing about a behavior, the code defines it and the tests in [`tests/`](../tests/) pin it.

@@ -836,7 +836,7 @@ dependencies for `tests/contracts/Cargo.toml`. Jobs source `toolchain-env.sh`
 from the state directory to reuse the tools and Cargo caches. Use a fresh
 identity if your existing Sprite only has the old Rust setup.
 
-To run locally, put Blood, Clang, Git, Python 3, Rust, Cargo and `jq` on `PATH`.
+To run locally, put Blood, Clang, Git, Python 3, Rust, Cargo, `jq`, Zsh and Fish on `PATH`.
 The local jobs use your environment instead of running either hook:
 
 ```bash

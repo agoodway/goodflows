@@ -10,11 +10,11 @@ export RUSTUP_HOME="$state/rustup"
 export PATH="$CARGO_HOME/bin:$PATH"
 mkdir -p "$state"
 
-for cmd in clang curl git jq make python3 shasum; do
+for cmd in clang curl git jq make python3 shasum zsh fish; do
   if ! command -v "$cmd" >/dev/null; then
     sudo apt-get update
     sudo env DEBIAN_FRONTEND=noninteractive apt-get install -y \
-      build-essential ca-certificates clang curl git jq python3 libdigest-sha-perl
+      build-essential ca-certificates clang curl git jq python3 libdigest-sha-perl zsh fish
     break
   fi
 done

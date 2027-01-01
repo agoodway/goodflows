@@ -4,7 +4,7 @@
 
 mod common;
 
-use common::{stderr, stdout, success, Project};
+use common::{mock::Mock, stderr, stdout, success, Project};
 use serde_json::Value;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
@@ -446,6 +446,62 @@ condition = { expression = 'needs.writer.outputs.url == "[redacted]"' }
     let last = stdout(&p.run(&["last", "--json"]));
     assert!(last.contains("[redacted]"), "{last}");
     assert!(!last.contains(VALUE), "{last}");
+}
+
+#[test]
+fn a_timing_report_or_record_never_sends_or_stores_the_value() {
+    let mock = Mock::store();
+    let p = Op::new(
+        &format!(
+            "[reporting]\nproject = 'demo'\nhistory = true\n{}\
+             [[jobs]]\nname = 'integration'\nsecrets = ['DATABASE_URL']\nreports = ['test-timings']\n\
+             command = '''cp clean.jsonl \"$GOODFLOWS_REPORT_DIR/\"\n\
+             sed \"s/exunit/$DATABASE_URL/\" leaky.jsonl > \"$GOODFLOWS_REPORT_DIR/leaky.jsonl\"\n\
+             : {VALUE}'''\n",
+            shared_settings()
+        ),
+        &[(DEV, VALUE)],
+    );
+    for id in ["clean", "leaky"] {
+        let report = common::timing_report(id, None);
+        std::fs::write(p.project.dir.join(format!("{id}.jsonl")), report).unwrap();
+    }
+    let output = p
+        .command(true)
+        .env("GOODFLOWS_URL", &mock.url)
+        .env("GOODFLOWS_API_KEY", "sk_test")
+        .args(["--json", "--history"])
+        .output()
+        .unwrap();
+    success(&output);
+    let all = events(&output);
+    let collected = all
+        .iter()
+        .find(|event| event["type"] == "reports_collected")
+        .unwrap();
+    assert_eq!(collected["report_ids"], serde_json::json!(["clean"]));
+    assert_eq!(
+        collected["rejected"],
+        serde_json::json!({"malformed_record": 1})
+    );
+
+    // The clean report and the run record are still sent.
+    let requests = mock.requests();
+    assert_eq!(requests.len(), 2, "{requests:?}");
+    assert_eq!(requests[0].json()["report"]["report_id"], "clean");
+    let history = all.last().unwrap()["history_file"].as_str().unwrap();
+    let saved = std::fs::read_to_string(history).unwrap();
+    let sent = requests
+        .iter()
+        .map(|request| String::from_utf8_lossy(&request.body).into_owned());
+    for text in sent.chain([saved, stdout(&output)]) {
+        assert!(!text.contains(VALUE), "{text}");
+    }
+    // The command that names the value reached the record, masked.
+    assert!(requests[1].json()["results"][0]["command"]
+        .as_str()
+        .unwrap()
+        .ends_with(": [redacted]"));
 }
 
 #[test]

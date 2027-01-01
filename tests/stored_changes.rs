@@ -94,12 +94,17 @@ fn read_dir(dir: &Path) -> BTreeMap<String, String> {
 }
 
 fn run(p: &Project, mock: &Mock, args: &[&str]) -> Output {
-    p.command()
+    let output = p
+        .command()
         .env("GOODFLOWS_URL", &mock.url)
         .env("GOODFLOWS_API_KEY", "sk_test")
         .args(args)
         .output()
-        .unwrap()
+        .unwrap();
+    for text in [stdout(&output), stderr(&output)] {
+        assert!(!text.contains("sk_test"), "the key was printed: {text}");
+    }
+    output
 }
 
 fn event(output: &Output) -> Value {
@@ -2026,13 +2031,80 @@ fn list_follows_every_page_and_filters_by_state() {
     );
 }
 
+/// A query value as a web server decodes it.
+fn decoded(value: &str) -> String {
+    let value = value.replace('+', " ");
+    let mut parts = value.split('%');
+    let mut bytes = parts.next().unwrap().as_bytes().to_vec();
+    for part in parts {
+        bytes.push(u8::from_str_radix(&part[..2], 16).unwrap());
+        bytes.extend_from_slice(&part.as_bytes()[2..]);
+    }
+    String::from_utf8(bytes).unwrap()
+}
+
+#[test]
+fn paging_encodes_filters_and_cursors_and_stops_at_a_repeated_cursor() {
+    let p = checkout();
+    let filters = [
+        ("state", "backlog,in_progress"),
+        ("assignee", "a+b@example.com"),
+        ("tag", "x & y"),
+        ("priority", "high,urgent"),
+    ];
+    let mut list = vec!["--json", "change", "list"];
+    for (flag, (_, value)) in ["--state", "--assignee", "--tag", "--priority"]
+        .into_iter()
+        .zip(filters)
+    {
+        list.extend([flag, value]);
+    }
+    let moves = vec!["--json", "change", "moves", "add-login"];
+    for (args, key, sent) in [(list, "changes", &filters[..]), (moves, "moves", &[])] {
+        let mock = Mock::start(|r: &Request, _| {
+            let cursor = query(&r.path, "cursor").map(|c| decoded(&c));
+            match cursor.as_deref() {
+                None => reply(200, json!({"data": [{"n": 1}], "next_cursor": "a+b&c/d"})),
+                Some("a+b&c/d") => reply(200, json!({"data": [{"n": 2}], "next_cursor": null})),
+                Some(_) => reply(422, json!({"errors": {"cursor": ["is invalid"]}})),
+            }
+        });
+        let output = run(&p, &mock, &args);
+        success(&output);
+        assert_eq!(event(&output)[key], json!([{"n": 1}, {"n": 2}]));
+        let requests = mock.requests();
+        assert_eq!(requests.len(), 2, "{args:?}");
+        for r in &requests {
+            for (name, value) in sent {
+                let got = query(&r.path, name).map(|v| decoded(&v));
+                assert_eq!(got.as_deref(), Some(*value), "{}", r.path);
+            }
+        }
+
+        // The mock ends the pages after five, so a loop fails, not hangs.
+        let mock = Mock::start(|_: &Request, n| {
+            let next = (n < 5).then_some("again");
+            reply(200, json!({"data": [], "next_cursor": next}))
+        });
+        let output = run(&p, &mock, &args);
+        assert_eq!(code(&output), 1, "{args:?}: {}", stdout(&output));
+        assert!(
+            stdout(&output).contains("repeated page cursor"),
+            "{}",
+            stdout(&output)
+        );
+        assert_eq!(mock.requests().len(), 2, "{args:?}");
+    }
+}
+
 // Scenario 6
 #[test]
 fn show_prints_metadata_an_older_version_or_one_file() {
     let p = checkout();
     let state = Shared::default();
     let mut v2 = change_files("add-login", "approved");
-    v2.insert("verification.md".into(), "verified\n".into());
+    let controls = "verified\tonce\r\nthen \u{1b}[31mred\u{9b}2J\n";
+    v2.insert("verification.md".into(), controls.into());
     seed(
         &state,
         "add-login",
@@ -2133,6 +2205,18 @@ fn show_prints_metadata_an_older_version_or_one_file() {
     );
     success(&file);
     assert_eq!(stdout(&file), qa("add-login"));
+    // Terminal controls are escaped, tabs and line ends are not, and JSON
+    // carries the text as stored.
+    let show = ["change", "show", "add-login", "--file", "verification.md"];
+    let file = run(&p, &mock, &show);
+    success(&file);
+    assert_eq!(
+        stdout(&file),
+        "verified\tonce\r\nthen \\u{1b}[31mred\\u{9b}2J\n"
+    );
+    let file = run(&p, &mock, &[&["--json"], &show[..]].concat());
+    success(&file);
+    assert_eq!(event(&file)["text"], controls);
 
     let missing = run(
         &p,
@@ -2673,6 +2757,16 @@ fn delete_needs_yes_and_names_the_linking_change_requests() {
     let output = run(&p, &mock, &["change", "delete", "add-login"]);
     assert_eq!(code(&output), 2);
     assert!(stderr(&output).contains("--yes"), "{}", stderr(&output));
+    for args in [
+        &["change", "delete", "drop-me", "--yes=false"][..],
+        &["change", "delete", "../bad", "--yes"],
+        &["change", "show", "../bad"],
+        &["change", "moves", "../bad"],
+        &["change", "push", "../bad"],
+    ] {
+        let output = run(&p, &mock, args);
+        assert_eq!(code(&output), 2, "{args:?}: {}", stderr(&output));
+    }
     assert!(mock.requests().is_empty());
 
     let output = run(&p, &mock, &["change", "delete", "add-login", "--yes"]);
@@ -4645,6 +4739,111 @@ fn links_are_pushed_shown_and_checked_before_sending() {
     assert!(!stdout(&old).contains("GOO-291"), "{}", stdout(&old));
 }
 
+// The invalid cases of the run record contract's links.json, and what only
+// YAML can write.
+#[test]
+fn malformed_links_are_named_by_position() {
+    let p = checkout();
+    let dir = write_change(&p, "add-login");
+    let mock = Mock::start(|_: &Request, _| not_found());
+    let check = |yaml: &str| {
+        std::fs::write(
+            dir.join("change.md"),
+            with_links("add-login", "proposed", yaml),
+        )
+        .unwrap();
+        validation(&p, &mock)
+    };
+    let fixture =
+        Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/workflow-runs/links.json");
+    let fixture: Value = serde_json::from_slice(&std::fs::read(fixture).unwrap()).unwrap();
+    for yaml in [
+        fixture["record"]["links"].to_string(),
+        format!(
+            r#"{{tickets: [GOO-1, "291", "0", "+7", "{}"], threads: ["https://[::1]:8443/a,b"]}}"#,
+            "G".repeat(64)
+        ),
+    ] {
+        assert_eq!(check(&yaml), (0, vec![], vec![]), "{yaml}");
+    }
+
+    let mut cases: Vec<(String, String)> = fixture["invalid"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|c| (c["links"].to_string(), c["path"].as_str().unwrap().into()))
+        .collect();
+    assert!(!cases.is_empty());
+    let long_ticket = format!("{{tickets: [{}]}}", "G".repeat(65));
+    let long_thread = format!(r#"{{threads: ["https://h.example/{}"]}}"#, "a".repeat(2048));
+    for (yaml, path) in [
+        ("", "links"),
+        ("[GOO-1]", "links"),
+        ("{s3cret: [1]}", "links"),
+        ("{tickets: null}", "links.tickets"),
+        ("{tickets: []}", "links.tickets"),
+        ("{threads: 7}", "links.threads"),
+        ("{tickets: [GOO-1, 291]}", "links.tickets[1]"),
+        ("{tickets: [0x1F]}", "links.tickets[0]"),
+        ("{tickets: [True]}", "links.tickets[0]"),
+        ("{tickets: [~]}", "links.tickets[0]"),
+        ("{tickets: [-01]}", "links.tickets[0]"),
+        (r#"{tickets: ["+00"]}"#, "links.tickets[0]"),
+        ("{tickets: [1.5]}", "unsupported front matter:"),
+        (&long_ticket, "links.tickets[0]"),
+        (&long_thread, "links.threads[0]"),
+        (
+            r#"{threads: ["https://u:s3cret@h.example/x"]}"#,
+            "links.threads[0]",
+        ),
+        (
+            r#"{threads: ["https://h/s3cret", "https://h/s3cret"]}"#,
+            "links.threads[1]",
+        ),
+        (
+            "{tickets: [GOO-1, -99999999999999999999999]}",
+            "the front matter is not valid YAML: links.tickets[1] holds a number too large",
+        ),
+        (
+            "{tickets: [{99999999999999999999999: k}]}",
+            "the front matter is not valid YAML: links.tickets[0] holds a number too large",
+        ),
+        (
+            "{tickets: [[99999999999999999999999]]}",
+            "the front matter is not valid YAML: links.tickets[0] cannot be",
+        ),
+    ] {
+        cases.push((yaml.into(), path.into()));
+    }
+    for (yaml, path) in cases {
+        let (status, errors, _) = check(&yaml);
+        assert_eq!((status, errors.len()), (1, 1), "{yaml}: {errors:?}");
+        assert!(
+            errors[0].starts_with(&format!("change.md: {path} ")),
+            "{yaml}: {errors:?}"
+        );
+        for hidden in ["s3cret", "99999"] {
+            assert!(!errors[0].contains(hidden), "{yaml}: {errors:?}");
+        }
+    }
+
+    // A summary's links follow the same rules.
+    for (url, valid) in [
+        (THREAD, true),
+        ("https://AmpCode.com:443/threads/T-x", false),
+    ] {
+        std::fs::write(
+            p.dir.join("summary.md"),
+            format!("---\nformat: goodflows-change-summary/1\nid: add-login\ntitle: Sign in\nproject: goodcases\nversion: 3\narchived_at: 2026-01-02T10:00:00Z\ncapabilities: [auth]\nlinks: {{threads: [\"{url}\"]}}\n---\n\nRead it.\n"),
+        )
+        .unwrap();
+        let output = p.run(&["--json", "cr", "validate", "summary.md"]);
+        assert_eq!(code(&output), i32::from(!valid), "{}", stdout(&output));
+        let errors = event(&output)["files"][0]["errors"].to_string();
+        assert_eq!(errors.contains("links.threads[0]"), !valid, "{errors}");
+    }
+}
+
 // sync-changes-with-server: change validate accepts only goodflows-change/2.
 
 #[test]
@@ -5509,15 +5708,19 @@ fn archive_asks_the_server_and_delete_removes_the_record() {
         stderr(&unkeyed)
     );
 
-    // delete removes the sync record.
+    // delete removes the sync record and keeps the local directory.
     success(&run(
         &p,
         &mock,
         &["change", "new", "drop-me", "--title", "Drop"],
     ));
     assert!(read_record(&p, "drop-me").is_some());
+    let local = p.dir.join("goodflows/changes/drop-me");
+    let kept = read_dir(&local);
+    assert!(kept.contains_key("change.md"));
     success(&run(&p, &mock, &["change", "delete", "drop-me", "--yes"]));
     assert!(read_record(&p, "drop-me").is_none());
+    assert_eq!(read_dir(&local), kept);
 }
 
 // QA scenario 5 step 5 and the change-requests requirements "Commands use
@@ -6201,6 +6404,16 @@ fn a_branch_made_after_a_sync_keeps_its_record() {
     let time = written_at(&p, "add-login");
     git_at(&p, time + 1, &["switch", "-q", "-c", "build"]);
     assert_eq!(status_entry(&p, &mock, "add-login")["sync"], "synced");
+    // Below its creation commit the branch uses no record; a soft reset
+    // back to that commit uses it again.
+    for (commit, sync) in [("HEAD^", "untracked"), (head.as_str(), "synced")] {
+        git(&p, &["reset", "-q", "--soft", commit]);
+        assert_eq!(
+            status_entry(&p, &mock, "add-login")["sync"],
+            sync,
+            "{commit}"
+        );
+    }
     // A record without its time, or without the synced text, counts as
     // none (D40, D41).
     let saved = read_record(&p, "add-login").unwrap();
@@ -7217,6 +7430,24 @@ fn set_edits_work_fields_and_tags_label_changes_the_list_filters() {
     );
     assert_eq!(state.lock().unwrap().changes["add-login"].len(), 1);
 
+    // Names in --tags are trimmed and empty ones dropped.
+    success(&run(
+        &p,
+        &mock,
+        &[
+            "change",
+            "set",
+            "pics",
+            "--tags",
+            "ui, , backend",
+            "--priority=high",
+        ],
+    ));
+    assert_eq!(
+        last_body(&mock, "PATCH", "/changes/pics"),
+        json!({"tags": ["ui", "backend"], "priority": "high"})
+    );
+
     // Rank, none and an empty tag list.
     success(&run(
         &p,
@@ -7369,6 +7600,17 @@ fn set_edits_work_fields_and_tags_label_changes_the_list_filters() {
     assert_eq!(
         last_body(&mock, "PATCH", "/tags/ui"),
         json!({"name": "frontend", "color": "teal"})
+    );
+    // A slash in a name stays inside its path segment; no such tag exists.
+    let output = run(
+        &p,
+        &mock,
+        &["change", "tags", "edit", "a/b", "--color", "red"],
+    );
+    assert_eq!(code(&output), 1);
+    assert_eq!(
+        last_body(&mock, "PATCH", "/tags/a%2Fb"),
+        json!({"color": "red"})
     );
     let before = mock.requests().len();
     assert_eq!(
@@ -7598,6 +7840,7 @@ fn specs_push_uploads_the_default_branchs_specs() {
             ),
             ("goodflows/changes/archive/2026-05-05-notes.txt", b"stray\n"),
             ("goodflows/specs/README.md", b"not a spec\n"),
+            ("goodflows/specs/Invalid/spec.md", b"bad name\n"),
             ("goodflows/specs/area/sub/spec.md", nested.as_bytes()),
         ],
     );
@@ -8523,6 +8766,11 @@ fn archive_pushes_the_archived_version_and_leaves_a_summary() {
         );
     std::fs::write(dir.join("change.md"), text).unwrap();
     write_artifact(&dir, "artifacts/shot.png", MOCKUP);
+    let spec = "goodflows/specs/add-login/spec.md";
+    write_files(
+        &p.dir,
+        &BTreeMap::from([(spec.to_owned(), SPEC.to_owned())]),
+    );
     start(&p, &state, &mock, "add-login");
     // An artifact the server does not hold yet: the archive push uploads
     // it (202), then sends the archive push again to commit.
@@ -8550,6 +8798,11 @@ fn archive_pushes_the_archived_version_and_leaves_a_summary() {
     assert_eq!(e["version"], 2);
     assert_eq!(e["path"], summary);
     assert!(e.get("archived_to").is_none(), "{e}");
+    assert_eq!(
+        e["specs"],
+        json!([{"capability": "add-login", "path": spec, "created": false,
+                "added": 1, "modified": 0, "removed": 0, "renamed": 0}])
+    );
     // Two 503s, then the push answered 202 and committed after the upload.
     assert_eq!(archive_pushes(&mock, before, "add-login"), 3);
     let commits = writes(&mock, before)
@@ -8560,6 +8813,7 @@ fn archive_pushes_the_archived_version_and_leaves_a_summary() {
     let sent = last_body(&mock, "POST", "/changes/add-login/versions");
     assert_eq!(sent["archive"], true);
     assert_eq!(sent["base_version"], 1);
+    assert_eq!(sent["source"]["branch"], "plan");
     let new_puts: Vec<String> = puts(&objects)[uploaded..]
         .iter()
         .map(|r| r.path.clone())
@@ -8591,9 +8845,10 @@ fn archive_pushes_the_archived_version_and_leaves_a_summary() {
 
     assert!(!dir.exists());
     assert!(read_record(&p, "add-login").is_none());
-    assert!(p
-        .read("goodflows/specs/add-login/spec.md")
-        .contains("### Requirement: Sign in"));
+    assert_eq!(
+        p.read(spec),
+        format!("{SPEC}\n### Requirement: Sign in\nPeople SHALL sign in.\n")
+    );
     let text = p.read(summary);
     for line in [
         "format: goodflows-change-summary/1",
@@ -8892,6 +9147,50 @@ fn a_refused_archive_push_changes_nothing() {
     assert_eq!(summaries(&p, "edit-me").len(), 1);
 }
 
+/// Staging directories an archive left under `goodflows/`.
+fn staging(p: &Project) -> Vec<String> {
+    std::fs::read_dir(p.dir.join("goodflows"))
+        .unwrap()
+        .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+        .filter(|name| name.starts_with('.'))
+        .collect()
+}
+
+#[test]
+fn archive_keeps_an_edit_made_while_the_server_stores_the_push() {
+    for path in ["specs/add-login/spec.md", "changes/add-login/change.md"] {
+        let p = checkout();
+        let state = created(&["add-login"]);
+        let mock = store(state.clone(), 50);
+        write_own_change(&p, "add-login");
+        let goodflows = p.dir.join("goodflows");
+        write_files(
+            &goodflows,
+            &BTreeMap::from([("specs/add-login/spec.md".to_owned(), SPEC.to_owned())]),
+        );
+        start(&p, &state, &mock, "add-login");
+        let record = read_record(&p, "add-login");
+        assert!(record.is_some());
+        let mut expected = read_dir(&goodflows);
+        let edited = format!("{}\nEdited meanwhile.\n", expected[path]);
+        expected.insert(path.to_owned(), edited.clone());
+        state.lock().unwrap().rewrite = Some((goodflows.join(path), edited.into_bytes()));
+
+        let output = run(&p, &mock, &["change", "archive", "add-login", "--no-fetch"]);
+        assert_eq!(code(&output), 1, "{path}: {}", stdout(&output));
+        assert!(
+            stderr(&output).contains("local files changed during archive"),
+            "{path}: {}",
+            stderr(&output)
+        );
+        assert_eq!(archived_versions(&state, "add-login"), [2], "{path}");
+        // The edit is the only difference: no summary and no merged spec.
+        assert_eq!(read_dir(&goodflows), expected, "{path}");
+        assert_eq!(staging(&p), Vec::<String>::new(), "{path}");
+        assert_eq!(read_record(&p, "add-login"), record, "{path}");
+    }
+}
+
 // archive-changes-to-summary QA scenario 3
 #[test]
 fn a_rerun_finishes_an_archive_the_server_already_stored() {
@@ -8944,11 +9243,13 @@ fn a_rerun_finishes_an_archive_the_server_already_stored() {
     )
     .unwrap();
     let before = mock.requests().len();
-    success(&run(
+    let output = run(
         &p,
         &mock,
-        &["change", "archive", "half-done", "--no-fetch"],
-    ));
+        &["--json", "change", "archive", "half-done", "--no-fetch"],
+    );
+    success(&output);
+    assert_eq!(event(&output)["specs"], json!([]));
     assert!(writes(&mock, before).is_empty());
     assert!(!half.exists());
     assert_eq!(p.read(&summary), text);
@@ -9246,6 +9547,140 @@ fn local_archive_keeps_the_full_directory() {
     assert!(!dir.exists());
 }
 
+#[test]
+fn local_archive_merges_into_an_existing_spec_or_restores_it() {
+    let p = checkout();
+    let dir = write_change(&p, "add-login");
+    write_files(
+        &p.dir,
+        &BTreeMap::from([(
+            "goodflows/specs/auth/spec.md".to_owned(),
+            "# Auth\n\n## Requirements\n\n### Requirement: Login\nSign in.\n\n### Requirement: Sign out\nEnd one session.\n\n### Requirement: Remember me\nA checkbox.\n\n## Notes\n\nKeep this.\n".to_owned(),
+        )]),
+    );
+    std::fs::write(
+        dir.join("specs/auth/spec.md"),
+        "## ADDED Requirements\n\n### Requirement: Expiry\nRefs: G1\nExpire after 30 days.\n\n#### Scenario: Day 31\nSign in again.\n\n## MODIFIED Requirements\n\n### Requirement: Sign out\nRefs: G1\nEnd all sessions.\n\n## REMOVED Requirements\n\n### Requirement: Remember me\nRefs: G1\n\n## RENAMED Requirements\n\n- FROM: `### Requirement: Login`\n- TO: `### Requirement: Sign in`\n",
+    )
+    .unwrap();
+    let covers = "- {capability: auth, requirement: Expiry, scenario: Day 31}\n      - {capability: auth, requirement: Sign out, implied: true}";
+    std::fs::write(
+        dir.join("qa-scenarios.md"),
+        qa("add-login").replace(
+            "- {capability: auth, requirement: Sign in, implied: true}",
+            covers,
+        ),
+    )
+    .unwrap();
+    success(&p.run(&["change", "verified", "add-login", "--base", "plan"]));
+
+    // A dangling link holds the destination, which is found after the spec
+    // is written.
+    let goodflows = p.dir.join("goodflows");
+    let before = read_dir(&goodflows);
+    let taken = goodflows.join(format!("changes/archive/{}-add-login", utc_today()));
+    std::fs::create_dir_all(taken.parent().unwrap()).unwrap();
+    std::os::unix::fs::symlink("missing", &taken).unwrap();
+    let output = p.run(&["change", "archive", "add-login", "--local"]);
+    assert_ne!(code(&output), 0, "{}", stdout(&output));
+    assert!(
+        stderr(&output).contains("nothing was archived"),
+        "{}",
+        stderr(&output)
+    );
+    assert_eq!(std::fs::read_link(&taken).unwrap(), Path::new("missing"));
+    std::fs::remove_file(&taken).unwrap();
+    assert_eq!(read_dir(&goodflows), before);
+    assert_eq!(staging(&p), Vec::<String>::new());
+
+    let output = p.run(&["--json", "change", "archive", "add-login", "--local"]);
+    success(&output);
+    assert_eq!(
+        event(&output)["specs"],
+        json!([{"capability": "auth", "path": "goodflows/specs/auth/spec.md", "created": false,
+                "added": 1, "modified": 1, "removed": 1, "renamed": 1}])
+    );
+    assert_eq!(
+        p.read("goodflows/specs/auth/spec.md"),
+        "# Auth\n\n## Requirements\n\n### Requirement: Sign in\nSign in.\n\n### Requirement: Sign out\nEnd all sessions.\n\n### Requirement: Expiry\nExpire after 30 days.\n\n#### Scenario: Day 31\nSign in again.\n\n## Notes\n\nKeep this.\n"
+    );
+    assert!(!dir.exists());
+    assert_eq!(staging(&p), Vec::<String>::new());
+}
+
+#[test]
+fn local_archive_refuses_open_findings_and_a_missing_or_stale_verification() {
+    let p = checkout();
+    let gone = p.dir.join("gone.txt");
+    std::fs::write(&gone, "old\n").unwrap();
+    git(&p, &["add", "."]);
+    git(&p, &["commit", "-q", "-m", "gone"]);
+    std::fs::remove_file(&gone).unwrap();
+    let built = p.dir.join("login.txt");
+    std::fs::write(&built, "built\n").unwrap();
+    let dir = write_change(&p, "add-login");
+    let refused = |says: &str| {
+        let before = read_dir(&dir);
+        let output = p.run(&["change", "archive", "add-login", "--local"]);
+        assert_ne!(code(&output), 0, "{says}: {}", stdout(&output));
+        assert!(
+            stderr(&output).contains(says),
+            "{says}: {}",
+            stderr(&output)
+        );
+        assert_eq!(read_dir(&dir), before, "{says}");
+        assert!(!p.dir.join("goodflows/specs").exists(), "{says}");
+    };
+    let verified = [
+        "--json",
+        "change",
+        "verified",
+        "add-login",
+        "--base",
+        "plan",
+    ];
+    refused("change has no verification.md");
+
+    // An open finding and the notes outlive another verification.
+    success(&p.run(&verified));
+    let stamp = dir.join("verification.md");
+    let clean = std::fs::read_to_string(&stamp).unwrap();
+    let open = clean.replace("open: []", "open: [unresolved]") + "Keep my notes.\n";
+    assert!(open.contains("open: [unresolved]"), "{open}");
+    std::fs::write(&stamp, &open).unwrap();
+    let output = p.run(&verified);
+    success(&output);
+    assert_eq!(event(&output)["open"], json!(["unresolved"]));
+    let text = std::fs::read_to_string(&stamp).unwrap();
+    assert!(text.ends_with("---\nKeep my notes.\n"), "{text}");
+    refused("open: unresolved");
+
+    // A file verified cannot read in full is not replaced.
+    let unknown = open.replace("open: [", "extra: 1\nopen: [");
+    std::fs::write(&stamp, &unknown).unwrap();
+    let output = p.run(&verified);
+    assert_ne!(code(&output), 0, "{}", stdout(&output));
+    assert!(stdout(&output).contains("extra"), "{}", stdout(&output));
+    assert_eq!(std::fs::read_to_string(&stamp).unwrap(), unknown);
+    std::fs::write(&stamp, &clean).unwrap();
+
+    for (path, label) in [
+        (&built, "login.txt"),
+        (&dir.join("specs/auth/spec.md"), "the auth delta"),
+    ] {
+        let text = std::fs::read_to_string(path).unwrap();
+        std::fs::write(path, format!("{text}\n")).unwrap();
+        refused(&format!("{label} changed after it was verified"));
+        std::fs::write(path, text).unwrap();
+    }
+    std::fs::write(&gone, "old\n").unwrap();
+    refused("gone.txt changed after it was verified");
+    std::fs::remove_file(&gone).unwrap();
+
+    success(&p.run(&["change", "archive", "add-login", "--local"]));
+    assert!(!dir.exists());
+}
+
 // archive-changes-to-summary QA scenario 6, step 2
 #[test]
 fn validate_and_archive_local_count_a_dependency_archived_as_a_summary() {
@@ -9361,6 +9796,67 @@ fn offline_checks_agree_with_the_server_on_every_shared_change_type_case() {
         }
     }
     assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+}
+
+#[test]
+fn local_validate_names_each_broken_reference() {
+    let depends = ("change.md", "depends_on: []", "depends_on: [required]");
+    let modified = ("specs/auth/spec.md", "## ADDED", "## MODIFIED");
+    // `required` is another active change, which adds Sign in too.
+    for (edits, error) in [
+        (
+            &[("change.md", "depends_on: []", "depends_on: [add-login]")][..],
+            "change.md: depends_on makes a cycle: add-login → add-login",
+        ),
+        (
+            &[("specs/auth/spec.md", "Refs: G1", "Refs: G9")],
+            "specs/auth/spec.md: requirement \"Sign in\" cites unknown id G9",
+        ),
+        (
+            &[
+                modified,
+                ("specs/auth/spec.md", "Sign in", "Sign up"),
+                ("qa-scenarios.md", "requirement: Sign in", "requirement: Sign up"),
+            ],
+            "specs/auth/spec.md: MODIFIED requirement \"Sign up\" is not in goodflows/specs/auth/spec.md",
+        ),
+        (
+            &[("qa-scenarios.md", "priority: must", "priority: should")],
+            "specs/auth/spec.md: requirement \"Sign in\" is covered by no Must scenario in qa-scenarios.md",
+        ),
+        (
+            &[("qa-scenarios.md", "implied: true", "scenario: Nope")],
+            "qa-scenarios.md: scenarios[0]: covers scenario \"Nope\", which requirement \"Sign in\" does not have; use implied: true",
+        ),
+        (
+            &[depends],
+            "specs/auth/spec.md: ADDED requirement \"Sign in\" is already in goodflows/specs/auth/spec.md (or added twice); use MODIFIED",
+        ),
+        (
+            &[modified],
+            "specs/auth/spec.md: MODIFIED requirement \"Sign in\" is not in goodflows/specs/auth/spec.md; active change required adds this requirement; add required to depends_on",
+        ),
+        (&[depends, modified], ""),
+        (&[], ""),
+    ] {
+        let p = checkout();
+        let mock = Mock::start(|_: &Request, _| not_found());
+        write_change(&p, "required");
+        let dir = write_change(&p, "add-login");
+        for (file, from, to) in edits {
+            let path = dir.join(file);
+            let text = std::fs::read_to_string(&path).unwrap();
+            assert!(text.contains(from), "{file}: {from}");
+            std::fs::write(path, text.replace(from, to)).unwrap();
+        }
+        let (status, errors, _) = validation(&p, &mock);
+        if error.is_empty() {
+            assert_eq!((status, errors), (0, vec![]), "{edits:?}");
+        } else {
+            assert_eq!(status, 1, "{edits:?}");
+            assert!(errors.iter().any(|e| e == error), "{edits:?}: {errors:?}");
+        }
+    }
 }
 
 // support-change-types QA scenario 2, step 2
@@ -10001,4 +10497,19 @@ fn an_unset_project_env_fails_before_any_request() {
         stderr(&output)
     );
     assert!(mock.requests().is_empty());
+
+    let output = p
+        .command()
+        .env("GOODFLOWS_URL", &mock.url)
+        .env("GOODFLOWS_API_KEY", "sk_test")
+        .env("GOODFLOWS_PROJECT", "from-env")
+        .args(["change", "list"])
+        .output()
+        .unwrap();
+    success(&output);
+    let path = &mock.requests()[0].path;
+    assert!(
+        path.starts_with("/api/v1/projects/from-env/changes"),
+        "{path}"
+    );
 }

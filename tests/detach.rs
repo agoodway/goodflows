@@ -95,7 +95,12 @@ fn detach(p: &Project, args: &[&str]) -> String {
     // The caller's pipes close at once: the run does not inherit them.
     assert!(started.elapsed() < Duration::from_secs(10));
     let event = only(&output, "run_detached");
-    event["run_id"].as_str().unwrap().to_owned()
+    let id = event["run_id"].as_str().unwrap();
+    let run_dir = p.dir.join(event["run_dir"].as_str().unwrap());
+    assert_eq!(run_dir, p.dir.join(".goodflows/runs").join(id));
+    let pid = std::fs::read_to_string(run_dir.join("pid")).unwrap();
+    assert_eq!(event["pid"].to_string(), pid.trim());
+    id.to_owned()
 }
 
 #[test]
@@ -128,7 +133,13 @@ fn polling_wait_gives_the_foreground_summary_and_exit_code() {
     let text = p.run(&["status", &id]);
     success(&text);
     assert!(stdout(&text).contains(": running"), "{}", stdout(&text));
-    assert!(stdout(&text).contains("Running: slow"), "{}", stdout(&text));
+    assert!(
+        stdout(&text).contains(
+            "\njobs: 1 finished of 3  passed=1 failed=0 timed_out=0 skipped=0 cancelled=0\nRunning: slow\n"
+        ),
+        "{}",
+        stdout(&text)
+    );
 
     // A wait that times out exits 75 with the run's progress and no summary.
     let started = Instant::now();
@@ -139,7 +150,9 @@ fn polling_wait_gives_the_foreground_summary_and_exit_code() {
     let timed_out = p.run(&["wait", &id, "--timeout", "0"]);
     assert_eq!(timed_out.status.code(), Some(75));
     assert!(
-        stdout(&timed_out).contains("Still running"),
+        stdout(&timed_out).contains(&format!(
+            "\nStill running; wait again with `goodflows wait {id} --timeout 0`\n"
+        )),
         "{}",
         stdout(&timed_out)
     );
@@ -183,6 +196,11 @@ fn polling_wait_gives_the_foreground_summary_and_exit_code() {
     );
     assert_eq!(status["failed"], json!(["slow"]));
     assert_eq!(status["skipped"], json!(["after"]));
+    let text = stdout(&p.run(&["status", &id]));
+    assert!(
+        text.contains("outcome: failed  delivery: disabled"),
+        "{text}"
+    );
 }
 
 #[test]
@@ -383,6 +401,8 @@ fn a_detached_run_that_dies_is_lost_not_running() {
     let wait = p.run(&["wait", &id, "--json"]);
     assert_eq!(wait.status.code(), Some(1));
     assert_eq!(only(&wait, "error")["code"], "runtime");
+    let text = stdout(&p.run(&["status", &id]));
+    assert!(text.contains(&format!("{id}/stderr.log")), "{text}");
 }
 
 #[test]
@@ -415,6 +435,29 @@ fn cancel_stops_a_running_detached_run() {
         )),
         "{text}"
     );
+
+    // Cancelling reaches the jobs of a called workflow.
+    let p = Project::new(
+        "[[jobs]]\nname = 'call'\nworkflow = 'suite'\n\
+         [[workflows.suite.jobs]]\nname = 'work'\n\
+         command = 'echo $$ > pid; mv pid started; for i in $(seq 600); do sleep 0.05; done'\n",
+    );
+    let id = detach(&p, &[]);
+    wait_for(&p, "started");
+    let event = only(&p.run(&["cancel", &id, "--json"]), "run_status");
+    assert_eq!(event["exit_code"], 143);
+    assert_eq!(event["running"], json!([]));
+    let cancelled = event["cancelled"].as_array().unwrap();
+    assert_eq!(cancelled.len(), 2, "{event}");
+    assert_eq!(cancelled[0], "call");
+    let child = cancelled[1].as_str().unwrap();
+    assert!(
+        child.starts_with("suite [") && child.ends_with("] work"),
+        "{event}"
+    );
+    let pid: i32 = p.read("started").trim().parse().unwrap();
+    // SAFETY: signal 0 only asks whether the process exists.
+    assert_eq!(unsafe { libc::kill(pid, 0) }, -1, "the job still runs");
 }
 
 #[test]

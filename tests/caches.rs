@@ -114,7 +114,7 @@ key.files = ["mix.lock"]
 #[test]
 fn a_miss_saves_and_a_fresh_copy_restores_the_exact_key() {
     let env = Env::new();
-    let a = checkout(DEPS, "git@example.com:org/app.git");
+    let a = checkout(DEPS, "git@EXAMPLE.com:Org/app.git");
     std::fs::write(a.dir.join("mix.lock"), "v1").unwrap();
     let output = env.run(&a, &["--json"]);
     success(&output);
@@ -131,9 +131,16 @@ fn a_miss_saves_and_a_fresh_copy_restores_the_exact_key() {
     let store = env.entries()[0].parent().unwrap().to_path_buf();
     let mode = std::fs::metadata(&store).unwrap().permissions().mode();
     assert_eq!(mode & 0o777, 0o700);
+    // The first half of sha256("remote:example.com/Org/app"). Another name
+    // would abandon every existing store.
+    assert_eq!(
+        store,
+        env.cache_home
+            .join("goodflows/d744948d50583d71e3cae68528322676")
+    );
 
     // Another checkout of the same repository, by a different remote spelling.
-    let b = checkout(DEPS, "https://example.com/org/app");
+    let b = checkout(DEPS, "https://user@example.com/Org/app/");
     std::fs::write(b.dir.join("mix.lock"), "v1").unwrap();
     let output = env.run(&b, &["--json"]);
     success(&output);
@@ -146,7 +153,7 @@ fn a_miss_saves_and_a_fresh_copy_restores_the_exact_key() {
     assert!(of_type(&output, "cache_saved").is_empty());
 
     // Text mode prints one line per restore and save.
-    let c = checkout(DEPS, "https://example.com/org/app.git");
+    let c = checkout(DEPS, "https://example.com/Org/app.git");
     std::fs::write(c.dir.join("mix.lock"), "v1").unwrap();
     let output = env.run(&c, &[]);
     success(&output);
@@ -156,6 +163,13 @@ fn a_miss_saves_and_a_fresh_copy_restores_the_exact_key() {
         "{text}"
     );
     assert!(text.contains("deps cache deps: not saved (hit)"), "{text}");
+
+    // Another repository never reads these entries.
+    let other = checkout(DEPS, "https://example.com/Org/other");
+    std::fs::write(other.dir.join("mix.lock"), "v1").unwrap();
+    let output = env.run(&other, &["--json"]);
+    success(&output);
+    assert_eq!(result_of(&restored(&output)), ("miss", Value::Null));
 }
 
 #[test]
@@ -213,9 +227,15 @@ fn a_fallback_fills_a_missing_path_and_an_existing_tree_is_present() {
 #[test]
 fn a_rerun_extracts_nothing_and_a_changed_lockfile_saves_a_new_key() {
     let env = Env::new();
-    let p = checkout(DEPS, "https://example.com/org/rerun");
+    let config = DEPS.replace("name = \"deps\"\npaths", "name = \"Build/deps\"\npaths");
+    let p = checkout(&config, "https://example.com/org/rerun");
     std::fs::write(p.dir.join("mix.lock"), "v1").unwrap();
     success(&env.run(&p, &[]));
+    // A name that is no plain file name is escaped.
+    assert!(p
+        .dir
+        .join(".goodflows/cache-stamps/%42uild%2Fdeps")
+        .is_file());
     std::fs::write(p.dir.join("deps/local-edit"), "kept").unwrap();
     let output = env.run(&p, &["--json"]);
     success(&output);
@@ -234,6 +254,62 @@ fn a_rerun_extracts_nothing_and_a_changed_lockfile_saves_a_new_key() {
     // The stamp now matches, so the next run is an exact workdir hit.
     let output = env.run(&p, &["--json"]);
     assert_eq!(result_of(&restored(&output)), ("exact", json!("workdir")));
+}
+
+#[test]
+fn only_files_that_key_globs_match_change_the_key() {
+    let env = Env::new();
+    let config = format!("{DEPS}fallback = false\n").replace(
+        "[\"mix.lock\"]",
+        "['**/m*x.l*ck', './apps//[a-c]*/**/lib[!0-3]?.lock', 'apps.lock']",
+    );
+    let p = checkout(&config, "https://example.com/org/globs");
+    let files = [
+        ("mix.lock", "miss"),
+        ("apps/z/mix.lock", "miss"),
+        ("apps/beta/deep/lib7x.lock", "miss"),
+        ("apps/a/lib4é.lock", "miss"),
+        ("apps.lock", "miss"),
+        // A negated class, a class and the run history.
+        ("apps/a/lib1x.lock", "exact"),
+        ("apps/z/lib7x.lock", "exact"),
+        ("goodflows/history/mix.lock", "exact"),
+    ];
+    for (file, _) in files {
+        let path = p.dir.join(file);
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(path, "v1").unwrap();
+    }
+    success(&env.run(&p, &[]));
+    for (file, expected) in files {
+        std::fs::write(p.dir.join(file), "v2").unwrap();
+        std::fs::remove_dir_all(p.dir.join("deps")).unwrap();
+        let output = env.run(&p, &["--json"]);
+        success(&output);
+        assert_eq!(restored(&output)["result"], expected, "{file}");
+    }
+}
+
+#[test]
+fn a_changed_key_value_changes_the_key() {
+    let env = Env::new();
+    let config = r#"
+[[jobs]]
+name = "deps"
+command = "mkdir -p deps"
+[[jobs.caches]]
+name = "deps"
+paths = ["deps"]
+key.values = ["env.MODE"]
+fallback = false
+"#;
+    let p = checkout(config, "https://example.com/org/values");
+    for (mode, expected) in [("one", "miss"), ("two", "miss"), ("one", "exact")] {
+        let _ = std::fs::remove_dir_all(p.dir.join("deps"));
+        let output = env.run_in(&p, &env.home, &["--json"], &[("MODE", mode)]);
+        success(&output);
+        assert_eq!(restored(&output)["result"], expected, "{mode}");
+    }
 }
 
 #[test]
@@ -531,6 +607,175 @@ paths = ["~/.toolcache"]
     assert_eq!(names, [std::ffi::OsString::from(".toolcache")]);
 }
 
+/// Staging directories left anywhere under `dir`.
+fn stages(dir: &Path) -> Vec<PathBuf> {
+    let mut found = Vec::new();
+    for entry in std::fs::read_dir(dir).unwrap().flatten() {
+        if entry.file_name().to_string_lossy().starts_with(".stage-") {
+            found.push(entry.path());
+        } else if entry.file_type().unwrap().is_dir() {
+            found.extend(stages(&entry.path()));
+        }
+    }
+    found
+}
+
+/// Write `text` to `path`, creating its directory.
+fn put(path: PathBuf, text: &str) {
+    std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+    std::fs::write(path, text).unwrap();
+}
+
+#[test]
+fn a_restore_replaces_what_its_globs_match_and_keeps_other_files() {
+    let env = Env::new();
+    let config = "[[jobs]]\nname = 'build'\ncommand = 'true'\n[[jobs.caches]]\nname = 'build'\n\
+         paths = ['out/**/pkg?', 'apps/[ab]*/**/lib', 'apps/a/lib', 'build/*.bin', '~/.tool/pkg']\n";
+    let a = checkout(config, "https://example.com/org/trees");
+    let built = [
+        "out/x/y/pkg1",
+        "apps/a/lib/x",
+        "apps/beta/sub/lib/y",
+        "build/a.bin",
+    ];
+    for file in built {
+        put(a.dir.join(file), file);
+    }
+    put(env.home.join(".tool/pkg/tool"), "tool");
+    success(&env.run(&a, &[]));
+
+    let b = checkout(config, "https://example.com/org/trees");
+    let home = env.fresh_home("home2");
+    put(b.dir.join("build/obsolete.bin"), "stale");
+    put(b.dir.join("build/keep.txt"), "mine");
+    let output = env.run_in(&b, &home, &["--json"], &[]);
+    success(&output);
+    assert_eq!(result_of(&restored(&output)), ("exact", json!("local")));
+    for file in built {
+        assert_eq!(b.read(file), file);
+    }
+    assert_eq!(
+        std::fs::read_to_string(home.join(".tool/pkg/tool")).unwrap(),
+        "tool"
+    );
+    assert!(!b.dir.join("build/obsolete.bin").exists());
+    assert_eq!(b.read("build/keep.txt"), "mine");
+    assert!(stages(&b.dir).is_empty() && stages(&home).is_empty());
+}
+
+/// A checkout whose gzip entry holds `out/a/pkg1` and `~/.tool/pkg/tool`.
+/// The workdir file is gone again and the home file was edited to `mine`.
+fn saved_tool(env: &Env, remote: &str) -> Project {
+    let p = checkout(
+        "[[jobs]]\nname = 'tool'\ncommand = 'true'\n[[jobs.caches]]\nname = 'out'\n\
+         paths = ['out/**/pkg?', '~/.tool/pkg']\n",
+        remote,
+    );
+    put(p.dir.join("out/a/pkg1"), "cached");
+    put(env.home.join(".tool/pkg/tool"), "tool");
+    success(&env.run_in(&p, &env.home, &[], GZIP));
+    std::fs::remove_dir_all(p.dir.join("out")).unwrap();
+    put(env.home.join(".tool/pkg/tool"), "mine");
+    p
+}
+
+/// A restore of [`saved_tool`]'s entry that is refused with `message` and
+/// changes nothing.
+fn assert_refused(env: &Env, p: &Project, message: &str) {
+    let output = env.run_in(p, &env.home, &["--json"], GZIP);
+    success(&output);
+    // Where the archives of [`plant`] aim.
+    assert!(!env.home.join(".other").exists());
+    assert!(!p.dir.join("escaped").exists());
+    assert_eq!(
+        result_of(&restored(&output)),
+        ("miss", Value::Null),
+        "{message}"
+    );
+    let warnings = of_type(&output, "cache_warning");
+    assert_eq!(warnings.len(), 1, "{}", stdout(&output));
+    assert!(
+        warnings[0]["message"].as_str().unwrap().contains(message),
+        "{}",
+        warnings[0]
+    );
+    let tool = std::fs::read_to_string(env.home.join(".tool/pkg/tool")).unwrap();
+    assert_eq!(tool, "mine");
+    assert!(stages(&p.dir).is_empty() && stages(&env.home).is_empty());
+}
+
+#[test]
+fn a_symlinked_destination_is_refused_and_no_path_is_replaced() {
+    let env = Env::new();
+    let p = saved_tool(&env, "https://example.com/org/symlink");
+    let outside = env.fresh_home("outside");
+    std::os::unix::fs::symlink(&outside, p.dir.join("out")).unwrap();
+    assert_refused(&env, &p, "symlink");
+    assert_eq!(std::fs::read_dir(&outside).unwrap().count(), 0);
+
+    // The entry is intact. One missing path restores every path.
+    std::fs::remove_file(p.dir.join("out")).unwrap();
+    let output = env.run_in(&p, &env.home, &["--json"], GZIP);
+    success(&output);
+    assert_eq!(result_of(&restored(&output)), ("exact", json!("local")));
+    assert_eq!(p.read("out/a/pkg1"), "cached");
+    let tool = std::fs::read_to_string(env.home.join(".tool/pkg/tool")).unwrap();
+    assert_eq!(tool, "tool");
+}
+
+/// Add an empty file named `name` to a gzip entry and record the new size
+/// and checksum, as someone who can write to the store could.
+fn plant(entry: &Path, name: &str) {
+    use sha2::{Digest, Sha256};
+    use std::io::Read;
+    let file = std::fs::File::open(entry).unwrap();
+    let mut source = tar::Archive::new(flate2::read::GzDecoder::new(file));
+    let encoder = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::fast());
+    let mut target = tar::Builder::new(encoder);
+    for item in source.entries().unwrap() {
+        let mut item = item.unwrap();
+        let mut data = Vec::new();
+        item.read_to_end(&mut data).unwrap();
+        target.append(item.header(), &data[..]).unwrap();
+    }
+    let mut header = tar::Header::new_gnu();
+    // `set_path` refuses `..`.
+    header.as_mut_bytes()[..name.len()].copy_from_slice(name.as_bytes());
+    header.set_entry_type(tar::EntryType::Regular);
+    header.set_size(0);
+    header.set_mode(0o644);
+    header.set_cksum();
+    target.append(&header, &[][..]).unwrap();
+    let bytes = target.into_inner().unwrap().finish().unwrap();
+
+    let sidecar = entry.with_extension("meta");
+    let mut meta: Value =
+        serde_json::from_str(&std::fs::read_to_string(&sidecar).unwrap()).unwrap();
+    meta["size"] = json!(bytes.len());
+    let sum: String = Sha256::digest(&bytes)
+        .iter()
+        .map(|b| format!("{b:02x}"))
+        .collect();
+    meta["sha256"] = json!(sum);
+    std::fs::write(entry, bytes).unwrap();
+    std::fs::write(sidecar, meta.to_string()).unwrap();
+}
+
+#[test]
+fn an_archive_with_an_undeclared_path_is_refused_and_writes_nothing() {
+    for (name, message) in [
+        ("home/.other", "undeclared"),
+        // From the staging directory this climbs to the workdir.
+        ("workdir/../../../escaped", "unsafe cache path"),
+    ] {
+        let env = Env::new();
+        let p = saved_tool(&env, "https://example.com/org/planted");
+        plant(&env.entries()[0], name);
+        assert_refused(&env, &p, message);
+        assert!(!p.dir.join("out").exists());
+    }
+}
+
 #[test]
 fn a_rolling_cache_restores_the_previous_entry_and_saves_a_new_one() {
     let env = Env::new();
@@ -558,23 +803,100 @@ key.unique = ["env.GITHUB_SHA"]
 
 #[test]
 fn a_corrupt_entry_leaves_the_job_passing_with_a_warning() {
+    let fresh = || {
+        let p = checkout(DEPS, "https://example.com/org/corrupt");
+        std::fs::write(p.dir.join("mix.lock"), "v1").unwrap();
+        p
+    };
+    for same_length in [false, true] {
+        let env = Env::new();
+        success(&env.run(&fresh(), &[]));
+        let entry = env.entries().pop().unwrap();
+        let mut bytes = std::fs::read(&entry).unwrap();
+        if same_length {
+            *bytes.last_mut().unwrap() ^= 1;
+        } else {
+            bytes = b"not a gzip archive".to_vec();
+        }
+        std::fs::write(&entry, bytes).unwrap();
+        let b = fresh();
+        let output = env.run(&b, &["--json"]);
+        success(&output);
+        assert_eq!(result_of(&restored(&output)), ("miss", Value::Null));
+        let warnings = of_type(&output, "cache_warning");
+        assert_eq!(warnings.len(), 1, "{}", stdout(&output));
+        assert!(warnings[0]["message"].as_str().unwrap().contains("sha256"));
+        // The job rebuilt deps and saved a good entry in place of the bad one.
+        assert_eq!(b.read("deps/built"), "v1");
+        assert_eq!(of_type(&output, "cache_saved").len(), 1);
+        let c = fresh();
+        let output = env.run(&c, &["--json"]);
+        success(&output);
+        assert_eq!(result_of(&restored(&output)), ("exact", json!("local")));
+        assert_eq!(c.read("deps/built"), "v1");
+    }
+}
+
+#[test]
+fn pruning_removes_the_least_recently_used_entry_that_no_run_is_reading() {
+    use std::os::fd::AsRawFd;
     let env = Env::new();
-    let a = checkout(DEPS, "https://example.com/org/corrupt");
-    std::fs::write(a.dir.join("mix.lock"), "v1").unwrap();
-    success(&env.run(&a, &[]));
-    let entry = env.entries().pop().unwrap();
-    std::fs::write(&entry, b"not a gzip archive").unwrap();
-    let b = checkout(DEPS, "https://example.com/org/corrupt");
-    std::fs::write(b.dir.join("mix.lock"), "v1").unwrap();
-    let output = env.run(&b, &["--json"]);
-    success(&output);
-    assert_eq!(result_of(&restored(&output)), ("miss", Value::Null));
-    let warnings = of_type(&output, "cache_warning");
-    assert_eq!(warnings.len(), 1, "{}", stdout(&output));
-    assert!(warnings[0]["message"].as_str().unwrap().contains("sha256"));
-    // The job rebuilt deps and saved a good entry in place of the bad one.
-    assert_eq!(b.read("deps/built"), "v1");
-    assert_eq!(of_type(&output, "cache_saved").len(), 1);
+    // Incompressible, so two entries fit in 70000 bytes and three do not.
+    let p = checkout(
+        r#"
+[cache]
+local_bytes = 1
+[workflows.build.cache]
+local_bytes = 70000
+[environments.tiny.cache]
+local_bytes = 2
+[[workflows.build.jobs]]
+name = "deps"
+command = "test -d deps || { mkdir deps && head -c 32768 /dev/urandom > deps/data; }"
+[[workflows.build.jobs.caches]]
+name = "deps"
+paths = ["deps"]
+key.files = ["mix.lock"]
+fallback = false
+"#,
+        "https://example.com/org/prune",
+    );
+    // Run with one lockfile and no tree, and return the key's archive.
+    let run = |lock: &str, result: &str, args: &[&str]| {
+        let _ = std::fs::remove_dir_all(p.dir.join("deps"));
+        std::fs::write(p.dir.join("mix.lock"), lock).unwrap();
+        let output = env.run(&p, &[&["run", "build", "--json"], args].concat());
+        success(&output);
+        assert_eq!(restored(&output)["result"], result, "{lock}");
+        let key = p.read(".goodflows/cache-stamps/deps");
+        let name = format!("{}.tar.zst", key.trim());
+        env.entries()
+            .into_iter()
+            .find(|e| e.ends_with(&name))
+            .expect("the entry this run used is kept")
+    };
+    let holds = |expected: &[&PathBuf]| {
+        let mut expected: Vec<_> = expected.iter().map(|e| e.to_path_buf()).collect();
+        expected.sort();
+        assert_eq!(env.entries(), expected);
+    };
+    let a = run("a", "miss", &[]);
+    let b = run("b", "miss", &[]);
+    holds(&[&a, &b]);
+    run("a", "exact", &[]);
+    let c = run("c", "miss", &[]);
+    holds(&[&a, &c]);
+
+    // Another run is extracting `a`.
+    let reader = std::fs::File::open(&a).unwrap();
+    // SAFETY: flock takes a descriptor this test owns.
+    assert_eq!(unsafe { libc::flock(reader.as_raw_fd(), libc::LOCK_SH) }, 0);
+    let d = run("d", "miss", &["--env", "tiny"]);
+    holds(&[&a, &d]);
+    drop(reader);
+    // The entry just saved stays, although it alone is over the cap.
+    let e = run("e", "miss", &["--env", "tiny"]);
+    holds(&[&e]);
 }
 
 #[test]
@@ -802,7 +1124,7 @@ workflow = "child"
 [[workflows.ci.jobs]]
 name = "after"
 depends_on = ["call"]
-command = "touch after-start"
+command = "echo x > x/late && touch after-start"
 [[workflows.child.jobs]]
 name = "x"
 command = "mkdir -p x && echo x > x/f"
@@ -822,6 +1144,11 @@ paths = ["x"]
     assert_eq!(saved.len(), 1, "{}", stdout(&output));
     assert_eq!(saved[0]["job"], "x");
     assert_eq!(env.entries().len(), 1);
+    // The save waited for the caller's job that writes the same path.
+    assert_eq!(
+        archived(&env.entries()[0]),
+        ["workdir/x", "workdir/x/f", "workdir/x/late"]
+    );
     let summaries = of_type(&output, "summary");
     assert_eq!(summaries.len(), 2);
     assert_eq!(summaries[0]["workflow"], "child");
@@ -1056,6 +1383,41 @@ fn a_zstd_save_writes_a_version_2_entry_that_a_fresh_checkout_restores() {
     let output = env.run_in(&c, &env.home, &["--json"], GZIP);
     success(&output);
     assert_eq!(result_of(&restored(&output)), ("exact", json!("local")));
+}
+
+#[test]
+fn a_tree_over_one_archive_chunk_round_trips_compressed_in_both_formats() {
+    use sha2::{Digest, Sha256};
+    // 2 MiB of noise that changes every 16 KiB, so compressed blocks end at
+    // different bit offsets, and a partial tar block.
+    let noise = |block: u8| (0..32u8).flat_map(move |i| Sha256::digest([block, i]));
+    let mut data: Vec<u8> = (0..128u8)
+        .flat_map(|block| noise(block).collect::<Vec<u8>>().repeat(16))
+        .collect();
+    data.extend_from_slice(b"last partial block");
+    for vars in [ZSTD, GZIP] {
+        let env = Env::new();
+        let fresh = || {
+            let p = checkout(DEPS, "https://example.com/org/large");
+            std::fs::write(p.dir.join("mix.lock"), &data).unwrap();
+            p
+        };
+        let output = env.run_in(&fresh(), &env.home, &["--json"], vars);
+        success(&output);
+        let saved = of_type(&output, "cache_saved");
+        assert_eq!(saved.len(), 1, "{}", stdout(&output));
+        assert!(saved[0]["bytes"].as_u64().unwrap() < 1 << 20, "{saved:?}");
+        // Another tar reader accepts the archive too.
+        assert_eq!(
+            archived(&env.entries()[0]),
+            ["workdir/deps", "workdir/deps/built"]
+        );
+        let b = fresh();
+        let output = env.run_in(&b, &env.home, &["--json"], vars);
+        success(&output);
+        assert_eq!(result_of(&restored(&output)), ("exact", json!("local")));
+        assert!(std::fs::read(b.dir.join("deps/built")).unwrap() == data);
+    }
 }
 
 #[test]

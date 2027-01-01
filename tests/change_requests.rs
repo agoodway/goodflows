@@ -248,6 +248,23 @@ fn open_creates_a_draft_reports_facts_and_uploads_claims_with_its_number() {
     );
     assert!(text.contains("Claims: uploaded from"), "{text}");
     assert!(text.contains("Verdict: needs_review"), "{text}");
+
+    // --claims names another file: only its front matter gets the number,
+    // and its line endings stay.
+    let custom = format!("{}\ncr: null\n", claims_file(&head)).replace('\n', "\r\n");
+    let numbered = custom.replacen("cr: null", "cr: 7", 1);
+    std::fs::write(p.dir.join("custom.md"), custom).unwrap();
+    success(&p.run(&["cr", "validate", "custom.md"]));
+    let mock = server(vec![cr(7, "draft", None)]);
+    let output = run(
+        &p,
+        &mock,
+        &["cr", "open", "--claims", "custom.md", "--json"],
+    );
+    success(&output);
+    assert_eq!(last_event(&output)["created"], false);
+    assert_eq!(p.read("custom.md"), numbered);
+    assert_eq!(mock.requests().pop().unwrap().body, numbered.as_bytes());
 }
 
 #[test]
@@ -800,6 +817,30 @@ fn reopen_finds_the_closed_change_request_of_the_branch() {
     assert!(!output.status.success());
 }
 
+#[test]
+fn state_changes_post_their_own_route() {
+    let p = checkout();
+    for (action, state) in [
+        ("ready", "open"),
+        ("draft", "draft"),
+        ("close", "closed"),
+        ("reopen", "draft"),
+    ] {
+        let mut row = cr(7, state, None);
+        row["url"] = Value::Null;
+        let reply = row.clone();
+        let mock = Mock::start(move |_, _| ok(json!({"data": reply})));
+        let output = run(&p, &mock, &["cr", action, "-n", "7", "--json"]);
+        success(&output);
+        assert_eq!(calls(&mock), [format!("POST {QUEUE}/7/{action}")]);
+        assert_eq!(
+            last_event(&output),
+            json!({"type": "change_request", "schema_version": 1, "action": action,
+                   "change_request": row})
+        );
+    }
+}
+
 /// gf-change-land replaces a chore's change request: it closes the old one,
 /// moves the claims file that names it away, and opens a new one with the
 /// same target branch and parent. Ship then writes new claims with
@@ -1219,6 +1260,48 @@ fn open_reuses_the_branch_change_request_and_refuses_ambiguity() {
         "{}",
         stderr(&several)
     );
+
+    // The branch name is encoded in the lookup and sent as it is.
+    git(&p, &["checkout", "-q", "-b", "fix/a+b&c"]);
+    let mock = server(vec![]);
+    success(&run(&p, &mock, &["cr", "open", "--title", "x"]));
+    let lookup =
+        |state: &str| format!("GET {QUEUE}?state={state}&source_branch=fix%2Fa%2Bb%26c&limit=200");
+    assert_eq!(
+        calls(&mock),
+        [lookup("draft"), lookup("open"), format!("POST {QUEUE}")]
+    );
+    assert_eq!(mock.requests()[2].json()["source_branch"], "fix/a+b&c");
+}
+
+#[test]
+fn list_filters_by_state_and_returns_the_cursor() {
+    let p = checkout();
+    let rows = json!([cr(7, "draft", None)]);
+    let reply = json!({"data": rows, "next_cursor": "more"});
+    let mock = Mock::start(move |_, _| ok(reply.clone()));
+    let output = run(&p, &mock, &["cr", "list", "--state=draft", "--json"]);
+    success(&output);
+    assert_eq!(
+        last_event(&output),
+        json!({"type": "change_requests", "schema_version": 1, "change_requests": rows,
+               "next_cursor": "more"})
+    );
+    let text = run(&p, &mock, &["cr", "list", "--cursor", "a+b&c"]);
+    success(&text);
+    assert!(
+        stdout(&text).contains("#7 draft  feat/login -> main  Add login")
+            && stdout(&text).contains("--cursor more"),
+        "{}",
+        stdout(&text)
+    );
+    assert_eq!(
+        calls(&mock),
+        [
+            format!("GET {QUEUE}?state=draft"),
+            format!("GET {QUEUE}?cursor=a%2Bb%26c"),
+        ]
+    );
 }
 
 #[test]
@@ -1234,6 +1317,20 @@ fn claims_for_another_head_are_refused_before_anything_is_sent() {
     assert_eq!(output.status.code(), Some(1));
     assert!(
         stderr(&output).contains("but HEAD is"),
+        "{}",
+        stderr(&output)
+    );
+    // Nor are claims that name another change request than -n.
+    let head = git(&p, &["rev-parse", "HEAD"]);
+    std::fs::write(
+        p.dir.join("cr.md"),
+        claims_file(&head).replacen("cr: null", "cr: 7", 1),
+    )
+    .unwrap();
+    let output = run(&p, &mock, &["cr", "claims", "cr.md", "-n", "8"]);
+    assert!(!output.status.success());
+    assert!(
+        stderr(&output).contains("claims name #7, not #8"),
         "{}",
         stderr(&output)
     );
@@ -1305,6 +1402,21 @@ fn server_errors_name_the_command_and_status() {
         "cr status failed: could not reach the server"
     );
     assert_eq!(lost.connections(), 1);
+    // A redirect is not followed, so the key goes nowhere else.
+    let elsewhere = Mock::start(|_, _| ok(json!({"data": cr(4, "open", None)})));
+    let location = format!("{}/x", elsewhere.url);
+    let redirect = Mock::start(move |_, _| {
+        Reply::Status(
+            302,
+            vec![("location".into(), location.clone())],
+            String::new(),
+        )
+    });
+    assert_eq!(
+        failure_message(&p, &redirect, &["cr", "status", "-n", "4"]),
+        "cr status failed: redirect not followed (HTTP 302)"
+    );
+    assert_eq!(elsewhere.connections(), 0);
 
     let missing = p
         .command()
@@ -1495,6 +1607,27 @@ fn scenario_sets_are_uploaded_byte_for_byte_with_section_digests() {
         "/api/v1/projects/goodcases/change-requests/7/scenario-sets/intent/approvals"
     );
     assert_eq!(request.json(), json!({"digest": sha256(SET.as_bytes())}));
+
+    // --digest approves that digest; 200 is a decision already recorded.
+    let digest = "ab".repeat(32);
+    let args = ["cr", "scenarios", "approve", "--digest", &digest];
+    for (status, repeated) in [(201, false), (200, true)] {
+        let decision = json!({"decision": "approve", "digest": digest, "note": null});
+        let reply = json!({"data": decision}).to_string();
+        let mock = Mock::start(move |_, _| Reply::Status(status, vec![], reply.clone()));
+        let output = run(&p, &mock, &[&args[..], &["-n", "7", "--json"]].concat());
+        success(&output);
+        assert_eq!(
+            calls(&mock),
+            [format!("POST {QUEUE}/7/scenario-sets/intent/approvals")]
+        );
+        assert_eq!(mock.requests()[0].json(), json!({"digest": digest}));
+        assert_eq!(
+            last_event(&output),
+            json!({"type": "scenario_decision", "schema_version": 1, "number": 7,
+                   "digest": digest, "decision": decision, "repeated": repeated})
+        );
+    }
 }
 
 /// QA scenario 7 steps 2-4 (D10): an intent upload to a change request
@@ -2054,7 +2187,9 @@ fn a_diff_only_change_request_uses_the_default_set_and_its_baseline() {
     };
     // v2 is accepted and v3 current: the baseline is v2, not v1 or v3.
     let sets = json!({"intent": {"current": null, "versions": []},
-        "diff": {"current": {"source": "diff", "version": 3}, "versions": [version(3, false), version(2, true), version(1, false)]}});
+        "diff": {"current": {"source": "diff", "version": 3, "content": set}, "versions": [version(3, false), version(2, true), version(1, false)]}});
+    let mut shown = sets.clone();
+    shown["diff"]["baseline_version"] = json!(2);
     let mock = Mock::start(move |r, _| {
         let path = r
             .path
@@ -2114,6 +2249,13 @@ fn a_diff_only_change_request_uses_the_default_set_and_its_baseline() {
             "2".repeat(12),
             "1".repeat(12)
         )
+    );
+    let listed = run(&p, &mock, &["cr", "scenarios", "list", "--json"]);
+    success(&listed);
+    assert_eq!(
+        last_event(&listed),
+        json!({"type": "scenario_sets", "schema_version": 1, "number": 7,
+               "sources": ["intent", "diff"], "sets": shown})
     );
 
     let compared = run(&p, &mock, &["cr", "scenarios", "diff", "--source", "diff"]);
@@ -2448,6 +2590,12 @@ fn features_sync_uploads_feature_files_with_paths() {
     )
     .unwrap();
     std::fs::write(dir.join("api-keys.md"), "# API keys\n").unwrap();
+    // Anchors and aliases are plain YAML here.
+    std::fs::write(
+        dir.join("mobile.md"),
+        "---\nmetadata: {1: &name app, false: &label \"  App  \", globs: &paths [app/**]}\nid: *name\ntitle: *label\npaths: *paths\n---\n# Ignored\n",
+    )
+    .unwrap();
     let mock = Mock::start(|_, _| created(json!({"data": {"version": 4}})));
     let output = run(&p, &mock, &["features", "sync", "--json"]);
     success(&output);
@@ -2455,7 +2603,9 @@ fn features_sync_uploads_feature_files_with_paths() {
     assert_eq!(request.path, "/api/v1/projects/goodcases/feature-index");
     assert_eq!(
         request.json(),
-        json!({"features": [{"id": "sign-in", "title": "Sign in", "paths": ["lib/login/**", "lib/session.ex"]}]})
+        json!({"features": [
+            {"id": "app", "title": "App", "paths": ["app/**"]},
+            {"id": "sign-in", "title": "Sign in", "paths": ["lib/login/**", "lib/session.ex"]}]})
     );
     let event = last_event(&output);
     assert_eq!(event["version"], 4);
@@ -2721,6 +2871,35 @@ fn defect_sends_its_ticket_and_severity() {
         request.json(),
         json!({"commit": git(&p, &["rev-parse", "HEAD"]), "ticket": "GOO-400", "severity": "high"})
     );
+
+    // A defect of a change request.
+    let args = ["cr", "defect", "--number=7"];
+    let text = run(&p, &mock, &args);
+    success(&text);
+    assert_eq!(stdout(&text), "id: d1\n");
+    assert_eq!(
+        mock.requests().pop().unwrap().json(),
+        json!({"change_request": 7})
+    );
+    let output = run(&p, &mock, &[&args[..], &["--json"]].concat());
+    assert_eq!(
+        last_event(&output),
+        json!({"type": "defect", "schema_version": 1, "defect": {"id": "d1"}})
+    );
+}
+
+#[test]
+fn parent_clear_deletes_the_parent() {
+    let p = checkout();
+    let mock = Mock::start(|_, _| ok(json!({"data": cr(7, "open", None)})));
+    let output = run(&p, &mock, &["cr", "parent", "--clear", "-n", "7"]);
+    success(&output);
+    assert!(
+        stdout(&output).starts_with("#7 open"),
+        "{}",
+        stdout(&output)
+    );
+    assert_eq!(calls(&mock), [format!("DELETE {QUEUE}/7/parent")]);
 }
 
 #[test]
@@ -2740,6 +2919,33 @@ fn tasks_done_marks_a_task_of_the_given_change_request() {
             "{args:?}"
         );
     }
+
+    let task = json!({"id": "5b1f", "number": 42, "item_id": "one_way_door:3f2a", "kind": "one_way_door",
+        "answer": "request_change", "note": "Check rollback", "state": "open"});
+    let mut done = task.clone();
+    done["state"] = json!("done");
+    let (listed, marked) = (task.clone(), done.clone());
+    let mock = Mock::start(move |r: &Request, _| match r.method.as_str() {
+        "GET" => ok(json!({"data": [listed]})),
+        _ => ok(json!({"data": marked})),
+    });
+    let output = run(&p, &mock, &["cr", "tasks", "-n", "42", "--json"]);
+    success(&output);
+    assert_eq!(calls(&mock), [format!("GET {QUEUE}/42/tasks")]);
+    assert_eq!(
+        last_event(&output),
+        json!({"type": "change_request_tasks", "schema_version": 1, "number": 42, "tasks": [task]})
+    );
+    let text = stdout(&run(&p, &mock, &["cr", "tasks", "-n", "42"]));
+    assert!(
+        text.contains("[open] 5b1f") && text.contains("Check rollback"),
+        "{text}"
+    );
+    let args = ["cr", "tasks", "done", "5b1f", "-n", "42", "--json"];
+    assert_eq!(
+        last_event(&run(&p, &mock, &args)),
+        json!({"type": "change_request_task", "schema_version": 1, "task": done})
+    );
 }
 
 #[test]
@@ -2832,8 +3038,14 @@ fn features_validate_and_sync_refuse_the_same_files() {
     std::fs::create_dir_all(&dir).unwrap();
     std::fs::write(dir.join("a.md"), "---\nid: login\npaths: [lib/a]\n---\n").unwrap();
     std::fs::write(dir.join("b.md"), "---\nid: login\npaths: [lib/b]\n---\n").unwrap();
-    std::fs::write(dir.join("c.md"), "---\nid: [x]\npaths: lib/**\n---\n").unwrap();
+    std::fs::write(
+        dir.join("c.md"),
+        "---\nid: [x]\ntitle: 7\npaths: lib/**\n---\n",
+    )
+    .unwrap();
     std::fs::write(dir.join("d.md"), "# No paths\n").unwrap();
+    std::fs::write(dir.join("e.md"), "---\n- not a mapping\n---\n").unwrap();
+    std::fs::write(dir.join("f.md"), "---\npaths: [1.5]\n---\n").unwrap();
     let mock = Mock::start(|_, _| created(json!({"data": {"version": 1}})));
     let output = run(&p, &mock, &["features", "validate", "--json"]);
     assert_eq!(output.status.code(), Some(1), "{}", stderr(&output));
@@ -2843,9 +3055,23 @@ fn features_validate_and_sync_refuse_the_same_files() {
         event["files"][2]["errors"],
         json!([
             format!("{c}: id must be a nonempty string"),
+            format!("{c}: title must be a string"),
             format!("{c}: paths must be a list of globs")
         ])
     );
+    let text = stdout(&run(&p, &mock, &["features", "validate"]));
+    for (name, error) in [
+        ("c.md", "id must be a nonempty string"),
+        ("e.md", "the front matter is not a YAML mapping"),
+        (
+            "f.md",
+            "unsupported front matter: only integer numbers are supported",
+        ),
+    ] {
+        let file = dir.join(name).display().to_string();
+        let lines = format!("failed {file}\n  error: {file}: {error}\n");
+        assert!(text.contains(&lines), "{lines}: {text}");
+    }
     assert_eq!(event["files"][3]["ok"], true);
     assert_eq!(event["skipped"], json!(["d"]));
     assert_eq!(
@@ -2865,10 +3091,68 @@ fn features_validate_and_sync_refuse_the_same_files() {
     );
     assert!(mock.requests().is_empty());
 
-    std::fs::write(dir.join("b.md"), "---\npaths: [lib/b]\n---\n").unwrap();
-    std::fs::remove_file(dir.join("c.md")).unwrap();
-    success(&run(&p, &mock, &["features", "validate"]));
+    std::fs::write(dir.join("b.md"), "---\nid: 007\npaths: [lib/b]\n---\n").unwrap();
+    for name in ["c.md", "e.md", "f.md"] {
+        std::fs::remove_file(dir.join(name)).unwrap();
+    }
     success(&run(&p, &mock, &["features", "sync"]));
+    assert_eq!(mock.requests().len(), 1);
+    // Validation needs no goodflows.toml.
+    std::fs::remove_file(p.dir.join("goodflows.toml")).unwrap();
+    let output = p.run(&["features", "validate", "--json"]);
+    success(&output);
+    let event = last_event(&output);
+    assert_eq!(event["type"], "feature_validation");
+    assert_eq!(event["ok"], true);
+    assert_eq!(event["features"], json!(["login", "007"]));
+    assert_eq!(event["skipped"], json!(["d"]));
+    assert_eq!(event["files"][0]["warnings"], json!([]));
+    assert_eq!(event["files"][2]["warnings"].as_array().unwrap().len(), 1);
+
+    // With no paths left, sync must not replace the index with an empty one.
+    std::fs::write(p.dir.join("goodflows.toml"), CONFIG).unwrap();
+    for name in ["a.md", "b.md"] {
+        std::fs::remove_file(dir.join(name)).unwrap();
+    }
+    for command in ["sync", "validate"] {
+        let output = run(&p, &mock, &["features", command, "--json"]);
+        assert_eq!(output.status.code(), Some(1), "{command}");
+        assert!(
+            stdout(&output).contains("nothing to sync"),
+            "{command}: {}",
+            stdout(&output)
+        );
+    }
+    assert_eq!(mock.requests().len(), 1, "the refused sync sent a request");
+}
+
+#[test]
+fn features_sync_refuses_unsafe_yaml_without_quoting_it() {
+    let p = checkout();
+    let dir = p.dir.join(".agents/skills/verify-web/features");
+    std::fs::create_dir_all(&dir).unwrap();
+    let mock = Mock::start(|_, _| created(json!({"data": {"version": 1}})));
+    let bomb = format!("&item x\nagain: [{}]", "*item,".repeat(10001));
+    for (links, problem) in [
+        ("[unfinished", "not valid YAML"),
+        ("*missing", "unknown anchor"),
+        ("{x: 1, \"x\": 2}", "duplicate"),
+        ("{true: 1, \"true\": 2}", "duplicate key"),
+        ("&loop [*loop]", "expansion limit"),
+        (bomb.as_str(), "expansion limit"),
+        ("!custom value", "YAML tags are not supported"),
+        (
+            "{threads: [{\"sig=private\": 1, \"sig=private\": 2}]}",
+            "duplicate",
+        ),
+    ] {
+        let text = format!("---\npaths: [lib/**]\nlinks: {links}\n---\n");
+        std::fs::write(dir.join("a.md"), text).unwrap();
+        let message = failure_message(&p, &mock, &["features", "sync"]);
+        assert!(message.contains(problem), "{problem}: {message}");
+        assert!(!message.contains("sig=private"), "{message}");
+    }
+    assert!(mock.requests().is_empty());
 }
 
 #[test]
@@ -2911,6 +3195,44 @@ fn policy_set_sends_the_toml_file_as_json_after_the_current_version() {
             "paths": [{"glob": "app/priv/**", "outcome": "needs_review"}]}})
     );
     assert_eq!(last_event(&output)["written"], true);
+
+    let sent = mock.requests().len();
+    std::fs::write(p.dir.join("policy.toml"), "[invalid").unwrap();
+    let message = failure_message(&p, &mock, &["policy", "set", "policy.toml"]);
+    assert!(
+        message.contains("policy.toml is not valid TOML"),
+        "{message}"
+    );
+    assert_eq!(mock.requests().len(), sent, "nothing was sent");
+}
+
+#[test]
+fn policy_history_pages_and_lists_versions() {
+    let p = checkout();
+    let versions = json!([{"version": 3, "previous_version": 2, "note": "Require ci",
+        "inserted_at": "2026-12-28T00:00:00Z", "written_by": {"user_id": "u1"}}]);
+    let reply = json!({"data": versions, "next_cursor": "next"});
+    let mock = Mock::start(move |_, _| ok(reply.clone()));
+    let history = ["policy", "history", "--limit"];
+    let args = [&history[..], &["5", "--cursor=a+b&c", "--json"]].concat();
+    let output = run(&p, &mock, &args);
+    success(&output);
+    assert_eq!(
+        last_event(&output),
+        json!({"type": "review_policy_versions", "schema_version": 1, "versions": versions,
+               "next_cursor": "next"})
+    );
+    assert_eq!(
+        calls(&mock),
+        ["GET /api/v1/projects/goodcases/review-policy/versions?limit=5&cursor=a%2Bb%26c"]
+    );
+    assert_eq!(
+        stdout(&run(&p, &mock, &["policy", "history"])),
+        "v3  2026-12-28T00:00:00Z  u1  Require ci\nnext cursor: next\n"
+    );
+    let over = run(&p, &mock, &[&history[..], &["201"]].concat());
+    assert_eq!(over.status.code(), Some(2));
+    assert_eq!(mock.requests().len(), 2);
 }
 
 #[test]
@@ -3058,6 +3380,49 @@ fn policy_set_skips_writing_the_current_document_again() {
 }
 
 #[test]
+fn policy_set_with_a_previous_version_writes_once_and_explains_a_conflict() {
+    let p = checkout();
+    std::fs::write(
+        p.dir.join("policy.toml"),
+        "[evidence]\nrequired_workflows = [\"ci\"]\n",
+    )
+    .unwrap();
+    let set = |status: u16, body: Value| {
+        let mock = Mock::start(move |_, _| Reply::Status(status, vec![], body.to_string()));
+        let args = ["policy", "set", "policy.toml", "--previous-version", "3"];
+        let output = run(&p, &mock, &[&args[..], &["--json"]].concat());
+        // The version given is the one sent: the current one is not read.
+        assert_eq!(
+            calls(&mock),
+            ["PUT /api/v1/projects/goodcases/review-policy"]
+        );
+        assert_eq!(
+            mock.requests()[0].json(),
+            json!({"previous_version": 3, "policy": {
+                "format": "review-policy/1", "evidence": {"required_workflows": ["ci"]}}})
+        );
+        (output.status.code(), last_event(&output))
+    };
+    for (status, version, written) in [(201, 4, true), (200, 3, false)] {
+        let (code, event) = set(status, json!({"data": {"version": version}}));
+        assert_eq!(code, Some(0), "{event}");
+        assert_eq!(event["written"], written);
+        assert_eq!(event["policy"]["version"], version);
+    }
+    let (code, event) = set(
+        409,
+        json!({"errors": {"detail": "previous_version is not the current policy version"}}),
+    );
+    assert_eq!(code, Some(1));
+    let message = event["message"].as_str().unwrap();
+    assert!(
+        message.contains("version 3 is no longer the current policy version")
+            && message.contains("goodflows policy get"),
+        "{message}"
+    );
+}
+
+#[test]
 fn policy_get_then_set_adds_no_goodflows_toml_entry() {
     // The server lists the built-in goodflows.toml rule in builtin_paths,
     // outside both documents, or, when older, not at all. Either way the
@@ -3084,7 +3449,7 @@ fn policy_get_then_set_adds_no_goodflows_toml_entry() {
         if let Some(rules) = &builtin_paths {
             data["builtin_paths"] = rules.clone();
         }
-        let reply = json!({"data": data});
+        let reply = json!({ "data": data });
         let mock = Mock::start(move |r, _| match r.method.as_str() {
             "GET" => ok(reply.clone()),
             _ => created(json!({"data": {"version": 4, "previous_version": 3}})),
@@ -3102,6 +3467,7 @@ fn policy_get_then_set_adds_no_goodflows_toml_entry() {
             success(&got);
             let text = stdout(&got);
             assert_eq!(text.contains(header), builtin_paths.is_some(), "{text}");
+            assert!(text.contains("# active settings: paths\n"), "{text}");
             let printed: toml::Value = toml::from_str(&text).unwrap();
             assert_eq!(&serde_json::to_value(&printed).unwrap(), document);
         }
@@ -3110,6 +3476,17 @@ fn policy_get_then_set_adds_no_goodflows_toml_entry() {
         assert_eq!(
             last_event(&json)["policy"].get("builtin_paths"),
             builtin_paths.as_ref()
+        );
+        let args = ["policy", "get", "--version=3", "--effective", "--json"];
+        let version = run(&p, &mock, &args);
+        success(&version);
+        assert_eq!(
+            last_event(&version),
+            json!({"type": "review_policy", "schema_version": 1, "effective": true, "policy": data})
+        );
+        assert_eq!(
+            mock.requests().pop().unwrap().path,
+            "/api/v1/projects/goodcases/review-policy/versions/3"
         );
         std::fs::write(
             p.dir.join("policy.toml"),
@@ -3629,6 +4006,11 @@ fn push_sends_dependencies_only_when_they_changed() {
     success(&output);
     assert!(dependency_puts(&mock).is_empty());
     assert_eq!(last_event(&output)["dependencies"]["status"], "unchanged");
+    assert_eq!(last_event(&output)["action"], "push");
+    assert_eq!(
+        git(&p, &["ls-remote", "origin"]),
+        format!("{}\trefs/heads/feat/login", git(&p, &["rev-parse", "HEAD"]))
+    );
 
     // A dependency removed at the new head is sent.
     commit_change(&p, "[add-users]");
@@ -3663,6 +4045,17 @@ fn failed_push_shows_gits_reason_without_url_credentials() {
         stderr(&output).contains("fatal: The current branch feat/login has no upstream branch.\n")
     );
     assert!(stderr(&output).ends_with("\nError: git push failed; Git facts were not reported\n"));
+
+    // Without a change request to report to, the branch is not published.
+    let none = server(vec![]);
+    let output = run(&p, &none, &["cr", "push", "--", "origin", "HEAD"]);
+    assert!(!output.status.success());
+    assert!(
+        stderr(&output).contains("no matching live change request on feat/login"),
+        "{}",
+        stderr(&output)
+    );
+    assert_eq!(git(&p, &["ls-remote", "origin"]), "");
 
     git(&p, &["config", "core.hooksPath", ".git/hooks"]);
     let hook = p.dir.join(".git/hooks/pre-push");
@@ -3997,6 +4390,32 @@ fn webhooks_list_and_delete() {
     );
     assert_eq!(last_event(&deleted)["action"], "delete");
     assert_eq!(last_event(&deleted)["webhook"], json!({"id": "7c0e"}));
+
+    // A project-wide webhook whose URL is quoted in other fields too.
+    let url = "https://hooks.example/secret";
+    let row = json!({"id": "9d1f", "change_request": null, "types": [], "url": url,
+        "url_host": "hooks.example", "state": "disabled", "disabled_reason": format!("refused {url}"),
+        "last_delivery": {"event_id": 12, "at": "now", "status": 410, "error": "failed", "url": url}});
+    let shown = json!({"id": "9d1f", "change_request": null, "types": [],
+        "url_host": "hooks.example", "state": "disabled", "disabled_reason": "refused <webhook URL>",
+        "last_delivery": {"event_id": 12, "at": "now", "status": 410, "error": "failed"}});
+    let mock = Mock::start(move |r: &Request, _| match r.method.as_str() {
+        "GET" => ok(json!({"data": [row]})),
+        _ => created(json!({"data": row})),
+    });
+    let list = ["cr", "webhooks", "list", "--all"];
+    let add = ["cr", "webhooks", "add", "--all"];
+    let listed = run(&p, &mock, &[&list[..], &["--json"]].concat());
+    let added = run_with_stdin(&p, &mock, &[&add[..], &["--json"]].concat(), url);
+    assert_eq!(last_event(&listed)["webhooks"], json!([shown]));
+    assert_eq!(last_event(&added)["webhook"], shown);
+    for output in [run(&p, &mock, &list), run_with_stdin(&p, &mock, &add, url)] {
+        success(&output);
+        assert_eq!(
+            stdout(&output),
+            "9d1f  all change requests  all types  hooks.example  disabled (refused <webhook URL>)\n  last delivery: event 12 at now, status 410, failed\n"
+        );
+    }
 }
 
 #[test]
@@ -4264,6 +4683,88 @@ fn events_number_refuses_a_page_of_another_change_request() {
     );
 }
 
+#[test]
+fn answer_posts_the_decision_at_the_reviewed_head() {
+    let p = checkout();
+    // Neither head is this checkout's HEAD.
+    let (reported, given) = ("c".repeat(40), "d".repeat(40));
+    let note = "Keep \"a\"\nand b";
+    let approve = [
+        "cr",
+        "answer",
+        "path_match:77de",
+        "approve",
+        "-n",
+        "7",
+        "--head",
+        &given,
+    ];
+    let choose = [
+        "cr",
+        "answer",
+        "question:9c1b",
+        "choose",
+        "-n",
+        "7",
+        "--option",
+        "keep",
+        "--note",
+        note,
+    ];
+    let approved = json!({"head": given, "answer": "approve"});
+    let chosen = json!({"head": reported, "answer": "choose", "option": "keep", "note": note});
+    let answer = |args: &[&str], stored: &Value| {
+        let (mut data, mut row) = (stored.clone(), cr(7, "open", None));
+        data["item_id"] = json!(args[2]);
+        row["head"] = json!(reported);
+        let reply = data.clone();
+        let mock = Mock::start(move |r: &Request, _| match r.method.as_str() {
+            "GET" => ok(json!({"data": row})),
+            _ => created(json!({"data": reply})),
+        });
+        (run(&p, &mock, &[args, &["--json"]].concat()), mock, data)
+    };
+    // Without --head, the head is the one the server reports.
+    let read = format!("GET {QUEUE}/7");
+    for (args, body, reads) in [
+        (&approve[..], &approved, &[][..]),
+        (&choose, &chosen, &[read]),
+    ] {
+        let (output, mock, data) = answer(args, body);
+        success(&output);
+        let post = format!("POST {QUEUE}/7/review/items/{}/answers", args[2]);
+        assert_eq!(calls(&mock), [reads, &[post]].concat());
+        assert_eq!(&mock.requests().pop().unwrap().json(), body);
+        assert_eq!(
+            last_event(&output),
+            json!({"type": "review_answer", "schema_version": 1, "number": 7,
+                   "item_id": args[2], "answer": data})
+        );
+    }
+    // A stored answer other than the one sent is not reported as recorded.
+    for (key, value) in [
+        ("head", given.as_str()),
+        ("answer", "reject"),
+        ("option", "drop"),
+    ] {
+        let mut other = chosen.clone();
+        other[key] = json!(value);
+        let (output, ..) = answer(&choose, &other);
+        assert_eq!(output.status.code(), Some(1), "{key}");
+        assert_eq!(last_event(&output)["type"], "error", "{key}");
+    }
+
+    let latest = "f".repeat(40);
+    let body = json!({"errors": {"detail": "stale", "head": latest}}).to_string();
+    let moved = Mock::start(move |_, _| Reply::Status(409, vec![], body.clone()));
+    let message = failure_message(&p, &moved, &approve);
+    assert!(
+        message.starts_with("cr answer failed: conflict (HTTP 409)") && message.contains(&latest),
+        "{message}"
+    );
+    assert_eq!(moved.requests().len(), 1);
+}
+
 /// A server for `cr reapply` on change request 42 at head `cccc…`: the
 /// OpenAPI describes the route when `describes`, the review packet holds
 /// `items` at head `aaaa…`, and the reapply route answers with `post`.
@@ -4449,7 +4950,7 @@ fn reapply_untouched_picks_only_items_whose_paths_and_content_did_not_change() {
         ),
         earlier_item("a:9", true, since(json!(false)), json!(false)),
     ]);
-    let mock = reapply_server(true, items, store_all);
+    let mock = reapply_server(true, items.clone(), store_all);
     let output = run(
         &p,
         &mock,
@@ -4493,6 +4994,18 @@ fn reapply_untouched_picks_only_items_whose_paths_and_content_did_not_change() {
         stdout(&review).contains("6 more items have"),
         "{}",
         stdout(&review)
+    );
+    assert!(
+        stdout(&review).contains("\nr:7 (path_match): r:7\n"),
+        "{}",
+        stdout(&review)
+    );
+    let review = run(&p, &mock, &["cr", "review", "-n", "42", "--json"]);
+    success(&review);
+    assert_eq!(
+        last_event(&review),
+        json!({"type": "review_packet", "schema_version": 1, "number": 42, "packet": {
+            "verdict": "needs_review", "head": "a".repeat(40), "items": items}})
     );
 
     let before = mock.requests().len();
@@ -4716,7 +5229,7 @@ fn hand_patch_id(p: &Project, merged: &str) -> String {
 M=$1
 P1=$(git rev-parse "$M^1"); P2=$(git rev-parse "$M^2")
 T=$(git -c merge.conflictStyle=merge merge-tree --write-tree $P1 $P2 | head -1)
-git -c diff.noprefix=false diff --no-color --no-ext-diff --no-textconv --no-renames --src-prefix=a/ --dst-prefix=b/ $T $M -- notes/plan.txt | sed -E 's/^-(<<<<<<<|>>>>>>>) .*/-\1/' | git patch-id --stable"#;
+git -c diff.noprefix=false diff --no-color --no-ext-diff --no-textconv --no-renames --src-prefix=a/ --dst-prefix=b/ $T $M | LC_ALL=C sed -E 's/^-(<<<<<<<|>>>>>>>) .*/-\1/' | git patch-id --stable"#;
     let output = std::process::Command::new("sh")
         .args(["-c", script, "sh", merged])
         .current_dir(&p.dir)
@@ -4762,12 +5275,16 @@ fn store_resolution(r: &Request) -> Reply {
         "reported_at": "2026-12-06T10:00:00Z"}}))
 }
 
+/// Reports the resolution `commit` holds, and checks that the scratch
+/// repository the CLI computes it in is gone afterwards.
 fn report_resolution(p: &Project, mock: &Mock, commit: &str, env: &[(&str, &str)]) -> Output {
+    let tmp = tempfile::tempdir().unwrap();
     let mut command = p.command();
     for (name, value) in env {
         command.env(name, value);
     }
-    command
+    let output = command
+        .env("TMPDIR", tmp.path())
         .env("GOODFLOWS_URL", &mock.url)
         .env("GOODFLOWS_API_KEY", "sk_test")
         .args([
@@ -4780,7 +5297,10 @@ fn report_resolution(p: &Project, mock: &Mock, commit: &str, env: &[(&str, &str)
             "--json",
         ])
         .output()
-        .unwrap()
+        .unwrap();
+    let left: Vec<_> = std::fs::read_dir(tmp.path()).unwrap().collect();
+    assert!(left.is_empty(), "left behind: {left:?}");
+    output
 }
 
 #[test]
@@ -4853,7 +5373,7 @@ fn lease_resolution_reports_the_paths_and_patch_id_of_the_hand_pipeline_whatever
     let info = p.dir.join(".git/info");
     std::fs::create_dir_all(&info).unwrap();
     type Pairs<'a> = &'a [(&'a str, &'a str)];
-    let cases: [(Pairs, &str, Pairs); 6] = [
+    let cases: [(Pairs, &str, Pairs); 7] = [
         (&[("merge.keepours.driver", "true")], "", &[]),
         (&[("diff.foo.binary", "true")], "*.txt diff=foo\n", &[]),
         (&[], "*.txt -diff\n", &[]),
@@ -4862,6 +5382,18 @@ fn lease_resolution_reports_the_paths_and_patch_id_of_the_hand_pipeline_whatever
             &[],
             "",
             &[("GIT_CONFIG_PARAMETERS", "'merge.keepours.driver'='true'")],
+        ),
+        // attr.tree applies the committed .gitattributes in any repository.
+        (
+            &[],
+            "",
+            &[
+                ("GIT_CONFIG_COUNT", "2"),
+                ("GIT_CONFIG_KEY_0", "attr.tree"),
+                ("GIT_CONFIG_VALUE_0", &merged),
+                ("GIT_CONFIG_KEY_1", "merge.keepours.driver"),
+                ("GIT_CONFIG_VALUE_1", "true"),
+            ],
         ),
         (&[], "", &[("GIT_DIFF_OPTS", "--unified=0")]),
     ];
@@ -4900,6 +5432,30 @@ fn lease_resolution_reports_the_paths_and_patch_id_of_the_hand_pipeline_whatever
         assert_eq!(resolution["patch_id"], expected);
     }
     assert_eq!(hand_patch_id(&p, &rebased), expected);
+}
+
+#[test]
+fn lease_resolution_handles_non_utf8_content_and_a_non_ascii_path() {
+    let path = "résolution notes.txt";
+    let p = branch_off(&[], &[(path, b"caf\xe9\n")]);
+    let commit = |text: &[u8]| {
+        std::fs::write(p.dir.join(path), text).unwrap();
+        git(&p, &["commit", "-q", "-am", "edit"]);
+    };
+    commit(b"caf\xe9 left\n");
+    git(&p, &["checkout", "-q", "main"]);
+    commit(b"caf\xe9 right\n");
+    // `-s ours` stops before the commit without a conflict to clear.
+    let merge = ["merge", "-q", "--no-commit", "-s", "ours", "feat/login"];
+    git(&p, &merge);
+    commit(b"caf\xe9 left and right\n");
+    let merged = git(&p, &["rev-parse", "HEAD"]);
+    let mock = resolution_server(true, store_resolution);
+    success(&report_resolution(&p, &mock, &merged, &[]));
+    assert_eq!(
+        mock.requests().pop().unwrap().json(),
+        json!({"commit": merged, "paths": [path], "patch_id": hand_patch_id(&p, &merged)})
+    );
 }
 
 #[test]
@@ -5201,6 +5757,49 @@ fn an_unset_project_env_fails_before_any_request() {
         stderr(&output)
     );
     assert!(mock.requests().is_empty());
+}
+
+fn verdict(state: &str) -> Value {
+    json!({"state": state, "head": "c".repeat(40), "policy_version": 3, "reasons": [
+        {"rule": "one_way_door", "outcome": state, "subject": [], "message": "Review this decision"}]})
+}
+
+#[test]
+fn verdict_reports_the_state_and_local_head() {
+    let p = checkout();
+    let mock = Mock::start(|_, _| ok(json!({"data": verdict("needs_review")})));
+    let output = run(&p, &mock, &["cr", "verdict", "-n", "7", "--json"]);
+    success(&output);
+    assert_eq!(calls(&mock), [format!("GET {QUEUE}/7/verdict")]);
+    assert_eq!(
+        last_event(&output),
+        json!({"type": "change_request_verdict", "schema_version": 1, "number": 7,
+               "verdict": verdict("needs_review"), "local_head": git(&p, &["rev-parse", "HEAD"])})
+    );
+}
+
+#[test]
+fn wait_polls_until_a_state_and_exits_75_on_timeout() {
+    let p = checkout();
+    for (until, options, code, reads, last) in [
+        ("mergeable", ["--timeout", "0"], 75, 1, "needs_review"),
+        ("mergeable,blocked", ["--interval", "1"], 0, 2, "blocked"),
+    ] {
+        let mock = Mock::start(|_, index| {
+            let state = ["needs_review", "blocked"][index];
+            ok(json!({"data": verdict(state)}))
+        });
+        let args = ["cr", "wait", "-n", "7", "--json", "--until", until];
+        let output = run(&p, &mock, &[&args[..], &options].concat());
+        assert_eq!(output.status.code(), Some(code), "{until}");
+        assert_eq!(calls(&mock), vec![format!("GET {QUEUE}/7/verdict"); reads]);
+        let states: Vec<_> = until.split(',').collect();
+        assert_eq!(
+            last_event(&output),
+            json!({"type": "change_request_verdict", "schema_version": 1, "number": 7,
+                   "verdict": verdict(last), "until": states, "timed_out": code == 75})
+        );
+    }
 }
 
 const QUEUE: &str = "/api/v1/projects/goodcases/change-requests";
@@ -6064,6 +6663,62 @@ fn lease_heartbeat_and_release_report_an_inactive_lease_as_a_conflict() {
             "{verb}: {message}"
         );
     }
+
+    let active = json!({"id": "7c0e", "change_request": 7, "state": "active"});
+    let released = json!({"id": "7c0e", "state": "released"});
+    let reply = active.clone();
+    let mock = Mock::start(move |r: &Request, _| match r.method.as_str() {
+        "DELETE" => Reply::Status(204, vec![], String::new()),
+        _ => ok(json!({"data": reply})),
+    });
+    for (verb, lease) in [("heartbeat", active), ("release", released)] {
+        let output = run(&p, &mock, &["cr", "lease", verb, "7c0e", "--json"]);
+        success(&output);
+        assert_eq!(
+            last_event(&output),
+            json!({"type": "merge_lease", "schema_version": 1, "action": verb, "lease": lease})
+        );
+    }
+    let path = "/api/v1/projects/goodcases/merge-leases/7c0e";
+    assert_eq!(
+        calls(&mock),
+        [format!("POST {path}/heartbeat"), format!("DELETE {path}")]
+    );
+}
+
+#[test]
+fn merged_reports_the_commit_target_and_lease() {
+    let p = checkout();
+    let commit = git(&p, &["rev-parse", "HEAD"]);
+    let merged = |commit: &str| {
+        let mut row = cr(7, "merged", None);
+        row["url"] = Value::Null;
+        row["merge"] = json!({"merged_commit": commit, "target_branch": "main"});
+        row
+    };
+    let args = [
+        "cr", "merged", "-n", "7", "--commit", &commit, "--target", "main", "--lease", "7c0e",
+        "--json",
+    ];
+    let row = merged(&commit);
+    let reply = row.clone();
+    let mock = Mock::start(move |_, _| ok(json!({"data": reply})));
+    let output = run(&p, &mock, &args);
+    success(&output);
+    assert_eq!(calls(&mock), [format!("POST {QUEUE}/7/merged")]);
+    assert_eq!(
+        mock.requests()[0].json(),
+        json!({"merged_commit": commit, "target_branch": "main", "lease_id": "7c0e"})
+    );
+    assert_eq!(
+        last_event(&output),
+        json!({"type": "change_request", "schema_version": 1, "action": "merged",
+               "change_request": row})
+    );
+    // A record of another commit is not this merge.
+    let other = merged(&"d".repeat(40));
+    let mock = Mock::start(move |_, _| ok(json!({"data": other})));
+    assert_eq!(run(&p, &mock, &args).status.code(), Some(1));
 }
 
 #[test]
@@ -6132,6 +6787,48 @@ fn lease_acquire_sends_queue_entry_only_when_given_and_never_retries_without_it(
     );
     assert_eq!(stale.requests().len(), 1);
     assert_eq!(stale.requests()[0].json()["queue_entry"], "old");
+
+    // Without --base, the base is the target as origin has it now, not the
+    // older local main.
+    let origin = p.dir.join(".goodflows/origin.git");
+    let origin = origin.to_str().unwrap();
+    git(&p, &["init", "-q", "--bare", origin]);
+    git(&p, &["push", "-q", origin, "HEAD~1:refs/heads/main"]);
+    git(&p, &["remote", "add", "origin", origin]);
+    let head = git(&p, &["rev-parse", "HEAD"]);
+    let base = git(&p, &["rev-parse", "HEAD~1"]);
+    let old = git(&p, &["rev-parse", "main"]);
+    let acquire = |lease: &Value| {
+        let lease = lease.clone();
+        let mock = Mock::start(move |r: &Request, _| match r.method.as_str() {
+            "GET" => ok(json!({"data": cr(1, "open", None)})),
+            _ => created(json!({"data": lease})),
+        });
+        let output = run(&p, &mock, &["cr", "lease", "acquire", "-n", "1", "--json"]);
+        let posted = mock.requests().pop().unwrap().json();
+        assert_eq!(posted, json!({"head": head, "base": base}));
+        output
+    };
+    let lease =
+        json!({"id": "7c0e", "change_request": 1, "state": "active", "head": head, "base": base});
+    let output = acquire(&lease);
+    success(&output);
+    assert_eq!(
+        last_event(&output),
+        json!({"type": "merge_lease", "schema_version": 1, "action": "acquire", "lease": lease})
+    );
+    // A lease that covers another head or base is no permission to merge.
+    for key in ["head", "base"] {
+        let mut other = lease.clone();
+        other[key] = json!(old);
+        let output = acquire(&other);
+        assert_eq!(output.status.code(), Some(1), "{key}");
+        let message = last_event(&output)["message"].clone();
+        assert!(
+            message.as_str().unwrap().contains("do not merge"),
+            "{key}: {message}"
+        );
+    }
 }
 
 /// ESC and two C1 controls, which text output prints escaped.
@@ -6350,9 +7047,14 @@ fn decision_commands_without_a_number_use_the_current_branch_change_request() {
             };
             return ok(json!({"data": rows, "next_cursor": null}));
         }
-        let list = r.method == "GET" && r.path.ends_with("/questions");
-        ok(json!({"data": if list { json!([]) } else { Value::Null }}))
+        let data = match r.path.rsplit('/').next().unwrap() {
+            "7" => cr(7, "draft", None),
+            "questions" => json!([]),
+            _ => Value::Null,
+        };
+        ok(json!({ "data": data }))
     });
+    success(&run(&p, &mock, &["cr", "status"]));
     success(&run(&p, &mock, &["cr", "questions"]));
     success(&run(&p, &mock, &["cr", "merge-approval"]));
     let sent: Vec<_> = calls(&mock)
@@ -6362,6 +7064,7 @@ fn decision_commands_without_a_number_use_the_current_branch_change_request() {
     assert_eq!(
         sent,
         [
+            format!("GET {QUEUE}/7"),
             format!("GET {QUEUE}/7/questions"),
             format!("GET {QUEUE}/7/merge-approval")
         ]
@@ -6446,6 +7149,51 @@ fn decision_commands_refuse_bad_arguments_before_any_request() {
         last_event(&output)["message"],
         "cr questions: -n must be a change request number, not x"
     );
+}
+
+#[test]
+fn bad_arguments_are_usage_errors_before_any_request() {
+    let p = checkout();
+    let mock = Mock::start(|r: &Request, _| panic!("unexpected {} {}", r.method, r.path));
+    let head = "a".repeat(40);
+    let approve_digest = |digest: &str| format!("scenarios approve -n 7 --digest {digest}");
+    for args in [
+        "status -n 0",
+        "status -n -1",
+        "status -n seven",
+        "status -n 7 --unknown",
+        "ready -n",
+        &format!("answer q:1 maybe -n 7 --head {head}"),
+        &format!("answer q:1 choose -n 7 --head {head}"),
+        &format!("answer q:1 approve -n 7 --head {head} --option x"),
+        &format!("answer ../bad approve -n 7 --head {head}"),
+        "tasks done ../bad -n 7",
+        &format!("scenarios list -n 7 --digest {}", "ab".repeat(32)),
+        &approve_digest("ABC"),
+        &approve_digest(&"AB".repeat(32)),
+        "lease heartbeat ../bad",
+        "lease release ../bad",
+        "lease acquire -n 7 --base",
+        "merged -n 7",
+        "parent",
+        "parent 0",
+        "parent 5 --clear",
+        "defect",
+        "defect --commit HEAD -n 7",
+        "defect -n 7 --severity urgent",
+        "webhooks delete ..",
+        "webhooks list --type nope",
+        "reapply x -n 0",
+        "reapply x -n 7 --number 8",
+        // Arguments for git push go after --.
+        "push origin feat/login",
+    ] {
+        let words: Vec<_> = args.split(' ').collect();
+        let output = run(&p, &mock, &[&["--json", "cr"], &words[..]].concat());
+        assert_eq!(output.status.code(), Some(2), "{args}");
+        assert_eq!(last_event(&output)["code"], "usage", "{args}");
+    }
+    assert!(mock.requests().is_empty());
 }
 
 const ANSWER: &[&str] = &["cr", "questions", "answer", "9b1f", "Yes", "-n", "7"];

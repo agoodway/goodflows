@@ -7,7 +7,7 @@ TIMEFORMAT='Step completed in %3R seconds'
 echo 'Checking system build and packaging prerequisites'
 time {
   missing=()
-  for package in build-essential ca-certificates clang curl git jq python3 libdigest-sha-perl; do
+  for package in build-essential ca-certificates clang curl git jq python3 libdigest-sha-perl zsh fish; do
     if [[ "$(dpkg-query -W -f='${Status}' "$package" 2>/dev/null || true)" != 'install ok installed' ]]; then
       missing+=("$package")
     fi

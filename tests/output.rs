@@ -479,6 +479,42 @@ command = """head -c 6000 /dev/zero | LC_ALL=C tr '\\000' '\\377'; i=0; while [ 
     assert_eq!(result["stderr_tail"].as_str().unwrap(), "€".repeat(1365));
     assert_eq!(result["stdout_truncated"], true);
     assert_eq!(result["stderr_truncated"], true);
+
+    // The combined head and tail hold 4096 bytes each. A character cut at
+    // their edge is left out, and the omitted bytes are those between them.
+    let p = Project::new(
+        r#"settings.fail_fast = false
+[[jobs]]
+name = "gap"
+command = 'printf "%04095dé%0100000dé%04095d" 0 0 0; exit 1'
+[[jobs]]
+name = "contiguous"
+command = 'printf "%04095dé-end" 0; exit 1'
+[[jobs]]
+name = "lossy"
+command = """head -c 4106 /dev/zero | LC_ALL=C tr '\\000' '\\377'; exit 1"""
+"#,
+    );
+    let output = p.run(&["--json=summary"]);
+    assert_eq!(output.status.code(), Some(1));
+    let summary = self::events(&output).pop().unwrap();
+    let zeros = "0".repeat(4095);
+    let lossy = "\u{fffd}".repeat(1365);
+    for (index, head, tail, omitted) in [
+        (0, &zeros, zeros.as_str(), 108_194 - 2 * 4096),
+        (1, &zeros, "é-end", 0),
+        // Each invalid byte counts as its three-byte replacement.
+        (2, &lossy, &lossy, 3 * (4106 - 2 * 1365)),
+    ] {
+        let result = &summary["results"][index];
+        assert_eq!(result["output_head"], head.as_str(), "{index}");
+        assert_eq!(result["output_tail"], tail, "{index}");
+        assert_eq!(result["output_omitted_bytes"], omitted, "{index}");
+        assert_eq!(result["output_truncated"], omitted > 0, "{index}");
+        // One stream keeps only its last 4096 bytes.
+        assert_eq!(result["stdout_truncated"], true, "{index}");
+        assert_eq!(result["stderr_truncated"], false, "{index}");
+    }
 }
 
 const PARTITIONED: &str = r#"
@@ -755,6 +791,67 @@ fn text_output_names_instances_and_the_summary_counts_them() {
         ] {
             assert!(text.contains(&line), "missing {line:?}: {text}");
         }
+    }
+}
+
+/// Runs goodflows with stdout on a pseudo-terminal and `vars` as the only
+/// variables that could name an agent, and returns what it printed.
+fn on_terminal(p: &Project, vars: &[(&str, &str)], args: &[&str]) -> String {
+    use std::io::Read;
+    use std::os::fd::FromRawFd;
+    let (mut master, mut slave) = (0, 0);
+    // SAFETY: openpty writes the two descriptors; the null arguments are optional.
+    let opened = unsafe {
+        libc::openpty(
+            &mut master,
+            &mut slave,
+            std::ptr::null_mut(),
+            std::ptr::null_mut(),
+            std::ptr::null_mut(),
+        )
+    };
+    assert_eq!(opened, 0);
+    // SAFETY: both are open descriptors that only these files own.
+    let (mut master, slave) = unsafe {
+        (
+            std::fs::File::from_raw_fd(master),
+            std::fs::File::from_raw_fd(slave),
+        )
+    };
+    let mut command = p.command();
+    for (name, _) in std::env::vars_os() {
+        let name = name.to_string_lossy();
+        if name.contains("AGENT")
+            || name.starts_with("CODEX_")
+            || ["CLAUDECODE", "GEMINI_CLI", "OPENCODE"].contains(&&*name)
+        {
+            command.env_remove(&*name);
+        }
+    }
+    command.envs(vars.iter().copied()).args(args).stdout(slave);
+    success(&command.output().unwrap());
+    // Close the last slave descriptor, so reading stops after the output.
+    drop(command);
+    let mut text = Vec::new();
+    // Linux reports the closed terminal as an error once it is drained.
+    let _ = master.read_to_end(&mut text);
+    String::from_utf8(text).unwrap()
+}
+
+#[test]
+fn a_terminal_streams_output_unless_an_agent_is_running_it() {
+    let p = Project::new("[[jobs]]\nname='ok'\ncommand='echo live-marker'\n");
+    for (vars, args, streams) in [
+        (&[][..], &["run"][..], true),
+        // Neither an empty variable nor Codex's home directory means an agent.
+        (&[("CODEX_HOME", "/tmp"), ("AGENT", "")], &["run"], true),
+        (&[("CODEX_SANDBOX", "1")], &["run"], false),
+        (&[("AGENT", "amp")], &["run"], false),
+        (&[("AGENT", "amp")], &["run", "--output=stream"], true),
+    ] {
+        let text = on_terminal(&p, vars, args);
+        assert!(text.contains("ok PASSED"), "{vars:?}: {text}");
+        assert_eq!(text.contains("live-marker"), streams, "{vars:?}: {text}");
     }
 }
 

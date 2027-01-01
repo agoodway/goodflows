@@ -711,6 +711,8 @@ fn malformed_or_contradictory_enforcement_flags_exit_2_before_any_job_runs() {
             ],
         ),
         (NO_FLOOR, &["run", "backend", "--require-complete"]),
+        // Nothing configures reporting.
+        (FLOOR, &["run", "backend", "--require-reporting"]),
         (
             FLOOR,
             &[
@@ -782,6 +784,45 @@ fn a_selection_of_every_job_is_still_selected_and_incomplete() {
     assert_eq!(summary["requirements"]["met"], true);
     assert_eq!(summary["requirements"]["out_of_scope"], json!([]));
     assert_eq!(summary["requirements"]["passed"], json!(["lint", "test"]));
+}
+
+#[test]
+fn config_and_cli_requirements_merge_without_repeats() {
+    let config = format!("{FLOOR}\n[[workflows.backend.jobs]]\nname = 'docs'\ncommand = 'true'\n");
+    let (_p, output) = run_json(
+        &config,
+        &[
+            "run",
+            "backend",
+            "--jobs=docs,test",
+            "--require-passed",
+            "docs,test",
+            "--require-passed=docs",
+        ],
+    );
+    success(&output);
+    assert_eq!(
+        root_summary(&output)["requirements"],
+        json!({"enforced":true,"complete":false,"met":true,
+            "sources":{"config":["lint","test"],"cli":["docs","test"]},
+            "required":["lint","test","docs"],"passed":["test","docs"],
+            "out_of_scope":[{"job":"lint","reason":"not_selected"}],"unmet":[]})
+    );
+}
+
+#[test]
+fn no_require_passed_lifts_the_floor_of_a_called_workflow() {
+    let config = "[[jobs]]\nname = 'checks'\nworkflow = 'ci'\n\
+        [workflows.ci]\nrequire_passed = ['test']\n\
+        [[workflows.ci.jobs]]\nname = 'test'\ncondition = 'false'\ncommand = 'true'\n";
+    let (_p, output) = run_json(config, &["run"]);
+    assert_eq!(output.status.code(), Some(1));
+    assert_eq!(root_summary(&output)["results"][0]["status"], "failed");
+    let (_p, output) = run_json(config, &["run", "--no-require-passed"]);
+    success(&output);
+    let summary = root_summary(&output);
+    assert_eq!(summary["results"][0]["status"], "passed");
+    assert_eq!(summary["execution"]["scope"], "diagnostic");
 }
 
 #[test]

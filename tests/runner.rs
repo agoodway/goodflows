@@ -47,6 +47,8 @@ fn validation_rejects_invalid_configs_before_commands_execute() {
         ("[settings]\nfail_fats=true\n[[jobs]]\nname='a'\ncommand='touch ran'", "unknown field"),
         ("oops=true\n[[jobs]]\nname='a'\ncommand='touch ran'", "unknown field"),
         ("[[jobs]]\nname='a'\ncommand=\"echo 'unclosed\"\nshell=false", "quot"),
+        ("[[jobs]]\nname='a'\ncommand=\"'' arg\"\nshell=false", "empty command executable"),
+        ("[[jobs]]\nname='a'\ncommand='# no program'\nshell=false", "empty command executable"),
         ("[[jobs]]\nname='a'\ncommand='touch ran'\ndepends_on=['b','b']\n[[jobs]]\nname='b'\ncommand='true'", "duplicate dependency"),
         ("[[jobs]]\nname='a'\ncommand='touch ran'\nenv={'BAD=NAME'='value'}", "invalid environment"),
         ("[[jobs]]\nname='a'\ncommand='touch ran'\nenv={''='value'}", "invalid environment"),
@@ -115,6 +117,185 @@ fn contradictory_fail_fast_flags_are_rejected() {
     assert!(!output.status.success());
     assert!(stderr(&output).contains("cannot be used with"));
     assert!(!p.dir.join("ran").exists());
+}
+
+/// Three jobs; `a` fails.
+const CHOSEN: &str = "[environments.ci.settings]\nparallelism=1\n\
+[[jobs]]\nname='a'\ncommand='exit 1'\n\
+[[jobs]]\nname='b'\ncommand='true'\n\
+[[jobs]]\nname='c'\ncommand='true'\n";
+
+#[test]
+fn flags_after_the_subcommand_override_those_before_it() {
+    let p = Project::new("[[jobs]]\nname='ok'\ncommand='true'\n");
+    std::fs::write(p.dir.join("chosen.toml"), CHOSEN).unwrap();
+    let before = [
+        "--config=missing.toml",
+        "-p1",
+        "--env=missing",
+        "--jobs=a",
+        "--jobs=missing",
+        "--require-passed=missing",
+        "--history-dir=old",
+        "--history-runs=1",
+        "--history-bytes=2",
+        "--log-runs=3",
+        "--no-history",
+        "--fail-fast",
+        "--base-only",
+        "--json=summary",
+    ];
+    let after = [
+        "--config=chosen.toml",
+        "--parallelism=3",
+        "--env",
+        "ci",
+        "--jobs=b",
+        "--jobs",
+        "c",
+        "--require-passed=c",
+        "--require-passed=b",
+        "--history-dir=new",
+        "--history-runs=4",
+        "--history-bytes=5",
+        "--log-runs=6",
+        "--history",
+        "--no-fail-fast",
+        "--base-only",
+        "--json",
+    ];
+    let one = |args: &[&str]| {
+        let output = p.run(args);
+        success(&output);
+        let mut events = events(&output);
+        assert_eq!(events.len(), 1, "{events:?}");
+        events.remove(0)
+    };
+    for command in ["list", "validate"] {
+        let event = one(&[&before[..], &[command], &after].concat());
+        assert_eq!(event["environment"], "ci");
+        let settings = &event["settings"];
+        for (key, value) in [
+            ("parallelism", 3),
+            ("history_runs", 4),
+            ("history_bytes", 5),
+            ("log_runs", 6),
+        ] {
+            assert_eq!(settings[key], value, "{command} {key}");
+        }
+        assert_eq!(settings["history_dir"], p.dir.join("new").to_str().unwrap());
+        // These two stick from either side.
+        assert_eq!(settings["fail_fast"], true);
+        assert_eq!(settings["history"], false);
+        // A later list replaces the earlier one; within a side they add up.
+        if command == "validate" {
+            assert_eq!(event["requested_jobs"], serde_json::json!(["b", "c"]));
+            assert_eq!(
+                event["requirements"]["sources"]["cli"],
+                serde_json::json!(["c", "b"])
+            );
+        } else {
+            let jobs = event["jobs"].as_array().unwrap();
+            let names: Vec<_> = jobs.iter().map(|job| job["name"].as_str()).collect();
+            assert_eq!(names, [Some("b"), Some("c")]);
+        }
+    }
+
+    let output = p.run(&[
+        "-cmissing",
+        "--log-dir=old",
+        "--json",
+        "run",
+        "--config=chosen.toml",
+        "--log-dir=logs",
+        "--json=summary",
+        "--jobs=a",
+    ]);
+    assert_eq!(output.status.code(), Some(1));
+    let run = events(&output);
+    assert_eq!(run.len(), 2, "{run:?}");
+    assert_eq!(
+        run[1]["rerun_command"],
+        "goodflows run default --config=chosen.toml --jobs=a"
+    );
+    assert!(p.dir.join("logs").is_dir() && !p.dir.join("old").exists());
+
+    let shown = one(&[
+        "-cmissing",
+        "config",
+        "--config=other",
+        "show",
+        "--json",
+        "-c",
+        "chosen.toml",
+    ]);
+    assert_eq!(shown["config"]["jobs"][0]["name"], "a");
+    // Repeating a flag on one side is an error even if the other side sets it.
+    for args in [
+        &["-cx", "--config=y", "run", "-cchosen.toml", "--json"][..],
+        &["-p0", "-p1", "validate", "-p2", "-cchosen.toml", "--json"],
+        &["config", "-cx", "-cy", "show", "-cchosen.toml", "--json"],
+        &["config", "show", "-cx", "-cchosen.toml", "--json"],
+        &["config", "show", "--json", "-cchosen.toml", "--json"],
+    ] {
+        let output = p.run(args);
+        assert_eq!(output.status.code(), Some(2), "{args:?}");
+        assert_eq!(events(&output)[0]["code"], "usage", "{args:?}");
+    }
+
+    // Turning requirements off on either side wins over naming some on the other.
+    let event = one(&[
+        "-cchosen.toml",
+        "--no-require-passed",
+        "validate",
+        "--require-passed=b,c",
+        "--json",
+    ]);
+    assert_eq!(event["requirements"]["enforced"], false);
+    assert_eq!(
+        event["requirements"]["required"],
+        serde_json::json!(["b", "c"])
+    );
+    // The jobs pass, but an unenforced run is never complete.
+    let output = p.run(&[
+        "--require-complete",
+        "--require-passed=ok",
+        "run",
+        "--no-require-passed",
+        "--json=summary",
+    ]);
+    assert_eq!(output.status.code(), Some(1));
+    let summary = events(&output).pop().unwrap();
+    assert_eq!(summary["success"], true);
+    assert_eq!(summary["exit_code"], 1);
+    assert_eq!(summary["requirements"]["complete"], false);
+}
+
+#[test]
+fn short_flags_accept_attached_values() {
+    let p = Project::new("[[jobs]]\nname='other'\ncommand='true'\n");
+    let config = |parallelism: u32| format!("[settings]\nparallelism={parallelism}\n{CHOSEN}");
+    std::fs::write(p.dir.join("one.toml"), config(1)).unwrap();
+    std::fs::write(p.dir.join("cpus.toml"), config(0)).unwrap();
+    let parallelism = |args: &[&str]| {
+        let output = p.run(&[&["list", "--json"], args].concat());
+        success(&output);
+        let event = events(&output).remove(0);
+        assert_eq!(event["jobs"][0]["name"], "a", "{args:?}");
+        event["settings"]["parallelism"].as_u64().unwrap()
+    };
+    for args in [
+        &["-cone.toml", "-p3"][..],
+        &["-c=one.toml", "-p=3"],
+        &["-c", "one.toml", "-p", "3"],
+    ] {
+        assert_eq!(parallelism(args), 3, "{args:?}");
+    }
+    assert_eq!(parallelism(&["-cone.toml"]), 1);
+    // Zero means the CPU count, as in the config.
+    let cpus = parallelism(&["-ccpus.toml"]);
+    assert!(cpus > 0);
+    assert_eq!(parallelism(&["-cone.toml", "-p", "0"]), cpus);
 }
 
 #[test]
@@ -261,6 +442,34 @@ command = "printf '%s' 'hello world'"
     let output = p.run(&["--output=stream"]);
     success(&output);
     assert!(stdout(&output).contains("hello world"));
+
+    // Words split as in a shell, but nothing is expanded or interpreted.
+    let p = Project::new(
+        r#"[[jobs]]
+name = "direct"
+shell = false
+command = '''sh args.sh 'two words' "" pre'fix' a\ b "$HOME" "\q" λ * ; touch escaped # ignored'''
+"#,
+    );
+    std::fs::write(p.dir.join("args.sh"), "printf '<%s>\\n' \"$@\" > args\n").unwrap();
+    success(&p.run(&[]));
+    assert_eq!(
+        p.read("args").lines().collect::<Vec<_>>(),
+        [
+            "<two words>",
+            "<>",
+            "<prefix>",
+            "<a b>",
+            "<$HOME>",
+            "<\\q>",
+            "<λ>",
+            "<*>",
+            "<;>",
+            "<touch>",
+            "<escaped>"
+        ]
+    );
+    assert!(!p.dir.join("escaped").exists());
 }
 
 #[test]

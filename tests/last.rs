@@ -34,6 +34,9 @@ const CI: &str = "[settings]\nfail_fast = false\n\
 [[workflows.ci.jobs]]\nname = 'late'\ncommand = 'true'\ncondition = { shell = 'false' }\n\
 [[workflows.other.jobs]]\nname = 'x'\ncommand = 'true'\n";
 
+/// The saved last run of `goodflows.toml`.
+const RECORD: &str = ".goodflows/last/goodflows.toml.json";
+
 #[test]
 fn both_commands_report_when_there_is_no_previous_run() {
     let p = Project::new(CI);
@@ -89,6 +92,23 @@ fn last_prints_the_failed_runs_report_again() {
     assert_eq!(last.status.code(), Some(1));
     assert_eq!(summaries(&last), summaries(&run));
     assert_eq!(events(&last).len(), 1);
+
+    // The record leaves log paths out; `last` derives them from the log
+    // directory again.
+    let run = p.run(&["run", "ci", "--json", "--log-dir", "json-logs"]);
+    let summary = summaries(&p.run(&["last", "--json"])).pop().unwrap();
+    assert_eq!(summary, summaries(&run)[0]);
+    let record = p.read(RECORD);
+    assert!(!record.contains("stdout_log") && !record.contains("stderr_log"));
+    let logs = run_dir(&p.dir.join("json-logs/ci"));
+    for (key, name, text) in [
+        ("stdout_log", "002-bad.p02.stdout.log", "out-2\n"),
+        ("stderr_log", "002-bad.p02.stderr.log", "err\n"),
+    ] {
+        let path = p.dir.join(summary["results"][2][key].as_str().unwrap());
+        assert_eq!(path, logs.join(name));
+        assert_eq!(std::fs::read_to_string(path).unwrap(), text);
+    }
 
     // A run of another workflow replaces the record, and it passed.
     success(&p.run(&["run", "other"]));
@@ -240,7 +260,7 @@ fn last_exits_with_the_recorded_runs_exit_code() {
 
     // A record written before the exit code was kept falls back to the
     // summary: a failed run exits 1.
-    let path = p.dir.join(".goodflows/last/goodflows.toml.json");
+    let path = p.dir.join(RECORD);
     assert_eq!(p.run(&["run", "fail"]).status.code(), Some(1));
     let mut record: Value = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
     assert_eq!(record["exit_code"], 1);
@@ -358,7 +378,12 @@ fn last_after_a_skip_only_failure_offers_a_retry_of_the_required_job() {
         "goodflows run backend --jobs=test --base-only"
     );
 
-    // The retry reruns only the required job, in the original trust mode.
+    // The retry reruns only the required job, in the original trust mode,
+    // which another mode cannot replace, and never counts as complete.
+    for flag in ["--reject-overrides", "--require-complete"] {
+        let output = p.run(&["run", "--failed", flag, "--json"]);
+        assert_eq!(error_code(&output), "usage", "{flag}");
+    }
     let retry = p.run(&["run", "--failed", "--json"]);
     assert_eq!(retry.status.code(), Some(1));
     let summary = summaries(&retry).pop().unwrap();
@@ -370,31 +395,193 @@ fn last_after_a_skip_only_failure_offers_a_retry_of_the_required_job() {
         summary["requirements"]["out_of_scope"],
         serde_json::json!([{"job":"lint", "reason":"not_selected"}])
     );
+
+    // A partial retry cannot meet --require-complete, so the whole run is
+    // offered as well.
+    let run = p.run(&[
+        "run",
+        "backend",
+        "--base-only",
+        "--require-passed=lint",
+        "--require-complete",
+        "--json",
+    ]);
+    assert_eq!(run.status.code(), Some(1));
+    let failed = "goodflows run backend --jobs=test --base-only";
+    let whole = "goodflows run backend --require-passed=lint --require-complete --base-only";
+    let summary = summaries(&run).pop().unwrap();
+    assert_eq!(summary["rerun_command"], failed);
+    assert_eq!(summary["rerun_workflow_command"], whole);
+    let text = stdout(&p.run(&["last"]));
+    assert!(
+        text.ends_with(&format!(
+            "Rerun failed: {failed}\nRerun workflow: {whole}\n"
+        )),
+        "{text}"
+    );
 }
 
 #[test]
 fn run_failed_refuses_a_required_job_removed_from_the_config() {
-    let config = |test: bool| {
-        let mut config = "[workflows.ci]\nrequire_passed = ['lint'".to_owned();
-        if test {
-            config += ", 'test'";
-        }
-        config += "]\n[[workflows.ci.jobs]]\nname = 'lint'\ncommand = 'true'\n";
-        if test {
-            config += "[[workflows.ci.jobs]]\nname = 'test'\ncommand = 'false'\n";
+    let config = |required: &str, jobs: &[&str]| {
+        let mut config = format!("[workflows.ci]\nrequire_passed = [{required}]\n");
+        for job in jobs {
+            let command = if *job == "test" { "false" } else { "true" };
+            config += &format!("[[workflows.ci.jobs]]\nname = '{job}'\ncommand = '{command}'\n");
         }
         config
     };
     for cli in [&[][..], &["--require-passed", "lint,test"]] {
-        let p = Project::new(&config(true));
+        let p = Project::new(&config("'lint', 'test'", &["lint", "test"]));
         let run = p.run(&[&["run", "ci"], cli].concat());
         assert_eq!(run.status.code(), Some(1), "{cli:?}");
-        std::fs::write(p.dir.join("goodflows.toml"), config(false)).unwrap();
-        let retry = p.run(&["run", "--failed", "--json"]);
-        assert_eq!(retry.status.code(), Some(2), "{cli:?}: {}", stdout(&retry));
-        assert_eq!(events(&retry).last().unwrap()["type"], "error");
-        assert!(summaries(&retry).is_empty(), "{cli:?}");
+        let record = p.read(RECORD);
+        // Without the job, or with the job no longer required.
+        for changed in [
+            config("'lint'", &["lint"]),
+            config("'lint'", &["lint", "test"]),
+        ] {
+            std::fs::write(p.dir.join("goodflows.toml"), &changed).unwrap();
+            let retry = p.run(&["run", "--failed", "--json"]);
+            assert_eq!(retry.status.code(), Some(2), "{cli:?}: {}", stdout(&retry));
+            assert_eq!(
+                error_code(&retry),
+                "required_jobs_changed",
+                "{cli:?} {changed}"
+            );
+            assert!(summaries(&retry).is_empty(), "{cli:?}");
+            assert_eq!(p.read(RECORD), record, "{cli:?}");
+        }
     }
+}
+
+#[test]
+fn a_retry_of_a_diagnostic_run_stays_diagnostic() {
+    let p = Project::new(
+        "require_passed = ['test']\n[[jobs]]\nname = 'test'\ncommand = 'test -f fixed'\n",
+    );
+    let run = p.run(&["run", "--no-require-passed"]);
+    assert_eq!(run.status.code(), Some(1));
+    std::fs::write(p.dir.join("fixed"), "").unwrap();
+    let retry = p.run(&["run", "--failed", "--json"]);
+    success(&retry);
+    let summary = summaries(&retry).pop().unwrap();
+    assert_eq!(summary["execution"]["scope"], "diagnostic");
+    assert_eq!(summary["requirements"]["enforced"], false);
+    assert_eq!(summary["requirements"]["met"], Value::Null);
+}
+
+#[test]
+fn an_invalid_record_stops_last_and_retry() {
+    let p = Project::new("[[jobs]]\nname = 'a'\ncommand = 'echo ran >> runs; exit 1'\n");
+    assert_eq!(p.run(&[]).status.code(), Some(1));
+    let path = p.dir.join(RECORD);
+    let valid: Value = serde_json::from_str(&p.read(RECORD)).unwrap();
+    let mut mistyped = valid.clone();
+    mistyped["enforcement"]["require_reporting"] = "false".into();
+    let mut empty = valid.clone();
+    empty["summaries"] = serde_json::json!([]);
+    let truncated = valid.to_string()[..200].to_owned();
+    for record in [
+        Some(truncated),
+        Some(empty.to_string()),
+        Some(mistyped.to_string()),
+        None,
+    ] {
+        std::fs::remove_file(&path).unwrap();
+        match &record {
+            Some(text) => std::fs::write(&path, text).unwrap(),
+            None => std::os::unix::fs::symlink("missing.json", &path).unwrap(),
+        }
+        for args in [&["last", "--json"][..], &["run", "--failed", "--json"]] {
+            let output = p.run(args);
+            assert_eq!(output.status.code(), Some(2), "{args:?} {record:?}");
+            assert_eq!(error_code(&output), "invalid_record", "{args:?} {record:?}");
+        }
+    }
+    assert_eq!(p.read("runs"), "ran\n");
+}
+
+#[test]
+fn a_custom_config_keeps_its_own_record_and_trust_mode() {
+    let p = Project::new("[[jobs]]\nname = 'other'\ncommand = 'true'\n");
+    std::fs::write(
+        p.dir.join("custom ci.toml"),
+        "[workflows.ci]\nrequire_passed = ['lint', 'test']\n\
+         [[workflows.ci.jobs]]\nname = 'lint'\ncommand = 'true'\n\
+         [[workflows.ci.jobs]]\nname = 'test'\ncommand = 'false'\n",
+    )
+    .unwrap();
+    let config = "--config=custom ci.toml";
+    let run = p.run(&[
+        "run",
+        "ci",
+        config,
+        "--require-complete",
+        "--reject-overrides",
+        "--json",
+    ]);
+    assert_eq!(run.status.code(), Some(1), "{}", stdout(&run));
+    assert_eq!(
+        summaries(&p.run(&["last", config, "--json"])),
+        summaries(&run)
+    );
+    assert_eq!(error_code(&p.run(&["last", "--json"])), "no_last_run");
+
+    let retry = p.run(&["run", config, "--failed", "--json"]);
+    assert_eq!(retry.status.code(), Some(1), "{}", stdout(&retry));
+    let summary = summaries(&retry).pop().unwrap();
+    assert_eq!(summary["results"].as_array().unwrap().len(), 1);
+    assert_eq!(summary["results"][0]["name"], "test");
+    assert_eq!(summary["execution"]["config_mode"], "reject_overrides");
+    // A retry is partial, so it never offers to rerun the complete workflow.
+    assert!(summary.get("rerun_workflow_command").is_none(), "{summary}");
+}
+
+#[test]
+fn a_record_in_the_old_location_is_used_until_a_run_replaces_it() {
+    let p = Project::new("[[jobs]]\nname = 'a'\ncommand = 'test -f fixed'\n");
+    let run = p.run(&["run", "--base-only", "--json"]);
+    assert_eq!(run.status.code(), Some(1));
+    // The old record kept only delivery and completeness in `enforcement`.
+    let mut record: Value = serde_json::from_str(&p.read(RECORD)).unwrap();
+    record["enforcement"] =
+        serde_json::json!({"require_reporting": false, "require_complete": false});
+    let old = ".goodflows/blood-last/goodflows.toml.json";
+    std::fs::create_dir(p.dir.join(".goodflows/blood-last")).unwrap();
+    std::fs::write(p.dir.join(old), record.to_string()).unwrap();
+    std::fs::remove_file(p.dir.join(RECORD)).unwrap();
+
+    assert_eq!(summaries(&p.run(&["last", "--json"])), summaries(&run));
+    assert!(!p.dir.join(RECORD).exists());
+    std::fs::write(p.dir.join("fixed"), "").unwrap();
+    let retry = p.run(&["run", "--failed", "--json"]);
+    success(&retry);
+    let summary = summaries(&retry).pop().unwrap();
+    assert_eq!(summary["execution"]["config_mode"], "base_only");
+    // The retry saved a shared record, which now wins; the old one is kept.
+    assert_eq!(summaries(&p.run(&["last", "--json"])), [summary]);
+    assert_eq!(p.read(old), record.to_string());
+}
+
+#[test]
+fn a_retry_still_requires_the_reporting_its_run_required() {
+    let jobs = "[[jobs]]\nname = 'a'\ncommand = 'echo ran >> runs; exit 1'\n";
+    let p = Project::new(&format!(
+        "[reporting]\nproject = 'p'\nhistory = true\n{jobs}"
+    ));
+    let run = p
+        .command()
+        .args(["run", "--require-reporting"])
+        .env("GOODFLOWS_URL", "http://127.0.0.1:9")
+        .env("GOODFLOWS_API_KEY", "test-key")
+        .output()
+        .unwrap();
+    assert_eq!(run.status.code(), Some(1), "{}", stderr(&run));
+    std::fs::write(p.dir.join("goodflows.toml"), jobs).unwrap();
+    let retry = p.run(&["run", "--failed", "--json"]);
+    assert_eq!(error_code(&retry), "reporting_unavailable");
+    assert_eq!(p.read("runs"), "ran\n");
 }
 
 #[test]

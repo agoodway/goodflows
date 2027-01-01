@@ -207,6 +207,12 @@ fn spawned_commands_record_wall_cpu_and_peak_rss() {
     success(&output);
     let summary: serde_json::Value =
         serde_json::from_str(stdout(&output).lines().last().unwrap()).unwrap();
+    let host = &summary["host"];
+    let total = host["mem_total_bytes"].as_u64().unwrap();
+    assert!(
+        total > 0 && host["mem_available_bytes"].as_u64().unwrap() <= total,
+        "{host}"
+    );
     let results = summary["results"].as_array().unwrap();
     let sleepy = &results[0]["commands"];
     assert_eq!(sleepy.as_array().unwrap().len(), 1, "{sleepy}");

@@ -19,14 +19,14 @@ workdir = "app"
 name = "consumer"
 depends_on = ["detect"]
 env = { ENABLED = "yes" }
-condition = { expression = 'env.ENABLED == "yes" && needs.detect.outputs.changed && needs.detect.outputs.count == 3' }
+condition = { expression = 'env.ENABLED == "yes" && needs.detect.outputs.changed && needs.detect.outputs.count == 3 && needs.detect.outputs.several' }
 command = "touch consumed"
 [[workflows.ci.jobs]]
 name = "detect"
 shell = false
 env = { MODE = "job" }
 condition = { expression = '(env.GOODFLOWS_TEST_UNSET ?? "off") == "off"' }
-outputs = { changed = "steps.scan-job.outputs.changed", count = "steps.scan-job.outputs.count" }
+outputs = { changed = "steps.scan-job.outputs.changed", count = "steps.scan-job.outputs.count", several = "steps.scan-job.outputs.count > 2" }
 [[workflows.ci.jobs.steps]]
 id = "scan-job"
 shell = true
@@ -34,6 +34,10 @@ command = """printf '%s' '{"changed":true,"count":3,"large":9007199254740993,"od
 [[workflows.ci.jobs.steps]]
 id = "skip"
 condition = { expression = "!steps.scan-job.outputs.changed" }
+command = "touch forbidden"
+[[workflows.ci.jobs.steps]]
+id = "skip-shell"
+condition = { shell = "false" }
 command = "touch forbidden"
 [[workflows.ci.jobs.steps]]
 id = "run"
@@ -73,7 +77,7 @@ command = "touch unselected"
     assert_eq!(summary["passed"], 2);
     assert_eq!(
         summary["results"][1]["outputs"],
-        json!({"changed":true,"count":3})
+        json!({"changed":true,"count":3,"several":true})
     );
     let steps = summary["results"][1]["steps"].as_array().unwrap();
     assert_eq!(
@@ -81,7 +85,7 @@ command = "touch unselected"
             .iter()
             .map(|s| s["status"].as_str().unwrap())
             .collect::<Vec<_>>(),
-        ["passed", "skipped", "passed", "passed"]
+        ["passed", "skipped", "skipped", "passed", "passed"]
     );
     assert_eq!(steps[0]["outputs"]["large"], json!(9007199254740993_u64));
     assert_eq!(steps[1]["outputs"], json!({}));
@@ -506,4 +510,44 @@ command = "touch ran"
     assert_eq!(results[0]["outputs"], json!({ key.as_str(): "x" }));
     assert_eq!(results[1]["status"], "passed");
     assert!(p.dir.join("ran").exists());
+}
+
+#[test]
+fn a_cache_restored_for_another_key_is_not_a_hit() {
+    let p = Project::new(
+        r#"
+[[jobs]]
+name = "deps"
+outputs = { hit = "caches.deps.hit" }
+[[jobs.caches]]
+name = "deps"
+paths = ["deps"]
+key.files = ["lock"]
+[[jobs.steps]]
+id = "install"
+condition = { expression = "!caches.deps.hit" }
+command = "mkdir -p deps; cp lock deps/built; cat lock >> installs"
+"#,
+    );
+    for (lock, result, hit, installs) in [
+        ("v1\n", "miss", false, "v1\n"),
+        ("v1\n", "exact", true, "v1\n"),
+        ("v2\n", "fallback", false, "v1\nv2\n"),
+    ] {
+        std::fs::write(p.dir.join("lock"), lock).unwrap();
+        let output = p
+            .command()
+            .env("XDG_CACHE_HOME", p.dir.join("cache"))
+            .arg("--json")
+            .output()
+            .unwrap();
+        success(&output);
+        let events = events(&output);
+        let restored = events.iter().find(|e| e["type"] == "cache_restored");
+        assert_eq!(restored.unwrap()["result"], result);
+        let summary = events.last().unwrap();
+        assert_eq!(summary["results"][0]["outputs"]["hit"], hit, "{result}");
+        assert_eq!(p.read("installs"), installs, "{result}");
+        std::fs::remove_dir_all(p.dir.join("deps")).unwrap();
+    }
 }

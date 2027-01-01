@@ -627,6 +627,16 @@ fn unknown_job_exits_2_and_names_the_jobs_that_exist() {
     );
     assert_eq!(event["hint"], "did you mean 'test'?");
     assert!(!p.dir.join("ran").exists());
+
+    // The error names the workflow and environment the job was looked up in.
+    let p = Project::new(
+        "[environments.small.settings]\nparallelism=1\n[[workflows.split.jobs]]\nname='test'\ncommand='touch ran'\n",
+    );
+    let output = p.run(&["run", "split", "--env=small", "--jobs=tset", "--json"]);
+    assert_eq!(output.status.code(), Some(2));
+    let event: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(event["workflow"], "split");
+    assert_eq!(event["environment"], "small");
 }
 
 #[test]
@@ -698,6 +708,41 @@ fn usage_and_config_errors_have_stable_codes_and_exit_2() {
         ),
         (&["validate", "--jobs", "test", "--json"], "usage"),
         (&["--parallelism", "x", "--json"], "usage"),
+        (&["run", "ci", "--json", "--json"], "usage"),
+        (&["run", "ci", "-p", "1", "-p", "2", "--json"], "usage"),
+        (
+            &[
+                "run",
+                "ci",
+                "--output=stream",
+                "--output=failures",
+                "--json",
+            ],
+            "usage",
+        ),
+        (
+            &[
+                "run",
+                "ci",
+                "--config",
+                "goodflows.toml",
+                "--config",
+                "goodflows.toml",
+                "--json",
+            ],
+            "usage",
+        ),
+        (
+            &[
+                "run",
+                "ci",
+                "--require-reporting",
+                "--require-reporting",
+                "--json",
+            ],
+            "usage",
+        ),
+        (&["--history-runs=0", "run", "ci", "--json"], "usage"),
         (&["--config", "absent.toml", "--json"], "missing_config"),
     ] {
         let output = p.run(args);
@@ -788,4 +833,148 @@ fn invalid_caches_fail_validation_naming_the_job_and_cache() {
         "[[workflows.other.jobs]]\nname='a'\ncommand='true'\n[[workflows.other.jobs.caches]]\nname='deps'\npaths=['../deps']\n[[jobs]]\nname='b'\ncommand='true'\n",
         "workflow 'other': job 'a': cache 'deps': path '../deps' must stay inside the workdir",
     );
+    let cache = "[[jobs]]\nname='safe'\ncommand='touch ran'\n[[jobs]]\nname='b'\ncommand='true'\n[[jobs.caches]]\nname='deps'\n";
+    for (path, message) in [
+        ("", "must not be empty"),
+        (".", "not the workdir itself"),
+        ("a/../../b", "must stay inside the workdir"),
+        ("/etc", "must be relative"),
+        ("~", "must be relative to the workdir or start with ~/"),
+        (
+            "~root/x",
+            "must be relative to the workdir or start with ~/",
+        ),
+        ("~/", "not ~/ itself"),
+        ("~/../x", "must not climb out of the home directory"),
+        ("~//etc", "must name a directory below the home directory"),
+        ("~/.cache/*", "globs are allowed only in workdir paths"),
+        ("~/.ssh", "must not be or contain .ssh"),
+        ("~/x/.aws", "must not be or contain .aws"),
+        ("~/.gnupg/keys", "must not be or contain .gnupg"),
+        (".git", "unsafe cache path"),
+    ] {
+        assert_rejected(
+            &format!("{cache}paths=['{path}']\nkey.files=['lock']\n"),
+            message,
+        );
+    }
+    // Every profile is checked, including one no command selects.
+    assert_rejected(
+        "[environments.unused.cache]\nlocal_bytes=0\n[[jobs]]\nname='a'\ncommand='touch ran'\n",
+        "local_bytes must be positive",
+    );
+}
+
+#[test]
+fn a_dry_run_shows_the_plan_without_running_or_reading_anything() {
+    use std::os::unix::fs::PermissionsExt;
+    let p = Project::new(
+        r#"
+[settings]
+history = true
+[settings.secrets]
+KEY = 'op://vault/item/field'
+[reporting]
+project_env = 'PROJECT'
+history = true
+[[jobs]]
+name = 'build'
+command = 'touch ran'
+[[jobs]]
+name = 'test'
+depends_on = ['build']
+condition = 'touch ran'
+command = 'touch ran'
+partitions = 2
+secrets = ['KEY']
+[[jobs]]
+name = 'deploy'
+depends_on = ['test']
+workflow = 'release'
+[[workflows.release.jobs]]
+name = 'publish'
+command = 'touch ran'
+"#,
+    );
+    let op = p.dir.join("op");
+    std::fs::write(&op, "#!/bin/sh\ntouch ran\nexit 1\n").unwrap();
+    std::fs::set_permissions(&op, std::fs::Permissions::from_mode(0o755)).unwrap();
+    let path = format!("{}:{}", p.dir.display(), std::env::var("PATH").unwrap());
+    let run = |args: &[&str]| {
+        p.command()
+            .args(args)
+            .arg("--json")
+            .env("PATH", &path)
+            .env("PROJECT", "invalid/project")
+            .env("GOODFLOWS_API_KEY", "private-token")
+            .output()
+            .unwrap()
+    };
+    let inspect = |args: &[&str]| -> serde_json::Value {
+        let output = run(args);
+        success(&output);
+        let text = stdout(&output) + &stderr(&output);
+        assert!(!text.contains("op://") && !text.contains("private-token"));
+        serde_json::from_slice(&output.stdout).unwrap()
+    };
+    let plan = inspect(&["run", "--dry-run", "--require-reporting"]);
+    let names = |plan: &serde_json::Value| -> Vec<String> {
+        let jobs = plan["jobs"].as_array().unwrap().iter();
+        jobs.map(|job| job["name"].as_str().unwrap().to_owned())
+            .collect()
+    };
+    assert_eq!(names(&plan), ["build", "test", "test", "deploy"]);
+    assert_eq!(plan["jobs"][1]["secrets"], serde_json::json!(["KEY"]));
+    assert_eq!(
+        plan["jobs"][3]["depends_on"],
+        serde_json::json!(["test (1/2)", "test (2/2)"])
+    );
+    assert_eq!(plan["workflows"][0]["name"], "release");
+    assert_eq!(plan["workflows"][0]["jobs"][0]["name"], "publish");
+
+    // A selection adds dependencies and leaves out a call it does not reach.
+    let plan = inspect(&["run", "--dry-run", "--jobs=test"]);
+    assert_eq!(names(&plan), ["build", "test", "test"]);
+    assert_eq!(plan["workflows"], serde_json::json!([]));
+    assert_eq!(inspect(&["list"])["reporting"]["project_env"], "PROJECT");
+    inspect(&["validate"]);
+
+    for args in [
+        &["run", "--dry-run", "--detach"][..],
+        &["list", "release", "--workflows"],
+    ] {
+        let output = run(args);
+        assert_eq!(output.status.code(), Some(2), "{args:?}");
+        assert!(stdout(&output).contains("\"usage\""), "{args:?}");
+    }
+    let mut left: Vec<_> = std::fs::read_dir(&p.dir)
+        .unwrap()
+        .map(|entry| entry.unwrap().file_name())
+        .collect();
+    left.sort();
+    assert_eq!(left, ["goodflows.toml", "op"]);
+}
+
+#[test]
+fn an_unusable_workdir_in_any_profile_fails_before_execution() {
+    for workdir in ["missing", "goodflows.toml"] {
+        let p = Project::new(&format!(
+            "[environments.unused.settings]\nworkdir='{workdir}'\n[[jobs]]\nname='a'\ncommand='touch ran'\n"
+        ));
+        let output = p.run(&["run", "--json"]);
+        assert_eq!(output.status.code(), Some(2), "{workdir}");
+        let event: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+        assert_eq!(event["code"], "config_invalid", "{workdir}");
+        assert!(!p.dir.join("ran").exists());
+    }
+}
+
+#[test]
+fn the_documented_demo_config_is_valid() {
+    let p = Project::new("");
+    let demo = concat!(env!("CARGO_MANIFEST_DIR"), "/cli/demo.toml");
+    let output = p.run(&["validate", "--config", demo]);
+    success(&output);
+    let output = p.run(&["run", "ci", "--dry-run", "--config", demo, "--json"]);
+    success(&output);
 }

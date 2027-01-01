@@ -1753,6 +1753,17 @@ command = "echo test >> order; test -f second || {{ touch second; exit 1; }}"
     success(&rerun);
     assert_eq!(p.read("order"), "prepare\ntest\nprepare\ntest\npublish\n");
 
+    // In JSON too, only the root summary carries the command.
+    let p = Project::new(&config("ci"));
+    let output = p.run(&["run", "ci", "--json"]);
+    assert_eq!(output.status.code(), Some(1));
+    let events = events(&output);
+    assert!(summary_for(&events, "suite").get("rerun_command").is_none());
+    assert_eq!(
+        summary_for(&events, "ci")["rerun_command"],
+        "goodflows run ci --jobs='integ ration,publish'"
+    );
+
     // A comma in a call name falls back to the whole root workflow.
     let p = Project::new(&config("ci").replace("integ ration", "in,tegration"));
     let output = p.run(&["run", "ci"]);

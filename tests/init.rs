@@ -175,6 +175,8 @@ fn node_init_uses_declared_scripts_and_lockfile_package_manager() {
         ("pnpm-lock.yaml", "pnpm"),
         ("yarn.lock", "yarn"),
         ("bun.lock", "bun"),
+        ("bun.lockb", "bun"),
+        ("npm-shrinkwrap.json", "npm"),
     ] {
         let p = Project::new("");
         std::fs::write(
@@ -195,11 +197,20 @@ fn node_init_uses_declared_scripts_and_lockfile_package_manager() {
 
 #[test]
 fn node_init_rejects_malformed_manifest_or_missing_check_scripts() {
-    for manifest in ["{", r#"{"scripts":{"start":"serve"}}"#] {
+    for manifest in [
+        "{",
+        "{}",
+        r#"{"scripts":{"start":"serve"}}"#,
+        r#"{"scripts":{"test":" "}}"#,
+        r#"{"scripts":{"test":42}}"#,
+    ] {
         let p = Project::new("keep");
         std::fs::write(p.dir.join("package.json"), manifest).unwrap();
         assert!(!p.run(&["init", "--force"]).status.success());
         assert_eq!(p.read("goodflows.toml"), "keep");
+        let output = p.run(&["init", "--template=node", "--config", "new/config.toml"]);
+        assert_eq!(output.status.code(), Some(2), "{manifest}");
+        assert!(!p.dir.join("new").exists(), "{manifest}");
     }
 }
 
@@ -543,6 +554,7 @@ fn init_help_lists_only_the_options_init_uses_and_rejects_run_flags() {
         (&["init", "--force", "--history"], "--history"),
         (&["--log-dir", "logs", "init", "--force"], "--log-dir"),
         (&["init", "--force", "--fail-fast"], "--fail-fast"),
+        (&["init", "--force", "--dry-run"], "--dry-run"),
     ] {
         let output = p.run(args);
         assert_eq!(output.status.code(), Some(2), "{args:?}");
@@ -553,4 +565,159 @@ fn init_help_lists_only_the_options_init_uses_and_rejects_run_flags() {
         );
         assert_eq!(p.read("goodflows.toml"), "keep");
     }
+}
+
+/// Runs `init` with the answers typed at a terminal.
+#[cfg(unix)]
+fn init_at_terminal(p: &Project, answers: &str, args: &[&str]) -> std::process::Output {
+    use std::fs::File;
+    use std::os::fd::FromRawFd;
+    let (mut master, mut slave) = (-1, -1);
+    let null = std::ptr::null_mut();
+    // SAFETY: openpty initializes both descriptor outputs; optional arguments are null.
+    let opened = unsafe { libc::openpty(&mut master, &mut slave, null, null.cast(), null.cast()) };
+    assert_eq!(opened, 0);
+    // SAFETY: openpty succeeded, so both descriptors are open and owned here.
+    let (mut master, slave) = unsafe { (File::from_raw_fd(master), File::from_raw_fd(slave)) };
+    master.write_all(answers.as_bytes()).unwrap();
+    let output = p
+        .command()
+        .arg("init")
+        .args(args)
+        .stdin(Stdio::from(slave))
+        .output()
+        .unwrap();
+    success(&output);
+    output
+}
+
+#[cfg(unix)]
+#[test]
+fn interactive_init_previews_the_config_and_writes_only_after_yes() {
+    let p = Project::new("");
+    std::fs::remove_file(p.dir.join("goodflows.toml")).unwrap();
+    std::fs::write(p.dir.join("Cargo.toml"), "").unwrap();
+    let output = p
+        .command()
+        .args(["init", "--interactive", "--json"])
+        .stdin(Stdio::null())
+        .output()
+        .unwrap();
+    assert_eq!(output.status.code(), Some(2));
+    let event: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(event["code"], "usage");
+
+    // End of input at the first and last prompts, then "no" and a blank answer.
+    let target = "fresh/checks.toml";
+    for answers in ["\x04", "\n\n\n\x04", "\n\n\nn\n", "\n\n\n\n"] {
+        let args = ["--interactive", "--config", target, "--json"];
+        let output = init_at_terminal(&p, answers, &args);
+        let event: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+        assert_eq!(
+            event,
+            serde_json::json!({"type": "init_cancelled", "schema_version": 1, "path": target})
+        );
+        assert!(!p.dir.join("fresh").exists(), "{answers:?}");
+    }
+
+    let output = init_at_terminal(&p, "\n\n\nyes\n", &["--interactive"]);
+    let config = p.read("goodflows.toml");
+    assert!(stderr(&output).contains("[rust]"), "{}", stderr(&output));
+    assert!(stderr(&output).contains(&config), "{}", stderr(&output));
+    assert_eq!(
+        stdout(&output).trim(),
+        "Wrote goodflows.toml (rust template)"
+    );
+    assert!(!config.contains("parallelism ="), "{config}");
+}
+
+#[cfg(unix)]
+#[test]
+fn interactive_init_asks_again_after_bad_answers_and_before_overwriting() {
+    use std::os::unix::fs::PermissionsExt;
+    let p = Project::new("keep");
+    let config = p.dir.join("goodflows.toml");
+    std::fs::set_permissions(&config, std::fs::Permissions::from_mode(0o600)).unwrap();
+    for marker in ["Cargo.toml", "go.mod"] {
+        std::fs::write(p.dir.join(marker), "").unwrap();
+    }
+    // --force does not skip the preview's question.
+    for force in [&[][..], &["--force"]] {
+        let args = [
+            "--interactive",
+            "--template=go",
+            "--workflow",
+            "ci",
+            "--json",
+        ];
+        let output = init_at_terminal(&p, "2\nno\n", &[&args[..], force].concat());
+        let text = stderr(&output);
+        assert_eq!(text.matches("Overwrite").count(), 1, "{text}");
+        assert!(text.contains("go test"), "{text}");
+        assert!(stdout(&output).contains("init_cancelled"));
+        assert_eq!(p.read("goodflows.toml"), "keep");
+    }
+
+    let command = r#"echo "Hello"; touch forbidden"#;
+    let long = "x".repeat(65);
+    let answers = format!("\nunknown\ngeneric\n{long}\nci\n0\n-1\nbad\n3\n{command}\nYeS\n");
+    let output = init_at_terminal(&p, &answers, &["--interactive", "--json"]);
+    let text = stderr(&output);
+    assert!(text.contains("rust, go"), "{text}");
+    for (prompt, asked) in [
+        ("Template (", 3),
+        ("Workflow name", 2),
+        ("Parallelism [", 4),
+        ("Overwrite", 1),
+    ] {
+        assert_eq!(text.matches(prompt).count(), asked, "{prompt}: {text}");
+    }
+    assert!(text.contains(&p.read("goodflows.toml")), "{text}");
+    assert_eq!(
+        config.metadata().unwrap().permissions().mode() & 0o777,
+        0o600
+    );
+    let list = p.run(&["list", "ci", "--json"]);
+    success(&list);
+    let list: serde_json::Value = serde_json::from_slice(&list.stdout).unwrap();
+    assert_eq!(list["settings"]["parallelism"], 3);
+    assert_eq!(list["jobs"][0]["command"], command);
+    assert!(!p.dir.join("forbidden").exists());
+}
+
+#[cfg(unix)]
+#[test]
+fn init_quotes_workflow_names_and_resolves_linked_directories() {
+    let p = Project::new("keep");
+    let name = r#"ci."quoted""#;
+    std::fs::create_dir(p.dir.join("nested")).unwrap();
+    std::os::unix::fs::symlink("nested", p.dir.join("alias")).unwrap();
+    let path = "alias/new/checks.toml";
+    success(&p.run(&[
+        "init",
+        "--template=go",
+        "--workflow",
+        name,
+        "--config",
+        path,
+    ]));
+    let list = p.run(&["list", name, "--config", path, "--json"]);
+    success(&list);
+    let list: serde_json::Value = serde_json::from_slice(&list.stdout).unwrap();
+    assert_eq!(list["settings"]["workdir"], p.dir.to_str().unwrap());
+
+    for args in [
+        &["--config", ""][..],
+        &["--template=unknown"],
+        &["--workflow="],
+    ] {
+        let output = p.run(&[&["init", "--force", "--template=go"], args].concat());
+        assert_eq!(output.status.code(), Some(2), "{args:?}");
+        assert_eq!(p.read("goodflows.toml"), "keep");
+    }
+    // With --json the question stays out of the event stream.
+    let output = init_at_terminal(&p, "n\n", &["--json"]);
+    assert!(stderr(&output).contains("Overwrite?"));
+    let event: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(event["type"], "init_cancelled");
 }

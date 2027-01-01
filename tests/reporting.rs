@@ -1393,6 +1393,44 @@ fn offline_and_transient_failures_retry_then_stay_pending() {
     let requests = mock.requests();
     assert_eq!(requests.len(), 2);
     assert_eq!(requests[0].body, requests[1].body);
+
+    // What is retried, and how often: each step is the status of one
+    // request, 201 being the store's answer. A report is sent before the
+    // run record, and each gets at most three attempts.
+    const REPORTS: &str = "/api/v1/projects/goodcases/test-reports";
+    for (statuses, paths, delivery) in [
+        // 429 and 503 for both; 408 for the record.
+        (
+            &[429, 503, 201, 408, 429, 201][..],
+            [vec![REPORTS; 3], vec![RUNS_PATH; 3]].concat(),
+            "acknowledged",
+        ),
+        // 408 is not retried for a report, and the record stops after three.
+        (
+            &[408, 503, 503, 503, 201],
+            [vec![REPORTS; 1], vec![RUNS_PATH; 3]].concat(),
+            "pending",
+        ),
+    ] {
+        let rows = std::sync::Mutex::new(Default::default());
+        let next = std::sync::Mutex::new(0);
+        let mock = Mock::start(move |request, index| match statuses[index] {
+            201 => common::mock::store_reply(&rows, &next, request),
+            status => Reply::Status(
+                status,
+                vec![("Retry-After".into(), "0".into())],
+                String::new(),
+            ),
+        });
+        let (_p, _dir, events) = saved_history_run(&mock.url);
+        let requests = mock.requests();
+        let sent: Vec<_> = requests.iter().map(|r| r.path.as_str()).collect();
+        assert_eq!(sent, paths, "{statuses:?}");
+        for pair in requests.windows(2).filter(|w| w[0].path == w[1].path) {
+            assert_eq!(pair[0].body, pair[1].body, "{statuses:?}");
+        }
+        assert_eq!(events.last().unwrap()["delivery"], delivery);
+    }
 }
 
 #[test]
@@ -2205,6 +2243,21 @@ fn replay_revalidates_snapshots_before_sending() {
     );
     assert_eq!(mock.requests().len(), 1);
     assert_eq!(mock.requests()[0].json()["report"]["report_id"], "r2");
+
+    // A trailing space leaves every value valid, so only the digest refuses it.
+    let mock = Mock::store();
+    let (p, dir) = saved_run(None);
+    let path = dir.join("test/pending/000.json");
+    let edited = [std::fs::read(&path).unwrap(), b" ".to_vec()].concat();
+    std::fs::write(&path, edited).unwrap();
+    let output = replay(&p.dir, &dir, Some(&mock.url), &["--json"]);
+    assert_eq!(output.status.code(), Some(1));
+    let pending = by_type(&events_of(&output), "report_upload_pending");
+    assert_eq!(pending.len(), 1);
+    assert_eq!(pending[0]["report_id"], "r1");
+    assert_eq!(pending[0]["reason"], "invalid_snapshot");
+    assert_eq!(mock.requests().len(), 1);
+    assert_eq!(mock.requests()[0].json()["report"]["report_id"], "r2");
 }
 
 #[test]
@@ -2349,6 +2402,36 @@ fn replay_budget_flag_is_bounded() {
         let output = replay(&p.dir, &dir, None, &["--budget", bad]);
         assert_eq!(output.status.code(), Some(2), "{bad}");
     }
+}
+
+#[test]
+fn one_replay_budget_covers_the_reports_and_the_run_record() {
+    let refusing = Mock::start(|_, _| Reply::Status(401, vec![], String::new()));
+    let (p, dir, _) = saved_history_run(&refusing.url);
+    let rows = std::sync::Mutex::new(Default::default());
+    let next = std::sync::Mutex::new(0);
+    let slow = Mock::start(move |request, _| {
+        if request.path == RUNS_PATH {
+            return Reply::Hang(Duration::from_secs(20));
+        }
+        std::thread::sleep(Duration::from_millis(1500));
+        common::mock::store_reply(&rows, &next, request)
+    });
+    let start = Instant::now();
+    let args = ["reports", "upload", "--json", "--budget", "2"];
+    let output = history_command(&p, &args, Some(&slow.url))
+        .arg(&dir)
+        .output()
+        .unwrap();
+    // The record gets what is left of 2 seconds; its own 2 would end at 3.5.
+    assert!(start.elapsed() < Duration::from_secs(3));
+    assert_eq!(output.status.code(), Some(1));
+    assert_eq!(slow.requests().len(), 2);
+    let summary = upload_summary(&output);
+    assert_eq!(summary["acknowledged"], 1);
+    assert_eq!(summary["run_record"], "pending");
+    assert_eq!(summary["status"], "pending");
+    assert_eq!(summary["delivery"], "error");
 }
 
 #[test]
@@ -3914,6 +3997,59 @@ fn the_root_summary_reports_how_the_run_record_was_delivered() {
     );
     assert_eq!(delivery(&output), "error");
 
+    // An acknowledgement of another run confirms nothing: an error, and the
+    // record is sent again.
+    let wrong = Mock::start(|_, _| {
+        let ack = common::mock::run_ack("00000000-0000-4000-8000-000000000001", RUN_ID, true);
+        Reply::Status(200, vec![], ack)
+    });
+    let unconfirmed = project_with(HISTORY, jobs);
+    let output = run_history(
+        &unconfirmed,
+        &["--json", "--require-reporting"],
+        Some(&wrong.url),
+    );
+    assert_eq!(output.status.code(), Some(1));
+    assert_eq!(delivery(&output), "error");
+    assert_eq!(
+        by_type(&events(&output), "run_upload_pending")[0]["http_status"],
+        200
+    );
+    let confirming = Mock::store();
+    let dir = &run_dirs(&unconfirmed)[0];
+    success(&upload(&unconfirmed.dir, dir, Some(&confirming.url)));
+    assert_eq!(
+        run_requests(&confirming)[0].body,
+        run_requests(&wrong)[0].body
+    );
+
+    // --require-reporting asks for the run record alone: a refused timing
+    // report does not fail the run.
+    let rows = std::sync::Mutex::new(Default::default());
+    let next = std::sync::Mutex::new(0);
+    let no_reports = Mock::start(move |request, _| {
+        if request.path == RUNS_PATH {
+            common::mock::store_reply(&rows, &next, request)
+        } else {
+            Reply::Status(422, vec![], String::new())
+        }
+    });
+    let reporter = format!(
+        "[[jobs]]\nname = \"a\"\ncommand = '{}'\nreports = [\"test-timings\"]\n",
+        copy(&["r1"])
+    );
+    let output = run_history(
+        &project_with(HISTORY, &reporter),
+        &["--json", "--require-reporting"],
+        Some(&no_reports.url),
+    );
+    success(&output);
+    assert_eq!(delivery(&output), "acknowledged");
+    assert_eq!(
+        by_type(&events(&output), "report_upload_pending")[0]["http_status"],
+        422
+    );
+
     // Without credentials nothing is sent: an error, while a project with
     // history off has no delivery to make.
     let output = run_history(&p, &["--json"], None);
@@ -4028,6 +4164,68 @@ fn ci_comes_from_the_caller_environment_never_settings_env() {
         run_requests(&mock)[1].json()["ci"],
         json!({"provider":"github_actions", "pull_request":42})
     );
+
+    // Values are normalized, and one the server would refuse or that holds
+    // the API key is left out without losing the rest.
+    let pr_run = json!({"provider":"github_actions", "event":"pull_request", "run_id":"123456"});
+    let mut normalized = pr_run.clone();
+    normalized["attempt"] = json!(3);
+    normalized["pull_request"] = json!(42);
+    normalized["runner"] = json!("host-1");
+    normalized["url"] = json!("https://github.com/org/demo/actions/runs/123456");
+    for (actions, server, attempt, git_ref, name, expected) in [
+        (
+            "true",
+            "https://GITHUB.com/",
+            "03",
+            "refs/pull/42/merge",
+            "host-1",
+            normalized,
+        ),
+        (
+            "true",
+            "https://example.org/path",
+            // One more than the largest integer JSON readers agree on.
+            "9007199254740992",
+            "refs/pull/0/merge",
+            SECRET,
+            pr_run,
+        ),
+        // GitHub sets exactly `true`.
+        (
+            "TRUE",
+            "https://github.com",
+            "1",
+            "refs/pull/42/merge",
+            "host-1",
+            Value::Null,
+        ),
+    ] {
+        let output = history_command(&p, &["--json", "--history"], Some(&mock.url))
+            .env("GITHUB_ACTIONS", actions)
+            .env("GITHUB_EVENT_NAME", "pull_request")
+            .env("GITHUB_RUN_ID", "123456")
+            .env("GITHUB_REPOSITORY", "org/demo")
+            .env("GITHUB_SERVER_URL", server)
+            .env("GITHUB_RUN_ATTEMPT", attempt)
+            .env("GITHUB_REF", git_ref)
+            .env("RUNNER_NAME", name)
+            .env("GOODFLOWS_TICKETS", name)
+            .output()
+            .unwrap();
+        success(&output);
+        let request = run_requests(&mock).pop().unwrap();
+        let sent = request.json();
+        assert_eq!(sent["ci"], expected, "{actions} {server}");
+        let links = if name == SECRET {
+            Value::Null
+        } else {
+            json!({"tickets": [name]})
+        };
+        assert_eq!(sent["links"], links);
+        assert!(!String::from_utf8_lossy(&request.body).contains(SECRET));
+        assert_no_secret(&p, &output);
+    }
 }
 
 #[test]
@@ -4129,6 +4327,44 @@ fn a_signal_during_the_run_upload_cancels_only_the_upload() {
     let last = p.dir.join(".goodflows/last/goodflows.toml.json");
     let last: Value = serde_json::from_slice(&std::fs::read(last).unwrap()).unwrap();
     assert_eq!(last["exit_code"], 143);
+}
+
+#[test]
+fn cancelling_a_detached_run_during_its_upload_keeps_the_passed_result() {
+    // The server asks for a 20-second wait, within the upload's budget.
+    let mock = Mock::start(|_, _| {
+        Reply::Status(
+            503,
+            vec![("Retry-After".into(), "20".into())],
+            String::new(),
+        )
+    });
+    let p = project_with(HISTORY, "[[jobs]]\nname = \"a\"\ncommand = 'true'\n");
+    let detached = run_history(&p, &["run", "--detach", "--json"], Some(&mock.url));
+    success(&detached);
+    let id = events(&detached)[0]["run_id"].as_str().unwrap().to_owned();
+    let start = Instant::now();
+    while mock.requests().is_empty() {
+        assert!(
+            start.elapsed() < Duration::from_secs(10),
+            "no request arrived"
+        );
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    let start = Instant::now();
+    let cancel = p.run(&["cancel", &id, "--json"]);
+    success(&cancel);
+    assert!(start.elapsed() < Duration::from_secs(10));
+    let status = &by_type(&events(&cancel), "run_status")[0];
+    assert_eq!(status["was_running"], true);
+    assert_eq!(status["state"], "finished");
+    assert_eq!(status["passed"], json!(["a"]));
+    assert_eq!(status["cancelled"], json!([]));
+    let wait = p.run(&["wait", &id, "--json"]);
+    let summary = events(&wait).pop().unwrap();
+    assert_eq!(summary["outcome"], "passed");
+    assert_eq!(summary["delivery"], "pending");
+    assert_eq!(mock.requests().len(), 1);
 }
 
 #[test]
@@ -4312,6 +4548,7 @@ fn replay_keeps_a_rejected_run_record_and_resends_a_422() {
         (&summary["run_record"], &summary["success"]),
         (&json!("rejected"), &json!(false))
     );
+    assert_eq!(summary["delivery"], "rejected");
 
     // A 422 is not terminal: replay sends the record again.
     let unaccepted = refusing_runs(422);
@@ -4326,6 +4563,7 @@ fn replay_keeps_a_rejected_run_record_and_resends_a_422() {
         std::fs::read(dir.join("run-record.json")).unwrap()
     );
     assert_eq!(upload_summary(&output)["run_record"], "acknowledged");
+    assert_eq!(upload_summary(&output)["delivery"], "acknowledged");
     assert!(dir.join("run-record.ack.json").exists());
 }
 
@@ -4344,7 +4582,13 @@ fn replay_refuses_tampered_mismatched_missing_or_symlinked_run_records() {
     std::fs::write(&elsewhere, &original).unwrap();
     let store = Mock::store();
     type Tamper<'a> = Box<dyn Fn() + 'a>;
-    let cases: [(&str, Tamper); 6] = [
+    let cases: [(&str, Tamper); 7] = [
+        (
+            "a trailing space, which only the digest catches",
+            Box::new(|| {
+                std::fs::write(&record, [&original[..], b" "].concat()).unwrap();
+            }),
+        ),
         (
             "tampered",
             Box::new(|| {
@@ -4424,6 +4668,56 @@ fn replay_of_version_1_and_2_manifests_has_no_run_record() {
     success(&output);
     assert!(upload_summary(&output)["run_record"].is_null());
     assert!(run_requests(&mock).is_empty());
+}
+
+/// Before the current spool layout, a run kept its snapshots numbered in
+/// `.goodflows/blood-reports/<run id>`, with their digests and states in the
+/// manifest.
+#[test]
+fn reports_in_the_old_spool_layout_are_migrated_and_replayed() {
+    let refusing = Mock::start(|_, _| Reply::Status(401, vec![], String::new()));
+    let (p, dir, _) = saved_history_run(&refusing.url);
+    let report = std::fs::read(dir.join("test/pending/000.json")).unwrap();
+    let record = std::fs::read(dir.join("run-record.json")).unwrap();
+    let run_id = dir.file_name().unwrap().to_str().unwrap();
+    let digests: Value =
+        serde_json::from_slice(&std::fs::read(dir.join("blood-digests.json")).unwrap()).unwrap();
+    let digest = |item: usize| &digests["items"][item]["digest"];
+    let old = p.dir.join(".goodflows/blood-reports").join(run_id);
+    std::fs::create_dir_all(&old).unwrap();
+    std::fs::write(old.join("0.json"), &report).unwrap();
+    std::fs::write(old.join("1.json"), &record).unwrap();
+    let old_manifest = json!({"project": "goodcases", "run_id": run_id, "workflow": "default",
+        "environment": null, "items": [
+            {"history": false, "id": "r1", "digest": digest(0), "status": "acknowledged"},
+            {"history": true, "id": run_id, "digest": digest(1), "status": "pending"}]});
+    std::fs::write(old.join("manifest.json"), old_manifest.to_string()).unwrap();
+    std::fs::remove_dir_all(&dir).unwrap();
+
+    let migrate = |args: &[&str]| {
+        let output = p.run(&[&["migrate", "--storage", "--json"], args].concat());
+        success(&output);
+        events(&output).pop().unwrap()
+    };
+    let files = json!([{"kind": "reports", "source": old, "target": dir}]);
+    let preview = migrate(&["--dry-run"]);
+    assert_eq!(preview["files"], files);
+    assert_eq!(preview["dry_run"], true);
+    assert!(!dir.exists());
+    let done = migrate(&[]);
+    assert_eq!(done["files"], files);
+    assert_eq!(done["dry_run"], false);
+    assert_eq!(std::fs::read(old.join("1.json")).unwrap(), record);
+
+    // From either folder, only the record the server never took is sent, once.
+    for folder in [&dir, &old] {
+        let store = Mock::store();
+        for _ in 0..2 {
+            success(&upload(&p.dir, folder, Some(&store.url)));
+        }
+        let sent: Vec<_> = store.requests().into_iter().map(|r| r.body).collect();
+        assert_eq!(sent, [record.clone()], "{}", folder.display());
+    }
 }
 
 // History read commands.
@@ -4872,6 +5166,7 @@ fn unset_project_env_reports_nothing_and_still_scrubs_the_key() {
         );
         assert!(by_type(&events, "reports_collected").is_empty());
         assert_eq!(events.last().unwrap()["type"], "summary");
+        assert_eq!(events.last().unwrap()["delivery"], "error");
         assert_no_secret(&p, &output);
     }
 

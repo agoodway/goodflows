@@ -463,3 +463,57 @@ fn trust_modes_show_their_mode_and_each_layers_state() {
     assert_eq!(event["layers"][1]["state"], "absent");
     assert_eq!(event["layers"][2]["state"], "skipped_ci");
 }
+
+#[test]
+fn a_replaced_setting_loses_its_old_value_and_source() {
+    let p = Project::new(
+        r#"
+[reporting]
+project = 'literal'
+url_env = 'SERVER'
+token_env = 'API_TOKEN'
+[[jobs]]
+name = 'test.one'
+steps = [{ id = 'check', command = 'touch ran' }]
+"#,
+    );
+    p.write_layers(
+        Some("[reporting]\nproject_env = 'TEAM'\n[[jobs]]\nname = 'test.one'\ncommand = 'echo \"ok\"'\n"),
+        Some("[[jobs]]\nname = 'test.one'\ntimeout_secs = 3\n"),
+    );
+    let show = |team: &str, args: &[&str]| {
+        let output = p
+            .command()
+            .args(["config", "show"])
+            .args(args)
+            .envs([("TEAM", team), ("SERVER", "private-url")])
+            .env("API_TOKEN", "private-token")
+            .output()
+            .unwrap();
+        success(&output);
+        let text = stdout(&output) + &stderr(&output);
+        assert!(!text.contains("private-"), "{text}");
+        output
+    };
+    let event = config_event(&show("team-1", &["--sources", "--json"]));
+    assert_eq!(event["reporting"]["project"], "team-1");
+    assert_eq!(event["reporting"]["token_env"]["name"], "API_TOKEN");
+    let sources = event["sources"].as_object().unwrap();
+    assert_eq!(sources[r#"jobs."test.one".command"#], "repo");
+    assert_eq!(sources[r#"jobs."test.one".timeout_secs"#], "local");
+    for gone in [r#"jobs."test.one".steps"#, "reporting.project"] {
+        assert!(!sources.contains_key(gone), "{gone}: {event}");
+    }
+    // The text form is the same config as the JSON event.
+    let text: toml::Value = toml::from_str(&stdout(&show("team-1", &[]))).unwrap();
+    assert_eq!(serde_json::to_value(text).unwrap(), event["config"]);
+    // An empty variable counts as unset; the base file alone still names the project.
+    let text = stdout(&show("", &["--sources"]));
+    assert!(
+        text.contains("project: (none) from $TEAM (unset)"),
+        "{text}"
+    );
+    let text = stdout(&show("", &["--sources", "--base-only"]));
+    assert!(text.contains("project: literal (literal)"), "{text}");
+    assert!(!p.dir.join("ran").exists());
+}

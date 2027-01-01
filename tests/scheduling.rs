@@ -132,12 +132,22 @@ depends_on = ["blocked"]
 [[jobs]]
 name = "unrelated"
 command = "touch unrelated"
+[[jobs]]
+name = "slow"
+command = "sleep 30"
+timeout_secs = 1
+[[jobs]]
+name = "after_timeout"
+command = "touch after_timeout"
+depends_on = ["slow"]
 "#,
     );
     let output = p.run(&[]);
     assert_eq!(output.status.code(), Some(1));
     assert!(!p.dir.join("blocked").exists());
     assert!(!p.dir.join("also_blocked").exists());
+    assert!(stdout(&output).contains("slow TIMED OUT"));
+    assert!(!p.dir.join("after_timeout").exists());
     assert!(p.dir.join("unrelated").exists());
     assert!(stdout(&output).contains("SKIPPED"));
     assert!(stdout(&output).contains("exit=7"));
@@ -1776,6 +1786,51 @@ fn result_named<'a>(summary: &'a serde_json::Value, name: &str) -> &'a serde_jso
         .iter()
         .find(|r| r["name"] == name)
         .unwrap()
+}
+
+#[test]
+fn output_is_emitted_while_its_command_still_runs() {
+    // The step passes only if the test reads `ready` and answers in time.
+    let p = Project::new(&format!(
+        "[[jobs]]\nname = 'live'\n[[jobs.steps]]\nid = 'wait'\n\
+         command = 'echo ready >&2; {AWAIT} ack; do i=$((i+1)); sleep 0.01; done; test -f ack && echo done'\n"
+    ));
+    let (code, lines) = run_with_marker(&p, &["--json"], "ack", |line| {
+        let event: serde_json::Value = serde_json::from_str(line).unwrap();
+        event["type"] == "job_output" && event["data"] == "ready\n"
+    });
+    assert_eq!(code, Some(0), "{lines:?}");
+    let seen: Vec<_> = lines
+        .iter()
+        .map(|line| {
+            let event: serde_json::Value = serde_json::from_str(line).unwrap();
+            let kind = event["type"].as_str().unwrap();
+            if kind != "job_output" {
+                return kind.to_owned();
+            }
+            let part = |key: &str| event[key].as_str().unwrap().trim_end();
+            format!(
+                "{}/{} {}: {}",
+                part("name"),
+                part("step"),
+                part("stream"),
+                part("data")
+            )
+        })
+        .collect();
+    assert_eq!(
+        seen,
+        [
+            "run_started",
+            "job_started",
+            "step_started",
+            "live/wait stderr: ready",
+            "live/wait stdout: done",
+            "step_finished",
+            "job_finished",
+            "summary"
+        ]
+    );
 }
 
 #[test]

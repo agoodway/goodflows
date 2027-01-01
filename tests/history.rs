@@ -1,6 +1,7 @@
 mod common;
+use common::mock::{Mock, Reply};
 use common::*;
-use serde_json::Value;
+use serde_json::{json, Value};
 use std::path::{Path, PathBuf};
 
 fn summary_of(output: &std::process::Output) -> Value {
@@ -50,6 +51,10 @@ fn default_history_file_records_the_run() {
     assert_eq!(files.len(), 1);
     let path = &files[0];
     assert_eq!(summary["history_file"], path.to_str().unwrap());
+    // Only the user can read it.
+    use std::os::unix::fs::PermissionsExt;
+    let mode = std::fs::metadata(path).unwrap().permissions().mode();
+    assert_eq!(mode & 0o777, 0o600);
     let record = record(path);
     let stem = path.file_stem().unwrap().to_str().unwrap();
     // The key set is the allowlist; `source` appears only inside a git
@@ -247,10 +252,16 @@ fn retention_caps_keep_the_newest_files_per_workflow() {
         success(&output);
         PathBuf::from(summary_of(&output)["history_file"].as_str().unwrap())
     };
+    // Age is the start time in the name, whatever the file's own time says.
+    let last = history_files(&ci).pop().unwrap();
+    std::fs::File::open(&last)
+        .unwrap()
+        .set_modified(std::time::UNIX_EPOCH)
+        .unwrap();
     let newest = run(&["--history-runs", "2"]);
     let files = history_files(&ci);
     assert_eq!(files.len(), 2);
-    assert!(files.contains(&newest));
+    assert!(files.contains(&newest) && files.contains(&last));
     let files = &[newest];
     // A byte cap smaller than two records keeps only the newest.
     let size = std::fs::metadata(&files[0]).unwrap().len();
@@ -1077,6 +1088,31 @@ fn every_invocation_that_records_has_the_runs_links() {
         serde_json::json!({"threads": [thread(SESSION)], "tickets": ["GOO-1"]})
     );
 
+    // The caller's variables add to the flags, the commit and the branches.
+    // Tickets that differ only in case, and URLs that normalize to the same
+    // one, are one link.
+    let p = Project::new(&format!("[settings]\nticket_prefixes = [\"GOO\"]\n{CI}"));
+    git_in(&p.dir, &["init", "-q"]);
+    git_in(&p.dir, &["add", "goodflows.toml"]);
+    git_in(&p.dir, &["commit", "-q", "-m", "Fix GOO-3"]);
+    git_in(&p.dir, &["checkout", "-q", "-b", "fix/goo-4"]);
+    let output = p
+        .command()
+        .env("GOODFLOWS_TICKETS", "goo-1,GOO-2")
+        .env("GOODFLOWS_THREAD_URLS", "https://example.org/thread")
+        .env("GITHUB_HEAD_REF", "feat/goo-5")
+        .args(["run", "ci", "--json", "--history", "--ticket", "GOO-1"])
+        .args(["--thread-url", "https://EXAMPLE.org:443/thread"])
+        .output()
+        .unwrap();
+    assert_eq!(
+        links_of(&output),
+        serde_json::json!({
+            "threads": ["https://example.org/thread"],
+            "tickets": ["GOO-1", "GOO-2", "GOO-3", "GOO-4", "GOO-5"],
+        })
+    );
+
     // Settings `env` never supplies links: only the caller's environment does.
     let p = Project::new(&format!(
         "[settings.env]\nGOODFLOWS_TICKETS = \"GOO-9\"\n\
@@ -1221,4 +1257,375 @@ fn history_commands_with_an_unset_project_env_send_nothing() {
         );
     }
     assert!(mock.requests().is_empty());
+}
+
+// Local `history [WORKFLOW]` analysis.
+
+/// `history <args> --json`: its report and exit code.
+fn analyze(p: &Project, args: &[&str]) -> (Value, Option<i32>) {
+    let output = p.run(&[&["history", "--json"], args].concat());
+    (
+        serde_json::from_str(&stdout(&output)).unwrap(),
+        output.status.code(),
+    )
+}
+
+/// Run `default` with history on and give its record a 1000 ms duration and
+/// its jobs `work` and `other` ones of `ms` and 10 ms.
+fn timed_run(p: &Project, ms: u64) -> PathBuf {
+    let output = p.run(&["--json", "--history"]);
+    success(&output);
+    let path = PathBuf::from(summary_of(&output)["history_file"].as_str().unwrap());
+    let mut saved = record(&path);
+    saved["duration_ms"] = 1000.into();
+    saved["results"][0]["duration_ms"] = ms.into();
+    saved["results"][1]["duration_ms"] = 10.into();
+    std::fs::write(&path, format!("{saved}\n")).unwrap();
+    path
+}
+
+const WORK: &str = "[settings]\nparallelism=2\n\
+    [[jobs]]\nname='work'\ncommand='test ! -e fail'\n\
+    [[jobs]]\nname='other'\ncommand='true'\n";
+
+#[test]
+fn the_regression_gate_compares_the_latest_run_with_three_passes() {
+    let p = Project::new(WORK);
+    // Runs of other jobs or another parallelism are not comparable.
+    success(&p.run(&["--history", "--jobs", "work"]));
+    success(&p.run(&["--history", "--parallelism", "3"]));
+    for ms in [400, 500, 550] {
+        timed_run(&p, ms);
+    }
+    // Two earlier runs are not a baseline, however slow the latest is.
+    let (report, code) = analyze(&p, &["--fail-on-regression", "--min-delta-ms", "1"]);
+    assert_eq!(report["status"], "insufficient_data");
+    assert_eq!((&report["baseline_runs"], code), (&2.into(), Some(0)));
+
+    timed_run(&p, 600);
+    let (report, code) = analyze(&p, &[]);
+    assert_eq!(code, Some(0), "only the flag fails");
+    assert_eq!(report["status"], "compared");
+    assert_eq!(report["runs"], 6);
+    assert_eq!(report["baseline_runs"], 3);
+    assert_eq!(report["regressed"], true);
+    assert_eq!(report["workflow"]["regressed"], false);
+    let duration = &report["jobs"][0]["duration"];
+    assert_eq!(report["jobs"][0]["name"], "work");
+    for (key, ms) in [
+        ("current_ms", 600.0),
+        ("median_ms", 500.0),
+        ("p95_ms", 550.0),
+        ("delta_ms", 100.0),
+    ] {
+        assert_eq!(duration[key].as_f64(), Some(ms), "{key}");
+    }
+    assert_eq!(duration["regressed"], true);
+
+    // 100 ms over 500 ms is 20%, the defaults. Both thresholds must be
+    // reached, and reaching one exactly counts.
+    for (args, code) in [
+        (&[][..], 1),
+        (&["--regression-percent", "20", "--min-delta-ms", "100"], 1),
+        (&["--regression-percent", "21"], 0),
+        (&["--min-delta-ms", "101"], 0),
+    ] {
+        let (report, exit) = analyze(&p, &[&["--fail-on-regression"], args].concat());
+        assert_eq!(exit, Some(code), "{args:?}");
+        assert_eq!(report["regressed"], code == 1, "{args:?}");
+    }
+
+    // A failed run has no meaningful duration to compare.
+    std::fs::write(p.dir.join("fail"), "").unwrap();
+    assert_eq!(p.run(&["--history"]).status.code(), Some(1));
+    let (report, code) = analyze(&p, &["--fail-on-regression"]);
+    assert_eq!(report["status"], "latest_failed");
+    assert_eq!((&report["regressed"], code), (&false.into(), Some(0)));
+}
+
+#[test]
+fn history_analysis_selects_an_environment_and_needs_runs_with_work() {
+    let p = Project::new(
+        "[environments.ci.settings]\nparallelism=2\n\
+         [[jobs]]\nname='idle'\ncondition='false'\ncommand='exit 1'\n",
+    );
+    let (error, code) = analyze(&p, &[]);
+    assert_eq!((&error["code"], code), (&"no_history".into(), Some(2)));
+    for args in [
+        &["--history"][..],
+        &["--history"],
+        &["--history", "--env", "ci"],
+    ] {
+        success(&p.run(args));
+    }
+    assert_eq!(analyze(&p, &["--env", "ci"]).0["runs"], 1);
+    let (report, code) = analyze(&p, &["--fail-on-regression"]);
+    assert_eq!(report["runs"], 2);
+    assert_eq!((&report["status"], code), (&"no_work".into(), Some(0)));
+}
+
+#[test]
+fn a_changed_child_workflow_or_step_starts_a_new_baseline() {
+    let config = "[[jobs]]\nname='call'\nworkflow='suite'\n\
+        [[workflows.suite.jobs]]\nname='test'\npartitions=2\n\
+        [[workflows.suite.jobs.steps]]\nid='base'\ncommand='true'\n\
+        [[workflows.suite.jobs.steps]]\nid='extra'\ncondition='test -e extra'\ncommand='echo one'\n";
+    let p = Project::new(config);
+    let baseline = || {
+        success(&p.run(&["--history"]));
+        analyze(&p, &[]).0["baseline_runs"].clone()
+    };
+    assert_eq!([baseline(), baseline()], [0, 1]);
+    let (child, _) = analyze(&p, &["suite"]);
+    let partitions: Vec<_> = child["jobs"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|job| (job["name"].as_str().unwrap(), job["partition"].to_string()))
+        .collect();
+    let part = |index| {
+        (
+            "test",
+            serde_json::json!({"index": index, "count": 2}).to_string(),
+        )
+    };
+    assert_eq!(partitions, [part(1), part(2)]);
+    // The child executes one more step: the same graph, other work.
+    std::fs::write(p.dir.join("extra"), "").unwrap();
+    assert_eq!([baseline(), baseline()], [0, 1]);
+    // The same steps with another command in the child.
+    std::fs::write(
+        p.dir.join("goodflows.toml"),
+        config.replace("echo one", "echo two"),
+    )
+    .unwrap();
+    assert_eq!(baseline(), 0);
+}
+
+#[test]
+fn unreadable_history_fails_and_files_in_the_old_naming_are_kept() {
+    let p = Project::new(WORK);
+    let first = timed_run(&p, 10);
+    let id = record(&first)["run_id"].as_str().unwrap().to_owned();
+    // Records were once named by run id alone: still read, never pruned.
+    let old = first.with_file_name(format!("blood-{id}.json"));
+    std::fs::rename(&first, &old).unwrap();
+    let bytes = std::fs::read(&old).unwrap();
+    // A file that is no record is neither read nor pruned.
+    let unrelated = first.with_file_name("blood-not-a-run.json");
+    std::fs::write(&unrelated, "untouched").unwrap();
+    timed_run(&p, 10);
+    success(&p.run(&["--history", "--history-bytes", "1"]));
+    let files = history_files(old.parent().unwrap());
+    assert_eq!(files.len(), 1);
+    assert_eq!(std::fs::read(&old).unwrap(), bytes);
+    assert_eq!(std::fs::read(&unrelated).unwrap(), b"untouched");
+    let (report, _) = analyze(&p, &[]);
+    assert_eq!(
+        (&report["runs"], &report["baseline_runs"]),
+        (&2.into(), &1.into())
+    );
+
+    // A record under another start time, or one that is not JSON.
+    let name = files[0].file_name().unwrap().to_str().unwrap();
+    let renamed = files[0].with_file_name(format!("20000101T000000Z{}", &name[16..]));
+    std::fs::rename(&files[0], &renamed).unwrap();
+    for message in ["timestamp mismatch", "invalid history file"] {
+        let (error, code) = analyze(&p, &[]);
+        assert_eq!((&error["type"], code), (&"error".into(), Some(2)));
+        assert!(
+            error["message"].as_str().unwrap().contains(message),
+            "{error}"
+        );
+        std::fs::write(&renamed, "{").unwrap();
+    }
+}
+
+// Reads from the server.
+
+const READER: &str = "[reporting]\nproject = 'demo'\n[[jobs]]\nname='a'\ncommand='true'\n";
+const RUN_ID: &str = "fb7d2711-6b67-4f5a-9104-492032a9e1e5";
+
+fn answering(body: Value) -> Mock {
+    Mock::start(move |_, _| Reply::Status(200, vec![], body.to_string()))
+}
+
+fn read(mock: &Mock, args: &[&str]) -> std::process::Output {
+    Project::new(READER)
+        .command()
+        .env("GOODFLOWS_URL", &mock.url)
+        .env("GOODFLOWS_API_KEY", "sk_test")
+        .args(args)
+        .output()
+        .unwrap()
+}
+
+fn read_json(mock: &Mock, args: &[&str]) -> Value {
+    let output = read(mock, &[args, &["--json"]].concat());
+    success(&output);
+    let mut events = events(&output);
+    assert_eq!(events.len(), 1);
+    events.remove(0)
+}
+
+/// The path of the mock's last request, below the project's.
+fn last_path(mock: &Mock) -> String {
+    let request = mock.requests().pop().unwrap();
+    let path = request.path.strip_prefix("/api/v1/projects/demo/").unwrap();
+    path.to_owned()
+}
+
+#[test]
+fn history_logs_shows_the_stored_diagnostics_of_one_job() {
+    let mut document: Value =
+        serde_json::from_str(include_str!("fixtures/workflow-runs/full.json")).unwrap();
+    // A public key reads a null command.
+    document["results"][0]["command"] = Value::Null;
+    let mock = answering(
+        json!({"data": {"id": "1", "run_id": RUN_ID, "document": document,
+        "test_reports": []}}),
+    );
+    let names = |event: &Value| -> Vec<String> {
+        let rows = event["results"].as_array().unwrap();
+        rows.iter().map(|r| r["name"].to_string()).collect()
+    };
+    let all = read_json(&mock, &["history", "logs", RUN_ID]);
+    assert_eq!(last_path(&mock), format!("workflow-runs/{RUN_ID}"));
+    assert_eq!(
+        names(&all),
+        ["\"build\"", "\"test\"", "\"test\"", "\"integration\""]
+    );
+    assert_eq!(all["results"][0]["command"], Value::Null);
+    let test = read_json(&mock, &["history", "logs", RUN_ID, "--job", "test"]);
+    assert_eq!(names(&test), ["\"test\"", "\"test\""]);
+    assert_eq!(
+        test["results"][1]["partition"],
+        json!({"index": 2, "count": 2})
+    );
+    let absent = read(&mock, &["history", "logs", RUN_ID, "--job", "absent"]);
+    assert_eq!(absent.status.code(), Some(1));
+    assert!(stdout(&absent).is_empty());
+}
+
+#[test]
+fn history_stats_and_list_summarize_a_page_of_runs() {
+    let row = |outcome: &str, ms: u64, failed: Value| {
+        json!({"run_id": RUN_ID, "workflow": "ci", "outcome": outcome, "duration_ms": ms,
+            "started_at": "2026-11-09T13:25:31Z", "failed_jobs": failed})
+    };
+    let mut page = json!({"data": [row("failed", 101, json!(["test"])), row("passed", 20, json!([]))],
+        "next_cursor": "abc-123_"});
+    let mock = answering(page.clone());
+    let stats = read_json(&mock, &["history", "stats", "--scope", "selected"]);
+    assert_eq!(last_path(&mock), "workflow-runs?scope=selected");
+    for (key, value) in [
+        ("runs", json!(2)),
+        ("passed", json!(1)),
+        ("failed", json!(1)),
+        ("median_ms", json!(60.5)),
+        ("p95_ms", json!(101)),
+        ("failed_jobs", json!({"test": 1})),
+        ("next_cursor", json!("abc-123_")),
+    ] {
+        assert_eq!(stats[key], value, "{key}");
+    }
+    let empty = answering(json!({"data": [], "next_cursor": null}));
+    let stats = read_json(&empty, &["history", "stats"]);
+    assert_eq!(stats["runs"], 0);
+    assert_eq!(
+        (&stats["median_ms"], &stats["p95_ms"]),
+        (&Value::Null, &Value::Null)
+    );
+
+    // The list names how a run was scoped once any run on the page says so.
+    let rows = |page: &Value| -> Vec<Vec<String>> {
+        let output = read(&answering(page.clone()), &["history", "list"]);
+        success(&output);
+        stdout(&output)
+            .lines()
+            .map(|line| line.split_whitespace().map(str::to_owned).collect())
+            .collect()
+    };
+    assert!(rows(&page)[0].ends_with(&["DURATION", "RUN", "ID"].map(String::from)));
+    page["data"][1]["execution"] = json!({"scope": "selected", "config_mode": "base"});
+    let table = rows(&page);
+    for (line, end) in [
+        (0, ["SCOPE", "CONFIG", "REQUIRED", "RUN", "ID"]),
+        (1, ["101ms", "-", "-", "-", RUN_ID]),
+        (2, ["20ms", "selected", "base", "-", RUN_ID]),
+    ] {
+        assert!(table[line].ends_with(&end.map(String::from)), "{table:?}");
+    }
+}
+
+#[test]
+fn policy_calibration_reports_the_window_it_asked_for() {
+    let (from, to) = ("2026-10-01T00:00:00Z", "2026-11-01T00:00:00Z");
+    let lane =
+        json!({"merged_count": 4, "defective_count": 1, "defect_count": 2, "defect_rate": 0.25});
+    let report = json!({"from": from, "to": to, "policy_versions": [], "rules": [], "gaps": [],
+        "globs": [], "unmatched_defect_count": 0,
+        "lanes": {"auto": lane, "reviewed": lane, "bypass": lane}});
+    let mock = answering(json!({"data": report}));
+    let event = read_json(
+        &mock,
+        &["policy", "calibration", "--from", from, "--to", to],
+    );
+    assert_eq!(event["report"], report);
+    assert_eq!(
+        last_path(&mock),
+        "calibration?from=2026-10-01T00%3A00%3A00Z&to=2026-11-01T00%3A00%3A00Z"
+    );
+    let text = stdout(&read(&mock, &["policy", "calibration"]));
+    assert_eq!(last_path(&mock), "calibration");
+    assert!(
+        text.contains("  reviewed  4 merged  1 defective  2 defects  25%\n"),
+        "{text}"
+    );
+}
+
+#[test]
+fn bad_ids_and_filters_of_server_reads_send_nothing() {
+    let mock = answering(json!({"data": []}));
+    for args in [
+        &["history", "show", "../bad"][..],
+        &["history", "logs", "../bad"],
+        &["history", "list", "--limit", "201"],
+        &["history", "stats", "--scope", "bad"],
+        &[
+            "policy",
+            "calibration",
+            "--from",
+            "2026-11-01T00:00:00Z",
+            "--to",
+            "2026-10-01T00:00:00Z",
+        ],
+    ] {
+        let output = read(&mock, &[args, &["--json"]].concat());
+        assert_eq!(output.status.code(), Some(2), "{args:?}");
+        assert_eq!(events(&output)[0]["code"], "usage", "{args:?}");
+    }
+    assert_eq!(mock.connections(), 0);
+}
+
+#[test]
+fn events_reads_one_page_of_a_change_request() {
+    let event = json!({"id": 12, "type": "verdict", "number": 7,
+        "inserted_at": "2026-10-01T00:00:00Z", "data": {"state": "ready"}});
+    let mock = answering(json!({"data": [event], "next_cursor": 12}));
+    let args = [
+        "events", "--after", "5", "--limit", "1", "--wait", "0", "-n", "7",
+    ];
+    assert_eq!(
+        read_json(&mock, &args),
+        json!({"type": "project_events", "schema_version": 1, "events": [event], "next_cursor": 12})
+    );
+    let path = last_path(&mock);
+    let (route, query) = path.split_once('?').unwrap();
+    assert_eq!(route, "events");
+    let mut query: Vec<_> = query.split('&').collect();
+    query.sort();
+    assert_eq!(query, ["after=5", "change_request=7", "limit=1", "wait=0"]);
+    let text = stdout(&read(&mock, &["events"]));
+    assert!(text.contains("#7"), "{text}");
 }

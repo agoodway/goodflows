@@ -227,6 +227,71 @@ fn an_explicit_config_picks_up_its_own_repo_layer() {
 }
 
 #[test]
+fn a_symlinked_config_runs_beside_its_target() {
+    let p = Project::new("");
+    let project = p.dir.join("project");
+    std::fs::create_dir(&project).unwrap();
+    std::fs::write(project.join("goodflows.toml"), BASE).unwrap();
+    std::fs::write(
+        project.join("goodflows.repo.toml"),
+        "[[jobs]]\nname = 'a'\ncommand = 'touch ran; exit 1'\n",
+    )
+    .unwrap();
+    let alias = "team's config.toml";
+    std::os::unix::fs::symlink(project.join("goodflows.toml"), p.dir.join(alias)).unwrap();
+    let run = p.run(&["run", "-c", alias, "--json=summary"]);
+    assert_eq!(run.status.code(), Some(1), "{}", stdout(&run));
+    assert!(project.join("ran").exists() && !p.dir.join("ran").exists());
+    let summary = last_event(&run);
+
+    // The hint names the config as given, quoted for a shell.
+    let hint = summary["rerun_command"].as_str().unwrap();
+    let words = std::process::Command::new("sh")
+        .args(["-c", &format!("printf '%s\\n' {hint}")])
+        .output()
+        .unwrap();
+    assert_eq!(
+        stdout(&words).lines().collect::<Vec<_>>(),
+        [
+            "goodflows",
+            "run",
+            "default",
+            &format!("--config={alias}"),
+            "--jobs=a"
+        ]
+    );
+    // The record is the target's own last run.
+    let last = p
+        .command()
+        .current_dir(&project)
+        .args(["last", "--json"])
+        .output()
+        .unwrap();
+    assert_eq!(last.status.code(), Some(1), "{}", stdout(&last));
+    assert_eq!(last_event(&last), summary);
+}
+
+#[test]
+fn a_layer_replaces_a_command_with_a_workflow_and_merges_env_per_key() {
+    let p = Project::new(
+        "[settings.env]\nKEEP = 'base'\nREPO = 'base'\nMODE = 'base'\n\
+         [[jobs]]\nname = 'build'\ncommand = 'echo base > out'\n\
+         [[workflows.pack.jobs]]\nname = 'compile'\ncommand = 'echo $KEEP:$REPO:$MODE > out'\n",
+    );
+    p.write_layers(
+        Some(
+            "[settings.env]\nREPO = 'repo'\nMODE = 'repo'\n\
+             [[jobs]]\nname = 'build'\nworkflow = 'pack'\n",
+        ),
+        Some("[settings.env]\nMODE = 'local'\n"),
+    );
+    success(&p.run(&[]));
+    assert_eq!(p.read("out"), "base:repo:local\n");
+    success(&p.run(&["--base-only"]));
+    assert_eq!(p.read("out"), "base\n");
+}
+
+#[test]
 fn duplicate_overlay_jobs_report_a_structured_problem() {
     let p = Project::new(BASE);
     p.write_layers(Some("[[jobs]]\nname='a'\n[[jobs]]\nname='a'\n"), None);

@@ -16,6 +16,7 @@ RUN apt-get update \
         ca-certificates \
         clang \
         curl \
+        fish \
         git \
         jq \
         libdigest-sha-perl \
@@ -24,6 +25,7 @@ RUN apt-get update \
         sudo \
         unzip \
         xz-utils \
+        zsh \
     && rm -rf /var/lib/apt/lists/* \
     && echo "ubuntu ALL=(ALL) NOPASSWD:ALL" > /etc/sudoers.d/ubuntu \
     && chmod 440 /etc/sudoers.d/ubuntu

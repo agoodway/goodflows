@@ -64,11 +64,9 @@ python3 cli/check_mcp.py
 python3 cli/check_sprite.py
 ```
 
-Run other checks the same way, for example `python3 cli/check_output.py`
-for replay and retries or `python3 cli/check_uploads.py` for evidence uploads.
-The checks use temporary projects and loopback servers. The remote cache
-check and `check_sprite.py --release-dir` also build a private Blood binary
-with test hooks. None of the Python checks looks for a Rust CLI by default.
+The checks use temporary projects and loopback servers.
+`check_sprite.py --release-dir` also builds a private Blood binary with test
+hooks. None of these checks looks for a Rust CLI by default.
 
 Run `./cli/goodflows` for the repository checks. The integration tests use
 Rust to compile test code against the Blood CLI. See [development setup](../docs/development.md).
@@ -226,8 +224,8 @@ completing to use another config.
 Suggestions read local files without running jobs or fetching secrets.
 Blood skips names with spaces or shell metacharacters and ignores config
 layers over 1 MiB for completion. Static flags and paths still work without
-a config. To exercise Tab in all three shells, install them and util-linux `script`, then run
-`python3 cli/check_completions.py` from the repository root.
+a config. On Linux, [the completion tests](../tests/completions.rs) press Tab
+in all three shells, so install Zsh, Fish and util-linux `script` to run them.
 
 ## Inspect a workflow without running it
 
@@ -1025,10 +1023,9 @@ checks reject the binary under test, including identical copies.
 
 ```sh
 reference=/path/to/historical/goodflows
-python3 cli/check_output.py "$reference"
-python3 cli/check_uploads.py "$reference"
-python3 cli/check_reporting.py "$reference"
-python3 cli/check_local_cache.py cli/goodflows "$reference"
+python3 cli/check_bundle.py "$reference"
+python3 cli/check_mcp.py "$reference"
+python3 cli/check_sprite.py "$reference"
 ```
 
 `check_sprite.py` needs the same version and agent protocol. It checks
@@ -1061,18 +1058,7 @@ YAML anchors and aliases. Malformed YAML, duplicate keys and file errors can
 produce different diagnostics from Rust. Blood also has commands Rust lacks, including
 `migrate`, `completions`, `timings` and `logs`, plus `run --dry-run`.
 
-Pass the reference as the first argument to `check_init.py` to compare job
-plans, `check_inspection.py` to compare `validate` and `list` JSON,
-`check_config_show.py` to compare merged TOML and sources, or
-`check_change_local.py` to compare validation diagnostics. `check_remote_history.py`
-checks history and event feeds with both clients. `check_remote_cache.py`
-exchanges archives in both directions and needs a historical debug build
-with the multipart test hooks. `check_runner.py` and `check_detach.py`
-instead run only the executable you supply.
-
 Compare `--json` with Rust by parsing each line as a JSON object. The order
-of keys can differ. `check_output.py` compares live text, replays Rust
-records in both text and JSON and checks retries against Rust records.
-Blood prints nested summaries after cache saves,
+of keys can differ. Blood prints nested summaries after cache saves,
 so they can appear later than in Rust. Sprite rerun commands keep the selected
 Sprite and enforcement options.
