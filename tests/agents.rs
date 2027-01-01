@@ -3846,6 +3846,122 @@ fn agents_guide_describes_both_shapes_of_an_archived_change() {
     }
 }
 
+/// Scenario 1 of refine-over-specification-checks: the installed
+/// gf-change-write runs the over-spec check a second time, on the text added
+/// since the first, asks nothing about it, and hands over when it fails.
+#[test]
+fn installed_gf_change_write_checks_late_additions_once() {
+    let write = installed_skill("gf-change-write/SKILL.md");
+    let checks = step(&write, "## 4. Check and hand over\n");
+    assert_lacks(
+        "gf-change-write",
+        &write,
+        &["for this version of the change; do not run them again"],
+    );
+    assert_holds(
+        "gf-change-write, section 4",
+        checks,
+        &[
+            "First copy the change's directory to a temporary directory outside the repository",
+            "This is the only round of questions the checks produce",
+            "after the answers are applied, or when there was nothing to ask",
+            "git --no-pager diff --no-index --word-diff <copy> goodflows/changes/<id>",
+            "run the over-spec check once more, as step 3 does, with the second-pass scope and that diff",
+            "Build that prompt in a file outside the repository, adding the diff with a command and never retyping it",
+            "Tell the subagent only to read that file and follow it, or do so yourself without a subagent tool",
+            "Apply its cuts without asking",
+            "keep the behavior that the user or the builder check settled",
+            "When a finding needs the user's view, keep the line and name it in the handover",
+            "Do not run the builder check again",
+            "When the pass fails, or you cannot tell what was added, such as when the copy is gone, hand over anyway and say that the late additions were not checked",
+            "Apply what they answer without running the review, builder or over-spec check again",
+        ],
+    );
+    let copy = checks.find("First copy the change's directory").unwrap();
+    let round = checks.find("**One round for the user.**").unwrap();
+    let second = checks.find("run the over-spec check once more").unwrap();
+    let handover = checks.find("**Hand over.**").unwrap();
+    assert!(copy < round && round < second && second < handover);
+    let prompt = installed_skill("gf-change-write/over-spec-check-prompt.md");
+    let (before, body) = prompt.split_once("```text\n").unwrap();
+    assert!(body.contains("\n<SCOPE>\n"), "{body}");
+    assert_holds(
+        "over-spec-check-prompt.md, scopes",
+        before,
+        &[
+            "`Judge the whole change.`",
+            "Propose cuts only to the text the word diff below marks as added, {+like this+}, not to the rest of a line that holds it",
+            "Read the rest of the change to see what the added text repeats",
+        ],
+    );
+}
+
+/// Scenario 2 of refine-over-specification-checks: no check's finding drops
+/// or changes a line the user agreed to, and an overlap of two such lines is
+/// named in the handover.
+#[test]
+fn installed_gf_change_write_keeps_what_the_user_agreed_to() {
+    let write = installed_skill("gf-change-write/SKILL.md");
+    assert_holds(
+        "gf-change-write, section 4",
+        step(&write, "## 4. Check and hand over\n"),
+        &[
+            "Every goal, non-goal, anti-goal and `by: user` decision is an agreed line",
+            "No finding of any check removes an agreed line or changes what it says unless the user says so",
+            "When two agreed lines say the same, keep both and name the overlap in the handover",
+            "`has_question: false`: apply the fix, unless it would remove or change an agreed line",
+            "or the option would remove or change an agreed line, apply nothing and keep the finding for the user's round",
+            "Over-spec lines that are not agreed lines: move each to `left_to_builder`",
+            "each overlap between agreed lines",
+        ],
+    );
+    assert_holds(
+        "over-spec-check-prompt.md",
+        &installed_skill("gf-change-write/over-spec-check-prompt.md"),
+        &[
+            "The user agreed to every goal, non-goal, anti-goal and by: user decision. Never propose to move or delete one of these",
+            "propose the cut for the other line",
+            "if the user agreed to both, quote both and report the overlap with no cut",
+            "Requirement text that states the behavior an agreed line calls for does not repeat that line; text that repeats its reasoning does",
+            "Judge a line by whether it decides something, not by its length",
+        ],
+    );
+}
+
+/// Scenario 3 of refine-over-specification-checks: validate's warnings are
+/// advice, and the handover explains each one that remains.
+#[test]
+fn installed_gf_change_write_explains_the_warnings_that_remain() {
+    let write = installed_skill("gf-change-write/SKILL.md");
+    assert_holds(
+        "gf-change-write, section 4",
+        step(&write, "## 4. Check and hand over\n"),
+        &[
+            "Validate's warnings are advice: never cut or shorten text only to silence one, and never hold the handover for one",
+            "This skill's own rules still apply where validate only warns: split a change over its size limit, and never leave `left_to_builder` empty",
+            "each warning validate still gives, with why it stands",
+        ],
+    );
+}
+
+/// The guide says which scenarios the offline warning counts, and does not
+/// claim the same of the server.
+#[test]
+fn agents_guide_says_which_scenarios_the_offline_warning_counts() {
+    let output = Project::new("").run(&["agents"]);
+    success(&output);
+    let guide = stdout(&output).replace('\n', " ");
+    assert_holds(
+        "the guide",
+        &guide,
+        &[
+            "more than 3 scenarios on one requirement",
+            "The offline checks count only the scenarios the change adds or rewrites",
+            "the server may count those too",
+        ],
+    );
+}
+
 /// Scenarios 5 and 7 of watch-change-approval: the installed gf-change-write
 /// watches the version it hands over, tells the person what approval does,
 /// hands over anyway when the watch fails, and acts on a wake only once

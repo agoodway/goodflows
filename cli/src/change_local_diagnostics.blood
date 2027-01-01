@@ -241,6 +241,7 @@ priv fn local_diagnostics(top: str, id: str, mut errors: Vec<std.json.Value>, mu
         if !fields.is_null() && !meta.caps.contains(cap) { errors.push(local_problem("specs/$cap/spec.md", "capability $cap is not listed in change.md's capabilities")) }
     }
     let merged = Map.new<str,str>()
+    let targets = Map.new<str,Map<str,str>>()
     for cap in caps {
         let path = "specs/$cap/spec.md"
         let ops = deltas.get(cap) ?? continue
@@ -249,6 +250,12 @@ priv fn local_diagnostics(top: str, id: str, mut errors: Vec<std.json.Value>, mu
             let before = errors.len()
             let spec = local_apply(base, ops, false, path, local_adders(root, id, order, cap), mut errors)?
             if errors.len() == before { merged.insert(cap.clone(), spec) }
+            // MODIFIED names a requirement by its new name; the errors were reported above.
+            let renames = Vec.new<local_op>()
+            for op in ops { if op.kind == "RENAMED" { renames.push(op.clone()) } }
+            let ignored = Vec.new<std.json.Value>()
+            let renamed = local_parse(local_apply(base, renames, false, path, Map.new<str,str>(), mut ignored)?)?
+            targets.insert(cap.clone(), renamed.blocks.clone())
         } catch {
             Invalid { message, .. } => {
                 if message == "spec has no ## Requirements heading" { errors.push(local_problem("", "goodflows/$path: has no \"## Requirements\" heading")) }
@@ -269,7 +276,12 @@ priv fn local_diagnostics(top: str, id: str, mut errors: Vec<std.json.Value>, mu
                 if !fields.is_null() && !meta.ids.contains(ref) { errors.push(local_problem(path, "$at cites unknown id $ref")) }
                 cited.push(ref.clone())
             }
-            if op.scenarios.len() > 3 { warnings.push(local_problem(path, "$at has ${op.scenarios.len()} scenarios; keep spec scenarios to the boundaries and put the rest in qa-scenarios.md")) }
+            if op.kind == "REMOVED" { continue }
+            let target = if op.kind == "MODIFIED" { (targets.get(cap) ?? Map.new<str,str>()).get(op.name) ?? "" } else { "" }
+            let kept = local_scenarios(target)
+            let fresh = 0u64
+            for scenario in local_scenarios(op.text) { if !kept.contains(scenario) { fresh += 1 } }
+            if fresh > 3 { warnings.push(local_problem(path, "$at adds or rewrites $fresh scenarios; keep spec scenarios to the boundaries and put the rest in qa-scenarios.md")) }
         }
     }
     let labels = meta.ids.keys()
