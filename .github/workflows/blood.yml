@@ -58,13 +58,11 @@ jobs:
         if: matrix.target == 'x86_64-unknown-linux-gnu'
         with:
           node-version: '24'
-      - name: Check bundled resources, MCP and Sprite execution
+      - name: Check Sprite execution
         if: matrix.target == 'x86_64-unknown-linux-gnu'
         run: |
           rustup toolchain install 1.88.0 --profile minimal
           rustup override set 1.88.0
-          python3 cli/check_bundle.py
-          python3 cli/check_mcp.py
           python3 cli/check_sprite.py
       - name: Install the shells the completion tests drive
         if: matrix.target == 'x86_64-unknown-linux-gnu'

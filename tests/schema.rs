@@ -167,6 +167,7 @@ fn list_and_show_need_no_config_and_check_names() {
     );
 
     let event = show(&p, &["qa-scenarios", "--source", "intent"]);
+    assert_eq!(show(&p, &["--source=intent", "qa-scenarios/2"]), event);
     assert_eq!(
         (&event["type"], &event["format"], &event["source"]),
         (&"schema".into(), &"qa-scenarios/2".into(), &"intent".into())
@@ -766,6 +767,15 @@ fn skills_install_writes_the_formats_block_and_keeps_the_rest_of_agents_md() {
         format!("# Project rules\n\n{block}More rules\n")
     );
 
+    // A file with CRLF line endings keeps them outside the block.
+    std::fs::write(
+        p.dir.join("AGENTS.md"),
+        "keep\r\n<!-- goodflows:formats -->\r\nstale\r\n<!-- /goodflows:formats -->\r\ntail",
+    )
+    .unwrap();
+    install(&p, &[]);
+    assert_eq!(p.read("AGENTS.md"), format!("keep\r\n{block}tail"));
+
     // A start line with no end line is the project's text: no run deletes
     // what follows it.
     let stray = "<!-- goodflows:formats -->\nKeep this line.\n";
@@ -788,7 +798,7 @@ fn skills_install_for_claude_code_puts_the_block_in_claude_md() {
 
     // A CLAUDE.md that imports AGENTS.md already sees the block.
     let q = Project::new("");
-    std::fs::write(q.dir.join("CLAUDE.md"), "@AGENTS.md\n").unwrap();
+    std::fs::write(q.dir.join("CLAUDE.md"), "  @AGENTS.md  \n").unwrap();
     let event = install(&q, &[]);
     assert_eq!(guidance(&event), ["AGENTS.md"]);
     let event = q
@@ -798,7 +808,7 @@ fn skills_install_for_claude_code_puts_the_block_in_claude_md() {
         .output()
         .unwrap();
     success(&event);
-    assert_eq!(q.read("CLAUDE.md"), "@AGENTS.md\n");
+    assert_eq!(q.read("CLAUDE.md"), "  @AGENTS.md  \n");
 }
 
 #[test]

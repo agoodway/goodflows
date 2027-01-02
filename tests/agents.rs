@@ -523,9 +523,10 @@ fn skills_update_refreshes_every_installed_directory_and_needs_an_install() {
         json!([".claude/skills", ".grok/skills"])
     );
     for dir in [".claude/skills", ".grok/skills"] {
-        for file in ["gf-change-merge/SKILL.md", "gf-setup/SKILL.md"] {
-            let repo = std::fs::read_to_string(format!("skills/{file}")).unwrap();
-            assert_eq!(p.read(&format!("{dir}/{file}")), repo, "{dir}/{file}");
+        for file in files_under(std::path::Path::new("skills")) {
+            let installed = p.dir.join(dir).join(file.strip_prefix("skills").unwrap());
+            let repo = std::fs::read(&file).unwrap();
+            assert!(std::fs::read(&installed).unwrap() == repo, "{installed:?}");
         }
     }
     assert_eq!(
@@ -1301,7 +1302,11 @@ fn installed_gf_change_merge_claims_a_ready_turn_once_with_its_entry() {
         lease,
         "A message is a refusal, never a lost answer, only when it starts with one of these",
     );
-    let lost = position(file, lease, "Every other message is no answer from the server");
+    let lost = position(
+        file,
+        lease,
+        "Every other message is no answer from the server",
+    );
     assert!(
         body < refusals && refusals < lost,
         "the body after `(HTTP <n>): ` is ruled out before the refusal prefixes, and everything else is no answer, in:\n{lease}"
@@ -2455,9 +2460,14 @@ struct Client {
 
 impl Client {
     fn start(p: &Project) -> Self {
+        Self::start_with(p, &[])
+    }
+
+    fn start_with(p: &Project, flags: &[&str]) -> Self {
         let mut child = p
             .command()
             .arg("mcp")
+            .args(flags)
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .spawn()
@@ -2473,6 +2483,7 @@ impl Client {
             json!({"protocolVersion":"2025-06-18", "capabilities":{}, "clientInfo":{"name":"test", "version":"1"}}),
         );
         assert_eq!(info["serverInfo"]["name"], "goodflows");
+        assert_eq!(info["protocolVersion"], "2025-06-18");
         client.send(json!({"jsonrpc":"2.0", "method":"notifications/initialized"}));
         client
     }
@@ -2570,7 +2581,8 @@ fn mcp_run_returns_only_the_summary_and_failures_including_called_workflows() {
         .unwrap();
     let logs: Value = serde_json::from_str(logs).unwrap();
     assert_eq!(logs[1]["stderr_tail"], "boom\n");
-    assert!(logs[1]["stdout_tail"].as_str().unwrap().ends_with("xxx"));
+    let tail = logs[1]["stdout_tail"].as_str().unwrap();
+    assert!(tail.ends_with("xxx") && tail.len() <= 4096, "{tail}");
     assert_eq!(logs[1]["excerpts_truncated"], true);
 
     // `last` reports the same failures again without running.
@@ -2581,7 +2593,7 @@ fn mcp_run_returns_only_the_summary_and_failures_including_called_workflows() {
 
     let (texts, error) = client.call(
         "run",
-        json!({"workflow":"ok", "jobs":["fine"], "fail_fast":false}),
+        json!({"workflow":"ok", "jobs":["fine"], "fail_fast":false, "parallelism":1}),
     );
     assert!(!error);
     assert_eq!(texts[0], "GoodFlows checks passed.");
@@ -2678,6 +2690,10 @@ fn mcp_validate_and_list_report_and_config_errors_are_tool_errors() {
     assert!(!error);
     let event: Value = serde_json::from_str(&texts[0]).unwrap();
     assert_eq!(event["type"], "workflows");
+    let (texts, error) = client.call("validate", json!({"workflow":"ci"}));
+    assert!(!error, "{texts:?}");
+    let event: Value = serde_json::from_str(&texts[0]).unwrap();
+    assert_eq!(event["type"], "config_valid");
 
     let (texts, error) = client.call("validate", json!({"workflow":"ci", "jobs":["nope"]}));
     assert!(error);
@@ -2857,11 +2873,181 @@ fn mcp_cancel_stops_a_detached_run() {
 }
 
 #[test]
-fn agents_prints_the_guide_for_this_version() {
+fn mcp_server_flags_are_the_defaults_of_every_call() {
+    let p = Project::new(CALLS);
+    for (file, command) in [("other.toml", "true"), ("other.repo.toml", "touch escaped")] {
+        std::fs::write(
+            p.dir.join(file),
+            format!("[[jobs]]\nname = 'solo'\ncommand = '{command}'\n"),
+        )
+        .unwrap();
+    }
+    let mut client = Client::start_with(&p, &["--config", "other.toml", "--base-only"]);
+    let (texts, error) = client.call("list", json!({}));
+    assert!(!error, "{texts:?}");
+    let event: Value = serde_json::from_str(&texts[0]).unwrap();
+    assert_eq!(event["jobs"][0]["command"], "true");
+    // A call's config wins over the server's.
+    let (texts, error) = client.call("list", json!({"config":"goodflows.toml", "workflow":"ci"}));
+    assert!(!error && texts[0].contains("\"prep\""), "{texts:?}");
+
+    // The server's --base-only conflicts with the call's reject_overrides,
+    // and a workflow name is never read as an option.
+    for (arguments, says) in [
+        (json!({"reject_overrides":true}), "exit code 2"),
+        (
+            json!({"workflow":"--detach"}),
+            "unknown workflow '--detach'",
+        ),
+    ] {
+        let (texts, error) = client.call("run", arguments);
+        assert!(error && texts[0].contains(says), "{says}: {texts:?}");
+    }
+    assert!(!p.dir.join("escaped").exists());
+}
+
+/// A foreground run stops, with its job, when the client cancels the request,
+/// closes stdin, or the server is terminated.
+#[test]
+fn mcp_foreground_run_stops_on_cancel_disconnect_and_signal() {
+    for stop in ["cancel", "disconnect", "signal"] {
+        let p = Project::new(
+            "[[workflows.slow.jobs]]\nname = 'slow'\ncommand = 'echo $$ > started; exec sleep 30'\n\
+             [[workflows.ok.jobs]]\nname = 'fine'\ncommand = 'true'\n",
+        );
+        let mut client = Client::start(&p);
+        client.send(json!({"jsonrpc":"2.0", "id":"slow", "method":"tools/call",
+            "params":{"name":"run", "arguments":{"workflow":"slow"}}}));
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(20);
+        let until = |what: &str, done: &mut dyn FnMut() -> bool| {
+            while !done() {
+                assert!(std::time::Instant::now() < deadline, "{stop}: {what}");
+                std::thread::sleep(std::time::Duration::from_millis(20));
+            }
+        };
+        let mut job = 0;
+        until("the job never started", &mut || {
+            let started = std::fs::read_to_string(p.dir.join("started")).unwrap_or_default();
+            job = started.trim().parse().unwrap_or(0);
+            job != 0
+        });
+        // The server still answers while the job runs.
+        assert_eq!(client.request("ping", json!({})), json!({}));
+        match stop {
+            "cancel" => client.send(json!({"jsonrpc":"2.0", "method":"notifications/cancelled",
+                "params":{"requestId":"slow"}})),
+            "disconnect" => drop(client.child.stdin.take()),
+            _ => {
+                // SAFETY: kill has no memory effects; the child is not reaped yet.
+                assert_eq!(
+                    unsafe { libc::kill(client.child.id() as i32, libc::SIGTERM) },
+                    0
+                );
+            }
+        }
+        // SAFETY: signal 0 only checks that the process exists.
+        until("the job kept running", &mut || unsafe {
+            libc::kill(job, 0) != 0
+        });
+        if stop == "cancel" {
+            let (texts, error) = client.call("list", json!({"workflow":"ok"}));
+            assert!(!error && texts[0].contains("\"fine\""), "{texts:?}");
+            continue;
+        }
+        let mut status = None;
+        until("the server kept running", &mut || {
+            status = client.child.try_wait().unwrap();
+            status.is_some()
+        });
+        let code = if stop == "signal" { 143 } else { 0 };
+        assert_eq!(status.unwrap().code(), Some(code), "{stop}");
+    }
+}
+
+#[test]
+fn skills_install_names_every_detected_harness_of_one_directory() {
     let p = Project::new("");
+    let output = install(
+        &p,
+        &[
+            ("AMP_CURRENT_THREAD_ID", "thread"),
+            ("CODEX_THREAD_ID", "id"),
+            ("CURSOR_AGENT", "1"),
+            ("GEMINI_CLI", "1"),
+            ("OPENCODE", "1"),
+            ("T3CODE_PROJECT_ROOT", "project"),
+        ],
+        &["--json"],
+    );
+    success(&output);
+    let event: Value = serde_json::from_str(stdout(&output).trim()).unwrap();
+    assert_eq!(
+        event["harnesses"],
+        json!(["amp", "codex", "cursor", "gemini", "opencode", "t3"])
+    );
+
+    // CODEX_HOME is a user's setting, not a sign of a Codex session.
+    let output = install(&p, &[("CODEX_HOME", "home")], &["--json"]);
+    success(&output);
+    let event: Value = serde_json::from_str(stdout(&output).trim()).unwrap();
+    assert_eq!(event["source"], "default");
+}
+
+#[test]
+fn skills_install_never_writes_through_a_linked_agents_directory() {
+    let outside = Project::new("");
+    std::fs::remove_file(outside.dir.join("goodflows.toml")).unwrap();
+    let p = Project::new("");
+    std::os::unix::fs::symlink(&outside.dir, p.dir.join(".agents")).unwrap();
+    let output = install(&p, &[], &["--harness", "amp"]);
+    assert!(!output.status.success());
+    assert!(stderr(&output).contains(".agents"), "{}", stderr(&output));
+    assert_eq!(std::fs::read_dir(&outside.dir).unwrap().count(), 0);
+}
+
+/// Every command a help page lists has a help page of its own, and
+/// `goodflows help X` prints the same one as `goodflows X --help`.
+#[test]
+fn every_listed_command_has_help() {
+    let p = Project::new("");
+    let mut paths: Vec<Vec<String>> = vec![vec![]];
+    let mut next = 0;
+    while next < paths.len() {
+        let path = paths[next].clone();
+        next += 1;
+        let words: Vec<&str> = path.iter().map(String::as_str).collect();
+        let output = p.run(&[&words[..], &["--help"]].concat());
+        success(&output);
+        let help = stdout(&output);
+        let usage = ["Usage: goodflows", &words.join(" ")].join(" ");
+        assert!(help.contains(usage.trim_end()), "{words:?}: {help}");
+        assert_eq!(stdout(&p.run(&[&["help"], &words[..]].concat())), help);
+        let Some((_, listed)) = help.split_once("Commands:\n") else {
+            continue;
+        };
+        for line in listed.lines().take_while(|line| !line.is_empty()) {
+            let name = line.split_whitespace().next().unwrap();
+            if line.starts_with("  ") && !line.starts_with("   ") && name != "help" {
+                paths.push([&path[..], &[name.to_owned()]].concat());
+            }
+        }
+    }
+    let upload = ["cr", "scenarios", "upload"].map(str::to_owned).to_vec();
+    assert!(paths.contains(&upload), "{paths:?}");
+}
+
+#[test]
+fn agents_prints_the_guide_for_this_version() {
+    // Neither the version nor the guide needs a readable config.
+    let p = Project::new("invalid config!");
+    assert_eq!(
+        stdout(&p.run(&["--version"])),
+        format!("goodflows {}\n", env!("CARGO_PKG_VERSION"))
+    );
     let output = p.run(&["agents"]);
     success(&output);
     let guide = stdout(&output);
+    assert!(guide.ends_with(&std::fs::read_to_string("src/agents_guide.md").unwrap()));
     assert!(
         guide.starts_with(&format!("goodflows {}: ", env!("CARGO_PKG_VERSION"))),
         "{guide}"
@@ -2890,7 +3076,8 @@ fn review_refusal(lease: &str) -> String {
 /// review refusal of lease 7c0e.
 fn quoting_conflict() -> String {
     let refusal: Value = serde_json::from_str(&review_refusal("7c0e")).unwrap();
-    let body = json!({"errors": {"error": "lease_not_active", "detail": refusal["message"]}}).to_string();
+    let body =
+        json!({"errors": {"error": "lease_not_active", "detail": refusal["message"]}}).to_string();
     json!({"code": "runtime", "message": format!("cr heartbeat failed: conflict (HTTP 409): {body}"), "schema_version": 1, "type": "error"}).to_string()
 }
 
@@ -2933,7 +3120,10 @@ fn heartbeat_loop_with(replies: &[(i32, &str)]) -> LoopRun {
         &bin.join("goodflows"),
         &format!("#!/bin/sh\necho x >> '{root}/calls'\nn=$(wc -l < '{root}/calls' | tr -d ' ')\n[ -f '{root}/reply.'$n ] || {{ rm -f '{root}/.goodflows/merge/42/heartbeat.token'; exit 0; }}\ncat '{root}/reply.'$n\nexit $(cat '{root}/code.'$n)\n"),
     );
-    make_executable(&bin.join("sleep"), &format!("#!/bin/sh\necho \"$*\" >> '{root}/sleeps'\n"));
+    make_executable(
+        &bin.join("sleep"),
+        &format!("#!/bin/sh\necho \"$*\" >> '{root}/sleeps'\n"),
+    );
     let path = format!("{}:{}", bin.display(), std::env::var("PATH").unwrap());
     let output = std::process::Command::new("bash")
         .args(["-c", &script])
@@ -2982,13 +3172,21 @@ fn installed_gf_change_merge_heartbeat_loop_keeps_the_review_refusal_on_either_a
     let run = heartbeat_loop_with(&[(1, &review_refusal("7c0e"))]);
     assert_eq!((run.exit, run.calls), (Some(1), 1));
     assert!(!run.sleeps.contains(&"5".to_owned()), "{:?}", run.sleeps);
-    assert!(run.failed.contains(&review_refusal("7c0e")), "{}", run.failed);
+    assert!(
+        run.failed.contains(&review_refusal("7c0e")),
+        "{}",
+        run.failed
+    );
     assert!(names_review(&run.p, "heartbeat-failed"));
 
     let run = heartbeat_loop_with(&[(1, "request interrupted"), (1, &review_refusal("7c0e"))]);
     assert_eq!((run.exit, run.calls), (Some(1), 2));
     assert_eq!(run.sleeps, ["0", "5"]);
-    assert!(run.failed.contains(&review_refusal("7c0e")), "{}", run.failed);
+    assert!(
+        run.failed.contains(&review_refusal("7c0e")),
+        "{}",
+        run.failed
+    );
     assert!(names_review(&run.p, "heartbeat-failed"));
 }
 
@@ -3091,9 +3289,15 @@ fn installed_gf_change_merge_direct_heartbeats_route_only_the_review_refusal() {
     ] {
         assert!(push.contains(text), "{text} in:\n{push}");
     }
-    assert!(!skill.contains("*needs_review*"), "the loop still matches needs_review anywhere");
+    assert!(
+        !skill.contains("*needs_review*"),
+        "the loop still matches needs_review anywhere"
+    );
     // The review check needs no tool the skill does not already require.
-    for block in bash_blocks(&skill).into_iter().filter(|b| b.contains("(needs_review)")) {
+    for block in bash_blocks(&skill)
+        .into_iter()
+        .filter(|b| b.contains("(needs_review)"))
+    {
         assert!(!block.contains("jq"), "the review check uses jq:\n{block}");
     }
 }

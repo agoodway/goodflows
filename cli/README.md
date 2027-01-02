@@ -53,20 +53,18 @@ checks before publishing the four archives. A manual Release run
 produces the same `cli-release` artifact without publishing. See the
 [installer instructions](../docs/install.md).
 
-## Run standalone checks
+## Run the standalone Sprite check
 
-Build or extract `cli/goodflows` first. On Linux x86-64, CI runs these
-checks against the packaged binary without a Rust CLI:
+Build or extract `cli/goodflows` first. On Linux x86-64, CI runs this
+check against the packaged binary without a Rust CLI:
 
 ```sh
-python3 cli/check_bundle.py
-python3 cli/check_mcp.py
 python3 cli/check_sprite.py
 ```
 
-The checks use temporary projects and loopback servers.
+The check uses temporary projects and loopback servers.
 `check_sprite.py --release-dir` also builds a private Blood binary with test
-hooks. None of these checks looks for a Rust CLI by default.
+hooks. It does not look for a Rust CLI by default.
 
 Run `./cli/goodflows` for the repository checks. The integration tests use
 Rust to compile test code against the Blood CLI. See [development setup](../docs/development.md).
@@ -99,8 +97,7 @@ After changing `VERSION`, `schema_rules.json`, `skills.txt`, the listed
 skills, the shared agent guide, the formats block in `AGENTS.md` or the
 Amp plugin, run `python3 cli/refresh_bundle.py` from the
 repository root. Use `--check` to detect stale `src/bundle.blood` without
-writing it. `check_bundle.py` and `check_mcp.py` accept an optional Rust
-binary for comparison.
+writing it.
 
 ## Connect an agent over MCP
 
@@ -1019,25 +1016,20 @@ Use the child run ID for a called workflow.
 
 To check compatibility, pass a separately saved Rust executable from a
 matching release. This checkout no longer builds a Rust CLI. The comparison
-checks reject the binary under test, including identical copies.
+rejects the binary under test, including identical copies.
 
 ```sh
 reference=/path/to/historical/goodflows
-python3 cli/check_bundle.py "$reference"
-python3 cli/check_mcp.py "$reference"
 python3 cli/check_sprite.py "$reference"
 ```
 
 `check_sprite.py` needs the same version and agent protocol. It checks
 ownership across clients and uses the historical runner for fallback and
-resume. `check_bundle.py` requires identical embedded resources, including
-the skill files. A reference from a different revision may fail this check.
+resume.
 
-Blood implements all 21 top-level commands in Rust's `--help`, excluding
-generated help. `check_bundle.py` compares usage lines and command-specific
-long option names for 99 command paths against the matching Rust build. It checks global
-option names once at the root. Try
-`goodflows help cr scenarios upload` or `goodflows cr scenarios upload --help`.
+Rust v0.20.0 was the last Rust release. Blood implements all 21 of its top-level
+commands. Try `goodflows help cr scenarios upload` or
+`goodflows cr scenarios upload --help`.
 Matching help does not guarantee identical behavior. Blood accepts attached
 values such as `-p2` and `-cbuild.toml`. In `goodflows -cbase.toml run -cci.toml`,
 the subcommand's `ci.toml` wins. Giving `--config` twice at the same level is
