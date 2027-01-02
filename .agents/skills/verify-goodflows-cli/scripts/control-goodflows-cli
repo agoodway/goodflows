@@ -146,7 +146,9 @@ cmd_launch() {
   sha=$(git -C "$repo" rev-parse HEAD)
   run_id="$stamp-${sha:0:7}"
   run_dir="$evidence_root/$run_id"
-  mkdir -p "$run_dir/notes"
+  mkdir -p "$evidence_root"
+  mkdir "$run_dir" 2>/dev/null || die "$run_dir already exists; wait a second and launch again"
+  mkdir "$run_dir/notes"
   grep -qxF '/.verify/' "$repo/.gitignore" 2>/dev/null || printf '/.verify/\n' >>"$repo/.gitignore"
   # The run's copy of the set, byte for byte: its SHA-256 is the set digest.
   [[ -n $set_file ]] && cp "$set_file" "$run_dir/scenarios.md"
@@ -161,7 +163,7 @@ cmd_launch() {
   local web_url web_run_dir project checkout s3_port s3_dir
   start_instance "$web_dir" "$run_id" "$stamp"
   printf 'GF_BRANCH=%q\nGF_DIRTY=%s\nGF_STARTED_AT=%s\nGF_SET_PATH=%q\n' \
-    "$branch" "$([[ $tree == dirty ]] && echo true || echo false)" "$started_at" "$set_path" >>"$run_dir/instance.env"
+    "$branch" "$([[ $tree == dirty ]] && echo true || echo false)" "$started_at" "$set_path" >>"$run_dir/instance.env.new"
   {
     echo "# goodflows CLI verification run $run_id"
     echo
@@ -181,6 +183,7 @@ cmd_launch() {
     echo "| Feature | Entry point | Result | Artifacts |"
     echo "| --- | --- | --- | --- |"
   } >"$run_dir/run.md"
+  keep_instance
   echo "export RUN_ID=$run_id GF_URL=$web_url GF_RUN_DIR=$run_dir GF_CHECKOUT=$checkout"
   echo "control-goodflows-cli: ready; project $project at $web_url" >&2
 }
@@ -192,12 +195,69 @@ instance_lines() {
   echo "- Evidence storage: versitygw $vgw_version at http://127.0.0.1:$s3_port, bucket \`verify-artifacts\` in \`$s3_dir/data\`"
 }
 
+# Stops the process group $1, which setsid made for one process this script
+# started. Waits for a child that has not reached setsid yet.
+stop_group() {
+  for _ in $(seq 50); do
+    kill -TERM -- "-$1" 2>/dev/null || kill -0 "$1" 2>/dev/null || return 0
+    sleep 0.1
+  done
+  kill -KILL -- "-$1" 2>/dev/null || true
+}
+
+# Stops and removes what the instance variables name. Each may be empty, for a
+# launch that did not get that far. Fails when goodflows_web's cleanup does.
+teardown() {
+  local ok=0
+  if [[ -n ${WEB_RUN_ID:-} ]]; then web cleanup || ok=1; fi
+  [[ ${GF_SCRATCH:-} == /tmp/verify-goodflows-cli-* ]] && rm -rf "$GF_SCRATCH"
+  [[ -n ${GF_S3_PID:-} ]] && stop_group "$GF_S3_PID"
+  [[ ${GF_S3_DIR:-} == /tmp/verify-goodflows-cli-s3-* ]] && rm -rf "$GF_S3_DIR"
+  [[ -n ${GF_OLD_PID:-} ]] && stop_group "$GF_OLD_PID"
+  return $ok
+}
+
+# The EXIT trap while an instance starts: undoes the attempt and keeps its exit
+# status, the run folder and its logs.
+launch_failed() {
+  local status=$?
+  trap - EXIT
+  trap '' INT TERM HUP
+  set +e
+  if [[ -n $web_pid ]]; then
+    # One signal, then as long as it needs: Web undoes its own failed launch.
+    until kill -TERM -- "-$web_pid" 2>/dev/null || ! kill -0 "$web_pid" 2>/dev/null; do sleep 0.1; done
+    wait "$web_pid"
+  fi
+  # Web prints this line only for an instance that is up.
+  [[ -n $WEB_RUN_ID ]] || WEB_RUN_ID=$(sed -n 's/^export RUN_ID=\([^ ]*\) .*/\1/p' "$GF_S3_DIR/web.env" 2>/dev/null)
+  local undone="stopped and removed what it started"
+  teardown || undone="goodflows_web's run $WEB_RUN_ID is still there; run: RUN_ID=$WEB_RUN_ID $WEB_DIR/.agents/skills/verify-goodflows/scripts/control-goodflows cleanup"
+  rm -f "$run_dir/instance.env.new"
+  echo "control-goodflows-cli: launch failed; $undone; logs kept in $run_dir" >&2
+  exit "$status"
+}
+
+# Ends the attempt: from here the instance stays up until cleanup.
+keep_instance() {
+  trap '' INT TERM HUP
+  mv "$run_dir/instance.env.new" "$run_dir/instance.env"
+  trap - EXIT INT TERM HUP
+}
+
 # Builds the CLI and starts one instance (versitygw, goodflows_web, key,
 # project, HOME, scratch checkout) for the run folder $run_dir, and writes
-# its instance.env. Sets web_url, web_run_dir, project, checkout, s3_port and
-# s3_dir for the caller.
+# its instance.env.new, which keep_instance puts in place. Sets web_url,
+# web_run_dir, project, checkout, s3_port and s3_dir for the caller.
 start_instance() {
   local web_dir=$1 run_id=$2 stamp=$3
+  # What launch_failed undoes, filled in as each part starts. relaunch has
+  # loaded the previous instance's values, which are no longer ours to stop.
+  WEB_DIR=$web_dir WEB_RUN_ID="" GF_S3_PID="" GF_S3_DIR="" GF_OLD_PID="" GF_SCRATCH="" web_pid=""
+  trap launch_failed EXIT
+  trap 'exit 129' HUP
+  trap 'exit 130' INT
+  trap 'exit 143' TERM
   echo "control-goodflows-cli: building the CLI" >&2
   bash "$repo/scripts/build.sh" >"$run_dir/build.log" 2>&1 ||
     { tail -30 "$run_dir/build.log" >&2; die "Blood build failed"; }
@@ -205,24 +265,28 @@ start_instance() {
   # Object storage for verify-run evidence, before the server reads CACHE_S3_*.
   local s3_bin s3_secret
   s3_port=$(free_port 4500 4599)
-  s3_dir=$(mktemp -d "/tmp/verify-goodflows-cli-s3-$run_id.XXXX")
+  GF_S3_DIR=$(mktemp -d "/tmp/verify-goodflows-cli-s3-$run_id.XXXX")
+  s3_dir=$GF_S3_DIR
   s3_bin=$(versitygw_binary)
   s3_secret=$(head -c 18 /dev/urandom | base64 | tr -d '/+=')
   mkdir -p "$s3_dir/data/verify-artifacts"
   ROOT_ACCESS_KEY=verify ROOT_SECRET_KEY=$s3_secret setsid "$s3_bin" --port "127.0.0.1:$s3_port" \
     posix "$s3_dir/data" >"$run_dir/versitygw.log" 2>&1 </dev/null &
-  local s3_pid=$!
+  GF_S3_PID=$!
   for _ in $(seq 50); do (exec 3<>"/dev/tcp/127.0.0.1/$s3_port") 2>/dev/null && break; sleep 0.2; done
   (exec 3<>"/dev/tcp/127.0.0.1/$s3_port") 2>/dev/null || die "versitygw did not start; see $run_dir/versitygw.log"
   export CACHE_S3_BUCKET=verify-artifacts CACHE_S3_ENDPOINT="http://127.0.0.1:$s3_port" CACHE_S3_REGION=us-east-1 \
     CACHE_S3_ACCESS_KEY_ID=verify CACHE_S3_SECRET_ACCESS_KEY=$s3_secret
 
   echo "control-goodflows-cli: launching GoodFlows Web from $web_dir" >&2
-  local web_env
-  web_env=$("$web_dir/.agents/skills/verify-goodflows/scripts/control-goodflows" launch) ||
-    die "goodflows_web launch failed"
-  eval "$web_env" # RUN_ID, GF_URL, GF_RUN_DIR of the web run
-  local web_run_id=$RUN_ID
+  # In the background, so a signal to this script alone is handled at once, and
+  # in its own process group, so launch_failed can stop it with its children.
+  setsid "$web_dir/.agents/skills/verify-goodflows/scripts/control-goodflows" launch >"$s3_dir/web.env" &
+  web_pid=$!
+  wait "$web_pid" || { web_pid=""; die "goodflows_web launch failed"; }
+  web_pid=""
+  eval "$(<"$s3_dir/web.env")" # RUN_ID, GF_URL, GF_RUN_DIR of the web run
+  WEB_RUN_ID=$RUN_ID
   web_url=$GF_URL web_run_dir=$GF_RUN_DIR
   # shellcheck source=/dev/null
   source "$web_run_dir/instance.env" # GF_BRANCH_DB
@@ -232,7 +296,7 @@ start_instance() {
   # The disposable key: it lives only in this run's database, so scenarios
   # may rotate or revoke it (`key ...`) without touching any other orb.
   local minted key key_id
-  minted=$(mint_key "$web_dir" "$GF_BRANCH_DB" "$run_dir/mint-key.log")
+  minted=$(mint_key "$web_dir" "$GF_BRANCH_DB" "$run_dir/mint-key.log") || true
   key_id=${minted%% *} key=${minted#* }
   [[ $key == sk_* ]] || die "could not mint an sk_ key; see $run_dir/mint-key.log"
 
@@ -241,12 +305,12 @@ start_instance() {
   local status
   status=$(curl -sS -o "$run_dir/project.json" -w '%{http_code}' -H "Authorization: Bearer $key" \
     -H 'content-type: application/json' -H 'accept: application/json' \
-    -d "{\"slug\":\"$project\"}" "$web_url/api/v1/projects")
+    -d "{\"slug\":\"$project\"}" "$web_url/api/v1/projects") || true
   [[ $status == 201 ]] || die "creating project $project returned HTTP $status"
 
   # A scratch git checkout on feat/verify, one commit ahead of main, with a bare origin.
-  local scratch
-  scratch=$(mktemp -d "/tmp/verify-goodflows-cli-$run_id.XXXX")
+  GF_SCRATCH=$(mktemp -d "/tmp/verify-goodflows-cli-$run_id.XXXX")
+  local scratch=$GF_SCRATCH
   checkout="$scratch/checkout"
   # The CLI's HOME: the orb's own ~/.env holds the production key, which a
   # run must never read, so the CLI reads this run's .env instead.
@@ -266,9 +330,9 @@ start_instance() {
     printf 'login\n' >lib/login.ex && git add -A && git commit -qm 'add login'
   )
 
-  cat >"$run_dir/instance.env" <<ENV
+  (umask 077 && cat >"$run_dir/instance.env.new") <<ENV
 WEB_DIR=$web_dir
-WEB_RUN_ID=$web_run_id
+WEB_RUN_ID=$WEB_RUN_ID
 WEB_RUN_DIR=$web_run_dir
 GF_URL=$web_url
 GF_PROJECT=$project
@@ -278,12 +342,11 @@ GF_SHA=$sha
 GF_HOME=$GF_HOME
 GF_BRANCH_DB=$GF_BRANCH_DB
 GOODFLOWS_API_KEY_ID=$key_id
-GF_S3_PID=$s3_pid
+GF_S3_PID=$GF_S3_PID
 GF_S3_DIR=$s3_dir
 GF_S3_URL=http://127.0.0.1:$s3_port
 GOODFLOWS_API_KEY=$key
 ENV
-  chmod 600 "$run_dir/instance.env"
 }
 
 cmd_doctor() {
@@ -666,16 +729,23 @@ cmd_finish() {
 
 cmd_cleanup() {
   load_run
-  web cleanup || true
-  [[ $GF_SCRATCH == /tmp/verify-goodflows-cli-* ]] && rm -rf "$GF_SCRATCH"
-  # setsid made versitygw its own group leader: stop only that group.
-  [[ -n ${GF_S3_PID:-} ]] && { kill -- "-$GF_S3_PID" 2>/dev/null || true; }
-  [[ ${GF_S3_DIR:-} == /tmp/verify-goodflows-cli-s3-* ]] && rm -rf "$GF_S3_DIR"
-  [[ -n ${GF_OLD_PID:-} ]] && { kill -- "-$GF_OLD_PID" 2>/dev/null || true; }
-  # The key died with the run database; drop it from the kept evidence anyway.
-  sed -i 's/^GOODFLOWS_API_KEY=.*/GOODFLOWS_API_KEY=/' "$run_dir/instance.env"
-  echo "- Cleaned up: $(date -u +%Y-%m-%dT%H:%M:%SZ) (server and versitygw stopped, database dropped, scratch checkout and bucket removed)" >>"$run_dir/run.md"
-  echo "control-goodflows-cli: cleaned up; evidence kept in $run_dir" >&2
+  if [[ -z ${WEB_RUN_ID:-}${GF_S3_PID:-}${GF_OLD_PID:-} ]]; then
+    echo "control-goodflows-cli: nothing to clean up; evidence kept in $run_dir" >&2
+    return
+  fi
+  local server="server and versitygw stopped, database dropped" ids="GF_S3_PID GF_OLD_PID" done="cleaned up" name
+  if teardown; then
+    ids+=" WEB_RUN_ID"
+  else
+    server="versitygw stopped, goodflows_web cleanup FAILED"
+    done="cleaned up all but goodflows_web's run $WEB_RUN_ID; run cleanup again"
+  fi
+  # The system may give these IDs to another process, so nothing may act on
+  # them again. The key died with the run database; drop it from the kept
+  # evidence anyway.
+  for name in $ids GOODFLOWS_API_KEY; do sed -i "s/^$name=.*/$name=/" "$run_dir/instance.env"; done
+  echo "- Cleaned up: $(date -u +%Y-%m-%dT%H:%M:%SZ) ($server, scratch checkout and bucket removed)" >>"$run_dir/run.md"
+  echo "control-goodflows-cli: $done; evidence kept in $run_dir" >&2
 }
 
 # A fresh instance for the same run, for a recipe that needs a fresh launch
@@ -713,7 +783,7 @@ cmd_relaunch() {
   local web_url web_run_dir project checkout s3_port s3_dir
   start_instance "$web_dir" "$run_id" "$(date -u +%Y%m%dT%H%M%SZ)"
   printf 'GF_BRANCH=%q\nGF_DIRTY=%s\nGF_STARTED_AT=%s\nGF_SET_PATH=%q\n' \
-    "$branch" "$dirty" "$started_at" "$set_path" >>"$run_dir/instance.env"
+    "$branch" "$dirty" "$started_at" "$set_path" >>"$run_dir/instance.env.new"
   {
     echo
     echo "## Launch $((n + 1))"
@@ -724,6 +794,7 @@ cmd_relaunch() {
     echo "| Feature | Entry point | Result | Artifacts |"
     echo "| --- | --- | --- | --- |"
   } >>"$run_dir/run.md"
+  keep_instance
   echo "export RUN_ID=$run_id GF_URL=$web_url GF_RUN_DIR=$run_dir GF_CHECKOUT=$checkout"
   echo "control-goodflows-cli: relaunched; project $project at $web_url, run $run_id" >&2
 }
