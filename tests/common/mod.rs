@@ -109,6 +109,125 @@ pub fn success(output: &Output) {
     );
 }
 
+/// A Git repository for `goodflows skills run`. goodflows finds only Git on
+/// `PATH`, so an operation that needs Python or any other tool fails.
+pub struct SkillRepo {
+    pub project: Project,
+    pub tools: tempfile::TempDir,
+    /// Extra variables for every goodflows command.
+    pub env: Vec<(&'static str, String)>,
+}
+
+impl SkillRepo {
+    pub fn new() -> Self {
+        let project = Project::new("");
+        std::fs::remove_file(project.dir.join("goodflows.toml")).unwrap();
+        let tools = tempfile::tempdir().unwrap();
+        let git = Command::new("sh")
+            .args(["-c", "command -v git"])
+            .output()
+            .unwrap();
+        std::os::unix::fs::symlink(stdout(&git).trim(), tools.path().join("git")).unwrap();
+        let repo = Self {
+            project,
+            tools,
+            env: vec![],
+        };
+        repo.git(&["init", "-q", "-b", "main"]);
+        repo.git(&["config", "user.name", "Test"]);
+        repo.git(&["config", "user.email", "test@example.invalid"]);
+        repo
+    }
+
+    pub fn path(&self, name: impl AsRef<std::path::Path>) -> PathBuf {
+        self.project.dir.join(name)
+    }
+
+    pub fn write(&self, name: impl AsRef<std::path::Path>, text: impl AsRef<[u8]>) {
+        let path = self.path(name);
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(path, text).unwrap();
+    }
+
+    pub fn append(&self, name: impl AsRef<std::path::Path>, text: &str) {
+        let path = self.path(name);
+        let old = std::fs::read_to_string(&path).unwrap();
+        std::fs::write(path, old + text).unwrap();
+    }
+
+    pub fn read(&self, name: impl AsRef<std::path::Path>) -> String {
+        std::fs::read_to_string(self.path(name)).unwrap()
+    }
+
+    pub fn json(&self, name: impl AsRef<std::path::Path>) -> serde_json::Value {
+        serde_json::from_str(&self.read(name)).unwrap()
+    }
+
+    pub fn git(&self, args: &[&str]) -> String {
+        let output = Command::new("git")
+            .args(args)
+            .current_dir(&self.project.dir)
+            .env("GIT_CONFIG_GLOBAL", "/dev/null")
+            .env("GIT_CONFIG_NOSYSTEM", "1")
+            .output()
+            .unwrap();
+        success(&output);
+        stdout(&output)
+    }
+
+    pub fn commit(&self) {
+        self.git(&["add", "."]);
+        self.git(&["commit", "-qm", "fixture"]);
+    }
+
+    pub fn head(&self) -> String {
+        self.git(&["rev-parse", "HEAD"]).trim().to_owned()
+    }
+
+    pub fn command(&self) -> Command {
+        let mut command = self.project.command();
+        command
+            .env("PATH", self.tools.path())
+            .env("GIT_CONFIG_GLOBAL", "/dev/null")
+            .env("GIT_CONFIG_NOSYSTEM", "1")
+            .envs(self.env.iter().map(|(key, value)| (key, value)));
+        command
+    }
+
+    /// Run a goodflows command that must succeed.
+    pub fn goodflows(&self, args: &[&str]) -> String {
+        let output = self.command().args(args).output().unwrap();
+        success(&output);
+        stdout(&output)
+    }
+
+    /// Send one request to `goodflows skills run OPERATION --json`.
+    pub fn skill(&self, operation: &str, request: &serde_json::Value) -> Output {
+        use std::io::Write;
+        let mut child = self
+            .command()
+            .args(["skills", "run", operation, "--json"])
+            .stdin(std::process::Stdio::piped())
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::piped())
+            .spawn()
+            .unwrap();
+        let mut stdin = child.stdin.take().unwrap();
+        stdin.write_all(request.to_string().as_bytes()).unwrap();
+        drop(stdin);
+        child.wait_with_output().unwrap()
+    }
+}
+
+/// `base` with the fields of `extra` added or replaced.
+pub fn with(base: &serde_json::Value, extra: serde_json::Value) -> serde_json::Value {
+    let mut base = base.clone();
+    for (key, value) in extra.as_object().unwrap() {
+        base[key] = value.clone();
+    }
+    base
+}
+
 /// Minimal threaded HTTP/1.1 server for reporting tests. One request per connection.
 pub mod mock {
     use std::collections::HashMap;

@@ -6,19 +6,6 @@ use serde_json::{json, Value};
 use std::io::{BufRead, BufReader, Write};
 use std::process::Stdio;
 
-#[test]
-fn installed_verification_sessions() {
-    let output = std::process::Command::new("python3")
-        .args([
-            "-B",
-            "tests/verification_sessions.py",
-            env!("CARGO_BIN_EXE_goodflows"),
-        ])
-        .output()
-        .unwrap();
-    success(&output);
-}
-
 /// `skills install` in `p` with only `vars` in the environment.
 fn install(p: &Project, vars: &[(&str, &str)], args: &[&str]) -> std::process::Output {
     let mut command = p.command();

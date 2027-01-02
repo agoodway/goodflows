@@ -19,7 +19,7 @@ Read [`features/README.md`](features/README.md) before driving anything. Each fe
 
 For [code reviews](features/code-reviews.md), run `$C review <name> <mode> <goodflows args…>` after launch. It runs [`scripts/review.py`](scripts/review.py) with Python 3, a fresh CLI HOME and either no credentials (`offline`, `ci`) or a one-command loopback proxy. Use the feature recipe for fault modes and evidence paths.
 
-For [installed gf-review and build rounds](features/production-review.md), run `scripts/review-session.py` for isolated provider simulations and `scripts/review-web` for connected turns. Follow the installed skills yourself; the simulations exercise executable helpers, not the agent's judgment. Never use live providers for these scenarios.
+For [installed gf-review and build rounds](features/production-review.md), run `cli/sprite-test/run.sh gf_review` for the helpers' fixed rules, `scripts/review-session.py 9` for a local build and `scripts/review-web` for connected turns. Follow the installed skills yourself; the tests and synthetic replies exercise executable helpers, not the agent's judgment. Never use live providers for these scenarios.
 
 ## Launch
 

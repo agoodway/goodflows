@@ -7,7 +7,7 @@ case ${1:-} in
         if (($# != 1)); then echo 'all runs without test filters' >&2; exit 2; fi
         suites=(tests/*.rs)
         shift ;;
-    sprite|remote_cache|secret_provider) suites=("$1"); shift ;;
+    sprite|remote_cache|secret_provider|gf_review|verification_sessions) suites=("$1"); shift ;;
 esac
 out=$(mktemp -d "${TMPDIR:-/tmp}/blood-sprite.XXXXXXXX")
 trap 'rm -rf "$out"' EXIT
