@@ -51,19 +51,18 @@ jobs:
           tar xzf "dist/$archive" -C cli goodflows
           test "$(cli/goodflows --version)" = "goodflows $version"
           cli/goodflows schema list --json
-      - name: Verify Linux runner downloads and cache reuse
+      - name: Run the packaged Linux release on a local Sprite
         if: runner.os == 'Linux'
         run: python3 cli/check_sprite.py --release-dir dist
       - uses: actions/setup-node@v6
         if: matrix.target == 'x86_64-unknown-linux-gnu'
         with:
           node-version: '24'
-      - name: Check Sprite execution
+      - name: Install Rust for the integration tests
         if: matrix.target == 'x86_64-unknown-linux-gnu'
         run: |
           rustup toolchain install 1.88.0 --profile minimal
           rustup override set 1.88.0
-          python3 cli/check_sprite.py
       - name: Install the shells the completion tests drive
         if: matrix.target == 'x86_64-unknown-linux-gnu'
         run: sudo apt-get update && sudo apt-get install -y zsh fish

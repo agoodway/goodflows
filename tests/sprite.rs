@@ -736,6 +736,81 @@ command = "exit 3"
         "{}",
         stdout(&output)
     );
+    // Both hints keep the explicit config, the Sprite and the run's floor.
+    let output = fake.run(&[
+        "run",
+        "--config",
+        "goodflows.toml",
+        "--sprite",
+        "T example",
+        "--require-passed=bad",
+        "--require-complete",
+        "--base-only",
+        "--json",
+    ]);
+    assert_eq!(output.status.code(), Some(1), "{}", text(&output));
+    let summary = events(&output).pop().unwrap();
+    let prefix = "goodflows run default --config=goodflows.toml --sprite='T example'";
+    assert_eq!(
+        summary["rerun_command"],
+        format!("{prefix} --jobs=bad --require-passed=bad --base-only")
+    );
+    assert_eq!(
+        summary["rerun_workflow_command"],
+        format!("{prefix} --require-passed=bad --require-complete --base-only")
+    );
+}
+
+#[test]
+fn text_output_shows_job_output_only_when_streaming() {
+    let fake = Fake::new(
+        r#"
+[settings]
+sprite_prefix = "gft"
+[sprite]
+setup = "true"
+resume = "true"
+[[jobs]]
+name = "render"
+[[jobs.steps]]
+id = "check"
+command = "echo visible-output; echo visible-error >&2"
+[[workflows.broken.jobs]]
+name = "fail"
+command = "echo failure-tail; exit 17"
+"#,
+    );
+    for mode in [&[][..], &["--output=failures"]] {
+        let output = fake.run(&[&["run", "--sprite", "T-1"], mode].concat());
+        assert_eq!(output.status.code(), Some(0), "{}", text(&output));
+        let shown = stdout(&output);
+        assert!(shown.contains("render PASSED  "), "{mode:?}: {shown}");
+        for hidden in ["visible-", "→ render", "render/check"] {
+            assert!(!shown.contains(hidden), "{mode:?}: {shown}");
+        }
+    }
+    let output = fake.run(&["run", "--sprite", "T-1", "--output=stream"]);
+    assert_eq!(output.status.code(), Some(0), "{}", text(&output));
+    let shown = stdout(&output);
+    for line in [
+        "→ render\n  → render/check\n",
+        "[render/check stdout] visible-output\n",
+        "[render/check stderr] visible-error\n",
+        "  render/check PASSED  ",
+    ] {
+        assert!(shown.contains(line), "{line:?}: {shown}");
+    }
+    // A failed job's output waits for the failure section.
+    let output = fake.run(&["run", "broken", "--sprite", "T-1", "--output=failures"]);
+    assert_eq!(output.status.code(), Some(1), "{}", text(&output));
+    let shown = stdout(&output);
+    let (progress, failures) = shown.split_once("\nFailures\n").unwrap();
+    assert!(
+        progress.contains("fail FAILED  ") && progress.contains("exit=17"),
+        "{shown}"
+    );
+    assert!(!progress.contains("failure-tail"), "{shown}");
+    assert!(failures.contains("failure-tail\n"), "{shown}");
 }
 
 #[test]
@@ -1060,7 +1135,30 @@ fn ownership_and_destruction_are_explicit() {
         .as_str()
         .unwrap()
         .to_owned();
-    std::fs::remove_file(fake.home().join(".goodflows/owner.json")).unwrap();
+    // An owner record for another resource id is refused, and the refusal
+    // leaves no destruction claim behind.
+    let owner = fake.home().join(".goodflows/owner.json");
+    let original = std::fs::read(&owner).unwrap();
+    let mut other: Value = serde_json::from_slice(&original).unwrap();
+    other["sprite_id"] = "different".into();
+    std::fs::write(&owner, other.to_string()).unwrap();
+    for args in [
+        &["run", "other", "--sprite", "T-1", "--json"][..],
+        &["sprite", "destroy", "T-1", "--yes", "--json"],
+    ] {
+        let output = fake.run(args);
+        assert_eq!(output.status.code(), Some(1), "{args:?}: {}", text(&output));
+        assert!(
+            text(&output).contains("belongs to a different GoodFlows scope or resource id"),
+            "{args:?}: {}",
+            text(&output)
+        );
+    }
+    assert!(fake.root.join("names").join(&name).exists());
+    std::fs::write(&owner, original).unwrap();
+    let output = fake.run(&["run", "other", "--sprite", "T-1", "--json"]);
+    assert_eq!(output.status.code(), Some(0), "{}", text(&output));
+    std::fs::remove_file(&owner).unwrap();
     let output = fake.run(&["run", "other", "--sprite", "T-1"]);
     assert_eq!(output.status.code(), Some(1));
     assert!(
@@ -1489,6 +1587,22 @@ reports = ["test-timings"]
         std::fs::read(fake.run_dir(&run).join("workflow.jsonl")).unwrap(),
         raw_events
     );
+
+    // Collecting again never overwrites a copy the user edited.
+    let edited = target.join("result/record.json");
+    std::fs::write(&edited, "local changes").unwrap();
+    let output = fake.run(&[
+        "sprite",
+        "collect",
+        "T-1",
+        "--run",
+        &run,
+        "--output",
+        target.to_str().unwrap(),
+        "--json",
+    ]);
+    assert_eq!(output.status.code(), Some(3), "{}", text(&output));
+    assert_eq!(std::fs::read_to_string(&edited).unwrap(), "local changes");
 }
 
 const PLAIN: &str = r#"
@@ -3725,6 +3839,32 @@ fn renewal_failure_blocks_admission_and_stops_work_without_releasing_early() {
 }
 
 #[test]
+fn a_run_without_its_first_wake_hold_starts_no_hook_or_job() {
+    let fake = Fake::new(&PLAIN.replace("setup = \"true\"", "setup = \"echo hook-ran\""));
+    std::fs::write(fake.root.join("api.fail"), "").unwrap();
+    let output = fake.run(&["run", "--sprite", "T-1", "--json"]);
+    assert_eq!(output.status.code(), Some(3), "{}", text(&output));
+    let all = events(&output);
+    let record = fake.record(&run_id(&all));
+    assert_eq!(record["phase"], "interrupted", "{record}");
+    assert_eq!(
+        record["terminal"]["reason"],
+        "cannot create Sprite wake hold; no hook or job started"
+    );
+    for kind in ["sprite_hook_output", "run_started"] {
+        assert!(of_type(&all, kind).is_empty(), "{}", text(&output));
+    }
+    let output = fake.run(&["sprite", "status", "T-1", "--json"]);
+    let status = events(&output).remove(0);
+    assert!(status["prepared"].is_null(), "{status}");
+    assert_eq!(status["busy"], false, "{status}");
+    // The identity is free again once the API recovers.
+    std::fs::remove_file(fake.root.join("api.fail")).unwrap();
+    let output = fake.run(&["run", "--sprite", "T-1", "--json"]);
+    assert_eq!(output.status.code(), Some(0), "{}", text(&output));
+}
+
+#[test]
 fn recovery_reports_every_state_from_an_independent_controller() {
     let config = SLOW.replace(
         "resume = \"true\"",
@@ -5087,7 +5227,10 @@ fn a_local_runner_that_cannot_run_on_the_sprite_falls_back_to_the_exact_release(
     };
     drop(release);
     let (url, routes, requests) = release_server();
-    let archive_path = format!("/v{version}/goodflows-v{version}-{arch}-unknown-linux-gnu.tar.gz");
+    // The name releases publish. The original `goodflows-v` name is only the
+    // fallback that the incompatible-runner test serves.
+    let archive_path =
+        format!("/v{version}/goodflows-blood-v{version}-{arch}-unknown-linux-gnu.tar.gz");
     let env = [
         ("GOODFLOWS_TEST_RELEASE_URL", url.as_str()),
         ("NO_PROXY", "127.0.0.1"),
@@ -5132,9 +5275,9 @@ fn a_local_runner_that_cannot_run_on_the_sprite_falls_back_to_the_exact_release(
     let current = std::fs::read_to_string(fake.home().join(".goodflows/runners/current")).unwrap();
     assert_eq!(current.trim(), release_id);
     // The verified release is cached on the controller by version and arch.
-    let cache = fake
-        .project
-        .join(format!(".goodflows/sprites/runners/v{version}-{arch}"));
+    let cache = fake.project.join(format!(
+        ".goodflows/sprites/runners/blood-v{version}-{arch}"
+    ));
     assert_eq!(
         std::fs::read_to_string(cache.join("goodflows.sha256"))
             .unwrap()
@@ -5211,6 +5354,42 @@ fn a_local_runner_that_cannot_run_on_the_sprite_falls_back_to_the_exact_release(
     for path in requests.lock().unwrap().iter() {
         assert!(path.starts_with(&format!("/v{version}/")), "{path}");
     }
+}
+
+#[test]
+fn an_explicit_runner_is_installed_and_never_replaced_by_the_release() {
+    let fake = Fake::new(PLAIN);
+    // A trailing byte gives the same program another runner id.
+    let mut bytes = std::fs::read(env!("CARGO_BIN_EXE_goodflows")).unwrap();
+    bytes.push(0);
+    let alternate = fake.root.join("alternate");
+    std::fs::write(&alternate, &bytes).unwrap();
+    std::fs::set_permissions(
+        &alternate,
+        std::os::unix::fs::PermissionsExt::from_mode(0o755),
+    )
+    .unwrap();
+    let id = format!("{}-{}", env!("CARGO_PKG_VERSION"), &sha256(&bytes)[..16]);
+    let (url, _routes, requests) = release_server();
+    let mut env = vec![
+        ("GOODFLOWS_SPRITE_RUNNER", alternate.to_str().unwrap()),
+        ("GOODFLOWS_TEST_RELEASE_URL", url.as_str()),
+        ("NO_PROXY", "127.0.0.1"),
+        ("no_proxy", "127.0.0.1"),
+    ];
+    let output = fake.env_run(&["run", "--sprite", "T-1", "--json"], &env);
+    assert_eq!(output.status.code(), Some(0), "{}", text(&output));
+    let current = std::fs::read_to_string(fake.home().join(".goodflows/runners/current")).unwrap();
+    assert_eq!(current.trim(), id);
+
+    // When it cannot run on the Sprite, nothing is downloaded in its place.
+    let runs = fake.runs();
+    env.push(("FAKE_SPRITE_BROKEN_RUNNER", &id));
+    let output = fake.env_run(&["run", "--sprite", "T-1", "--json"], &env);
+    assert_eq!(output.status.code(), Some(3), "{}", text(&output));
+    assert!(text(&output).contains("GLIBC_2.99"), "{}", text(&output));
+    assert!(requests.lock().unwrap().is_empty());
+    assert_eq!(fake.runs(), runs);
 }
 
 fn interrupt(child: &std::process::Child) {
@@ -6198,8 +6377,11 @@ fn cache_server(mint: u16) -> common::mock::Mock {
     use common::mock::{Mock, Reply};
     let base = Arc::new(Mutex::new(String::new()));
     let url = base.clone();
+    // The last reserved entry, its archive and whether it was committed.
+    let stored = Mutex::new((Value::Null, Vec::new(), false));
     let mock = Mock::start(move |request, _| {
         let path = request.path.split('?').next().unwrap_or_default();
+        let mut stored = stored.lock().unwrap();
         let reply = |code: u16, body: Value| Reply::Status(code, vec![], body.to_string());
         match (request.method.as_str(), path) {
             ("POST", "/api/v1/projects/app/cache-keys") if mint == 201 => reply(
@@ -6211,11 +6393,23 @@ fn cache_server(mint: u16) -> common::mock::Mock {
             ("DELETE", "/api/v1/projects/app/cache-keys/key-1") => {
                 Reply::Status(204, vec![], String::new())
             }
+            ("GET", p)
+                if stored.2
+                    && p.strip_prefix("/api/v1/projects/app/caches/entries/")
+                        .is_some_and(|key| stored.0["key"] == key) =>
+            {
+                reply(200, serde_json::json!({ "data": stored.0 }))
+            }
             ("GET", p) if p.starts_with("/api/v1/projects/app/caches/entries") => {
                 reply(404, serde_json::json!({}))
             }
+            ("GET", "/objects/u1") => Reply::Bytes(200, stored.1.clone()),
             ("POST", p) if p.starts_with("/api/v1/projects/app/caches/entries/") => {
                 let body = request.json();
+                let mut entry = body.clone();
+                entry["key"] = p.rsplit('/').next().unwrap().into();
+                entry["download_url"] = format!("{}/objects/u1", url.lock().unwrap()).into();
+                *stored = (entry, Vec::new(), false);
                 // Signed for the archive's format, as the server does.
                 let content_type = match body["compression"].as_str() {
                     Some("zstd") => "application/zstd",
@@ -6230,8 +6424,12 @@ fn cache_server(mint: u16) -> common::mock::Mock {
                         "upload_url_expires_at": "x", "expires_at": "x"}}),
                 )
             }
-            ("PUT", "/objects/u1") => reply(200, serde_json::json!({})),
+            ("PUT", "/objects/u1") => {
+                stored.1 = request.body.clone();
+                reply(200, serde_json::json!({}))
+            }
             ("POST", "/api/v1/projects/app/caches/uploads/u1/commit") => {
+                stored.2 = true;
                 reply(200, serde_json::json!({"data": {}}))
             }
             _ => reply(404, serde_json::json!({})),
@@ -6353,6 +6551,71 @@ fn a_minted_cache_key_reaches_only_the_runners_cache_client_and_is_revoked() {
 }
 
 #[test]
+fn the_cache_scope_and_write_settings_bind_the_minted_key_and_remote_restores() {
+    let fake = Fake::new(&format!(
+        "{}[environments.ro.cache]\nwrite = false\n",
+        CACHED.replace(
+            "remote = \"goodflows\"\n",
+            "remote = \"goodflows\"\nscope = \"env.BRANCH\"\nlocal = false\n",
+        )
+    ));
+    let server = cache_server(201);
+    // The run's cache events and the requests it made.
+    let run = |branch: &str, flags: &[&str]| {
+        let before = server.requests().len();
+        let output = fake.env_run(
+            &[&["run", "--sprite", "T-1", "--json"], flags].concat(),
+            &[
+                ("GOODFLOWS_URL", &server.url),
+                ("GOODFLOWS_API_KEY", CONTROLLER_KEY),
+                ("BRANCH", branch),
+            ],
+        );
+        assert_eq!(output.status.code(), Some(0), "{}", text(&output));
+        (events(&output), server.requests().split_off(before))
+    };
+    let (_, requests) = run("topic/cache", &[]);
+    assert_eq!(requests[0].json()["access"], "read_write");
+    assert_eq!(requests[0].json()["scope"], "topic/cache");
+    let reserve = requests
+        .iter()
+        .find(|r| r.method == "POST" && r.path.contains("/caches/entries/"))
+        .expect("a reservation");
+    assert_eq!(reserve.json()["scope"], "topic/cache");
+
+    // A fresh snapshot restores the entry from the server. A profile that
+    // never writes gets a key that cannot write.
+    let (all, requests) = run("topic/cache", &["--env", "ro"]);
+    assert_eq!(requests[0].json()["access"], "read");
+    let restored = of_type(&all, "cache_restored");
+    assert_eq!(restored.len(), 1, "{all:?}");
+    assert_eq!(restored[0]["tier"], "remote");
+    let lookup = requests
+        .iter()
+        .find(|r| r.path.contains("/caches/entries"))
+        .unwrap();
+    assert!(
+        lookup.path.contains("scope=topic%2Fcache"),
+        "{}",
+        lookup.path
+    );
+    assert_eq!(
+        lookup.headers.get("authorization"),
+        Some(&format!("Bearer {MINTED}"))
+    );
+    let download = requests.iter().find(|r| r.path == "/objects/u1").unwrap();
+    assert!(!download.headers.contains_key("authorization"));
+
+    // An empty setting falls back to the checkout's branch.
+    let (_, requests) = run("", &[]);
+    assert_eq!(
+        requests[0].json()["scope"],
+        branch(&fake.project).as_str(),
+        "{requests:?}"
+    );
+}
+
+#[test]
 fn a_refused_mint_falls_back_to_the_sprites_local_store() {
     let fake = Fake::new(CACHED);
     let server = cache_server(403);
@@ -6378,29 +6641,34 @@ fn a_refused_mint_falls_back_to_the_sprites_local_store() {
 
 #[test]
 fn a_minted_cache_key_is_revoked_after_cancellation() {
-    let fake = Fake::new(&CACHED.replace("sleep 0", "sleep 300"));
-    let server = cache_server(201);
-    let controller = spawn_args(
-        &fake,
-        &["run", "--sprite", "T-1", "--json"],
-        &[
-            ("GOODFLOWS_URL", &server.url),
-            ("GOODFLOWS_API_KEY", CONTROLLER_KEY),
-        ],
-    );
-    wait_running(&fake);
-    unsafe {
-        libc::kill(controller.id() as i32, libc::SIGINT);
+    for (signal, code) in [(libc::SIGINT, 130), (libc::SIGTERM, 143)] {
+        let fake = Fake::new(&CACHED.replace("sleep 0", "sleep 300"));
+        let server = cache_server(201);
+        let controller = spawn_args(
+            &fake,
+            &["run", "--sprite", "T-1", "--json"],
+            &[
+                ("GOODFLOWS_URL", &server.url),
+                ("GOODFLOWS_API_KEY", CONTROLLER_KEY),
+            ],
+        );
+        let run = wait_running(&fake);
+        unsafe {
+            libc::kill(controller.id() as i32, signal);
+        }
+        let output = controller.wait_with_output().unwrap();
+        assert_eq!(output.status.code(), Some(code), "{}", text(&output));
+        let all = events(&output);
+        assert_eq!(of_type(&all, "sprite_cancel")[0]["acknowledged"], true);
+        assert_eq!(fake.record(&run)["phase"], "cancelled");
+        let requests = server.requests();
+        assert!(
+            requests
+                .iter()
+                .any(|r| r.method == "DELETE" && r.path.ends_with("/cache-keys/key-1")),
+            "{requests:?}"
+        );
     }
-    let output = controller.wait_with_output().unwrap();
-    assert_eq!(output.status.code(), Some(130), "{}", text(&output));
-    let requests = server.requests();
-    assert!(
-        requests
-            .iter()
-            .any(|r| r.method == "DELETE" && r.path.ends_with("/cache-keys/key-1")),
-        "{requests:?}"
-    );
 }
 
 #[test]
@@ -6437,6 +6705,16 @@ fn recovery_commands_revoke_an_unresolved_runs_minted_cache_key() {
         wait_for("remote completion", Duration::from_secs(30), || {
             fake.record(&run)["phase"] == "completed"
         });
+        // Another project's credentials never spend or drop this key.
+        fake.write(
+            "goodflows.toml",
+            &CACHED.replace("project = \"app\"", "project = \"other\""),
+        );
+        let output = fake.env_run(&["sprite", "status", "T-1", "--json"], &env);
+        assert_eq!(output.status.code(), Some(0), "{verb}: {}", text(&output));
+        assert_eq!(key_files(&fake).len(), 1, "{verb}");
+        assert_eq!(revokes(), index, "{verb}");
+        fake.write("goodflows.toml", CACHED);
         let args: Vec<&str> = match verb {
             "status" => vec!["sprite", "status", "T-1", "--json"],
             _ => vec!["sprite", verb, "T-1", "--run", &run, "--json"],

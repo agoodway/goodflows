@@ -37,7 +37,8 @@ and `x86_64-apple-darwin`. Cross-compiling requires a matching linker and
 sysroot. The first command writes `goodflows-blood-v<VERSION>-<target>.tar.gz`
 and its `.sha256` file. It never publishes them. The second command runs
 on Linux and tests the native archive with a local release server and fake
-Sprite. Neither command needs Cargo or a Rust executable.
+Sprite. It also builds a private Blood binary with test hooks. Neither
+command needs Cargo or a Rust executable.
 
 ## Release checks in CI
 
@@ -53,21 +54,11 @@ checks before publishing the four archives. A manual Release run
 produces the same `cli-release` artifact without publishing. See the
 [installer instructions](../docs/install.md).
 
-## Run the standalone Sprite check
+## Run the repository checks
 
-Build or extract `cli/goodflows` first. On Linux x86-64, CI runs this
-check against the packaged binary without a Rust CLI:
-
-```sh
-python3 cli/check_sprite.py
-```
-
-The check uses temporary projects and loopback servers.
-`check_sprite.py --release-dir` also builds a private Blood binary with test
-hooks. It does not look for a Rust CLI by default.
-
-Run `./cli/goodflows` for the repository checks. The integration tests use
-Rust to compile test code against the Blood CLI. See [development setup](../docs/development.md).
+Build or extract `cli/goodflows` first, then run `./cli/goodflows`. The
+integration tests use Rust to compile test code against the Blood CLI. See
+[development setup](../docs/development.md).
 
 ## Read formats and install project skills offline
 
@@ -914,10 +905,10 @@ renews the wake hold, runs setup or resume, then starts the workflow with
 `/usr/bin/setpriv`. If the controller disconnects, the worker keeps running.
 Use `status`, `logs` and `collect` to recover the result.
 
-`check_sprite.py` runs the service locally with a fake `sprite` command and
-a local Tasks API socket. It checks fallback with a second runner ID, verifies
-the forwarded value by digest and checks that output and collected files omit
-the value. It needs no account and creates no cloud resources.
+`tests/sprite.rs` runs the service locally with a fake `sprite` command and
+a local Tasks API socket. `check_sprite.py --release-dir` uses the same
+fixture to run a packaged release. Neither needs an account or creates cloud
+resources.
 
 For a live run, authenticate the `sprite` CLI and select the organization
 with `SPRITE_ORG`. For a different CPU architecture, Blood downloads the
@@ -1012,20 +1003,7 @@ already acknowledged there. Outside a checkout, retry only a trusted bundle.
 Blood writes acknowledgements alongside the collected snapshots in that case.
 Use the child run ID for a called workflow.
 
-## Compare with a historical Rust CLI
-
-To check compatibility, pass a separately saved Rust executable from a
-matching release. This checkout no longer builds a Rust CLI. The comparison
-rejects the binary under test, including identical copies.
-
-```sh
-reference=/path/to/historical/goodflows
-python3 cli/check_sprite.py "$reference"
-```
-
-`check_sprite.py` needs the same version and agent protocol. It checks
-ownership across clients and uses the historical runner for fallback and
-resume.
+## Differences from the last Rust CLI
 
 Rust v0.20.0 was the last Rust release. Blood implements all 21 of its top-level
 commands. Try `goodflows help cr scenarios upload` or
